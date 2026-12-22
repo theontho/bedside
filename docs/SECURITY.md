@@ -19,7 +19,11 @@ Windows through a named pipe, `\\.\pipe\bedside-<your SID>` (or
 `\\.\pipe\bedside-system` for a `--system` Windows Service, restricted to
 Administrators and SYSTEM), that only your account (and SYSTEM) can open
 and that refuses other machines; a client checks the pipe belongs to you
-before it sends anything.
+before it sends anything. The optional `bedside-helper` Windows Service
+(`bedside win-helper`) exposes only read-only PerfLib V2 counter queries
+over `\\.\pipe\bedside-win-helper` to local authenticated users
+(`PIPE_REJECT_REMOTE_CLIENTS`; clients verify SYSTEM/Administrators
+ownership before sending anything).
 
 The socket is mode 0600 in a directory created mode 0700 (more below).
 

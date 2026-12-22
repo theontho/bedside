@@ -59,9 +59,17 @@ pub(crate) fn unpluggable(bytes: &[u8]) -> bool {
 /// The kind (`if.<name>`) of a Windows interface other than Tailscale's:
 /// physical adapters, and the tunnels of VPN programs once used. Filter
 /// drivers, virtual switches and other software adapters are None.
-/// `ty` is the IANA interface type and `desc` the driver's description.
-pub(crate) fn net_kind(hw: bool, filter: bool, ty: u32, desc: &str, octets: u64) -> Option<&'static str> {
+/// `ty` is the IANA interface type, `desc` the driver's description and
+/// `up` whether its `OperStatus` is `IfOperStatusUp`. A physical adapter
+/// that is down and never carried traffic is None until it does (the 60 s
+/// rescan finds it then): Wi-Fi 7 drivers (Qualcomm FastConnect on
+/// Snapdragon) keep several spare station adapters, absent or disconnected,
+/// that would be empty `wi-fi-2`, `wi-fi-3`, ... series.
+pub(crate) fn net_kind(hw: bool, filter: bool, ty: u32, desc: &str, octets: u64, up: bool) -> Option<&'static str> {
     if filter {
+        return None;
+    }
+    if hw && !up && octets == 0 {
         return None;
     }
     if hw {
@@ -693,42 +701,382 @@ pub(crate) fn build_battery(
 
 /// Offset of `PageReadCount` (`ULONG`) in `SYSTEM_PERFORMANCE_INFORMATION`.
 pub(crate) const SYS_PERF_PAGE_READ_COUNT_OFF: usize = 0x50;
+/// Offset of `PageReadIoCount` (`ULONG`) in `SYSTEM_PERFORMANCE_INFORMATION`.
+pub(crate) const SYS_PERF_PAGE_READ_IO_COUNT_OFF: usize = 0x54;
 /// Offset of `DirtyPagesWriteCount` (`ULONG`) in `SYSTEM_PERFORMANCE_INFORMATION`.
 pub(crate) const SYS_PERF_DIRTY_PAGES_WRITE_COUNT_OFF: usize = 0x60;
-/// Minimum byte length needed to read both paging counters safely.
+/// Minimum byte length needed to read paging counters safely.
 pub(crate) const SYS_PERF_MIN_BYTES: usize = 0x64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SysPerfCounters {
-    /// Hard page faults resolved from disk (`\Memory\Pages Input/sec`, pages).
+    /// Pages read from disk to resolve hard page faults (`\Memory\Pages Input/sec`, pages).
     pub page_read_count: u32,
+    /// Hard page fault read I/Os (`\Memory\Page Reads/sec`, ops).
+    pub page_read_io_count: u32,
     /// Dirty pages written to the pagefile (`\Memory\Pages Output/sec`, pages).
     pub dirty_pages_write_count: u32,
 }
 
-/// Extract `PageReadCount` and `DirtyPagesWriteCount` from a raw
-/// `SYSTEM_PERFORMANCE_INFORMATION` buffer. Resilient to trailing struct growth
-/// across Windows 10/11/Server builds.
+/// Extract `PageReadCount`, `PageReadIoCount`, and `DirtyPagesWriteCount` from
+/// a raw `SYSTEM_PERFORMANCE_INFORMATION` buffer. Resilient to trailing struct
+/// growth across Windows 10/11/Server builds.
 pub(crate) fn parse_sys_perf_info(bytes: &[u8]) -> Option<SysPerfCounters> {
     if bytes.len() < SYS_PERF_MIN_BYTES {
         return None;
     }
     Some(SysPerfCounters {
         page_read_count: le_u32(bytes, SYS_PERF_PAGE_READ_COUNT_OFF),
+        page_read_io_count: le_u32(bytes, SYS_PERF_PAGE_READ_IO_COUNT_OFF),
         dirty_pages_write_count: le_u32(bytes, SYS_PERF_DIRTY_PAGES_WRITE_COUNT_OFF),
     })
 }
 
-/// Compute `(majflt_per_s, swap_out_per_s)` in pages/s (2 significant digits)
-/// from two consecutive `SYSTEM_PERFORMANCE_INFORMATION` snapshots.
+/// Compute `(majflt_per_s, swap_in_per_s, swap_out_per_s)` (2 significant
+/// digits) from two consecutive `SYSTEM_PERFORMANCE_INFORMATION` snapshots.
 /// Uses 32-bit `wrapping_sub` because NT's counters are `ULONG`.
-pub(crate) fn paging_rates(prev: SysPerfCounters, cur: SysPerfCounters, dt_s: f64) -> Option<(f64, f64)> {
+pub(crate) fn paging_rates(prev: SysPerfCounters, cur: SysPerfCounters, dt_s: f64) -> Option<(f64, f64, f64)> {
     if dt_s <= 0.0 || !dt_s.is_finite() {
         return None;
     }
-    let majflt = parse::sig(f64::from(cur.page_read_count.wrapping_sub(prev.page_read_count)) / dt_s, 2);
+    let majflt = parse::sig(f64::from(cur.page_read_io_count.wrapping_sub(prev.page_read_io_count)) / dt_s, 2);
+    let swap_in = parse::sig(f64::from(cur.page_read_count.wrapping_sub(prev.page_read_count)) / dt_s, 2);
     let swap_out = parse::sig(f64::from(cur.dirty_pages_write_count.wrapping_sub(prev.dirty_pages_write_count)) / dt_s, 2);
-    Some((majflt, swap_out))
+    Some((majflt, swap_in, swap_out))
+}
+
+/// Windows memory pressure `(pct, level)` from commit charge (`CommitTotal /
+/// CommitLimit`). `level` follows `bedside`'s `mem.press` bands: `1` normal,
+/// `2` warn (`>= 75%`), `4` critical (`>= 90%`).
+pub(crate) fn windows_mem_pressure(commit_total: u64, commit_limit: u64) -> Option<(f64, i64)> {
+    if commit_limit == 0 {
+        return None;
+    }
+    let pct = (100.0 * commit_total as f64 / commit_limit as f64).clamp(0.0, 100.0);
+    let level = if pct >= 90.0 {
+        4
+    } else if pct >= 75.0 {
+        2
+    } else {
+        1
+    };
+    Some((pct, level))
+}
+
+/// Architecture / Prism emulation label from `IsWow64Process2` machine codes.
+pub(crate) fn win_arch_label(process_machine: u16, native_machine: u16) -> Option<&'static str> {
+    const UNKNOWN: u16 = 0x0000;
+    const I386: u16 = 0x014C;
+    const ARMNT: u16 = 0x01C4;
+    const AMD64: u16 = 0x8664;
+    const ARM64: u16 = 0xAA64;
+    match native_machine {
+        ARM64 => match process_machine {
+            UNKNOWN | ARM64 => Some("ARM64"),
+            AMD64 => Some("x64 (Prism)"),
+            I386 => Some("x86 (Prism)"),
+            ARMNT => Some("ARM32"),
+            _ => None,
+        },
+        AMD64 => match process_machine {
+            UNKNOWN | AMD64 => Some("x64"),
+            I386 => Some("x86"),
+            _ => None,
+        },
+        I386 => Some("x86"),
+        _ => None,
+    }
+}
+
+/// Allocation-free case-insensitive ASCII exact match on a UTF-16 slice.
+pub(crate) fn wide_eq_ascii_ci(wide: &[u16], target_lower: &[u8]) -> bool {
+    wide.len() == target_lower.len() && wide.iter().zip(target_lower).all(|(&w, &t)| w < 0x80 && (w as u8).to_ascii_lowercase() == t)
+}
+
+// ---------------------------------------------------------------- ACPI DSDT/SSDT ThermalZone _STR & iStat-style names
+
+/// Decode an ACPI AML `PkgLength` starting at `aml[off]`, returning
+/// `(header_bytes, pkg_len)` bounded by `aml.len() - off`.
+fn aml_pkg_len(aml: &[u8], off: usize) -> Option<(usize, usize)> {
+    let lead = *aml.get(off)?;
+    let extra = (lead >> 6) as usize;
+    let hdr = 1 + extra;
+    if off.checked_add(hdr)? > aml.len() {
+        return None;
+    }
+    let len = if extra == 0 {
+        usize::from(lead & 0x3F)
+    } else {
+        let mut v = usize::from(lead & 0x0F);
+        for i in 0..extra {
+            v |= usize::from(aml[off + 1 + i]) << (4 + i * 8);
+        }
+        v
+    };
+    (len >= hdr).then_some((hdr, len))
+}
+
+fn is_aml_name_seg(seg: &[u8]) -> bool {
+    seg.len() == 4 && (seg[0].is_ascii_uppercase() || seg[0] == b'_') && seg[1..].iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Decode an AML `NameString` (ACPI §20.2.2) starting at `off` within `aml[..end]`.
+/// Returns `(final_segment_trimmed_uppercase, next_offset)` so bare names
+/// (`TZ0_`), rooted names (`\_TZ.TZ00`), multi-segment paths (`\_SB.PCI0.TZ01`),
+/// and parent-prefixed names (`^TZ2_`) all resolve cleanly.
+fn aml_name_string(aml: &[u8], off: usize, end: usize) -> Option<(String, usize)> {
+    let mut p = off;
+    if p >= end {
+        return None;
+    }
+    if aml[p] == b'\\' {
+        p += 1;
+    } else {
+        while p < end && aml[p] == b'^' {
+            p += 1;
+        }
+    }
+    if p >= end {
+        return None;
+    }
+    let seg_count = match aml[p] {
+        0x00 => return None, // NullName
+        0x2E => {
+            p += 1;
+            2usize
+        }
+        0x2F => {
+            if p + 1 >= end {
+                return None;
+            }
+            let n = usize::from(aml[p + 1]);
+            if n == 0 {
+                return None;
+            }
+            p += 2;
+            n
+        }
+        _ => 1usize,
+    };
+    let seg_bytes = seg_count.checked_mul(4)?;
+    let next = p.checked_add(seg_bytes)?;
+    if next > end {
+        return None;
+    }
+    for i in 0..seg_count {
+        if !is_aml_name_seg(&aml[p + i * 4..p + (i + 1) * 4]) {
+            return None;
+        }
+    }
+    let last = &aml[next - 4..next];
+    let seg = std::str::from_utf8(last).ok()?.trim_end_matches('_').to_ascii_uppercase();
+    (!seg.is_empty()).then_some((seg, next))
+}
+
+/// Extract ACPI `ThermalZone` `_STR` description strings from an ACPI DSDT or
+/// SSDT AML table into `out` (keyed by uppercase 4-char NameSeg without
+/// trailing `_`, e.g. `"TZ0"` -> `"CPU Cluster 0 Thermal Zone"`).
+pub(crate) fn parse_acpi_thermal_zone_strs(aml: &[u8], out: &mut std::collections::BTreeMap<String, String>) {
+    if aml.len() < 44 {
+        return;
+    }
+    let mut p = 36usize; // skip 36-byte ACPI SDT header
+    while p + 8 <= aml.len() {
+        // AML ExtOpPrefix (0x5B) + ThermalZoneOp (0x85)
+        if aml[p] != 0x5B || aml[p + 1] != 0x85 {
+            p += 1;
+            continue;
+        }
+        let pkg_start = p + 2;
+        let Some((hdr, pkg_len)) = aml_pkg_len(aml, pkg_start) else {
+            p += 2;
+            continue;
+        };
+        let pkg_end = pkg_start.saturating_add(pkg_len).min(aml.len());
+        let name_off = pkg_start + hdr;
+        let Some((zone_seg, body_off)) = aml_name_string(aml, name_off, pkg_end) else {
+            p += 2;
+            continue;
+        };
+        if !out.contains_key(&zone_seg) {
+            // Search inside this ThermalZone's package for `_STR` followed by
+            // a UTF-16LE Unicode string buffer (ACPI spec §6.1.10).
+            let mut k = body_off;
+            while k + 8 < pkg_end {
+                if &aml[k..k + 4] == b"_STR" {
+                    let scan_end = (k + 40).min(pkg_end);
+                    let mut u = k + 4;
+                    while u + 6 <= scan_end {
+                        if (0x20..0x7F).contains(&aml[u]) && aml[u + 1] == 0 {
+                            let mut s = String::new();
+                            let mut uu = u;
+                            while uu + 1 < pkg_end && s.len() < 96 {
+                                let lo = aml[uu];
+                                let hi = aml[uu + 1];
+                                if lo == 0 && hi == 0 {
+                                    break;
+                                }
+                                if (0x20..0x7F).contains(&lo) && hi == 0 {
+                                    s.push(lo as char);
+                                    uu += 2;
+                                } else {
+                                    s.clear();
+                                    break;
+                                }
+                            }
+                            let trimmed = s.trim();
+                            if trimmed.len() >= 3 {
+                                out.insert(zone_seg.clone(), trimmed.to_string());
+                                break;
+                            }
+                        }
+                        u += 1;
+                    }
+                    break;
+                }
+                k += 1;
+            }
+        }
+        p = pkg_end.max(p + 2);
+    }
+}
+
+/// Extract the trailing ACPI segment of a PerfLib thermal zone path
+/// (e.g. `r"\_SB.TZ37"` -> `"TZ37"`, `r"\_TZ.THM0"` -> `"THM0"`).
+pub(crate) fn acpi_zone_seg(raw_path: &str) -> String {
+    let tail = raw_path.rsplit(['.', '\\']).next().unwrap_or(raw_path);
+    tail.trim().trim_end_matches('_').to_ascii_uppercase()
+}
+
+/// Strip noisy trailing words (`Thermal Zone`, `Thermal Sensor`, `Zone`, etc.)
+/// case-insensitively.
+fn strip_thermal_suffixes(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        let lo = trimmed.to_ascii_lowercase();
+        let cut = [" thermal zone", " thermal sensor", " temperature sensor", " temp sensor", " thermal", " sensor", " zone"]
+            .iter()
+            .find_map(|suf| lo.ends_with(suf).then(|| trimmed.len() - suf.len()));
+        match cut {
+            Some(n) if n > 0 => s = &trimmed[..n],
+            _ => return trimmed,
+        }
+    }
+}
+
+/// Map a Windows ACPI thermal zone path (plus optional DSDT/SSDT `_STR`
+/// description) to a canonical `bedside-proto` sensor group (`"cpu"`, `"gpu"`,
+/// `"soc"`, `"memory"`, `"drives"`, `"battery"`, `"board"`) and an
+/// iStat Menus–style friendly label.
+pub(crate) fn friendly_acpi_zone(raw_path: &str, acpi_str: Option<&str>) -> (&'static str, String) {
+    if let Some(raw_str) = acpi_str.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean = strip_thermal_suffixes(raw_str);
+        let lo = clean.to_ascii_lowercase();
+
+        // Well-known Snapdragon / Qualcomm / OEM ACPI _STR descriptions
+        if lo == "soc cpu" || lo == "cpu die" || lo == "cpu package" || lo == "cpu" {
+            return ("cpu", "CPU Die".into());
+        }
+        if lo == "gpu" || lo == "gpu die" {
+            return ("gpu", "GPU Die".into());
+        }
+        if lo == "nsp" || lo == "nsp0" || lo == "cdsp" || lo == "npu" {
+            return ("soc", "NPU".into());
+        }
+        if let Some(rest) = lo.strip_prefix("qmx")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            return ("soc", format!("SoC Matrix {rest}"));
+        }
+        if lo == "qc_tz" || lo == "qctz" {
+            return ("soc", "SoC Thermal".into());
+        }
+        if lo.contains("internal tsens") || lo.contains("all internal") {
+            return ("soc", "SoC Peak".into());
+        }
+        // Board reference designator with parenthesized target, e.g. "U5000(CPU)"
+        if let Some((prefix, inside)) = clean.split_once('(')
+            && let Some(target) = inside.strip_suffix(')')
+        {
+            let p = prefix.trim();
+            let t = target.trim();
+            let tlo = t.to_ascii_lowercase();
+            if tlo == "cpu" {
+                return ("cpu", if p.is_empty() { "CPU Proximity".into() } else { format!("CPU Proximity ({p})") });
+            }
+            if tlo == "gpu" {
+                return ("gpu", if p.is_empty() { "GPU Proximity".into() } else { format!("GPU Proximity ({p})") });
+            }
+            if tlo == "ssd" || tlo == "nvme" {
+                return ("drives", if p.is_empty() { "SSD Proximity".into() } else { format!("SSD Proximity ({p})") });
+            }
+            if tlo == "mem" || tlo == "ddr" || tlo == "ram" {
+                return ("memory", if p.is_empty() { "Memory Proximity".into() } else { format!("Memory Proximity ({p})") });
+            }
+        }
+        // Generic classification by meaningful keywords
+        if lo.contains("cpu") || lo.contains("core") || lo.contains("processor") || lo.contains("package") {
+            return ("cpu", clean.to_string());
+        }
+        if lo.contains("gpu") || lo.contains("gfx") || lo.contains("graphics") || lo.contains("adreno") {
+            return ("gpu", clean.to_string());
+        }
+        if lo.contains("npu") || lo.contains("nsp") || lo.contains("neural") || lo.contains("soc") {
+            return ("soc", clean.to_string());
+        }
+        if lo.contains("ddr") || lo.contains("dram") || lo.contains("dimm") || lo.contains("memory") {
+            return ("memory", clean.to_string());
+        }
+        if lo.contains("nvme") || lo.contains("ssd") || lo.contains("disk") || lo.contains("storage") {
+            return ("drives", clean.to_string());
+        }
+        if lo.contains("batt") {
+            return ("battery", clean.to_string());
+        }
+        if lo.contains("wlan") || lo.contains("wifi") || lo.contains("wi-fi") {
+            return ("board", "Wi-Fi".into());
+        }
+        if !clean.is_empty() {
+            return ("board", clean.to_string());
+        }
+    }
+
+    // Fallback when firmware provides no `_STR`: turn `\_SB.TZ00` / `\_TZ.THM0`
+    // into clean human labels instead of raw ACPI backslash paths.
+    let seg = acpi_zone_seg(raw_path);
+    if let Some(num) = seg.strip_prefix("TZ").or_else(|| seg.strip_prefix("THM"))
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+    {
+        let n = num.parse::<u32>().unwrap_or(0);
+        return ("board", format!("Thermal Zone {n}"));
+    }
+    if seg.starts_with("CPU") {
+        return ("cpu", format!("CPU ({seg})"));
+    }
+    if seg.starts_with("GPU") || seg.starts_with("GFX") {
+        return ("gpu", format!("GPU ({seg})"));
+    }
+    if seg.starts_with("BAT") {
+        return ("battery", format!("Battery ({seg})"));
+    }
+    if seg.starts_with("SSD") || seg.starts_with("NVME") {
+        return ("drives", format!("SSD ({seg})"));
+    }
+    if seg.starts_with("MEM") || seg.starts_with("DDR") {
+        return ("memory", format!("Memory ({seg})"));
+    }
+    if seg.starts_with("SKIN") {
+        return ("board", "Chassis Skin".into());
+    }
+    if seg.starts_with("PCH") {
+        return ("board", "Chipset (PCH)".into());
+    }
+    if seg.starts_with("VRM") {
+        return ("board", "VRM".into());
+    }
+    if !seg.is_empty() { ("board", seg) } else { ("board", raw_path.to_string()) }
 }
 
 // ---------------------------------------------------------------- pure hot-path helpers
@@ -815,6 +1163,83 @@ pub(crate) fn physical_drive_wide(n: usize) -> ([u16; 24], usize) {
     }
     buf[len] = 0;
     (buf, len)
+}
+
+/// Per-logical-processor efficiency classification from
+/// `GetSystemCpuSetInformation` (ordered by `(group, logical_processor)` to
+/// match `SystemProcessorPerformanceInformation`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CpuClusters {
+    /// `true` for cores in the lowest `EfficiencyClass` on heterogeneous CPUs
+    /// (Snapdragon X / X2, Intel Hybrid, AMD Zen 4c/5c). Empty on homogeneous CPUs.
+    pub is_efficiency: Vec<bool>,
+    /// Non-zero only when all efficiency cores form the contiguous prefix
+    /// `0..leading_e` (as on Snapdragon X2 Elite and Apple Silicon), so
+    /// `cores.e` matches `bedside-proto`'s prefix contract.
+    pub leading_e: usize,
+    /// Per-logical-core cluster map (`E`, `P`, `S`), one ASCII character per
+    /// logical CPU in `(group, logical_processor)` order. Empty on homogeneous CPUs.
+    pub types: String,
+}
+
+/// Parse a raw `SYSTEM_CPU_SET_INFORMATION` stream into [`CpuClusters`].
+/// Pure logic compiled on every platform for CI tests.
+pub(crate) fn parse_cpu_sets(bytes: &[u8]) -> CpuClusters {
+    const CPU_SET_INFORMATION: u32 = 0;
+    const MIN_RECORD: usize = 24;
+    const MAX_CORES: usize = 1024;
+    let mut entries: Vec<(u16, u8, u8)> = Vec::new();
+    let mut off = 0usize;
+    while off.checked_add(MIN_RECORD).is_some_and(|end| end <= bytes.len()) {
+        let size = le_u32(bytes, off) as usize;
+        if size < MIN_RECORD || off.checked_add(size).is_none_or(|end| end > bytes.len()) {
+            break;
+        }
+        let ty = le_u32(bytes, off + 4);
+        if ty == CPU_SET_INFORMATION && entries.len() < MAX_CORES {
+            let group = le_u16(bytes, off + 12);
+            let lp = bytes[off + 14];
+            let eff = bytes[off + 18];
+            entries.push((group, lp, eff));
+        }
+        off += size;
+    }
+    entries.sort_unstable_by_key(|&(g, lp, _)| (g, lp));
+    entries.dedup_by_key(|&mut (g, lp, _)| (g, lp));
+    let Some(&(_, _, first_eff)) = entries.first() else {
+        return CpuClusters::default();
+    };
+    let (mut min_eff, mut max_eff) = (first_eff, first_eff);
+    let mut distinct_eff = [first_eff; 3];
+    let mut n_distinct = 1usize;
+    for &(_, _, eff) in &entries {
+        min_eff = min_eff.min(eff);
+        max_eff = max_eff.max(eff);
+        if !distinct_eff[..n_distinct].contains(&eff) && n_distinct < distinct_eff.len() {
+            distinct_eff[n_distinct] = eff;
+            n_distinct += 1;
+        }
+    }
+    if min_eff == max_eff {
+        return CpuClusters::default();
+    }
+    let is_efficiency: Vec<bool> = entries.iter().map(|&(_, _, eff)| eff == min_eff).collect();
+    let first_p = is_efficiency.iter().position(|&e| !e).unwrap_or(is_efficiency.len());
+    let leading_e = if first_p > 0 && is_efficiency[first_p..].iter().all(|&e| !e) { first_p } else { 0 };
+    let three_tier = n_distinct >= 3;
+    let types: String = entries
+        .iter()
+        .map(|&(_, _, eff)| {
+            if eff == min_eff {
+                'E'
+            } else if three_tier && eff == max_eff {
+                'S'
+            } else {
+                'P'
+            }
+        })
+        .collect();
+    CpuClusters { is_efficiency, leading_e, types }
 }
 
 /// Sum `(total_bytes, used_bytes)` across a `SYSTEM_PAGEFILE_INFORMATION`
@@ -916,10 +1341,40 @@ mod imp {
     use crate::sys::dlsym as sym;
     use crate::win::Handle;
     use crate::win::ffi::{
-        BOOL, CreateFileW, DeviceIoControl, FILE_SHARE_READ, FILE_SHARE_WRITE, FreeLibrary, GENERIC_READ, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
-        LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, NtQuerySystemInformation, OPEN_EXISTING, STATUS_INFO_LENGTH_MISMATCH, SystemPerformanceInformation,
+        BOOL, CreateFileW, DeviceIoControl, FILE_SHARE_READ, FILE_SHARE_WRITE, FreeLibrary, GENERIC_READ, GetSystemCpuSetInformation, HANDLE, HMODULE,
+        INVALID_HANDLE_VALUE, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, NtQuerySystemInformation, OPEN_EXISTING, STATUS_INFO_LENGTH_MISMATCH,
+        SystemPerformanceInformation,
     };
     use std::ffi::c_void;
+
+    /// Read ACPI DSDT/SSDT `_STR` thermal zone descriptions once at startup
+    /// (unprivileged registry read of `HKLM\HARDWARE\ACPI\{DSDT,SSDT}`).
+    pub(crate) fn query_acpi_thermal_names() -> std::collections::BTreeMap<String, String> {
+        let mut map = std::collections::BTreeMap::new();
+        for tbl in crate::win::read_acpi_tables() {
+            parse_acpi_thermal_zone_strs(&tbl, &mut map);
+        }
+        map
+    }
+
+    /// Query `GetSystemCpuSetInformation` to classify efficiency vs performance
+    /// cores on heterogeneous Windows CPUs (Snapdragon X/X2, Intel Hybrid, AMD).
+    pub(crate) fn query_cpu_clusters() -> CpuClusters {
+        let mut need = 0u32;
+        // SAFETY: null buffer queries required byte count.
+        unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut need, std::ptr::null_mut(), 0) };
+        if !(24..=1024 * 1024).contains(&need) {
+            return CpuClusters::default();
+        }
+        let mut buf = vec![0u8; need as usize];
+        let mut got = 0u32;
+        // SAFETY: buf holds need writable bytes.
+        let ok = unsafe { GetSystemCpuSetInformation(buf.as_mut_ptr().cast(), need, &mut got, std::ptr::null_mut(), 0) };
+        if ok == 0 {
+            return CpuClusters::default();
+        }
+        parse_cpu_sets(&buf[..(got as usize).min(buf.len())])
+    }
 
     /// Query `StorageDeviceTemperatureProperty` on an already-open
     /// `\\.\PhysicalDriveN` handle (opened with `dwDesiredAccess = 0`: no
@@ -1610,7 +2065,10 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub(crate) use imp::{WinBatteryReader, WinWifi, on_removable_bus, query_drive_temps, query_drive_temps_into, query_nvme_smart, query_sys_perf_info};
+pub(crate) use imp::{
+    WinBatteryReader, WinWifi, on_removable_bus, query_acpi_thermal_names, query_cpu_clusters, query_drive_temps, query_drive_temps_into, query_nvme_smart,
+    query_sys_perf_info,
+};
 
 // ---------------------------------------------------------------- account names
 
@@ -1695,6 +2153,8 @@ mod tests {
             (true, false, 6, "Intel(R) Ethernet", 0, Some("ether")),
             (true, false, 71, "Intel(R) Wi-Fi 6E", 0, Some("wifi")),
             (true, false, 243, "Quectel Mobile Broadband", 0, Some("ether")),
+            // down but once used: kept
+            (true, false, 6, "Intel(R) Ethernet", 7, Some("ether")),
             (true, true, 6, "Intel(R) Ethernet-WFP Filter", 9, None),
             (false, false, 53, "Wintun Userspace Tunnel", 10, Some("vpn")),
             (false, false, 53, "WireGuard Tunnel", 10, Some("vpn")),
@@ -1705,8 +2165,14 @@ mod tests {
             (false, false, 131, "Microsoft Teredo Tunneling Adapter", 10, None),
             (false, false, 53, "Microsoft Wi-Fi Direct Virtual Adapter", 10, None),
         ] {
-            assert_eq!(net_kind(hw, filter, ty, desc, octets), want, "{desc}");
+            assert_eq!(net_kind(hw, filter, ty, desc, octets, octets > 0 || want.is_some()), want, "{desc}");
         }
+        // a Wi-Fi 7 driver's spare station adapters (absent or
+        // disconnected, never used) are not listed until they carry traffic
+        assert_eq!(net_kind(true, false, 71, "Qualcomm FastConnect C7700 NCM820A Wi-Fi 7 Network Adapter", 0, false), None);
+        assert_eq!(net_kind(true, false, 71, "Qualcomm FastConnect C7700 NCM820A Wi-Fi 7 Network Adapter", 0, true), Some("wifi"));
+        assert_eq!(net_kind(true, false, 71, "Qualcomm FastConnect C7700 NCM820A Wi-Fi 7 Network Adapter", 1, false), Some("wifi"));
+        assert_eq!(net_kind(true, false, 6, "Unplugged Ethernet", 0, false), None);
     }
 
     #[test]
@@ -1913,19 +2379,37 @@ mod tests {
         assert_eq!(parse_sys_perf_info(&[0u8; 0x63]), None);
         let mut raw = [0u8; 352];
         raw[0x50..0x54].copy_from_slice(&1000u32.to_le_bytes());
+        raw[0x54..0x58].copy_from_slice(&400u32.to_le_bytes());
         raw[0x60..0x64].copy_from_slice(&250u32.to_le_bytes());
         let c1 = parse_sys_perf_info(&raw).unwrap();
-        assert_eq!(c1, SysPerfCounters { page_read_count: 1000, dirty_pages_write_count: 250 });
+        assert_eq!(c1, SysPerfCounters { page_read_count: 1000, page_read_io_count: 400, dirty_pages_write_count: 250 });
 
-        let c2 = SysPerfCounters { page_read_count: 1045, dirty_pages_write_count: 270 };
-        assert_eq!(paging_rates(c1, c2, 1.0), Some((45.0, 20.0)));
+        let c2 = SysPerfCounters { page_read_count: 1045, page_read_io_count: 412, dirty_pages_write_count: 270 };
+        assert_eq!(paging_rates(c1, c2, 1.0), Some((12.0, 45.0, 20.0)));
         assert_eq!(paging_rates(c1, c2, 0.0), None);
         assert_eq!(paging_rates(c1, c2, f64::NAN), None);
 
         // 32-bit ULONG wraparound
-        let before = SysPerfCounters { page_read_count: u32::MAX - 9, dirty_pages_write_count: u32::MAX - 4 };
-        let after = SysPerfCounters { page_read_count: 10, dirty_pages_write_count: 5 };
-        assert_eq!(paging_rates(before, after, 1.0), Some((20.0, 10.0)));
+        let before = SysPerfCounters { page_read_count: u32::MAX - 9, page_read_io_count: u32::MAX - 2, dirty_pages_write_count: u32::MAX - 4 };
+        let after = SysPerfCounters { page_read_count: 10, page_read_io_count: 5, dirty_pages_write_count: 5 };
+        assert_eq!(paging_rates(before, after, 1.0), Some((8.0, 20.0, 10.0)));
+
+        // Memory pressure bands
+        assert_eq!(windows_mem_pressure(0, 0), None);
+        assert_eq!(windows_mem_pressure(40, 100), Some((40.0, 1)));
+        assert_eq!(windows_mem_pressure(75, 100), Some((75.0, 2)));
+        assert_eq!(windows_mem_pressure(92, 100), Some((92.0, 4)));
+
+        // ARM64 Prism & x64 process arch labels
+        assert_eq!(win_arch_label(0x0000, 0xAA64), Some("ARM64"));
+        assert_eq!(win_arch_label(0x8664, 0xAA64), Some("x64 (Prism)"));
+        assert_eq!(win_arch_label(0x014C, 0xAA64), Some("x86 (Prism)"));
+        assert_eq!(win_arch_label(0x0000, 0x8664), Some("x64"));
+        assert_eq!(win_arch_label(0x014C, 0x8664), Some("x86"));
+
+        let mc: Vec<u16> = "Memory Compression".encode_utf16().collect();
+        assert!(wide_eq_ascii_ci(&mc, b"memory compression"));
+        assert!(!wide_eq_ascii_ci(&mc, b"memory"));
     }
 
     #[test]
@@ -2059,5 +2543,126 @@ mod tests {
         wrong_proto[8..12].copy_from_slice(&1u32.to_le_bytes());
         assert_eq!(parse_nvme_protocol_descriptor("disk0", &wrong_proto), None);
         assert_eq!(parse_nvme_protocol_descriptor("disk0", &buf[..100]), None);
+    }
+
+    #[test]
+    fn parses_cpu_set_efficiency_clusters() {
+        let make = |items: &[(u16, u8, u8)]| {
+            let mut out = Vec::with_capacity(items.len() * 32);
+            for &(grp, lp, eff) in items {
+                let mut rec = [0u8; 32];
+                rec[0..4].copy_from_slice(&32u32.to_le_bytes()); // Size
+                rec[4..8].copy_from_slice(&0u32.to_le_bytes()); // CpuSetInformation
+                rec[12..14].copy_from_slice(&grp.to_le_bytes());
+                rec[14] = lp;
+                rec[18] = eff;
+                out.extend_from_slice(&rec);
+            }
+            out
+        };
+
+        // Homogeneous CPU -> empty (no cpu.e/cpu.p)
+        let homo = make(&[(0, 0, 0), (0, 1, 0), (0, 2, 0), (0, 3, 0)]);
+        assert_eq!(parse_cpu_sets(&homo), CpuClusters::default());
+
+        // Snapdragon X2 Elite (18 cores: 6 E-cores first, then 12 P-cores)
+        let mut x2 = Vec::new();
+        for lp in 0..18u8 {
+            x2.push((0u16, lp, u8::from(lp >= 6)));
+        }
+        let parsed = parse_cpu_sets(&make(&x2));
+        assert_eq!(parsed.is_efficiency.len(), 18);
+        assert_eq!(parsed.leading_e, 6);
+        assert_eq!(parsed.types, "EEEEEEPPPPPPPPPPPP");
+        assert!(parsed.is_efficiency[..6].iter().all(|&e| e));
+        assert!(parsed.is_efficiency[6..].iter().all(|&e| !e));
+
+        // Intel Hybrid (P-cores first, E-cores last): classifies both, omits leading cores.e, emits types
+        let intel = make(&[(0, 0, 1), (0, 1, 1), (0, 2, 0), (0, 3, 0)]);
+        let parsed = parse_cpu_sets(&intel);
+        assert_eq!(parsed.is_efficiency, vec![false, false, true, true]);
+        assert_eq!(parsed.leading_e, 0);
+        assert_eq!(parsed.types, "PPEE");
+
+        // 3-tier hybrid (E + P + S): lowest=E, middle=P, highest=S
+        let tri = make(&[(0, 0, 0), (0, 1, 0), (0, 2, 1), (0, 3, 1), (0, 4, 2), (0, 5, 2)]);
+        let parsed = parse_cpu_sets(&tri);
+        assert_eq!(parsed.leading_e, 2);
+        assert_eq!(parsed.types, "EEPPSS");
+
+        // Unsorted / multi-group entries sort into (group, lp) order
+        let multi = make(&[(1, 0, 1), (0, 1, 0), (0, 0, 0)]);
+        let parsed = parse_cpu_sets(&multi);
+        assert_eq!(parsed.is_efficiency, vec![true, true, false]);
+        assert_eq!(parsed.leading_e, 2);
+        assert_eq!(parsed.types, "EEP");
+
+        // Truncated / bogus size stops cleanly
+        assert_eq!(parse_cpu_sets(&[0u8; 10]), CpuClusters::default());
+        assert_eq!(parse_cpu_sets(&[4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), CpuClusters::default());
+    }
+
+    #[test]
+    fn parses_acpi_thermal_zone_strs_and_friendly_names() {
+        // Synthetic DSDT with bare, rooted, dual, multi, and parent-prefixed
+        // ThermalZone AML NameStrings carrying _STR UTF-16LE buffers.
+        let make_tz = |name_bytes: &[u8], desc: &str| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(name_bytes);
+            body.extend_from_slice(b"_STR");
+            body.push(0x11); // BufferOp
+            body.push(0x00); // placeholder
+            for ch in desc.encode_utf16().chain(Some(0)) {
+                body.extend_from_slice(&ch.to_le_bytes());
+            }
+            let mut tz = vec![0x5B, 0x85];
+            if 1 + body.len() < 64 {
+                tz.push((1 + body.len()) as u8);
+            } else {
+                let pkg_len = 2 + body.len();
+                tz.push(0x40 | (pkg_len & 0x0F) as u8);
+                tz.push((pkg_len >> 4) as u8);
+            }
+            tz.extend_from_slice(&body);
+            tz
+        };
+        let mut aml = vec![0u8; 36]; // ACPI SDT header
+        aml.extend_from_slice(&make_tz(b"TZ0_", "CPU Cluster 0 Thermal Zone"));
+        aml.extend_from_slice(&make_tz(b"TZ6_", "GPU Thermal Zone"));
+        aml.extend_from_slice(&make_tz(b"TZ11", "NSP Thermal Zone"));
+        // Rooted DualNamePath: \_TZ.TZ00
+        aml.extend_from_slice(&make_tz(b"\\\x2E_TZ_TZ00", "Rooted GPU Thermal Zone"));
+        // Rooted MultiNamePath: \_SB.PCI0.TZ02
+        aml.extend_from_slice(&make_tz(b"\\\x2F\x03_SB_PCI0TZ02", "Chassis Skin Thermal Zone"));
+        // Parent-prefixed NameSeg: ^^TZ03
+        aml.extend_from_slice(&make_tz(b"^^TZ03", "Memory Thermal Zone"));
+        let mut map = std::collections::BTreeMap::new();
+        parse_acpi_thermal_zone_strs(&aml, &mut map);
+        assert_eq!(map.get("TZ0").map(String::as_str), Some("CPU Cluster 0 Thermal Zone"));
+        assert_eq!(map.get("TZ6").map(String::as_str), Some("GPU Thermal Zone"));
+        assert_eq!(map.get("TZ11").map(String::as_str), Some("NSP Thermal Zone"));
+        assert_eq!(map.get("TZ00").map(String::as_str), Some("Rooted GPU Thermal Zone"));
+        assert_eq!(map.get("TZ02").map(String::as_str), Some("Chassis Skin Thermal Zone"));
+        assert_eq!(map.get("TZ03").map(String::as_str), Some("Memory Thermal Zone"));
+
+        // Truncated or malformed AML NameStrings never panic
+        assert_eq!(aml_name_string(b"\\\x2F\x03_SB_", 0, 7), None);
+        assert_eq!(aml_name_string(b"\x00", 0, 1), None);
+        let mut empty = std::collections::BTreeMap::new();
+        parse_acpi_thermal_zone_strs(&[0x5B, 0x85, 0xFF], &mut empty);
+        assert!(empty.is_empty());
+
+        // Friendly iStat-style names & canonical groups
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ0", Some("CPU Cluster 0 Thermal Zone")), ("cpu", "CPU Cluster 0".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ37", Some("SOC CPU")), ("cpu", "CPU Die".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ33", Some("U5000(CPU)")), ("cpu", "CPU Proximity (U5000)".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ6", Some("GPU Thermal Zone")), ("gpu", "GPU Die".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ11", Some("NSP Thermal Zone")), ("soc", "NPU".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ3", Some("QMX0 Thermal Zone")), ("soc", "SoC Matrix 0".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ91", Some("QC_TZ")), ("soc", "SoC Thermal".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ99", Some("Critical Thermal Zones for All Internal TSENS")), ("soc", "SoC Peak".into()));
+        assert_eq!(friendly_acpi_zone(r"\_TZ.TZ00", None), ("board", "Thermal Zone 0".into()));
+        assert_eq!(friendly_acpi_zone(r"\_TZ.THM1", None), ("board", "Thermal Zone 1".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.PCI0.EC.SKIN", None), ("board", "Chassis Skin".into()));
     }
 }

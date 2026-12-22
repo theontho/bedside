@@ -646,7 +646,7 @@ sort=cpu                       the key actually used (an unsupported key falls b
 keys=cpu,mem,disk,energy,time  sort keys this host supports (net only where per-process
                                network counters exist: macOS with nettop)
 energy=est|measured            measured: macOS per-process energy (rusage ri_energy_nj);
-                               est: Linux, CPU-time share × CPU package power (RAPL/APU)
+                               est: CPU-time share × CPU power (Linux RAPL/APU or Windows Energy Meter)
 procs=412                      processes seen
 unreadable=3                   processes whose counters could not be read (other users' on macOS)
 window=2.00                    seconds the rates are averaged over (0: first scan, no rates)
@@ -1042,10 +1042,12 @@ as a generic error:
 | `os` | `linux` | `linux`, `macos` or `windows` |
 | `cpu` | `Ryzen 5 5600X 6-Core` | CPU model (ARM without a model name: the core, `Cortex-A72`) |
 | `cores` | `12` | logical CPUs |
-| `cores.e` | `2` | efficiency cores (Apple Silicon; they are `c.0 .. c.(e-1)`) |
+| `cores.e` | `2` | efficiency cores (Apple Silicon, and Windows hybrid CPUs whose efficiency cores form a leading prefix such as Snapdragon X2 Elite; they are `c.0 .. c.(e-1)`) |
 | `cores.s` | `2` | super cores on 3-tier Apple Silicon such as M6 (`c.e .. c.(e+s-1)`); absent on 2-tier and homogeneous CPUs |
+| `cores.types` | `EEEEEEPPPPPPPPPPPP` | optional per-logical-core cluster map (`E` efficiency, `P` performance, `S` super, `C` generic), one ASCII letter per logical CPU (`c.0 .. c.(cores-1)`). Emitted by Windows on heterogeneous CPUs (including P-first Intel Hybrid and 3-tier hybrids) and used by the TUI to label per-core indicators (`E0`, `P6`, `S12`). Absent on homogeneous hosts |
 | `gpu.<p>` | `gpu.g0=RTX 3090` | one per GPU; `<p>` is the series prefix: `gN` NVIDIA (and Windows DXGI/D3DKMT / macOS `IOAccelerator` GPUs), `aN` AMD, `iN` Intel (`i915`/`xe`), `m0` Apple, `v0` Broadcom V3D (Raspberry Pi) |
-| `gpu_series.<p>` | `gpu_series.a0=amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t` | one per GPU: its vendor (`nvidia`, `amd`, `intel`, `apple`, `broadcom`, `other`), then the names of its usage (%), memory used and memory total (MiB), power (W) and temperature (°C) series, comma-separated, empty where it has none. Later versions may append fields. Read it instead of guessing names from the prefix letter |
+| `gpu_series.<p>` | `gpu_series.a0=amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t` | one per GPU: its vendor (`nvidia`, `amd`, `intel`, `qualcomm`, `apple`, `broadcom`, `other`), then the names of its usage (%), memory used and memory total (MiB), power (W) and temperature (°C) series, comma-separated, empty where it has none. Later versions may append fields. Read it instead of guessing names from the prefix letter |
+| `npu` | `Qualcomm Hexagon NPU` | Windows: hardware NPU model name discovered via DXCore (`npu.u`, `npu.mem`, `npu.memt`) |
 | `board` | `board=Raspberry Pi 4 Model B Rev 1.2` | Linux: the device tree's model (ARM boards); absent elsewhere |
 | `container` | `1` | Linux: `1` when the daemon detected a container environment (Docker, Kubernetes, Podman, LXC); absent on bare-metal and VM hosts |
 | `cgroup.cpu_quota` | `1.5` | Linux containers: tightest effective cgroup v2 CPU limit in cores (`cpu.max` / `cpuset.cpus.effective`) when strictly below `cores`; absent when unlimited or outside a container |
@@ -1130,12 +1132,12 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `cpu.irq` | % | 10 | Linux: time in hardware and software interrupts (every 30 s; part of `cpu.sys`) |
 | `cpu.steal` | % | 10 | Linux: time the hypervisor gave to other machines (every 30 s; from the first time there is any) |
 | `ctxt`, `intr` | /s | 1 | Linux: context switches and interrupts (every 30 s; 2 significant digits) |
-| `cpu.e`, `cpu.p`, `cpu.s` | % | 1 | Apple efficiency / performance / super (3-tier chips such as M6) clusters |
+| `cpu.e`, `cpu.p`, `cpu.s` | % | 1 | efficiency / performance / super clusters (Apple Silicon including 3-tier M6, and Windows hybrid CPUs via `GetSystemCpuSetInformation`) |
 | `c.N` | % | 1 | per logical CPU |
 | `cpu.max` | % | 10 | busiest logical CPU (single-thread saturation the average hides) |
 | `cpu.nbusy` | | 1 | logical CPUs at or above 80 % busy |
 | `load1`, `load5`, `load15` | | 100 | 1, 5 and 15-minute load averages |
-| `cpu.mhz` | MHz | 1 | mean current frequency over all CPUs (Linux `scaling_cur_freq`, else `/proc/cpuinfo`, every 5 s; Windows `CallNtPowerInformation`, every 5 s; macOS Apple Silicon IOReport DVFS + `pmgr` / `pmgr-child` tables, active-cluster weighted mean every 4 s) |
+| `cpu.mhz` | MHz | 1 | mean current frequency over all CPUs (Linux `scaling_cur_freq`, else `/proc/cpuinfo`, every 5 s; Windows Actual Frequency, falling back to `CallNtPowerInformation` every 5 s; macOS Apple Silicon IOReport DVFS + `pmgr` / `pmgr-child` tables, active-cluster weighted mean every 4 s) |
 | `cpu.e.mhz`, `cpu.p.mhz`, `cpu.s.mhz` | MHz | 1 | Apple Silicon per-tier active-residency weighted frequencies (efficiency, performance, and super on 3-tier chips such as M6; `0` when a tier is idle, every 4 s) |
 | `procs.run`, `procs.blk` | | 1 | runnable / blocked (Linux; Windows: runnable threads and threads waiting on paging/memory I/O) |
 | `forks` | /s | 1 | 2 significant digits |
@@ -1177,7 +1179,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `tcp.estab` | | 1 | Linux & macOS (via `macos-helper` `T`, or direct `sysctl` when permitted): established TCP connections (every 30 s) |
 | `tcp.retrans`, `tcp.active`, `tcp.passive` | /s | 100 | Linux & macOS: TCP segments sent again, connections opened and connections accepted (30 s averages) |
 | `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |
-| `t.cpu`, `t.nvmeN`, `t.<d>`, `t.ssd`, `t.batt` | °C | 1 | on Linux a second processor package is `t.cpu1`, and so on; a spinning disk doing no I/O is read every 30 minutes, not to keep it from standby |
+| `t.cpu`, `t.nvmeN`, `t.<d>`, `t.ssd`, `t.batt` | °C | 1 | on Windows `t.cpu` is the hottest active ACPI thermal zone (every 5 s, held between readings); on Linux a second processor package is `t.cpu1`, and so on; a spinning disk doing no I/O is read every 30 minutes, not to keep it from standby |
 | `t.c.N` | °C | 1 | per logical CPU: Linux Intel coretemp "Core K" (every 5 s; absent on AMD k10temp), macOS Apple Silicon M1 SMC core keys / M2+ IOHID MTR sensors (every 10 s) |
 | `gN.u`, `gN.mu` | % | 1 | NVIDIA GPU / memory controller utilization; also Windows DXGI/D3DKMT GPUs (`gN.u`) and Intel Mac / eGPU `IOAccelerator` (`gN.u` when Apple Silicon `IOReport`/`AGXAccelerator` is absent). On [Jetson](METRICS.md#jetson-gpu-load), `gN.u` falls back to sysfs `load` (0–1000, rounded to whole percent). Without NVML, only `g0.u` is supplied by this fallback |
 | `gN.mem`, `gN.memt` | MiB | 1 | VRAM used / total (NVIDIA NVML, Windows DXGI/D3DKMT, or Intel Mac / eGPU `IOAccelerator` `PerformanceStatistics`) |
@@ -1198,6 +1200,8 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `iN.pw`, `iN.pl` | W | 10, 1 | Intel discrete GPU board power (`power1_*` or `energy1_input`) and power limit (`power1_cap` / `power1_max`) |
 | `iN.t` | °C | 1 | Intel discrete GPU temperature (`temp1_input`) |
 | `v0.u` | % | 1 | Raspberry Pi V3D busy: the busiest queue's share of the time in the driver's `gpu_stats` (kernel 6.8+) |
+| `npu.u` | % | 1 | Windows NPU engine utilization (DXCore + D3DKMT) |
+| `npu.mem`, `npu.memt` | MiB | 1 | Windows NPU memory used / total (DXCore + D3DKMT, every 5 s) |
 | `pi.uv` | 0/1 | 1 | Raspberry Pi firmware under-voltage alarm (`rpi_volt` `in0_lcrit_alarm`) |
 | `m0.u` | % | 1 | Apple GPU active residency |
 | `m0.mem`, `m0.memt` | MiB | 1 | Apple GPU: unified memory it has in use / allocated (every few seconds) |
@@ -1209,10 +1213,10 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `p.module.gpu_soc`, `p.module.cpu_cv`, `p.module.5v` | W | 10 | INA3221 VDD_GPU_SOC, VDD_CPU_CV and VIN_SYS_5V0 respectively (mV × mA / 10⁶) |
 | `p.pkg`, `p.core`, `p.psys` | W | 10 | Linux RAPL / `amd_energy` package (summed across sockets), CPU cores, and platform (`psys`) power |
 | `p.apu`, `p.apu.cpu`, `p.apu.soc`, `p.apu.gfx` | W | 10 | AMD APU (gpu_metrics) |
-| `p.cpu`, `p.gpu`, `p.ane`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages; on M6+, where unprivileged `Energy Model` omits CPU/ANE energy, `macos-helper` vends `powermetrics` CPU/GPU/ANE/DRAM watts when active, and unprivileged `p.cpu` falls back to `PMP` / `Energy` histograms). On Linux, `p.dram` is RAPL DRAM power. |
-| `p.sys` | W | 10 | whole-system power: macOS SMC `PSTR` (on desktop Macs without a battery, adds `PowerTelemetryData` `AdapterEfficiencyLoss` for internal AC/DC PSU loss; without `PSTR`, falls back to `WallEnergyEstimate` / `SystemLoad`); on Raspberry Pi 4 without a hardware power sensor, estimated AC wall power (`power_method=model`) |
+| `p.cpu`, `p.gpu`, `p.ane`, `p.npu`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages, `p.ane` for the Neural Engine; on M6+, where unprivileged `Energy Model` omits CPU/ANE energy, `macos-helper` vends `powermetrics` CPU/GPU/ANE/DRAM watts when active, and unprivileged `p.cpu` falls back to `PMP` / `Energy` histograms) or Windows Energy Meter (interval averages, `p.npu` for the NPU). On Linux, `p.dram` is RAPL DRAM power. |
+| `p.sys` | W | 10 | whole-system power: Windows Energy Meter system rail; macOS SMC `PSTR` (on desktop Macs without a battery, adds `PowerTelemetryData` `AdapterEfficiencyLoss` for internal AC/DC PSU loss; without `PSTR`, falls back to `WallEnergyEstimate` / `SystemLoad`); on Raspberry Pi 4 without a hardware power sensor, estimated AC wall power (`power_method=model`) |
 | `p.display` | W | 10 | Mac built-in display backlight (SMC `PDBR`, or `PBwo` on M5; about every 5 s, instantaneous); absent without such a key |
-| `p.in` | W | 10 | Mac laptops: power drawn from the adapter, 0 on battery (PowerTelemetryData `SystemPowerIn`, every 10 s) |
+| `p.in` | W | 10 | Windows: `psu_usb` adapter input, missing on battery or when nonpositive on AC. Mac laptops: power drawn from the adapter, 0 on battery (PowerTelemetryData `SystemPowerIn`, every 10 s) |
 | `batt` | % | 1 | battery charge (macOS, Linux `power_supply` batteries, Windows) |
 | `ac` | 0/1 | 1 | 1 on external power (where `batt` is) |
 | `batt.min` | min | 1 | battery time left, or time to full while on AC (macOS `AvgTimeToEmpty`/`AvgTimeToFull`, every 10 s; Linux from energy and power; Windows `BatteryLifeTime`, on battery only) |
@@ -1242,7 +1246,7 @@ once it has done I/O. Disk images are skipped.
 
 Whole-machine power for cost figures is `p.sys` if present,
 else `(measured parts + baseline_watts) / psu_efficiency`, where parts are
-`p.module`, or `p.apu`, or `p.cpu + p.gpu + p.ane + p.dram`, or `p.pkg + Σ gN.pw + Σ aN.pw + Σ iN.pw`.
+`p.module`, or `p.apu`, or `p.cpu + p.gpu + p.ane + p.npu + p.dram`, or `p.pkg + Σ gN.pw + Σ aN.pw + Σ iN.pw`.
 
 ## bedside-rapl helper protocol
 

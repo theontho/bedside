@@ -154,8 +154,8 @@ pub(super) fn cut(s: &str, n: usize) -> &str {
 /// CPU box and its height measurement both wrap with this.
 pub(super) struct CoreWrap {
     w: usize,
-    /// `(core_index, tag)` for up to 3 tiers (E, S, P); `tag` is `Some('E'|'S'|'P')`.
-    tiers: [(usize, Option<char>); 3],
+    /// `(core_index, tag)` for up to 4 tiers (e.g. E/S/P or P/E); `tag` is `Some('E'|'S'|'P')`.
+    tiers: [(usize, Option<char>); 4],
     ntiers: usize,
     x: usize,
     /// the row of the last number placed
@@ -164,8 +164,8 @@ pub(super) struct CoreWrap {
 
 impl CoreWrap {
     pub(super) fn new(w: usize, tiers: &[(usize, Option<char>)]) -> Self {
-        let mut arr = [(0, None); 3];
-        let n = tiers.len().min(3);
+        let mut arr = [(0, None); 4];
+        let n = tiers.len().min(4);
         arr[..n].copy_from_slice(&tiers[..n]);
         CoreWrap { w, tiers: arr, ntiers: n, x: 0, row: 0 }
     }
@@ -186,7 +186,7 @@ impl CoreWrap {
         if self.x > 0 {
             self.x += 1;
         }
-        let sep_x = sep.then(|| {
+        let sep_x = (sep && !wrap && self.x > 0).then(|| {
             self.x += 2;
             self.x - 2
         });

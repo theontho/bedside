@@ -271,7 +271,8 @@ impl Info {
     }
 
     /// The host's CPUs: `cores` logical CPUs, of which `cores.e` are
-    /// efficiency cores and `cores.s` are super cores (Apple Silicon).
+    /// leading efficiency cores (Apple Silicon, Snapdragon X2 Elite, etc.) and
+    /// `cores.s` are super cores (3-tier Apple Silicon).
     pub fn cores(&self) -> Option<Cores> {
         let logical = self.get("cores")?.trim().parse().ok()?;
         let efficiency = self.get("cores.e").and_then(|v| v.trim().parse().ok()).unwrap_or(0);

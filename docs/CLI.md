@@ -42,11 +42,13 @@ bedside connect --stdio                           the local daemon's protocol on
 bedside token add NAME | list | revoke NAME       API client tokens (docs/SECURITY.md)
 bedside import-btop [--from PATH] [--theme T] [--dry-run]
                                                   import btop.conf + theme into config.toml
-bedside service enable | disable | status | helper-plist [--system] [--dry-run] [--allow-env]
-                                                  the daemon as a user service (or --system for
-                                                  a headless Windows Service)
+bedside service enable | disable | status | helper-plist [--system | --helper] [--dry-run] [--allow-env]
+                                                  the daemon as a user service (or --system / --helper
+                                                  Windows Service)
 bedside macos-helper [--socket P] [--uid U] [--gid G] [--allow-env]
                                                   optional read-only root helper (macOS)
+bedside win-helper [--socket P] [--windows-service]
+                                                  optional read-only PerfLib V2 helper (Windows)
 bedside completions bash|zsh|fish|powershell      a completion script for the shell
 bedside man                                       this list as a man page (roff)
 ```
@@ -59,8 +61,8 @@ same with `zsh` in `~/.zshrc`, `bedside completions fish >
 powershell | Out-String | Invoke-Expression` in the PowerShell profile.
 The man page: `bedside man > ~/.local/share/man/man1/bedside.1`.
 
-Every command except `import-btop`, `macos-helper`, `completions` and
-`man` also accepts
+Every command except `import-btop`, `macos-helper`, `win-helper`,
+`completions` and `man` also accepts
 `--config PATH`, `--data DIR` and `--socket PATH`. The TUI, `show`, `tail`,
 `summary`, `ports`, `marks` and `export`
 also take `--host NAME|ADDR` (a `[hosts]` name or an address) and `--token

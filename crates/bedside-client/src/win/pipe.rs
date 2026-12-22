@@ -27,6 +27,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 const PREFIX: &str = r"\\.\pipe\";
+const SYSTEM_PIPE: &str = r"\\.\pipe\bedside-system";
+const ERROR_FILE_NOT_FOUND: u32 = 2;
 /// Copy buffer per direction, and the pipe's own buffers.
 const BUF: usize = 32 << 10;
 const PIPE_BUF: u32 = 64 << 10;
@@ -169,12 +171,8 @@ fn bridge(pipe: Handle, sock: TcpStream) -> io::Result<()> {
 pub struct LocalStream(TcpStream);
 
 impl LocalStream {
-    /// Connect to the daemon's pipe for `addr` ([`pipe_name`]), after
-    /// checking that it belongs to this user (or to Administrators or
-    /// SYSTEM).
-    pub fn connect(addr: impl AsRef<Path>) -> io::Result<LocalStream> {
-        let name = pipe_name(&addr.as_ref().to_string_lossy());
-        let w = super::wide(&name);
+    fn connect_exact(name: &str) -> io::Result<LocalStream> {
+        let w = super::wide(name);
         let mut tries = 0;
         let h = loop {
             // SAFETY: w is NUL-terminated; no security attributes or template.
@@ -204,10 +202,30 @@ impl LocalStream {
             }
             return Err(os_err(e));
         };
-        check_owner(&h, &name)?;
+        check_owner(&h, name)?;
         let (a, b) = tcp_pair()?;
         bridge(h, b)?;
         Ok(LocalStream(a))
+    }
+
+    /// Connect to the daemon's pipe for `addr` ([`pipe_name`]), after
+    /// checking that it belongs to this user (or to Administrators or
+    /// SYSTEM). When `addr` is the default per-user pipe and no per-user
+    /// daemon is listening, falls back to `\\.\pipe\bedside-system` if a
+    /// `--system` Windows Service is running and accessible to this token.
+    pub fn connect(addr: impl AsRef<Path>) -> io::Result<LocalStream> {
+        let name = pipe_name(&addr.as_ref().to_string_lossy());
+        match Self::connect_exact(&name) {
+            Ok(s) => Ok(s),
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32)
+                    && name.eq_ignore_ascii_case(&default_name())
+                    && !name.eq_ignore_ascii_case(SYSTEM_PIPE) =>
+            {
+                Self::connect_exact(SYSTEM_PIPE).or(Err(e))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// A connected pair (loopback sockets).

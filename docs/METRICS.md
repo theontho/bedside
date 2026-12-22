@@ -137,7 +137,7 @@ every 30 s):
 - Fans (`fan.N`, plus target RPM `F<N>Tg` in sensors), Bluetooth/Apple HID
   peripheral batteries (`AppleDeviceManagementHIDEventService` in sensors),
   battery power (`batt.w`, + charging / − discharging) and
-  on laptops the power drawn from the adapter (`p.in`);
+  on laptops the power drawn from the adapter (`p.in`, 0 on battery);
   for the sensors box every SMC temperature, power, voltage and current key
   and the battery's health, cycles, charge rate, time remaining and adapter
   watts.
@@ -145,16 +145,51 @@ every 30 s):
 **Windows** (every second, no administrator rights; Windows 10 or Windows
 Server 2016 and newer, which is what Rust supports):
 - CPU per logical processor, with the busiest core and the cores at or
-  above 80 %, the user/system split and the mean clock. (The clock
-  Windows gives, `cpu.mhz`, may leave out turbo boost: take it as a rough
-  figure.)
+  above 80 % and the user/system split; on hybrid CPUs (Snapdragon X / X2,
+  Intel Hybrid, AMD Zen 4c/5c), efficiency and performance cluster averages
+  (`cpu.e`, `cpu.p`, and `cores.e` when efficiency cores form the leading
+  prefix) from `GetSystemCpuSetInformation`. `cpu.mhz` is the mean of
+  Processor Information's Actual Frequency across logical processors
+  with a reading over the interval. Without it, `CallNtPowerInformation`
+  every 5 s gives a rough clock that may miss turbo boost.
+- On machines that expose thermal zones, bedside reads ACPI DSDT/SSDT
+  `_STR` descriptions from `HKLM\HARDWARE\ACPI\{DSDT,SSDT}` (unprivileged)
+  to give zones friendly names and canonical groups (`cpu`, `gpu`, `soc`,
+  `board`, etc.) instead of raw ACPI paths. `t.cpu` tracks the hottest active
+  CPU zone (falling back to hottest active zone when firmware provides no
+  `_STR` descriptions), a dedicated GPU thermal zone (such as Qualcomm's
+  `GPU Thermal Zone`) feeds `g0.t` on single-iGPU hosts, and `thermal`
+  reports the passive throttling level (`0` nominal, `1` fair, `2` serious,
+  `3` critical) from `% Passive Limit` and `Throttle Reasons`. Thermal Zone
+  Information's High Precision Temperature is in tenths of a kelvin; zero
+  (inactive) and readings outside 0–125 °C are ignored. The zones are read
+  every 5 s and held between readings.
+- Where available, Energy Meter gives interval-average watts from changes
+  in Energy (picowatt-hours) and Time (milliseconds). `p.cpu` sums the
+  `cpu_cluster_*` rails; `p.gpu`, `p.npu`, `p.dram` and `p.sys` are the
+  GPU, NPU, memory and whole system (with ACPI `Power Meter` as a fallback
+  for `p.sys` when Energy Meter lacks a `system` rail). Additional SoC rails
+  (`soc`, `infra`, `multimedia`, `usbc_total`) appear in the Sensors panel.
+  The system reading already includes the components. `p.in` is the `psu_usb`
+  adapter input; it leaves a gap on battery or when the meter reports no
+  positive input on AC. Energy Meter, Power Meter and Actual Frequency share
+  one PerfLib V2 query per sample; the slower thermal zones use a separate
+  query. Neither needs WMI or PDH.
+  In non-interactive standard logons (per-user S4U Scheduled Task, SSH,
+  remote terminals) where Windows denies direct PerfLib V2 access, bedside
+  automatically falls back to the optional read-only `bedside-helper`
+  service (`bedside service enable --helper`, see INSTALL.md).
+  The sets and rails depend on the hardware and firmware.
 - A 1/5/15-minute load average. Windows keeps none, so bedside computes the
   Unix one: runnable threads counted every 5 s, damped the same way, along
   with `procs.blk` (threads waiting on paging/memory I/O).
-- Memory: app, kernel (non-paged pool), cache (the standby list and the
-  system cache), free and available, as Task Manager counts them; page
-  files as swap, plus `majflt` (hard page faults) and `swap.out` (pagefile
-  writes) from `NtQuerySystemInformation(SystemPerformanceInformation)`.
+- Memory: app, kernel (non-paged pool), compressed (`mem.comp`, from the
+  `"Memory Compression"` system process working set), cache (the standby list
+  and the system cache), free and available, as Task Manager counts them;
+  commit-charge pressure (`mem.press.pct`, `mem.press`); page files as swap,
+  plus `majflt` (hard page fault read I/Os), `swap.in` (pages read from disk)
+  and `swap.out` (pagefile writes) from
+  `NtQuerySystemInformation(SystemPerformanceInformation)`.
 - Disk I/O per physical disk (read/write rate, busy %), drive temperatures
   (`t.diskN` via `IOCTL_STORAGE_QUERY_PROPERTY` `StorageDeviceTemperatureProperty`,
   every 5 s, when reported by the drive), space per fixed drive and per volume
@@ -174,21 +209,26 @@ Server 2016 and newer, which is what Rust supports):
   rights: utilization, memory, power, clocks, throttle reasons, fan,
   P-state, NVENC/NVDEC utilization, and GPU temperature, fan and power in
   the sensors panel.
-- AMD, Intel and virtual GPUs (and NVIDIA when `nvml.dll` is absent)
-  through DXGI (`dxgi.dll`) and D3DKMT (`gdi32.dll`), without administrator
-  rights: engine utilization and dedicated or shared VRAM, skipping
-  software renderers (Microsoft Basic Render Driver) and deduplicating
-  adapters already reported by NVML.
+- AMD, Intel, Qualcomm Adreno and virtual GPUs (and NVIDIA when `nvml.dll` is
+  absent) through DXGI (`dxgi.dll`) and D3DKMT (`gdi32.dll`), without
+  administrator rights: engine utilization and dedicated or shared/unified
+  GPU memory (including aperture segments on integrated GPUs with a small
+  carveout), skipping software renderers (Microsoft Basic Render Driver) and
+  deduplicating adapters already reported by NVML.
+- Hardware NPUs (Qualcomm Hexagon NPU on Snapdragon X / X2, Intel AI Boost,
+  AMD Ryzen AI) via DXCore (`dxcore.dll`, `D3D12_GENERIC_ML` compute-only
+  adapters) and D3DKMT (`gdi32.dll`), without administrator rights: engine
+  utilization (`npu.u`), memory (`npu.mem`, `npu.memt`) and model name
+  (`npu=`).
 - Battery and AC state (`GetSystemPowerStatus`), plus unprivileged
   `IOCTL_BATTERY_*` details (`batt.w` power rate, health, design/full Wh,
   cycles, voltage, current, temperature and time remaining) in the sensors
   panel, where several batteries count as one; and process count.
-- Sensors panel (`sensors=1`) exposing drive temperatures, NVIDIA GPU
-  sensors and battery details whenever any of those sources is present.
+- Sensors panel (`sensors=1`) exposing individual thermal zones by ACPI
+  path, power rails, drive temperatures, NVIDIA GPU sensors and battery
+  details when present. No general chassis fan readings.
 - Canonical IANA timezone name (`tz=`) mapped from
   `GetDynamicTimeZoneInformation` via CLDR `windowsZones.xml`.
-- No CPU or chassis temperatures, fans or CPU power: Windows exposes them
-  only to a kernel driver or to WMI with administrator rights.
 
 **Processes** (all three, live on request and periodic recorded snapshots): the
 interactive process box asks the daemon for live top processes by CPU, memory,
@@ -206,8 +246,8 @@ without root:
 | memory | every process (resident, `/proc/<pid>/stat`) | own user's (physical footprint) | every process (private working set) |
 | disk read/write | own user's (`/proc/<pid>/io` needs ptrace access) | own user's (`ri_diskio_*`) | every process (I/O transfer counts) |
 | network | n/a: Linux has no per-process byte counters without eBPF/root | every process, from `nettop -L 1`, run every 5 s on a thread of its own, only while sorted by net | n/a |
-| energy | estimate: CPU-time share × CPU package power (RAPL or APU), shown as `W est` | measured by the kernel (`ri_energy_nj`) for own user's processes | n/a |
-| GPU % & VRAM | NVIDIA via NVML (`gpu%`, `gpu_mem`); AMD/Intel (`amdgpu`, `i915`, `xe`) via `/proc/<pid>/fdinfo` (read on demand for selected rows) | Apple GPU % via `IOAccelerator` / `AGXDeviceUserClient` `AppUsage` (unified memory is in `phys_footprint`; `gpu_mem` is `-`) | NVIDIA via NVML (`nvml.dll`: `gpu%` and `gpu_mem`) |
+| energy | estimate: CPU-time share × CPU package power (RAPL or APU), shown as `W est` | measured by the kernel (`ri_energy_nj`) for own user's processes | estimate: CPU-time share × `p.cpu` when metered (`W est`) |
+| GPU % & VRAM | NVIDIA via NVML (`gpu%`, `gpu_mem`); AMD/Intel (`amdgpu`, `i915`, `xe`) via `/proc/<pid>/fdinfo` (read on demand for selected rows) | Apple GPU % via `IOAccelerator` / `AGXDeviceUserClient` `AppUsage` (unified memory is in `phys_footprint`; `gpu_mem` is `-`) | NVIDIA via NVML (`nvml.dll`: `gpu%` and `gpu_mem`); Qualcomm Adreno, AMD, Intel and fallback GPUs via WDDM `D3DKMTQueryStatistics` for own-user processes (`gpu%` and `gpu_mem`) |
 
 Per-process `gpu%` and `gpu_mem` (VRAM) are carried in the `P` protocol and
 shown in the TUI process detail card (`Enter`). On macOS, `AGXDeviceUserClient`

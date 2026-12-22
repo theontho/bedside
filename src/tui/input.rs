@@ -341,6 +341,8 @@ pub enum GraphKind {
     GpuUtilSpark(usize),
     /// GPU row temperature sparkline (CPU box, compact GPU box, or ticker).
     GpuTempSpark(usize),
+    /// CPU box NPU utilization sparkline (`npu.u`).
+    NpuUtilSpark,
     /// Dedicated GPU box VRAM / memory history sparkline for GPU index `gi`.
     GpuMem(usize),
     /// Memory box stacked area graph.

@@ -1,0 +1,907 @@
+//! Optional Windows privileged read-only PerfLib V2 helper
+//! (`bedside win-helper`), designed to run as an opt-in `LocalSystem` Windows
+//! Service (`bedside-helper`) alongside the unprivileged `bedside` user daemon
+//! or standalone TUI (same narrow pattern as macOS's `bedside macos-helper`
+//! and Linux's `bedside-rapl`).
+//!
+//! Windows denies `PerfLib V2` (`PerfAddCounters` -> `ERROR_ACCESS_DENIED`)
+//! to non-interactive standard logons (such as the default per-user S4U
+//! Scheduled Task, SSH, or Rex sessions) unless the account is in
+//! `Performance Monitor Users` or elevated. When `bedside-helper` is running,
+//! it listens on `\\.\pipe\bedside-win-helper` (`PIPE_REJECT_REMOTE_CLIENTS`,
+//! local `Authenticated Users` read/write) and serves only three narrow
+//! read-only queries:
+//! - `V\n` -> version check (`[0, HELPER_VERSION]`)
+//! - `R\n` -> raw PerfLib V2 `RATES` buffer (Energy Meter + Actual Frequency)
+//! - `Z\n` -> raw PerfLib V2 `ZONES` buffer (ACPI Thermal Zones)
+//!
+//! Returning the raw PerfLib V2 buffer keeps the helper stateless across
+//! multiple concurrent clients (daemon, standalone TUI, `bench-sample`): each
+//! client maintains its own delta baselines via [`crate::collect::winperf`].
+//! The client verifies the pipe is owned by `SYSTEM` or `Administrators`
+//! before sending anything, and falls back silently when the helper is absent.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+#[cfg(any(windows, test))]
+use crate::collect::winperf::Counter;
+use std::io;
+
+pub const DEFAULT_PIPE: &str = r"\\.\pipe\bedside-win-helper";
+pub const HELPER_VERSION: u8 = 2;
+pub const MAX_RESP: usize = 1024 * 1024;
+const MAX_ORDER: usize = 8;
+
+/// Resolve the helper pipe path (`BEDSIDE_WIN_HELPER_PIPE` or [`DEFAULT_PIPE`]).
+pub fn pipe_path() -> String {
+    crate::sys::getenv("BEDSIDE_WIN_HELPER_PIPE").filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_PIPE.to_string())
+}
+
+#[cfg(any(windows, test))]
+pub fn counter_to_u8(c: Counter) -> u8 {
+    match c {
+        Counter::Temperature => 0,
+        Counter::Energy => 1,
+        Counter::Time => 2,
+        Counter::Frequency => 3,
+        Counter::Base => 4,
+        Counter::PassiveLimit => 5,
+        Counter::ThrottleReason => 6,
+        Counter::PowerMeter => 7,
+    }
+}
+
+#[cfg(any(windows, test))]
+pub fn u8_to_counter(b: u8) -> Option<Counter> {
+    match b {
+        0 => Some(Counter::Temperature),
+        1 => Some(Counter::Energy),
+        2 => Some(Counter::Time),
+        3 => Some(Counter::Frequency),
+        4 => Some(Counter::Base),
+        5 => Some(Counter::PassiveLimit),
+        6 => Some(Counter::ThrottleReason),
+        7 => Some(Counter::PowerMeter),
+        _ => None,
+    }
+}
+
+/// Encode a `V` (version) reply: `[0, HELPER_VERSION]`.
+#[cfg(any(windows, test))]
+pub fn encode_version() -> [u8; 2] {
+    [0, HELPER_VERSION]
+}
+
+/// True when `buf` is a matching version reply.
+#[cfg(any(windows, test))]
+pub fn decode_version(buf: [u8; 2]) -> bool {
+    buf[0] == 0 && buf[1] == HELPER_VERSION
+}
+
+/// Encode an `R` or `Z` reply into `out`:
+/// `status (u8)`, `order_len (u8)`, `order[order_len]`, `data_len (u32 LE)`, `data[data_len]`.
+#[cfg(any(windows, test))]
+pub fn encode_query(out: &mut Vec<u8>, order: &[Counter], data: &[u8]) {
+    out.clear();
+    if order.is_empty() || order.len() > MAX_ORDER || data.is_empty() || data.len() > MAX_RESP {
+        out.extend_from_slice(&[1, 0, 0, 0, 0, 0]);
+        return;
+    }
+    out.reserve(6 + order.len() + data.len());
+    out.push(0);
+    out.push(order.len() as u8);
+    for &c in order {
+        out.push(counter_to_u8(c));
+    }
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+}
+
+/// Decode the header prefix (`[status, order_len]`) and body of a query reply.
+/// Returns `Ok(true)` when data was populated, `Ok(false)` when unavailable
+/// (`status != 0`), or `Err` on malformed framing.
+#[cfg(test)]
+pub fn decode_query_slice(bytes: &[u8], order_out: &mut Vec<Counter>, data_out: &mut Vec<u8>) -> io::Result<bool> {
+    order_out.clear();
+    data_out.clear();
+    if bytes.len() < 6 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "short win-helper reply"));
+    }
+    let status = bytes[0];
+    let olen = bytes[1] as usize;
+    if olen > MAX_ORDER || bytes.len() < 2 + olen + 4 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad win-helper order"));
+    }
+    for &b in &bytes[2..2 + olen] {
+        let Some(c) = u8_to_counter(b) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown win-helper counter"));
+        };
+        order_out.push(c);
+    }
+    let dlen = u32::from_le_bytes(bytes[2 + olen..6 + olen].try_into().unwrap()) as usize;
+    if dlen > MAX_RESP || bytes.len() < 6 + olen + dlen {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad win-helper payload length"));
+    }
+    if status != 0 || olen == 0 || dlen == 0 {
+        return Ok(false);
+    }
+    data_out.extend_from_slice(&bytes[6 + olen..6 + olen + dlen]);
+    Ok(true)
+}
+
+#[cfg(not(windows))]
+pub fn run(_pipe: Option<&str>, _windows_service: bool) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "win-helper is only supported on Windows"))
+}
+
+// ---------------------------------------------------------------- Windows runtime
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use crate::collect::winperf::native::{Query, RATES, ZONES};
+    use crate::win::Handle;
+    use crate::win::ffi::*;
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const PIPE_ACCESS_DUPLEX: u32 = 3;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+    const PIPE_TYPE_BYTE: u32 = 0;
+    const PIPE_REJECT_REMOTE_CLIENTS: u32 = 8;
+    const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+    // Explicit named-pipe client rights: read/write data, attributes, and owner
+    // check, deliberately excluding FILE_CREATE_PIPE_INSTANCE (0x0004) so local
+    // Authenticated Users cannot create extra server instances under this name.
+    const FILE_READ_DATA: u32 = 0x0000_0001;
+    const FILE_WRITE_DATA: u32 = 0x0000_0002;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const CLIENT_PIPE_ACCESS: u32 = READ_CONTROL | SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES;
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_PIPE_BUSY: u32 = 231;
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+    const ERROR_IO_PENDING: u32 = 997;
+    const SE_KERNEL_OBJECT: u32 = 6;
+    const SDDL_REVISION_1: u32 = 1;
+    const PIPE_BUF: u32 = 64 << 10;
+    const MAX_CLIENTS: usize = 16;
+    const MAX_PER_USER: usize = 6;
+    const FIRST_REQ_TIMEOUT_MS: u32 = 5_000;
+    const CLIENT_IDLE_MS: u32 = 30_000;
+    const RESCAN_NS: u64 = 60_000_000_000;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: HANDLE,
+    }
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: BOOL,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateNamedPipeW(
+            name: *const u16,
+            open_mode: u32,
+            pipe_mode: u32,
+            max: u32,
+            out_n: u32,
+            in_n: u32,
+            timeout: u32,
+            sa: *mut SecurityAttributes,
+        ) -> HANDLE;
+        fn ConnectNamedPipe(h: HANDLE, ov: *mut Overlapped) -> BOOL;
+        fn WaitNamedPipeW(name: *const u16, ms: u32) -> BOOL;
+        fn GetOverlappedResult(h: HANDLE, ov: *mut Overlapped, n: *mut u32, wait: BOOL) -> BOOL;
+        fn WaitForMultipleObjects(n: u32, hs: *const HANDLE, all: BOOL, ms: u32) -> u32;
+        fn CancelIoEx(h: HANDLE, ov: *mut Overlapped) -> BOOL;
+        fn GetNamedPipeClientProcessId(pipe: HANDLE, pid: *mut u32) -> BOOL;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(s: *const u16, rev: u32, sd: *mut *mut c_void, len: *mut u32) -> BOOL;
+        fn GetSecurityInfo(
+            h: HANDLE,
+            kind: u32,
+            info: u32,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            sd: *mut *mut c_void,
+        ) -> u32;
+    }
+
+    fn last_error() -> u32 {
+        // SAFETY: no arguments.
+        unsafe { GetLastError() }
+    }
+
+    fn os_err(e: u32) -> io::Error {
+        io::Error::from_raw_os_error(e as i32)
+    }
+
+    fn make_event() -> io::Result<Handle> {
+        // SAFETY: unnamed manual-reset event, initially non-signalled.
+        let h = unsafe { CreateEventW(null_mut(), 1, 0, std::ptr::null()) };
+        if h.is_null() { Err(io::Error::last_os_error()) } else { Ok(Handle(h)) }
+    }
+
+    /// Global stop flag and wake event for SCM / Ctrl-C shutdown.
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static STOP_EVENT: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn request_stop() {
+        STOP.store(true, Ordering::Release);
+        let h = STOP_EVENT.load(Ordering::Acquire) as HANDLE;
+        if !h.is_null() {
+            // SAFETY: h is a live manual-reset event stored for the helper's lifetime.
+            unsafe { SetEvent(h) };
+        }
+    }
+
+    unsafe extern "system" fn ctrl_handler(_: u32) -> BOOL {
+        request_stop();
+        1
+    }
+
+    struct Sd(*mut c_void);
+    // SAFETY: LocalAlloc'd security descriptor, read-only after creation.
+    unsafe impl Send for Sd {}
+    unsafe impl Sync for Sd {}
+    impl Drop for Sd {
+        fn drop(&mut self) {
+            // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+
+    fn helper_sddl(sid: &str, allow_local_users: bool) -> String {
+        if allow_local_users && (sid == "S-1-5-18" || sid == "S-1-5-32-544") {
+            // LocalSystem / Administrators: grant local Authenticated Users
+            // explicit client data-access rights without FILE_CREATE_PIPE_INSTANCE
+            // (PIPE_REJECT_REMOTE_CLIENTS blocks all network clients).
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{CLIENT_PIPE_ACCESS:08x};;;AU)")
+        } else {
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})")
+        }
+    }
+
+    impl Sd {
+        fn from_sddl(sddl_str: &str) -> io::Result<Sd> {
+            let sddl = crate::win::wide(sddl_str);
+            let mut sd = null_mut();
+            // SAFETY: NUL-terminated SDDL; sd receives a LocalAlloc'd block.
+            if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Sd(sd))
+        }
+
+        fn for_helper(allow_local_users: bool) -> io::Result<Sd> {
+            let sid = crate::win::procs::my_sid().ok_or_else(|| io::Error::other("cannot read this user's SID"))?;
+            Self::from_sddl(&helper_sddl(&sid, allow_local_users))
+        }
+    }
+
+    fn create_instance(name: &str, sd: &Sd, first: bool) -> io::Result<Handle> {
+        let mut sa = SecurityAttributes { n_length: size_of::<SecurityAttributes>() as u32, lp_security_descriptor: sd.0, b_inherit_handle: 0 };
+        let w = crate::win::wide(name);
+        let open = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+        // SAFETY: NUL-terminated name and valid SECURITY_ATTRIBUTES.
+        let h = unsafe {
+            CreateNamedPipeW(w.as_ptr(), open, PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES, PIPE_BUF, PIPE_BUF, 0, &mut sa)
+        };
+        if h == INVALID_HANDLE_VALUE {
+            let e = last_error();
+            if first && e == ERROR_ACCESS_DENIED {
+                return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("{name} is taken by another program")));
+            }
+            return Err(os_err(e));
+        }
+        Ok(Handle(h))
+    }
+
+    fn pipe_read_exact(pipe: &Handle, ev: &Handle, stop: Option<&Handle>, buf: &mut [u8], timeout_ms: u32) -> io::Result<()> {
+        let mut off = 0;
+        while off < buf.len() {
+            let n = pipe_io(pipe, ev, stop, true, buf[off..].as_mut_ptr(), buf.len() - off, timeout_ms)?;
+            if n == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            off += n;
+        }
+        Ok(())
+    }
+
+    fn pipe_write_all(pipe: &Handle, ev: &Handle, stop: Option<&Handle>, buf: &[u8], timeout_ms: u32) -> io::Result<()> {
+        let mut off = 0;
+        while off < buf.len() {
+            let n = pipe_io(pipe, ev, stop, false, buf[off..].as_ptr() as *mut u8, buf.len() - off, timeout_ms)?;
+            if n == 0 {
+                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            }
+            off += n;
+        }
+        Ok(())
+    }
+
+    fn pipe_io(pipe: &Handle, ev: &Handle, stop: Option<&Handle>, read: bool, buf: *mut u8, len: usize, timeout_ms: u32) -> io::Result<usize> {
+        let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, h_event: ev.0 };
+        let len = len.min(u32::MAX as usize) as u32;
+        let ovp = (&mut ov as *mut Overlapped).cast();
+        // SAFETY: buf holds len bytes and outlives the overlapped I/O (waited below).
+        let ok = unsafe { if read { ReadFile(pipe.0, buf, len, null_mut(), ovp) } else { WriteFile(pipe.0, buf, len, null_mut(), ovp) } };
+        if ok == 0 {
+            let e = last_error();
+            if e != ERROR_IO_PENDING {
+                return Err(os_err(e));
+            }
+            let done = if let Some(s) = stop {
+                let hs = [ev.0, s.0];
+                // SAFETY: two valid event handles.
+                unsafe { WaitForMultipleObjects(2, hs.as_ptr(), 0, timeout_ms) == WAIT_OBJECT_0 }
+            } else {
+                // SAFETY: one valid event handle.
+                unsafe { WaitForSingleObject(ev.0, timeout_ms) == WAIT_OBJECT_0 }
+            };
+            if !done {
+                // SAFETY: cancels this overlapped operation only.
+                unsafe { CancelIoEx(pipe.0, &mut ov) };
+                let mut n = 0u32;
+                // SAFETY: wait for cancellation completion before dropping ov.
+                unsafe { GetOverlappedResult(pipe.0, &mut ov, &mut n, 1) };
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+        }
+        let mut n = 0u32;
+        // SAFETY: waits for completed operation.
+        if unsafe { GetOverlappedResult(pipe.0, &mut ov, &mut n, 1) } == 0 {
+            return Err(os_err(last_error()));
+        }
+        Ok(n as usize)
+    }
+
+    struct PerfState {
+        rates: Option<Query>,
+        zones: Option<Query>,
+        last_rescan_ns: u64,
+    }
+
+    impl PerfState {
+        fn new() -> Self {
+            let mut st = Self { rates: None, zones: None, last_rescan_ns: 0 };
+            st.maybe_rescan();
+            st
+        }
+
+        fn maybe_rescan(&mut self) {
+            let now = crate::sys::mono_ns();
+            if self.last_rescan_ns != 0 && now.saturating_sub(self.last_rescan_ns) < RESCAN_NS {
+                return;
+            }
+            self.last_rescan_ns = now.max(1);
+            Query::refresh(&mut self.rates, RATES);
+            Query::refresh(&mut self.zones, ZONES);
+        }
+
+        fn query(&mut self, which: u8, out: &mut Vec<u8>) {
+            self.maybe_rescan();
+            let q = if which == b'Z' { &mut self.zones } else { &mut self.rates };
+            if let Some(q) = q
+                && let Some((order, data)) = q.sample_raw()
+            {
+                encode_query(out, order, data);
+                return;
+            }
+            encode_query(out, &[], &[]);
+        }
+    }
+
+    #[derive(Default)]
+    struct ClientSlots {
+        total: usize,
+        by_user: HashMap<String, usize>,
+    }
+
+    impl ClientSlots {
+        fn try_acquire(&mut self, user: &str) -> bool {
+            let cur = self.by_user.get(user).copied().unwrap_or(0);
+            if self.total >= MAX_CLIENTS || cur >= MAX_PER_USER {
+                return false;
+            }
+            self.total += 1;
+            *self.by_user.entry(user.to_string()).or_insert(0) += 1;
+            true
+        }
+
+        fn release(&mut self, user: &str) {
+            self.total = self.total.saturating_sub(1);
+            if let Some(n) = self.by_user.get_mut(user) {
+                if *n <= 1 {
+                    self.by_user.remove(user);
+                } else {
+                    *n -= 1;
+                }
+            }
+        }
+    }
+
+    fn client_user_key(pipe: &Handle) -> String {
+        let mut pid = 0u32;
+        // SAFETY: valid server-side pipe handle and writable u32 out-pointer.
+        if unsafe { GetNamedPipeClientProcessId(pipe.0, &mut pid) } != 0
+            && pid != 0
+            && let Some(sid) = crate::win::procs::sid_of(pid)
+        {
+            return sid;
+        }
+        "unknown".to_string()
+    }
+
+    fn serve_client(
+        pipe: Handle,
+        stop: Arc<Handle>,
+        state: Arc<Mutex<PerfState>>,
+        slots: Arc<Mutex<ClientSlots>>,
+        user: String,
+        first_timeout_ms: u32,
+        idle_timeout_ms: u32,
+    ) {
+        struct Guard {
+            slots: Arc<Mutex<ClientSlots>>,
+            user: String,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.slots.lock().unwrap_or_else(|e| e.into_inner()).release(&self.user);
+            }
+        }
+        let _guard = Guard { slots, user };
+        let Ok(ev) = make_event() else { return };
+        let mut req = [0u8; 2];
+        let mut reply = Vec::with_capacity(4096);
+        let mut first = true;
+        while !STOP.load(Ordering::Acquire) {
+            let timeout = if first { first_timeout_ms } else { idle_timeout_ms };
+            if pipe_read_exact(&pipe, &ev, Some(&stop), &mut req, timeout).is_err() {
+                break;
+            }
+            if req[1] != b'\n' {
+                break;
+            }
+            first = false;
+            match req[0] {
+                b'V' => {
+                    let v = encode_version();
+                    if pipe_write_all(&pipe, &ev, Some(&stop), &v, 5000).is_err() {
+                        break;
+                    }
+                }
+                b'R' | b'Z' => {
+                    {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.query(req[0], &mut reply);
+                    }
+                    if pipe_write_all(&pipe, &ev, Some(&stop), &reply, 5000).is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn run_loop(pipe_name: &str, allow_local_users: bool, on_ready: impl FnOnce()) -> io::Result<()> {
+        STOP.store(false, Ordering::Release);
+        let stop = Arc::new(make_event()?);
+        STOP_EVENT.store(stop.0 as usize, Ordering::Release);
+        struct ResetStop;
+        impl Drop for ResetStop {
+            fn drop(&mut self) {
+                STOP_EVENT.store(0, Ordering::Release);
+            }
+        }
+        let _reset = ResetStop;
+
+        let sd = Sd::for_helper(allow_local_users)?;
+        let mut cur = create_instance(pipe_name, &sd, true)?;
+        let state = Arc::new(Mutex::new(PerfState::new()));
+        let slots = Arc::new(Mutex::new(ClientSlots::default()));
+        let ev = make_event()?;
+        on_ready();
+
+        while !STOP.load(Ordering::Acquire) {
+            let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, h_event: ev.0 };
+            // SAFETY: overlapped pipe instance; ov is waited or cancelled below.
+            let connected = if unsafe { ConnectNamedPipe(cur.0, &mut ov) } != 0 {
+                true
+            } else {
+                match last_error() {
+                    ERROR_PIPE_CONNECTED => true,
+                    ERROR_IO_PENDING => {
+                        let hs = [ev.0, stop.0];
+                        let mut n = 0u32;
+                        // SAFETY: two valid events.
+                        if unsafe { WaitForMultipleObjects(2, hs.as_ptr(), 0, INFINITE) } != WAIT_OBJECT_0 {
+                            // SAFETY: cancel and wait before dropping ov.
+                            unsafe {
+                                CancelIoEx(cur.0, &mut ov);
+                                GetOverlappedResult(cur.0, &mut ov, &mut n, 1);
+                            }
+                            break;
+                        }
+                        // SAFETY: completed.
+                        unsafe { GetOverlappedResult(cur.0, &mut ov, &mut n, 1) != 0 }
+                    }
+                    _ => false,
+                }
+            };
+            if STOP.load(Ordering::Acquire) {
+                break;
+            }
+            let next = loop {
+                if let Ok(h) = create_instance(pipe_name, &sd, false) {
+                    break h;
+                }
+                let hs = [stop.0];
+                // SAFETY: valid event; retry after 1 s unless stopping.
+                if unsafe { WaitForMultipleObjects(1, hs.as_ptr(), 0, 1000) } == WAIT_OBJECT_0 {
+                    return Ok(());
+                }
+            };
+            let client = std::mem::replace(&mut cur, next);
+            if !connected {
+                continue;
+            }
+            let user = client_user_key(&client);
+            if !slots.lock().unwrap_or_else(|e| e.into_inner()).try_acquire(&user) {
+                continue;
+            }
+            let (st, stop_c, sl, u) = (state.clone(), stop.clone(), slots.clone(), user.clone());
+            if std::thread::Builder::new()
+                .name("bedside win-helper".into())
+                .stack_size(64 << 10)
+                .spawn(move || serve_client(client, stop_c, st, sl, u, FIRST_REQ_TIMEOUT_MS, CLIENT_IDLE_MS))
+                .is_err()
+            {
+                slots.lock().unwrap_or_else(|e| e.into_inner()).release(&user);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn run(pipe: Option<&str>, windows_service: bool) -> io::Result<()> {
+        let name = pipe.map(bedside_client::transport::pipe_name).unwrap_or_else(pipe_path);
+        if windows_service {
+            return crate::win::service::run_named_service(crate::service::WIN_HELPER_SERVICE, request_stop, move |ready| run_loop(&name, true, ready));
+        }
+        // SAFETY: ctrl_handler matches CtrlHandler signature.
+        unsafe { SetConsoleCtrlHandler(Some(ctrl_handler), 1) };
+        crate::elog!("win-helper listening on {name}");
+        run_loop(&name, true, || {})
+    }
+
+    /// Check that the helper pipe belongs to `SYSTEM` (`S-1-5-18`) or
+    /// `Administrators` (`S-1-5-32-544`). When `allow_self` is set (custom
+    /// `BEDSIDE_WIN_HELPER_PIPE` in tests), also accept the current user.
+    fn check_helper_owner(h: &Handle, allow_self: bool) -> io::Result<()> {
+        let mut owner: *mut c_void = null_mut();
+        let mut sd: *mut c_void = null_mut();
+        // SAFETY: valid out-pointers; sd freed below.
+        let r = unsafe { GetSecurityInfo(h.0, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &mut owner, null_mut(), null_mut(), null_mut(), &mut sd) };
+        if r != 0 {
+            return Err(os_err(r));
+        }
+        let who = crate::win::procs::sid_string(owner);
+        // SAFETY: allocated by GetSecurityInfo.
+        unsafe { LocalFree(sd) };
+        let ok = match who.as_deref() {
+            Some("S-1-5-18" | "S-1-5-32-544") => true,
+            Some(s) if allow_self => crate::win::procs::my_sid().as_deref() == Some(s),
+            _ => false,
+        };
+        if ok { Ok(()) } else { Err(io::Error::new(io::ErrorKind::PermissionDenied, "win-helper pipe is not owned by SYSTEM or Administrators")) }
+    }
+
+    fn connect_pipe(name: &str, allow_self: bool) -> io::Result<(Handle, Handle)> {
+        let w = crate::win::wide(name);
+        let mut tries = 0;
+        let pipe = loop {
+            // SAFETY: NUL-terminated path; SECURITY_IDENTIFICATION prevents impersonation.
+            let h = unsafe {
+                CreateFileW(
+                    w.as_ptr(),
+                    CLIENT_PIPE_ACCESS,
+                    0,
+                    null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    null_mut(),
+                )
+            };
+            if h != INVALID_HANDLE_VALUE {
+                break Handle(h);
+            }
+            let e = last_error();
+            if e == ERROR_PIPE_BUSY && tries < 3 {
+                tries += 1;
+                // SAFETY: NUL-terminated path.
+                unsafe { WaitNamedPipeW(w.as_ptr(), 500) };
+                continue;
+            }
+            return Err(os_err(e));
+        };
+        check_helper_owner(&pipe, allow_self)?;
+        let ev = make_event()?;
+        pipe_write_all(&pipe, &ev, None, b"V\n", 1000)?;
+        let mut ver = [0u8; 2];
+        pipe_read_exact(&pipe, &ev, None, &mut ver, 1000)?;
+        if !decode_version(ver) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "incompatible win-helper version"));
+        }
+        Ok((pipe, ev))
+    }
+
+    /// Probe whether a compatible `win-helper` answers on `name`.
+    pub fn probe_pipe(name: &str) -> bool {
+        let allow_self = crate::sys::getenv("BEDSIDE_WIN_HELPER_PIPE").is_some_and(|v| !v.is_empty());
+        connect_pipe(name, allow_self).is_ok()
+    }
+
+    /// Persistent client connection to `bedside win-helper`.
+    #[derive(Default)]
+    pub(crate) struct Client {
+        pipe: Option<(Handle, Handle)>,
+    }
+
+    impl Client {
+        pub(crate) fn connected(&self) -> bool {
+            self.pipe.is_some()
+        }
+
+        pub(crate) fn try_connect(&mut self) {
+            if self.pipe.is_some() {
+                return;
+            }
+            let env_pipe = crate::sys::getenv("BEDSIDE_WIN_HELPER_PIPE").filter(|s| !s.is_empty());
+            let allow_self = env_pipe.is_some();
+            let name = env_pipe.unwrap_or_else(|| DEFAULT_PIPE.to_string());
+            if let Ok(conn) = connect_pipe(&name, allow_self) {
+                self.pipe = Some(conn);
+            }
+        }
+
+        pub(crate) fn query(&mut self, which: u8, order_out: &mut Vec<Counter>, data_out: &mut Vec<u8>) -> bool {
+            order_out.clear();
+            data_out.clear();
+            let Some((pipe, ev)) = &self.pipe else {
+                return false;
+            };
+            let req = [which, b'\n'];
+            if pipe_write_all(pipe, ev, None, &req, 1000).is_err() {
+                self.pipe = None;
+                return false;
+            }
+            let mut head = [0u8; 2];
+            if pipe_read_exact(pipe, ev, None, &mut head, 2000).is_err() {
+                self.pipe = None;
+                return false;
+            }
+            let status = head[0];
+            let olen = head[1] as usize;
+            if olen > MAX_ORDER {
+                self.pipe = None;
+                return false;
+            }
+            let mut meta = [0u8; MAX_ORDER + 4];
+            if pipe_read_exact(pipe, ev, None, &mut meta[..olen + 4], 2000).is_err() {
+                self.pipe = None;
+                return false;
+            }
+            for &b in &meta[..olen] {
+                let Some(c) = u8_to_counter(b) else {
+                    self.pipe = None;
+                    return false;
+                };
+                order_out.push(c);
+            }
+            let dlen = u32::from_le_bytes(meta[olen..olen + 4].try_into().unwrap()) as usize;
+            if dlen > MAX_RESP {
+                self.pipe = None;
+                return false;
+            }
+            if dlen > 0 {
+                data_out.resize(dlen, 0);
+                if pipe_read_exact(pipe, ev, None, data_out, 2000).is_err() {
+                    data_out.clear();
+                    self.pipe = None;
+                    return false;
+                }
+            }
+            status == 0 && !order_out.is_empty() && !data_out.is_empty()
+        }
+    }
+
+    #[cfg(test)]
+    mod win_tests {
+        use super::*;
+
+        #[test]
+        fn pipe_round_trip_with_version_and_queries() {
+            let name = format!(r"\\.\pipe\bedside-win-helper-test-{}-{}", std::process::id(), crate::sys::mono_ns());
+            let sd = Sd::for_helper(false).unwrap();
+            let pipe = create_instance(&name, &sd, true).unwrap();
+            let stop = Arc::new(make_event().unwrap());
+            let stop_srv = stop.clone();
+            let srv = std::thread::spawn(move || {
+                let ev = make_event().unwrap();
+                let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, h_event: ev.0 };
+                let ok = unsafe { ConnectNamedPipe(pipe.0, &mut ov) != 0 || last_error() == ERROR_PIPE_CONNECTED };
+                if !ok && last_error() == ERROR_IO_PENDING {
+                    let mut n = 0u32;
+                    unsafe {
+                        WaitForSingleObject(ev.0, 5000);
+                        GetOverlappedResult(pipe.0, &mut ov, &mut n, 1);
+                    }
+                }
+                let mut req = [0u8; 2];
+                let mut out = Vec::new();
+                while pipe_read_exact(&pipe, &ev, Some(&stop_srv), &mut req, 5000).is_ok() {
+                    match req[0] {
+                        b'V' => {
+                            let v = encode_version();
+                            pipe_write_all(&pipe, &ev, Some(&stop_srv), &v, 5000).unwrap();
+                        }
+                        b'R' => {
+                            encode_query(&mut out, &[Counter::Energy, Counter::Time], &[1, 2, 3, 4, 5, 6, 7, 8]);
+                            pipe_write_all(&pipe, &ev, Some(&stop_srv), &out, 5000).unwrap();
+                        }
+                        b'Z' => {
+                            encode_query(&mut out, &[], &[]);
+                            pipe_write_all(&pipe, &ev, Some(&stop_srv), &out, 5000).unwrap();
+                        }
+                        _ => break,
+                    }
+                }
+            });
+
+            let mut client = Client { pipe: Some(connect_pipe(&name, true).unwrap()) };
+            let (mut order, mut data) = (Vec::new(), Vec::new());
+            assert!(client.query(b'R', &mut order, &mut data));
+            assert_eq!(order, [Counter::Energy, Counter::Time]);
+            assert_eq!(data, [1, 2, 3, 4, 5, 6, 7, 8]);
+            assert!(!client.query(b'Z', &mut order, &mut data));
+            assert!(client.connected());
+            drop(client);
+            unsafe { SetEvent(stop.0) };
+            srv.join().unwrap();
+        }
+
+        #[test]
+        fn sddl_excludes_create_pipe_instance_and_parses() {
+            const FILE_CREATE_PIPE_INSTANCE: u32 = 0x0000_0004;
+            assert_eq!(CLIENT_PIPE_ACCESS, 0x0012_0083);
+            assert_eq!(CLIENT_PIPE_ACCESS & FILE_CREATE_PIPE_INSTANCE, 0);
+            let sddl = helper_sddl("S-1-5-18", true);
+            assert!(!sddl.contains("GW"), "SDDL must not grant GENERIC_WRITE: {sddl}");
+            assert!(sddl.contains("(A;;0x00120083;;;AU)"), "unexpected AU ACE: {sddl}");
+            Sd::from_sddl(&sddl).expect("valid SDDL");
+        }
+
+        #[test]
+        fn client_slots_cap_per_user_and_total() {
+            let mut slots = ClientSlots::default();
+            for _ in 0..MAX_PER_USER {
+                assert!(slots.try_acquire("S-1-5-21-1"));
+            }
+            // Same user cannot exceed MAX_PER_USER
+            assert!(!slots.try_acquire("S-1-5-21-1"));
+            // Other users can still connect up to MAX_CLIENTS
+            for _ in 0..MAX_PER_USER {
+                assert!(slots.try_acquire("S-1-5-21-2"));
+            }
+            for _ in 0..(MAX_CLIENTS - 2 * MAX_PER_USER) {
+                assert!(slots.try_acquire("S-1-5-21-3"));
+            }
+            assert!(!slots.try_acquire("S-1-5-21-4"));
+            slots.release("S-1-5-21-1");
+            assert!(slots.try_acquire("S-1-5-21-1"));
+        }
+
+        #[test]
+        fn idle_client_times_out_and_releases_slot() {
+            let name = format!(r"\\.\pipe\bedside-win-helper-idle-{}-{}", std::process::id(), crate::sys::mono_ns());
+            let sd = Sd::for_helper(false).unwrap();
+            let pipe = create_instance(&name, &sd, true).unwrap();
+            let stop = Arc::new(make_event().unwrap());
+            let state = Arc::new(Mutex::new(PerfState { rates: None, zones: None, last_rescan_ns: 1 }));
+            let slots = Arc::new(Mutex::new(ClientSlots::default()));
+            assert!(slots.lock().unwrap().try_acquire("idle-user"));
+            let (st_srv, sl_srv, stop_srv) = (state.clone(), slots.clone(), stop.clone());
+            let srv = std::thread::spawn(move || {
+                let ev = make_event().unwrap();
+                let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, h_event: ev.0 };
+                let ok = unsafe { ConnectNamedPipe(pipe.0, &mut ov) != 0 || last_error() == ERROR_PIPE_CONNECTED };
+                if !ok && last_error() == ERROR_IO_PENDING {
+                    let mut n = 0u32;
+                    unsafe {
+                        WaitForSingleObject(ev.0, 5000);
+                        GetOverlappedResult(pipe.0, &mut ov, &mut n, 1);
+                    }
+                }
+                serve_client(pipe, stop_srv, st_srv, sl_srv, "idle-user".into(), 120, 120);
+            });
+
+            // Open pipe without sending any bytes; server must evict it and release the slot.
+            let w = crate::win::wide(&name);
+            let h = unsafe {
+                CreateFileW(
+                    w.as_ptr(),
+                    CLIENT_PIPE_ACCESS,
+                    0,
+                    null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    null_mut(),
+                )
+            };
+            assert_ne!(h, INVALID_HANDLE_VALUE);
+            let _client_hold = Handle(h);
+            srv.join().unwrap();
+            assert_eq!(slots.lock().unwrap().total, 0);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use imp::Client;
+#[cfg(windows)]
+pub use imp::{probe_pipe, run};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_codec_round_trip_and_bounds() {
+        assert!(decode_version(encode_version()));
+        assert!(!decode_version([1, HELPER_VERSION]));
+        assert!(!decode_version([0, HELPER_VERSION + 1]));
+
+        let mut buf = Vec::new();
+        let order = [Counter::Frequency, Counter::Base, Counter::Energy, Counter::Time, Counter::PowerMeter, Counter::PassiveLimit, Counter::ThrottleReason];
+        let payload = [0xAAu8; 64];
+        encode_query(&mut buf, &order, &payload);
+        let (mut got_order, mut got_data) = (Vec::new(), Vec::new());
+        assert!(decode_query_slice(&buf, &mut got_order, &mut got_data).unwrap());
+        assert_eq!(got_order, order);
+        assert_eq!(got_data, payload);
+
+        // Unavailable query
+        encode_query(&mut buf, &[], &[]);
+        assert!(!decode_query_slice(&buf, &mut got_order, &mut got_data).unwrap());
+        assert!(got_order.is_empty() && got_data.is_empty());
+
+        // Truncated or malformed frames rejected
+        assert!(decode_query_slice(&[0, 1, 0], &mut got_order, &mut got_data).is_err());
+        assert!(decode_query_slice(&[0, 99, 0, 0, 0, 0], &mut got_order, &mut got_data).is_err());
+        assert!(decode_query_slice(&[0, 1, 99, 0, 0, 0, 0], &mut got_order, &mut got_data).is_err());
+    }
+}

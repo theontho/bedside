@@ -59,6 +59,7 @@ mod tui;
 mod tz;
 #[cfg(windows)]
 mod win;
+mod win_helper;
 
 use std::process::exit;
 
@@ -115,16 +116,18 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
        bedside token add NAME | list | revoke NAME        API client tokens ([api] tokens)
        bedside import-btop [--from PATH] [--theme NAME] [--dry-run]
                                                        import btop.conf + theme into config.toml
-       bedside service enable | disable | status | helper-plist [--system] [--dry-run] [--allow-env]
-                                                       run the daemon as a user service (or --system
+       bedside service enable | disable | status | helper-plist [--system | --helper] [--dry-run] [--allow-env]
+                                                       run the daemon as a user service (or --system / --helper
                                                        headless Windows Service)
        bedside macos-helper [--socket PATH] [--uid UID] [--gid GID] [--allow-env]
                                                        optional read-only root helper (macOS)
+       bedside win-helper [--socket PATH] [--windows-service]
+                                                       optional read-only PerfLib V2 helper (Windows)
        bedside completions bash|zsh|fish|powershell       a completion script for the shell
        bedside man                                        this list as a man page (roff)
 
 bedside COMMAND --help shows one command and its options; -- ends the options.
-Every command but import-btop, macos-helper, completions and man takes --config PATH, --data DIR
+Every command but import-btop, macos-helper, win-helper, completions and man takes --config PATH, --data DIR
 and --socket PATH; the TUI, show, tail, summary, ports, marks and
 export also take --host NAME|ADDR and --token. --since and --until take 30m, 12h, 7d,
 2w, 3mo, 1y or a local time (2026-12-01, \"2026-12-01 08:00\"). --tz takes
@@ -229,6 +232,7 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--dry-run", Val::Flag),
     ("--repair", Val::Flag),
     ("--system", Val::Flag),
+    ("--helper", Val::Flag),
     ("--windows-service", Val::Flag),
     ("--target", Val::Text("SIZE|auto|off")),
     ("--sort", Val::Text("KEY")),
@@ -281,9 +285,10 @@ const COMMANDS: &[Cmd] = &[
     cmd("fsck", false, &["--repair"], 0),
     cmd("connect", false, &["--stdio"], 0),
     cmd("token", false, &[], 2),
-    cmd("service", false, &["--dry-run", "--system", "--allow-env"], 1),
+    cmd("service", false, &["--dry-run", "--system", "--helper", "--allow-env"], 1),
     Cmd { name: "import-btop", common: false, host: false, own: &["--config", "--from", "--theme", "--dry-run"], args: 0 },
     Cmd { name: "macos-helper", common: false, host: false, own: &["--socket", "--uid", "--gid", "--allow-env"], args: 0 },
+    Cmd { name: "win-helper", common: false, host: false, own: &["--socket", "--windows-service"], args: 0 },
     Cmd { name: "completions", common: false, host: false, own: &[], args: 1 },
     Cmd { name: "man", common: false, host: false, own: &[], args: 0 },
     // development
@@ -564,6 +569,13 @@ fn main() {
         }
         return;
     }
+    if cmd == "win-helper" {
+        sys::stamp_logs();
+        if let Err(e) = win_helper::run(args.opt("--socket"), args.flag("--windows-service")) {
+            fail(e);
+        }
+        return;
+    }
     if let "completions" | "man" = cmd {
         let shell = pos.get(1).map_or("", String::as_str);
         let Some(text) = (if cmd == "man" { Some(completions::man()) } else { completions::script(shell) }) else {
@@ -712,6 +724,7 @@ fn main() {
             service::Opts {
                 dry_run: args.flag("--dry-run"),
                 system: args.flag("--system"),
+                helper: args.flag("--helper"),
                 allow_env: args.flag("--allow-env"),
                 config: args.opt("--config").map(str::to_string),
                 data: args.opt("--data").map(str::to_string),
@@ -906,11 +919,18 @@ mod tests {
             "service enable --system --dry-run",
             "service disable --system",
             "service status --system",
+            "service enable --helper",
+            "service enable --helper --dry-run",
+            "service disable --helper",
+            "service status --helper",
             "service helper-plist",
             "service",
             "daemon --windows-service",
             "macos-helper --socket /var/run/bedside-helper.sock --gid 20",
             "macos-helper --uid 501 --gid 20",
+            "win-helper",
+            "win-helper --windows-service",
+            r"win-helper --socket \\.\pipe\bedside-win-helper",
             "status --json",
             "show -n 100000 --until 2026-12-08T13:40 --json",
             "tail --ndjson",

@@ -2945,3 +2945,168 @@ fn pi4_modeled_power_renders_squiggly_estimate_indicators() {
     assert!(txt.contains("≈3.2W total · board (est.)"), "expected power box est header:\n{txt}");
     assert!(txt.contains("at ≈3.2W wall est."), "expected cost line without +30W baseline:\n{txt}");
 }
+
+#[test]
+fn windows_arm64_x2_renders_ep_clusters_igpu_power_and_npu_row() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.info.set(
+        b"os=windows\nhost=zenbook\ncpu=Snapdragon X2 Elite X2E88100\ncores=18\ncores.e=6\n\
+gpu.g0=Qualcomm(R) Adreno(TM) X2-90 GPU\ngpu_series.g0=qualcomm,g0.u,g0.mem,g0.memt,p.gpu,\n\
+npu=Qualcomm Hexagon NPU\n",
+    );
+    let mut series: Vec<(&str, u32, i64)> = vec![
+        ("cpu", 10, 145),
+        ("cpu.e", 1, 25),
+        ("cpu.p", 1, 8),
+        ("cpu.max", 10, 610),
+        ("cpu.mhz", 1, 3200),
+        ("load1", 100, 210),
+        ("mem.total", 1, 16007),
+        ("mem.used", 1, 9000),
+        ("mem.avail", 1, 7007),
+        ("g0.u", 1, 18),
+        ("g0.mem", 1, 205),
+        ("g0.memt", 1, 8131),
+        ("npu.u", 1, 42),
+        ("npu.mem", 1, 474),
+        ("npu.memt", 1, 8003),
+        ("p.sys", 10, 82),
+        ("p.cpu", 10, 18),
+        ("p.gpu", 10, 9),
+        ("p.npu", 10, 12),
+        ("p.dram", 10, 4),
+    ];
+    let core_names: Vec<String> = (0..18).map(|i| format!("c.{i}")).collect();
+    for (i, cn) in core_names.iter().enumerate() {
+        series.push((cn.as_str(), 1, if i < 6 { 25 } else { 8 }));
+    }
+    st.dir.set_all(series.iter().map(|&(n, sc, _)| (n, sc)));
+    for (i, &(_, _, v)) in series.iter().enumerate() {
+        st.dir.vals[i] = v;
+    }
+    st.tracks.sync(&st.dir.names);
+    let dir = &st.dir;
+    st.tracks.push(&|n| dir.get(n));
+
+    let mut s = Screen::default();
+    for (w, h) in [(160, 44), (100, 28), (50, 32), (24, 20), (16, 12)] {
+        s.resize(w, h);
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
+    }
+    s.resize(160, 44);
+    s.clear();
+    st.draw(&mut s);
+    let txt = screen_lines(&s).join("\n");
+    assert!(txt.contains("E 25% P 8%"), "expected E/P summary:\n{txt}");
+    assert!(txt.contains("E0 ") && txt.contains("E5 ") && txt.contains("P6 ") && txt.contains("P17"), "expected E/P core labels:\n{txt}");
+    assert!(txt.contains("Adreno(TM) X2-90 GPU"), "expected Qualcomm GPU row:\n{txt}");
+    assert!(txt.contains("NPU") && txt.contains("42%") && txt.contains("474M"), "expected NPU row:\n{txt}");
+    assert!(txt.contains("0.9W") && txt.contains("1.2W"), "expected GPU p.gpu and NPU p.npu watts:\n{txt}");
+
+    // NPU utilization sparkline hover
+    let nz = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::NpuUtilSpark).expect("NpuUtilSpark zone");
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", nz.x + nz.w, nz.y + 1).as_bytes()));
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let nhtxt = screen_lines(&s).join("\n");
+    assert!(nhtxt.contains("NPU 42%"), "expected NPU hover readout:\n{nhtxt}");
+}
+
+#[test]
+fn hybrid_core_labels_support_ep_eps_and_p_first_layouts() {
+    let cfg = Config::default();
+
+    // 1. 3-tier E/S/P via cores.e / cores.s (Apple M6)
+    let mut st = fake_state(&cfg, true);
+    st.info.set(b"os=macos\nhost=m6\ncpu=Apple M6 Max\ncores=12\ncores.e=4\ncores.s=4\n");
+    let mut series: Vec<(&str, u32, i64)> =
+        vec![("cpu", 10, 420), ("cpu.e", 1, 15), ("cpu.s", 1, 85), ("cpu.p", 1, 40), ("mem.total", 1, 65536), ("mem.used", 1, 20000), ("mem.avail", 1, 45536)];
+    let cnames: Vec<String> = (0..12).map(|i| format!("c.{i}")).collect();
+    for (i, cn) in cnames.iter().enumerate() {
+        series.push((
+            cn.as_str(),
+            1,
+            if i < 4 {
+                15
+            } else if i < 8 {
+                85
+            } else {
+                40
+            },
+        ));
+    }
+    st.dir.set_all(series.iter().map(|&(n, sc, _)| (n, sc)));
+    for (i, &(_, _, v)) in series.iter().enumerate() {
+        st.dir.vals[i] = v;
+    }
+    st.tracks.sync(&st.dir.names);
+    let dir = &st.dir;
+    st.tracks.push(&|n| dir.get(n));
+
+    let mut s = Screen::default();
+    s.resize(160, 44);
+    s.clear();
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let txt = screen_lines(&s).join("\n");
+    assert!(txt.contains("E0 ") && txt.contains("E3 "), "expected E0..E3:\n{txt}");
+    assert!(txt.contains("S4 ") && txt.contains("S7 "), "expected S4..S7:\n{txt}");
+    assert!(txt.contains("P8 ") && txt.contains("P11"), "expected P8..P11:\n{txt}");
+    assert!(txt.contains("E 15% S 85% P 40%"), "expected E/S/P summary:\n{txt}");
+    assert!(txt.contains("max S4"), "expected S-core max label:\n{txt}");
+
+    // Narrow layout renders E | S | P cluster tags without clipping
+    s.resize(50, 32);
+    s.clear();
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let ntxt = screen_lines(&s).join("\n");
+    assert!(ntxt.contains("E 15") && ntxt.contains("S 85") && ntxt.contains("P 40"), "expected narrow E/S/P tags:\n{ntxt}");
+
+    // Hover on CoreCpu(4) uses S4 instead of C4
+    s.resize(160, 44);
+    st.draw(&mut s);
+    let z = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::CoreCpu(4)).expect("CoreCpu(4) zone");
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", z.x + z.w, z.y + 1).as_bytes()));
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let htxt = screen_lines(&s).join("\n");
+    assert!(htxt.contains("S4 85%"), "expected S4 hover label:\n{htxt}");
+
+    // 2. P-first Intel Hybrid via cores.types (P0..P3, E4..E7)
+    let mut intel = fake_state(&cfg, false);
+    intel.info.set(b"os=windows\nhost=x86\ncpu=Intel Core Ultra\ncores=8\ncores.types=PPPPEEEE\n");
+    let mut iseries: Vec<(&str, u32, i64)> = vec![("cpu", 10, 300), ("mem.total", 1, 32768), ("mem.used", 1, 10000), ("mem.avail", 1, 22768)];
+    let icnames: Vec<String> = (0..8).map(|i| format!("c.{i}")).collect();
+    for (i, cn) in icnames.iter().enumerate() {
+        iseries.push((cn.as_str(), 1, if i < 4 { 50 } else { 10 }));
+    }
+    intel.dir.set_all(iseries.iter().map(|&(n, sc, _)| (n, sc)));
+    for (i, &(_, _, v)) in iseries.iter().enumerate() {
+        intel.dir.vals[i] = v;
+    }
+    intel.tracks.sync(&intel.dir.names);
+    let idir = &intel.dir;
+    intel.tracks.push(&|n| idir.get(n));
+    s.resize(160, 44);
+    s.clear();
+    s.clipped = 0;
+    intel.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let itxt = screen_lines(&s).join("\n");
+    assert!(itxt.contains("P0 ") && itxt.contains("P3 ") && itxt.contains("E4 ") && itxt.contains("E7 "), "expected P-first labels:\n{itxt}");
+
+    // 3. Overflowing remote cluster counts fall back safely without panicking
+    let mut bad = fake_state(&cfg, false);
+    bad.info.set(b"os=linux\nhost=bad\ncpu=Test\ncores=8\ncores.e=1e30\ncores.p=1e30\ncores.s=1\n");
+    assert_eq!(cpu::core_kind(&bad, 0, 8), 'C');
+    assert_eq!(cpu::core_kind(&bad, 7, 8), 'C');
+}

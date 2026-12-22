@@ -612,13 +612,14 @@ pub(super) fn sweep_idle(clients: &mut [Client], now: u64) {
 
 /// The local socket (Unix) or named pipe (Windows) for the CLI and the TUI.
 pub(super) fn listen_local(path: &str) -> io::Result<LocalListener> {
-    if proto::connect(path).is_ok() {
-        return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning"));
-    }
     // a stale socket from a crashed daemon (nobody answered); a pipe goes
-    // away with its process
+    // away with its process and FILE_FLAG_FIRST_PIPE_INSTANCE rejects a second
+    // listener on the exact pipe without hitting any client --system fallback
     #[cfg(unix)]
     {
+        if proto::connect(path).is_ok() {
+            return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning"));
+        }
         // (only a socket: a mistyped path must not delete a file)
         use std::os::unix::fs::FileTypeExt;
         if let Ok(m) = std::fs::symlink_metadata(path) {
@@ -631,7 +632,7 @@ pub(super) fn listen_local(path: &str) -> io::Result<LocalListener> {
             sys::mkdirp(parent)?;
         }
     }
-    let l = LocalListener::bind(path)?;
+    let l = LocalListener::bind(path).map_err(|e| if e.kind() == ErrorKind::AddrInUse { io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning") } else { e })?;
     #[cfg(unix)]
     {
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
@@ -1044,7 +1045,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         // CPU time of this thread, not wall time: on a loaded machine a turn
         // can be preempted for longer than the bound without doing more work
-        // (Windows: wall time)
+        // (an 18-core Snapdragon running the whole suite did)
         #[cfg(unix)]
         let cpu = || {
             let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -1052,8 +1053,8 @@ mod tests {
             unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
             std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
         };
-        #[cfg(not(unix))]
-        let cpu = || t0.elapsed();
+        #[cfg(windows)]
+        let cpu = || std::time::Duration::from_nanos(crate::win::thread_cpu_ns());
         let mut longest = std::time::Duration::ZERO;
         let mut turns = 0;
         // at least 500 ms and 20 turns: a busy machine may give the loop

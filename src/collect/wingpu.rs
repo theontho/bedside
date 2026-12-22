@@ -13,6 +13,10 @@ use std::ffi::c_void;
 pub(crate) const VENDOR_NVIDIA: u32 = 0x10DE;
 pub(crate) const VENDOR_AMD: u32 = 0x1002;
 pub(crate) const VENDOR_INTEL: u32 = 0x8086;
+pub(crate) const VENDOR_QUALCOMM_PCI: u32 = 0x5143;
+pub(crate) const VENDOR_QUALCOMM_PCI2: u32 = 0x17CB;
+/// Qualcomm ACPI vendor ID ("QCOM" in little-endian ASCII, Snapdragon Adreno).
+pub(crate) const VENDOR_QUALCOMM_ACPI: u32 = 0x4D4F_4351;
 pub(crate) const VENDOR_MICROSOFT: u32 = 0x1414;
 pub(crate) const DEVICE_MS_BASIC_RENDER: u32 = 0x008C;
 
@@ -21,11 +25,17 @@ pub(crate) const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
 
 pub(crate) const D3DKMT_QUERYSTATISTICS_ADAPTER: u32 = 0;
 pub(crate) const D3DKMT_QUERYSTATISTICS_SEGMENT: u32 = 3;
+pub(crate) const D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT: u32 = 4;
 pub(crate) const D3DKMT_QUERYSTATISTICS_NODE: u32 = 5;
+pub(crate) const D3DKMT_QUERYSTATISTICS_PROCESS_NODE: u32 = 6;
 
 pub(crate) const KMTQAITYPE_ADAPTERADDRESS: u32 = 6;
 pub(crate) const KMTQAITYPE_ADAPTERTYPE: u32 = 15;
+pub(crate) const KMTQAITYPE_NODEMETADATA: u32 = 25;
 pub(crate) const D3DKMT_ADAPTERTYPE_SOFTWARE_DEVICE: u32 = 1 << 2;
+pub(crate) const D3DKMT_ADAPTERTYPE_HYBRID_INTEGRATED: u32 = 1 << 5;
+pub(crate) const DXGK_ENGINE_TYPE_VIDEO_DECODE: u32 = 2;
+pub(crate) const DXGK_ENGINE_TYPE_VIDEO_ENCODE: u32 = 3;
 
 const MAX_ENUM_ADAPTERS: u32 = 64;
 const MAX_SEGMENTS: u32 = 64;
@@ -42,6 +52,55 @@ pub(crate) struct Guid {
 
 /// `IDXGIFactory1` (`{770aae78-f26f-4dba-a829-253c83d1b387}`).
 pub(crate) const IID_IDXGIFACTORY1: Guid = Guid { d1: 0x770a_ae78, d2: 0xf26f, d3: 0x4dba, d4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87] };
+
+/// `IDXCoreAdapterFactory` (`{78ee5945-c36e-4b13-a669-005dd11c0f06}`).
+pub(crate) const IID_IDXCORE_ADAPTER_FACTORY: Guid = Guid { d1: 0x78ee_5945, d2: 0xc36e, d3: 0x4b13, d4: [0xa6, 0x69, 0x00, 0x5d, 0xd1, 0x1c, 0x0f, 0x06] };
+/// `IDXCoreAdapterList` (`{526c7776-40e9-459b-b711-f32ad76dfc28}`).
+pub(crate) const IID_IDXCORE_ADAPTER_LIST: Guid = Guid { d1: 0x526c_7776, d2: 0x40e9, d3: 0x459b, d4: [0xb7, 0x11, 0xf3, 0x2a, 0xd7, 0x6d, 0xfc, 0x28] };
+/// `IDXCoreAdapter` (`{f0db4c7f-fe5a-42a2-bd62-f2a6cf6fc83e}`).
+pub(crate) const IID_IDXCORE_ADAPTER: Guid = Guid { d1: 0xf0db_4c7f, d2: 0xfe5a, d3: 0x42a2, d4: [0xbd, 0x62, 0xf2, 0xa6, 0xcf, 0x6f, 0xc8, 0x3e] };
+/// `DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS` (`{0c9ece4d-2f6e-4f01-8c96-e89e331b47b1}`).
+pub(crate) const DXCORE_ATTR_D3D12_GRAPHICS: Guid = Guid { d1: 0x0c9e_ce4d, d2: 0x2f6e, d3: 0x4f01, d4: [0x8c, 0x96, 0xe8, 0x9e, 0x33, 0x1b, 0x47, 0xb1] };
+/// `DXCORE_ADAPTER_ATTRIBUTE_D3D12_GENERIC_ML` (`{b71b0d41-1088-422f-a27c-0250b7d3a988}`).
+pub(crate) const DXCORE_ATTR_D3D12_GENERIC_ML: Guid = Guid { d1: 0xb71b_0d41, d2: 0x1088, d3: 0x422f, d4: [0xa2, 0x7c, 0x02, 0x50, 0xb7, 0xd3, 0xa9, 0x88] };
+
+/// `IDXCoreAdapterFactoryVtbl` from `dxcore_interface.h` (slots 0..=3).
+#[repr(C)]
+pub(crate) struct IDXCoreAdapterFactoryVtbl {
+    pub query_interface: *const c_void,
+    pub add_ref: *const c_void,
+    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub create_adapter_list: unsafe extern "system" fn(*mut c_void, u32, *const Guid, *const Guid, *mut *mut c_void) -> i32,
+}
+
+/// `IDXCoreAdapterListVtbl` from `dxcore_interface.h` (slots 0..=4).
+#[repr(C)]
+pub(crate) struct IDXCoreAdapterListVtbl {
+    pub query_interface: *const c_void,
+    pub add_ref: *const c_void,
+    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub get_adapter: unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> i32,
+    pub get_adapter_count: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+/// `IDXCoreAdapterVtbl` from `dxcore_interface.h` (slots 0..=7).
+#[repr(C)]
+pub(crate) struct IDXCoreAdapterVtbl {
+    pub query_interface: *const c_void,
+    pub add_ref: *const c_void,
+    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub is_valid: *const c_void,
+    pub is_attribute_supported: unsafe extern "system" fn(*mut c_void, *const Guid) -> bool,
+    pub is_property_supported: *const c_void,
+    pub get_property: unsafe extern "system" fn(*mut c_void, u32, usize, *mut c_void) -> i32,
+    pub get_property_size: unsafe extern "system" fn(*mut c_void, u32, *mut usize) -> i32,
+}
+
+pub(crate) const DXCORE_PROP_INSTANCE_LUID: u32 = 0;
+pub(crate) const DXCORE_PROP_DRIVER_DESCRIPTION: u32 = 2;
+pub(crate) const DXCORE_PROP_DEDICATED_ADAPTER_MEMORY: u32 = 7;
+pub(crate) const DXCORE_PROP_SHARED_SYSTEM_MEMORY: u32 = 9;
+pub(crate) const DXCORE_PROP_IS_HARDWARE: u32 = 11;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -231,14 +290,30 @@ const _: () = {
 
 // ---------------------------------------------------------------- pure logic
 
-/// Vendor name for `gpu_series.<p>` from PCI vendor ID.
+/// Vendor name for `gpu_series.<p>` from PCI or ACPI vendor ID.
 pub(crate) fn vendor_name(vendor_id: u32) -> &'static str {
     match vendor_id {
         VENDOR_NVIDIA => "nvidia",
         VENDOR_AMD => "amd",
         VENDOR_INTEL => "intel",
+        VENDOR_QUALCOMM_PCI | VENDOR_QUALCOMM_PCI2 | VENDOR_QUALCOMM_ACPI => "qualcomm",
         _ => "other",
     }
+}
+
+/// True when a DXGI adapter is an integrated / unified-memory GPU whose active
+/// pool is shared system memory (Qualcomm Adreno, Intel iGPU, AMD APU) rather
+/// than a discrete card's dedicated VRAM. Many integrated GPUs publish a tiny
+/// dummy dedicated carveout (128 MiB) for legacy compatibility while keeping
+/// all live allocations in aperture/shared segments.
+pub(crate) fn is_integrated_adapter(dedicated_total_desc: u64, shared_total_desc: u64, adapter_type: Option<u32>) -> bool {
+    if adapter_type.is_some_and(|t| (t & D3DKMT_ADAPTERTYPE_HYBRID_INTEGRATED) != 0) {
+        return true;
+    }
+    if dedicated_total_desc == 0 {
+        return true;
+    }
+    dedicated_total_desc <= 256 * 1024 * 1024 && shared_total_desc >= dedicated_total_desc.saturating_mul(4)
 }
 
 /// True when a DXGI adapter is a software or remote renderer (such as
@@ -285,6 +360,25 @@ pub(crate) fn clean_adapter_name(raw: &str) -> String {
     crate::sys::str_prefix(s, 63).to_string()
 }
 
+/// Shorten and clean a DXCore NPU driver description:
+/// `"Snapdragon(R) X2 Elite - X2E88100 - Qualcomm(R) Hexagon(TM) NPU"` ->
+/// `"Qualcomm Hexagon NPU"`.
+pub(crate) fn clean_npu_name(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some((_, tail)) = s.rsplit_once(" - ") {
+        let lo = tail.to_ascii_lowercase();
+        if lo.contains("npu") || lo.contains("neural") || lo.contains("ai") {
+            s = tail.trim();
+        }
+    }
+    let cleaned = s.replace("(R)", "").replace("(TM)", "");
+    let compact: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return "NPU".into();
+    }
+    crate::sys::str_prefix(&compact, 63).to_string()
+}
+
 /// Summed D3DKMT memory segments across an adapter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SegmentTotals {
@@ -313,10 +407,11 @@ impl SegmentTotals {
 /// Choose which D3DKMT segment indices to poll on subsequent samples.
 ///
 /// WDDM segment aperture flags are static driver properties. When a discrete
-/// GPU (`dedicated_total_desc > 0`) exposes dedicated segments
-/// (`aperture == 0`), `resolve_vram` ignores aperture/shared segments, so we
-/// only need to query the dedicated bitmask. Otherwise poll all `0..nb_segments`.
-pub(crate) fn select_segment_mask(dedicated_total_desc: u64, nb_segments: u32, valid_mask: u64, aperture_mask: u64) -> u64 {
+/// GPU (`!is_integrated && dedicated_total_desc > 0`) exposes dedicated
+/// segments (`aperture == 0`), `resolve_vram` ignores aperture/shared segments,
+/// so we only need to query the dedicated bitmask. Integrated GPUs poll all
+/// segments so shared system memory allocations are counted.
+pub(crate) fn select_segment_mask(dedicated_total_desc: u64, is_integrated: bool, nb_segments: u32, valid_mask: u64, aperture_mask: u64) -> u64 {
     let n = nb_segments.min(MAX_SEGMENTS);
     let all_mask = if n == 0 {
         0
@@ -327,14 +422,35 @@ pub(crate) fn select_segment_mask(dedicated_total_desc: u64, nb_segments: u32, v
     };
     let all_probed = (valid_mask & all_mask) == all_mask;
     let dedicated_mask = valid_mask & !aperture_mask & all_mask;
-    if dedicated_total_desc > 0 && all_probed && dedicated_mask != 0 { dedicated_mask } else { all_mask }
+    if !is_integrated && dedicated_total_desc > 0 && all_probed && dedicated_mask != 0 { dedicated_mask } else { all_mask }
 }
 
-/// Resolve `(mem_used_bytes, mem_total_bytes)` from DXGI adapter descriptor
-/// sizes and system-wide D3DKMT segment totals. (`IDXGIAdapter3::QueryVideoMemoryInfo`
-/// is per-process, not adapter-wide, so when D3DKMT segment queries are unavailable
-/// `mem_used` stays `None` while `mem_total` still comes from the adapter descriptor.)
-pub(crate) fn resolve_vram(dedicated_total_desc: u64, shared_total_desc: u64, segs: Option<SegmentTotals>) -> (Option<u64>, Option<u64>) {
+/// Resolve `(mem_used_bytes, mem_total_bytes)` from DXGI/DXCore adapter
+/// descriptor sizes and system-wide D3DKMT segment totals.
+///
+/// For integrated/unified GPUs (`is_integrated`), sums dedicated carveout and
+/// aperture/shared segments against `dedicated + shared` total memory (matching
+/// Task Manager's GPU Memory figure, avoiding `0 / 128 MiB` on Qualcomm Adreno
+/// and Intel iGPUs). For discrete GPUs, reports dedicated VRAM only.
+pub(crate) fn resolve_vram(dedicated_total_desc: u64, shared_total_desc: u64, is_integrated: bool, segs: Option<SegmentTotals>) -> (Option<u64>, Option<u64>) {
+    if is_integrated {
+        let desc_total = dedicated_total_desc.saturating_add(shared_total_desc);
+        if let Some(s) = segs
+            && (s.dedicated_count > 0 || s.shared_count > 0)
+        {
+            let used = s.dedicated_used.saturating_add(s.shared_used);
+            let total = if desc_total > 0 {
+                desc_total
+            } else if s.shared_limit > 0 {
+                s.shared_limit
+            } else {
+                s.dedicated_limit
+            };
+            return (Some(used), (total > 0).then_some(total));
+        }
+        return (None, (desc_total > 0).then_some(desc_total));
+    }
+
     if dedicated_total_desc > 0 {
         if let Some(s) = segs {
             if s.dedicated_count > 0 {
@@ -359,18 +475,49 @@ pub(crate) fn resolve_vram(dedicated_total_desc: u64, shared_total_desc: u64, se
     (None, (shared_total_desc > 0).then_some(shared_total_desc))
 }
 
+/// Per-process GPU utilization % from cumulative WDDM `RunningTime` (100 ns
+/// units) summed across an adapter's nodes over `dt_s` seconds.
+pub(crate) fn proc_gpu_pct(prev_100ns: Option<i64>, cur_100ns: i64, pid_reused: bool, dt_s: f64) -> Option<f32> {
+    if !dt_s.is_finite() || dt_s <= 0.0 || cur_100ns < 0 {
+        return None;
+    }
+    let was = if pid_reused { 0 } else { prev_100ns? };
+    let delta = cur_100ns.saturating_sub(was).max(0);
+    Some((delta as f64 / (dt_s * 10_000_000.0) * 100.0).clamp(0.0, 100.0) as f32)
+}
+
+/// `D3DKMT_NODEMETADATA` (`d3dkmthk.h`, packed to 1 byte per `pshpack1.h` = 78 bytes).
+#[repr(C, packed(1))]
+#[derive(Clone, Copy)]
+pub(crate) struct D3dkmtNodeMetadata {
+    pub node_ordinal_and_adapter_index: u32,
+    pub engine_type: u32,
+    pub friendly_name: [u16; 32],
+    pub flags: u32,
+    pub gpu_mmu_supported: u8,
+    pub io_mmu_supported: u8,
+}
+
 /// Compute overall GPU utilization % from per-node cumulative `RunningTime`
 /// counters (100-nanosecond units) over `dt_s` seconds, taking the busiest
 /// engine (as Windows Task Manager does). Each node entry is `Option<i64>` so
 /// failed queries are skipped rather than recorded as a bogus zero baseline.
 pub(crate) fn node_utilization_pct(prev_100ns: &[Option<i64>], cur_100ns: &[Option<i64>], dt_s: f64) -> Option<u32> {
-    if dt_s <= 0.0 || !dt_s.is_finite() || cur_100ns.is_empty() || prev_100ns.len() != cur_100ns.len() {
+    node_utilization_pct_masked(prev_100ns, cur_100ns, dt_s, u64::MAX)
+}
+
+/// Like [`node_utilization_pct`], restricted to nodes whose bit is set in `mask`.
+pub(crate) fn node_utilization_pct_masked(prev_100ns: &[Option<i64>], cur_100ns: &[Option<i64>], dt_s: f64, mask: u64) -> Option<u32> {
+    if mask == 0 || dt_s <= 0.0 || !dt_s.is_finite() || cur_100ns.is_empty() || prev_100ns.len() != cur_100ns.len() {
         return None;
     }
     let dt_100ns = dt_s * 10_000_000.0;
     let mut max_pct = 0.0_f64;
     let mut any_valid = false;
-    for (&p, &c) in prev_100ns.iter().zip(cur_100ns) {
+    for (idx, (&p, &c)) in prev_100ns.iter().zip(cur_100ns).enumerate() {
+        if idx >= 64 || (mask & (1u64 << idx)) == 0 {
+            continue;
+        }
         if let (Some(p), Some(c)) = (p, c)
             && c >= p
         {
@@ -389,6 +536,8 @@ pub(crate) struct GenericGpuStats {
     pub util: Option<u32>,
     pub mem_used: Option<u64>,
     pub mem_total: Option<u64>,
+    pub enc: Option<u32>,
+    pub dec: Option<u32>,
 }
 
 /// The 14 NVML series suffixes for `gN.*`, in the same order and scale as
@@ -430,6 +579,11 @@ pub(crate) fn register_generic_series(reg: &mut crate::series::Registry, idx: us
     [reg.add(&format!("g{idx}.u"), 1), reg.add(&format!("g{idx}.mem"), 1), reg.add(&format!("g{idx}.memt"), 1)]
 }
 
+/// Register the 3 NPU series (`npu.u`, `npu.mem`, `npu.memt`).
+pub(crate) fn register_npu_series(reg: &mut crate::series::Registry) -> [u32; 3] {
+    [reg.add("npu.u", 1), reg.add("npu.mem", 1), reg.add("npu.memt", 1)]
+}
+
 /// Append `gpu.g{idx}` and `gpu_series.g{idx}` lines for an NVML GPU.
 pub(crate) fn write_nvml_info(out: &mut String, idx: usize, name: &str) {
     use std::fmt::Write as _;
@@ -437,9 +591,11 @@ pub(crate) fn write_nvml_info(out: &mut String, idx: usize, name: &str) {
 }
 
 /// Append `gpu.g{idx}` and `gpu_series.g{idx}` lines for a generic DXGI/D3DKMT GPU.
-pub(crate) fn write_generic_info(out: &mut String, idx: usize, name: &str, vendor: &str) {
+pub(crate) fn write_generic_info(out: &mut String, idx: usize, name: &str, vendor: &str, power: Option<&str>, temp: Option<&str>) {
     use std::fmt::Write as _;
-    let _ = writeln!(out, "gpu.g{idx}={name}\ngpu_series.g{idx}={vendor},g{idx}.u,g{idx}.mem,g{idx}.memt,,");
+    let pw = power.unwrap_or("");
+    let tp = temp.unwrap_or("");
+    let _ = writeln!(out, "gpu.g{idx}={name}\ngpu_series.g{idx}={vendor},g{idx}.u,g{idx}.mem,g{idx}.memt,{pw},{tp}");
 }
 
 /// Write a generic DXGI/D3DKMT GPU sample into `s`.
@@ -464,6 +620,7 @@ mod imp {
     use crate::win::ffi::{FreeLibrary, HMODULE, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 
     type FnCreateDxgiFactory1 = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
+    type FnDXCoreCreateAdapterFactory = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
     type FnD3dkmtQueryStatistics = unsafe extern "system" fn(*mut D3dkmtQueryStatistics) -> i32;
     type FnD3dkmtOpenAdapterFromLuid = unsafe extern "system" fn(*mut D3dkmtOpenAdapterFromLuid) -> i32;
     type FnD3dkmtQueryAdapterInfo = unsafe extern "system" fn(*mut D3dkmtQueryAdapterInfo) -> i32;
@@ -567,6 +724,53 @@ mod imp {
             // SAFETY: h came from D3DKMTOpenAdapterFromLuid and is closed once.
             unsafe { close(&ca) };
             (adapter_type, pci)
+        }
+
+        /// Probe `KMTQAITYPE_NODEMETADATA` for each node of `luid` to identify
+        /// dedicated video encode and decode engines (`(encode_mask, decode_mask)`).
+        fn query_node_engine_masks(&self, luid: Luid, node_count: u32) -> (u64, u64) {
+            let (Some(open), Some(query), Some(close)) = (self.open_adapter, self.query_adapter_info, self.close_adapter) else {
+                return (0, 0);
+            };
+            if node_count == 0 {
+                return (0, 0);
+            }
+            let mut oa = D3dkmtOpenAdapterFromLuid { adapter_luid: luid, h_adapter: 0 };
+            // SAFETY: oa is a valid in/out D3DKMT_OPENADAPTERFROMLUID.
+            if unsafe { open(&mut oa) } != 0 || oa.h_adapter == 0 {
+                return (0, 0);
+            }
+            let h = oa.h_adapter;
+            let (mut enc_mask, mut dec_mask) = (0u64, 0u64);
+            for node in 0..node_count.min(MAX_NODES) {
+                let mut meta = D3dkmtNodeMetadata {
+                    node_ordinal_and_adapter_index: node,
+                    engine_type: 0,
+                    friendly_name: [0; 32],
+                    flags: 0,
+                    gpu_mmu_supported: 0,
+                    io_mmu_supported: 0,
+                };
+                let mut qi = D3dkmtQueryAdapterInfo {
+                    h_adapter: h,
+                    query_type: KMTQAITYPE_NODEMETADATA,
+                    private_driver_data: (&mut meta as *mut D3dkmtNodeMetadata).cast(),
+                    private_driver_data_size: std::mem::size_of::<D3dkmtNodeMetadata>() as u32,
+                };
+                // SAFETY: qi points to meta with exact packed SDK size (78 bytes).
+                if unsafe { query(&mut qi) } == 0 {
+                    let et = meta.engine_type;
+                    if et == DXGK_ENGINE_TYPE_VIDEO_ENCODE {
+                        enc_mask |= 1u64 << node;
+                    } else if et == DXGK_ENGINE_TYPE_VIDEO_DECODE {
+                        dec_mask |= 1u64 << node;
+                    }
+                }
+            }
+            let ca = D3dkmtCloseAdapter { h_adapter: h };
+            // SAFETY: h came from D3DKMTOpenAdapterFromLuid and is closed once.
+            unsafe { close(&ca) };
+            (enc_mask, dec_mask)
         }
 
         /// Query `(nb_segments, node_count)` for an adapter LUID.
@@ -679,8 +883,11 @@ mod imp {
         luid: Luid,
         dedicated_total: u64,
         shared_total: u64,
+        is_integrated: bool,
         segment_mask: u64,
         node_count: u32,
+        encode_mask: u64,
+        decode_mask: u64,
         mem_used: Option<u64>,
         mem_total: Option<u64>,
         prev_nodes: Vec<Option<i64>>,
@@ -778,18 +985,23 @@ mod imp {
 
                 let dedicated_total = desc.dedicated_video_memory as u64;
                 let shared_total = desc.shared_system_memory as u64;
+                let is_integrated = is_integrated_adapter(dedicated_total, shared_total, adapter_type);
                 let (nb_segments, node_count) = wg.d3dkmt.and_then(|d| d.query_adapter_counts(desc.adapter_luid)).unwrap_or((0, 0));
+                let (encode_mask, decode_mask) = wg.d3dkmt.map_or((0, 0), |d| d.query_node_engine_masks(desc.adapter_luid, node_count));
                 let (initial_segs, valid_mask, aperture_mask) = wg.d3dkmt.map_or((None, 0, 0), |d| d.probe_segments(desc.adapter_luid, nb_segments));
-                let segment_mask = select_segment_mask(dedicated_total, nb_segments, valid_mask, aperture_mask);
-                let (mem_used, mem_total) = resolve_vram(dedicated_total, shared_total, initial_segs);
+                let segment_mask = select_segment_mask(dedicated_total, is_integrated, nb_segments, valid_mask, aperture_mask);
+                let (mem_used, mem_total) = resolve_vram(dedicated_total, shared_total, is_integrated, initial_segs);
                 wg.adapters.push(GenericAdapter {
                     name,
                     vendor: vendor_name(desc.vendor_id),
                     luid: desc.adapter_luid,
                     dedicated_total,
                     shared_total,
+                    is_integrated,
                     segment_mask,
                     node_count,
+                    encode_mask,
+                    decode_mask,
                     mem_used,
                     mem_total,
                     prev_nodes: Vec::with_capacity(node_count as usize),
@@ -820,26 +1032,38 @@ mod imp {
             self.adapters[i].vendor
         }
 
-        /// Sample GPU `i`. Engine utilization (`gN.u`) runs every call; VRAM
-        /// segment queries run only when `read_mem` is true (cadenced to 5 s,
-        /// matching NVML) and are held in `ad.mem_used`/`ad.mem_total` between
-        /// medium ticks.
+        pub(crate) fn has_encode(&self, i: usize) -> bool {
+            self.adapters[i].encode_mask != 0
+        }
+
+        pub(crate) fn has_decode(&self, i: usize) -> bool {
+            self.adapters[i].decode_mask != 0
+        }
+
+        /// Sample GPU `i`. Engine utilization (`gN.u`, plus `gN.enc`/`gN.dec`
+        /// when dedicated video engines exist) runs every call; VRAM segment
+        /// queries run only when `read_mem` is true (cadenced to 5 s, matching
+        /// NVML) and are held in `ad.mem_used`/`ad.mem_total` between medium ticks.
         pub(crate) fn sample(&mut self, i: usize, dt_s: f64, read_mem: bool) -> GenericGpuStats {
             let d3dkmt = self.d3dkmt;
             let ad = &mut self.adapters[i];
             if read_mem {
                 let segs = d3dkmt.and_then(|d| d.query_segments(ad.luid, ad.segment_mask));
-                let (mem_used, mem_total) = resolve_vram(ad.dedicated_total, ad.shared_total, segs);
+                let (mem_used, mem_total) = resolve_vram(ad.dedicated_total, ad.shared_total, ad.is_integrated, segs);
                 ad.mem_used = mem_used;
                 ad.mem_total = mem_total;
             }
 
             let mut util = None;
+            let mut enc = None;
+            let mut dec = None;
             if let Some(d) = d3dkmt
                 && d.query_nodes(ad.luid, ad.node_count, &mut ad.cur_nodes)
             {
                 (ad.answered, ad.lost) = (true, false);
                 util = node_utilization_pct(&ad.prev_nodes, &ad.cur_nodes, dt_s);
+                enc = node_utilization_pct_masked(&ad.prev_nodes, &ad.cur_nodes, dt_s, ad.encode_mask);
+                dec = node_utilization_pct_masked(&ad.prev_nodes, &ad.cur_nodes, dt_s, ad.decode_mask);
                 std::mem::swap(&mut ad.prev_nodes, &mut ad.cur_nodes);
             } else {
                 // Clear baseline on failure so recovery primes cleanly instead of
@@ -847,13 +1071,303 @@ mod imp {
                 ad.prev_nodes.clear();
                 ad.lost = ad.answered;
             }
-            GenericGpuStats { util, mem_used: ad.mem_used, mem_total: ad.mem_total }
+            GenericGpuStats { util, mem_used: ad.mem_used, mem_total: ad.mem_total, enc, dec }
+        }
+
+        /// Query cumulative WDDM `(running_time_100ns, committed_bytes)` for a
+        /// single process across all generic GPUs. Called on demand by the
+        /// process scanner (never on the 1 Hz collector tick).
+        pub(crate) fn query_proc_stats(&self, pid: u32) -> Option<(i64, u64)> {
+            let d = self.d3dkmt?;
+            let proc_h = crate::win::Handle::process(pid, crate::win::ffi::PROCESS_QUERY_INFORMATION)?;
+            query_adapters_proc_stats(d, proc_h.0, &self.adapters)
+        }
+    }
+
+    fn query_adapters_proc_stats(d: D3dkmtFns, proc_h: crate::win::ffi::HANDLE, adapters: &[GenericAdapter]) -> Option<(i64, u64)> {
+        let mut total_rt = 0i64;
+        let mut total_mem = 0u64;
+        let mut any = false;
+        for ad in adapters {
+            let mut qn = D3dkmtQueryStatistics::new(D3DKMT_QUERYSTATISTICS_PROCESS_NODE, ad.luid, 0);
+            qn.h_process = proc_h;
+            for node in 0..ad.node_count {
+                qn.query_id = node;
+                qn.query_result[0] = 0;
+                // SAFETY: qn has exact SDK size 0x328 and valid process handle.
+                if unsafe { (d.query_statistics)(&mut qn) } == 0 {
+                    total_rt = total_rt.saturating_add((qn.query_result[0] as i64).max(0));
+                    any = true;
+                }
+            }
+            let mut mask = ad.segment_mask;
+            let mut qs = D3dkmtQueryStatistics::new(D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT, ad.luid, 0);
+            qs.h_process = proc_h;
+            while mask != 0 {
+                let seg = mask.trailing_zeros();
+                mask &= mask - 1;
+                qs.query_id = seg;
+                qs.query_result[0] = 0;
+                // SAFETY: qs has exact SDK size 0x328 and valid process handle.
+                if unsafe { (d.query_statistics)(&mut qs) } == 0 {
+                    total_mem = total_mem.saturating_add(qs.query_result[0]);
+                    any = true;
+                }
+            }
+        }
+        any.then_some((total_rt, total_mem))
+    }
+
+    struct DxCoreFactory(*mut c_void);
+    impl Drop for DxCoreFactory {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: live IDXCoreAdapterFactory COM pointer.
+                unsafe {
+                    let vtbl = *(self.0 as *const *const IDXCoreAdapterFactoryVtbl);
+                    ((*vtbl).release)(self.0);
+                }
+            }
+        }
+    }
+
+    struct DxCoreList(*mut c_void);
+    impl Drop for DxCoreList {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: live IDXCoreAdapterList COM pointer.
+                unsafe {
+                    let vtbl = *(self.0 as *const *const IDXCoreAdapterListVtbl);
+                    ((*vtbl).release)(self.0);
+                }
+            }
+        }
+    }
+
+    struct DxCoreAdapter(*mut c_void);
+    impl Drop for DxCoreAdapter {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: live IDXCoreAdapter COM pointer.
+                unsafe {
+                    let vtbl = *(self.0 as *const *const IDXCoreAdapterVtbl);
+                    ((*vtbl).release)(self.0);
+                }
+            }
+        }
+    }
+
+    impl DxCoreAdapter {
+        fn is_attr(&self, attr: &Guid) -> bool {
+            // SAFETY: self.0 is a live IDXCoreAdapter COM pointer.
+            unsafe {
+                let vtbl = *(self.0 as *const *const IDXCoreAdapterVtbl);
+                ((*vtbl).is_attribute_supported)(self.0, attr)
+            }
+        }
+
+        fn prop_bytes(&self, prop: u32, buf: &mut [u8]) -> bool {
+            // SAFETY: self.0 is a live IDXCoreAdapter COM pointer and buf is writable.
+            let hr = unsafe {
+                let vtbl = *(self.0 as *const *const IDXCoreAdapterVtbl);
+                ((*vtbl).get_property)(self.0, prop, buf.len(), buf.as_mut_ptr().cast())
+            };
+            hr >= 0
+        }
+
+        fn description(&self) -> String {
+            let mut sz = 0usize;
+            // SAFETY: self.0 is a live IDXCoreAdapter COM pointer.
+            let hr = unsafe {
+                let vtbl = *(self.0 as *const *const IDXCoreAdapterVtbl);
+                ((*vtbl).get_property_size)(self.0, DXCORE_PROP_DRIVER_DESCRIPTION, &mut sz)
+            };
+            if hr < 0 || sz == 0 || sz > 4096 {
+                return String::new();
+            }
+            let mut buf = vec![0u8; sz];
+            if !self.prop_bytes(DXCORE_PROP_DRIVER_DESCRIPTION, &mut buf) {
+                return String::new();
+            }
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            String::from_utf8_lossy(&buf[..end]).into_owned()
+        }
+    }
+
+    /// Hardware NPU (MCDM compute-only accelerator) discovered via `dxcore.dll`
+    /// (`DXCORE_ADAPTER_ATTRIBUTE_D3D12_GENERIC_ML` without `D3D12_GRAPHICS`)
+    /// and sampled via `gdi32.dll` `D3DKMTQueryStatistics` — covers Qualcomm
+    /// Hexagon NPU (Snapdragon X / X2), Intel AI Boost, and AMD Ryzen AI.
+    pub(crate) struct WinNpu {
+        ad: GenericAdapter,
+        d3dkmt: D3dkmtFns,
+        gdi32_lib: HMODULE,
+    }
+
+    impl Drop for WinNpu {
+        fn drop(&mut self) {
+            if !self.gdi32_lib.is_null() {
+                // SAFETY: module handle came from LoadLibraryExW in WinNpu::load.
+                unsafe { FreeLibrary(self.gdi32_lib) };
+                self.gdi32_lib = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl WinNpu {
+        pub(crate) fn load() -> Option<WinNpu> {
+            let dxcore_name = crate::win::wide("dxcore.dll");
+            // SAFETY: NUL-terminated DLL name searched in System32 only.
+            let dxcore_lib = unsafe { LoadLibraryExW(dxcore_name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+            if dxcore_lib.is_null() {
+                return None;
+            }
+            let _dxcore_guard = DllGuard(dxcore_lib);
+
+            // SAFETY: dxcore_lib is live; DXCoreCreateAdapterFactory matches dxcore.h.
+            let create_factory: FnDXCoreCreateAdapterFactory = unsafe { sym(dxcore_lib, c"DXCoreCreateAdapterFactory") }?;
+            let mut fac_raw: *mut c_void = std::ptr::null_mut();
+            // SAFETY: valid IID and out-pointer.
+            if unsafe { create_factory(&IID_IDXCORE_ADAPTER_FACTORY, &mut fac_raw) } < 0 || fac_raw.is_null() {
+                return None;
+            }
+            let factory = DxCoreFactory(fac_raw);
+
+            let mut list_raw: *mut c_void = std::ptr::null_mut();
+            // SAFETY: factory.0 is a live IDXCoreAdapterFactory COM pointer.
+            let hr = unsafe {
+                let vtbl = *(factory.0 as *const *const IDXCoreAdapterFactoryVtbl);
+                ((*vtbl).create_adapter_list)(factory.0, 1, &DXCORE_ATTR_D3D12_GENERIC_ML, &IID_IDXCORE_ADAPTER_LIST, &mut list_raw)
+            };
+            if hr < 0 || list_raw.is_null() {
+                return None;
+            }
+            let list = DxCoreList(list_raw);
+
+            // SAFETY: list.0 is a live IDXCoreAdapterList COM pointer.
+            let count = unsafe {
+                let vtbl = *(list.0 as *const *const IDXCoreAdapterListVtbl);
+                ((*vtbl).get_adapter_count)(list.0)
+            }
+            .min(MAX_ENUM_ADAPTERS);
+
+            let mut found: Option<(String, Luid, u64, u64)> = None;
+            for i in 0..count {
+                let mut ad_raw: *mut c_void = std::ptr::null_mut();
+                // SAFETY: list.0 is live and i < count.
+                let hr = unsafe {
+                    let vtbl = *(list.0 as *const *const IDXCoreAdapterListVtbl);
+                    ((*vtbl).get_adapter)(list.0, i, &IID_IDXCORE_ADAPTER, &mut ad_raw)
+                };
+                if hr < 0 || ad_raw.is_null() {
+                    continue;
+                }
+                let ad = DxCoreAdapter(ad_raw);
+                let mut is_hw = [0u8; 1];
+                if !ad.prop_bytes(DXCORE_PROP_IS_HARDWARE, &mut is_hw) || is_hw[0] == 0 {
+                    continue;
+                }
+                // Skip GPUs (which support D3D12 Graphics as well as Generic ML).
+                if ad.is_attr(&DXCORE_ATTR_D3D12_GRAPHICS) {
+                    continue;
+                }
+                let mut luid_bytes = [0u8; 8];
+                if !ad.prop_bytes(DXCORE_PROP_INSTANCE_LUID, &mut luid_bytes) {
+                    continue;
+                }
+                let luid = Luid {
+                    low_part: u32::from_le_bytes([luid_bytes[0], luid_bytes[1], luid_bytes[2], luid_bytes[3]]),
+                    high_part: i32::from_le_bytes([luid_bytes[4], luid_bytes[5], luid_bytes[6], luid_bytes[7]]),
+                };
+                let mut ded_b = [0u8; 8];
+                let mut sh_b = [0u8; 8];
+                let ded = if ad.prop_bytes(DXCORE_PROP_DEDICATED_ADAPTER_MEMORY, &mut ded_b) { u64::from_le_bytes(ded_b) } else { 0 };
+                let sh = if ad.prop_bytes(DXCORE_PROP_SHARED_SYSTEM_MEMORY, &mut sh_b) { u64::from_le_bytes(sh_b) } else { 0 };
+                let name = clean_npu_name(&ad.description());
+                found = Some((name, luid, ded, sh));
+                break;
+            }
+            let (name, luid, dedicated_total, shared_total) = found?;
+
+            let gdi_name = crate::win::wide("gdi32.dll");
+            // SAFETY: NUL-terminated DLL name searched in System32 only.
+            let gdi32_lib = unsafe { LoadLibraryExW(gdi_name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+            if gdi32_lib.is_null() {
+                return None;
+            }
+            // SAFETY: gdi32_lib is live; D3DKMTQueryStatistics matches d3dkmthk.h.
+            let Some(query_statistics) = (unsafe { sym::<FnD3dkmtQueryStatistics>(gdi32_lib, c"D3DKMTQueryStatistics") }) else {
+                unsafe { FreeLibrary(gdi32_lib) };
+                return None;
+            };
+            let d3dkmt = D3dkmtFns { query_statistics, open_adapter: None, query_adapter_info: None, close_adapter: None };
+            let (nb_segments, node_count) = d3dkmt.query_adapter_counts(luid).unwrap_or((0, 0));
+            if node_count == 0 && nb_segments == 0 {
+                unsafe { FreeLibrary(gdi32_lib) };
+                return None;
+            }
+            let (initial_segs, valid_mask, aperture_mask) = d3dkmt.probe_segments(luid, nb_segments);
+            let segment_mask = select_segment_mask(dedicated_total, true, nb_segments, valid_mask, aperture_mask);
+            let (mem_used, mem_total) = resolve_vram(dedicated_total, shared_total, true, initial_segs);
+            Some(WinNpu {
+                ad: GenericAdapter {
+                    name,
+                    vendor: "other",
+                    luid,
+                    dedicated_total,
+                    shared_total,
+                    is_integrated: true,
+                    segment_mask,
+                    node_count,
+                    encode_mask: 0,
+                    decode_mask: 0,
+                    mem_used,
+                    mem_total,
+                    prev_nodes: Vec::with_capacity(node_count as usize),
+                    cur_nodes: Vec::with_capacity(node_count as usize),
+                    answered: false,
+                    lost: false,
+                },
+                d3dkmt,
+                gdi32_lib,
+            })
+        }
+
+        pub(crate) fn name(&self) -> &str {
+            &self.ad.name
+        }
+
+        pub(crate) fn sample(&mut self, dt_s: f64, read_mem: bool) -> GenericGpuStats {
+            let ad = &mut self.ad;
+            if read_mem {
+                let segs = self.d3dkmt.query_segments(ad.luid, ad.segment_mask);
+                let (mem_used, mem_total) = resolve_vram(ad.dedicated_total, ad.shared_total, true, segs);
+                ad.mem_used = mem_used;
+                ad.mem_total = mem_total;
+            }
+            let mut util = None;
+            if self.d3dkmt.query_nodes(ad.luid, ad.node_count, &mut ad.cur_nodes) {
+                (ad.answered, ad.lost) = (true, false);
+                util = node_utilization_pct(&ad.prev_nodes, &ad.cur_nodes, dt_s);
+                std::mem::swap(&mut ad.prev_nodes, &mut ad.cur_nodes);
+            } else {
+                ad.prev_nodes.clear();
+                ad.lost = ad.answered;
+            }
+            GenericGpuStats { util, mem_used: ad.mem_used, mem_total: ad.mem_total, enc: None, dec: None }
+        }
+
+        /// Query cumulative WDDM `(running_time_100ns, committed_bytes)` for a
+        /// single process on the hardware NPU adapter.
+        pub(crate) fn query_proc_stats(&self, pid: u32) -> Option<(i64, u64)> {
+            let proc_h = crate::win::Handle::process(pid, crate::win::ffi::PROCESS_QUERY_INFORMATION)?;
+            query_adapters_proc_stats(self.d3dkmt, proc_h.0, std::slice::from_ref(&self.ad))
         }
     }
 }
 
 #[cfg(windows)]
-pub(crate) use imp::WinGpu;
+pub(crate) use imp::{WinGpu, WinNpu};
 
 #[cfg(test)]
 mod tests {
@@ -866,6 +1380,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<D3dkmtOpenAdapterFromLuid>(), 12);
         assert_eq!(std::mem::size_of::<D3dkmtCloseAdapter>(), 4);
         assert_eq!(std::mem::size_of::<D3dkmtAdapterAddress>(), 12);
+        assert_eq!(std::mem::size_of::<D3dkmtNodeMetadata>(), 78);
         assert_eq!(std::mem::offset_of!(D3dkmtSegmentInfoHead, commit_limit), 0);
         assert_eq!(std::mem::offset_of!(D3dkmtSegmentInfoHead, bytes_committed), 8);
         assert_eq!(std::mem::offset_of!(D3dkmtSegmentInfoHead, bytes_resident), 16);
@@ -895,6 +1410,12 @@ mod tests {
             let ptr = std::mem::size_of::<*const c_void>();
             assert_eq!(std::mem::offset_of!(IDXGIFactory1Vtbl, enum_adapters1), 12 * ptr);
             assert_eq!(std::mem::offset_of!(IDXGIAdapter1Vtbl, get_desc1), 10 * ptr);
+            assert_eq!(std::mem::offset_of!(IDXCoreAdapterFactoryVtbl, create_adapter_list), 3 * ptr);
+            assert_eq!(std::mem::offset_of!(IDXCoreAdapterListVtbl, get_adapter), 3 * ptr);
+            assert_eq!(std::mem::offset_of!(IDXCoreAdapterListVtbl, get_adapter_count), 4 * ptr);
+            assert_eq!(std::mem::offset_of!(IDXCoreAdapterVtbl, is_attribute_supported), 4 * ptr);
+            assert_eq!(std::mem::offset_of!(IDXCoreAdapterVtbl, get_property), 6 * ptr);
+            assert_eq!(std::mem::offset_of!(IDXCoreAdapterVtbl, get_property_size), 7 * ptr);
         }
     }
 
@@ -945,25 +1466,38 @@ mod tests {
     #[test]
     fn resolves_vram_for_discrete_integrated_and_fallback() {
         let gib = 1024 * 1024 * 1024u64;
+        let mib = 1024 * 1024u64;
 
-        // Discrete GPU with D3DKMT dedicated + aperture segments: uses dedicated VRAM
+        // Discrete GPU with D3DKMT dedicated + aperture segments: uses dedicated VRAM only
         let mut segs = SegmentTotals::default();
         segs.add_segment(8 * gib, 3 * gib, false);
-        segs.add_segment(16 * gib, 512 * 1024 * 1024, true);
-        assert_eq!(resolve_vram(8 * gib, 16 * gib, Some(segs)), (Some(3 * gib), Some(8 * gib)));
+        segs.add_segment(16 * gib, 512 * mib, true);
+        assert!(!is_integrated_adapter(8 * gib, 16 * gib, Some(0x13)));
+        assert_eq!(resolve_vram(8 * gib, 16 * gib, false, Some(segs)), (Some(3 * gib), Some(8 * gib)));
 
-        // Integrated GPU (dedicated_total == 0) with aperture segments: uses shared memory
+        // Integrated GPU (Qualcomm Adreno X2-90 / Intel iGPU): 128 MiB dummy
+        // dedicated carveout (0 used) + shared system memory (205 MiB used of 8003 MiB)
+        let mut adreno = SegmentTotals::default();
+        adreno.add_segment(128 * mib, 0, false);
+        adreno.add_segment(32 * gib, 60 * mib, true);
+        adreno.add_segment(32 * gib, 145 * mib, true);
+        assert!(is_integrated_adapter(128 * mib, 8003 * mib, Some(0x232b)));
+        assert!(is_integrated_adapter(128 * mib, 8003 * mib, None));
+        assert_eq!(resolve_vram(128 * mib, 8003 * mib, true, Some(adreno)), (Some(205 * mib), Some((128 + 8003) * mib)));
+
+        // Pure UMA integrated GPU (dedicated_total == 0) with aperture segments: uses shared memory
         let mut igpu = SegmentTotals::default();
         igpu.add_segment(16 * gib, 2 * gib, true);
-        assert_eq!(resolve_vram(0, 16 * gib, Some(igpu)), (Some(2 * gib), Some(16 * gib)));
+        assert!(is_integrated_adapter(0, 16 * gib, None));
+        assert_eq!(resolve_vram(0, 16 * gib, true, Some(igpu)), (Some(2 * gib), Some(16 * gib)));
 
         // Integrated GPU where DXGI shared_total == 0 falls back to D3DKMT commit_limit
-        assert_eq!(resolve_vram(0, 0, Some(igpu)), (Some(2 * gib), Some(16 * gib)));
+        assert_eq!(resolve_vram(0, 0, true, Some(igpu)), (Some(2 * gib), Some(16 * gib)));
 
         // Without D3DKMT segments: keep mem_used None (no per-process Adapter3 fallback), report total from descriptor
-        assert_eq!(resolve_vram(8 * gib, 16 * gib, None), (None, Some(8 * gib)));
-        assert_eq!(resolve_vram(0, 16 * gib, None), (None, Some(16 * gib)));
-        assert_eq!(resolve_vram(0, 0, None), (None, None));
+        assert_eq!(resolve_vram(8 * gib, 16 * gib, false, None), (None, Some(8 * gib)));
+        assert_eq!(resolve_vram(0, 16 * gib, true, None), (None, Some(16 * gib)));
+        assert_eq!(resolve_vram(0, 0, true, None), (None, None));
     }
 
     #[test]
@@ -993,6 +1527,13 @@ mod tests {
 
         // All nodes went backwards (e.g. driver TDR reset) -> None
         assert_eq!(node_utilization_pct(&[Some(5_000_000), Some(2_000_000)], &[Some(100), Some(200)], 1.0), None);
+
+        // Masked per-engine utilization (e.g. VideoEncode on node 1, VideoDecode on node 2)
+        let prev = [Some(0), Some(1_000_000), Some(2_000_000)];
+        let cur = [Some(8_000_000), Some(4_000_000), Some(3_000_000)];
+        assert_eq!(node_utilization_pct_masked(&prev, &cur, 1.0, 1 << 1), Some(30));
+        assert_eq!(node_utilization_pct_masked(&prev, &cur, 1.0, 1 << 2), Some(10));
+        assert_eq!(node_utilization_pct_masked(&prev, &cur, 1.0, 0), None);
     }
 
     #[test]
@@ -1000,13 +1541,24 @@ mod tests {
         assert_eq!(vendor_name(VENDOR_NVIDIA), "nvidia");
         assert_eq!(vendor_name(VENDOR_AMD), "amd");
         assert_eq!(vendor_name(VENDOR_INTEL), "intel");
+        assert_eq!(vendor_name(VENDOR_QUALCOMM_PCI), "qualcomm");
+        assert_eq!(vendor_name(VENDOR_QUALCOMM_ACPI), "qualcomm");
         assert_eq!(vendor_name(0x1AF4), "other");
         assert_eq!(clean_adapter_name("  AMD Radeon RX 7900 XTX  "), "AMD Radeon RX 7900 XTX");
         assert_eq!(clean_adapter_name("   "), "GPU");
+        assert_eq!(clean_npu_name("Snapdragon(R) X2 Elite - X2E88100 - Qualcomm(R) Hexagon(TM) NPU"), "Qualcomm Hexagon NPU");
+        assert_eq!(clean_npu_name("Intel(R) AI Boost"), "Intel AI Boost");
+        assert_eq!(clean_npu_name("   "), "NPU");
         let long = "é".repeat(40);
         let cleaned = clean_adapter_name(&long);
         assert!(cleaned.len() <= 63 && cleaned.is_char_boundary(cleaned.len()));
         assert_eq!(Luid { low_part: 0x0000_1234, high_part: 1 }.as_u64(), 0x0000_0001_0000_1234);
+
+        // Per-process WDDM GPU % delta
+        assert_eq!(proc_gpu_pct(None, 1_000_000, false, 1.0), None);
+        assert_eq!(proc_gpu_pct(Some(1_000_000), 3_500_000, false, 1.0), Some(25.0));
+        assert_eq!(proc_gpu_pct(Some(9_000_000), 2_000_000, true, 1.0), Some(20.0));
+        assert_eq!(proc_gpu_pct(Some(1_000_000), 1_000_000, false, 0.0), None);
     }
 
     #[test]
@@ -1029,14 +1581,14 @@ mod tests {
 
         let mut s = crate::series::Sample::new();
         s.reset(reg.count(), 1_700_000_000);
-        apply_generic_sample(&mut s, dx_ids, GenericGpuStats { util: Some(42), mem_used: Some(1536 << 20), mem_total: Some(8192 << 20) });
+        apply_generic_sample(&mut s, dx_ids, GenericGpuStats { util: Some(42), mem_used: Some(1536 << 20), mem_total: Some(8192 << 20), ..Default::default() });
         assert_eq!(s.get(dx_ids[0]), 42);
         assert_eq!(s.get(dx_ids[1]), 1536);
         assert_eq!(s.get(dx_ids[2]), 8192);
 
         let mut info_text = String::from("os=windows\n");
         write_nvml_info(&mut info_text, 0, "RTX 4090");
-        write_generic_info(&mut info_text, 1, "Intel(R) UHD Graphics 770", vendor_name(VENDOR_INTEL));
+        write_generic_info(&mut info_text, 1, "Intel(R) UHD Graphics 770", vendor_name(VENDOR_INTEL), Some("p.gpu"), Some("g1.t"));
         let info = crate::proto::info::Info::parse(info_text.as_bytes());
         let gpus = info.gpus();
         assert_eq!(gpus.len(), 2);
@@ -1055,8 +1607,16 @@ mod tests {
         assert_eq!(gpus[1].usage.as_deref(), Some("g1.u"));
         assert_eq!(gpus[1].mem_used.as_deref(), Some("g1.mem"));
         assert_eq!(gpus[1].mem_total.as_deref(), Some("g1.memt"));
-        assert_eq!(gpus[1].power, None);
-        assert_eq!(gpus[1].temp, None);
+        assert_eq!(gpus[1].power.as_deref(), Some("p.gpu"));
+        assert_eq!(gpus[1].temp.as_deref(), Some("g1.t"));
+
+        let npu_ids = register_npu_series(&mut reg);
+        assert_eq!(reg.get(npu_ids[0]).name, "npu.u");
+        assert_eq!(reg.get(npu_ids[1]).name, "npu.mem");
+        assert_eq!(reg.get(npu_ids[2]).name, "npu.memt");
+        s.reset(reg.count(), 1_700_000_001);
+        apply_generic_sample(&mut s, npu_ids, GenericGpuStats { util: Some(15), mem_used: Some(474 << 20), mem_total: Some(8003 << 20), ..Default::default() });
+        assert_eq!((s.get(npu_ids[0]), s.get(npu_ids[1]), s.get(npu_ids[2])), (15, 474, 8003));
     }
 
     #[test]
@@ -1065,21 +1625,24 @@ mod tests {
         // Discrete GPU with 6 segments: 0 and 2 dedicated, 1,3,4,5 aperture -> poll only {0, 2}
         let valid = 0b11_1111u64;
         let aperture = 0b11_1010u64;
-        assert_eq!(select_segment_mask(8 * gib, 6, valid, aperture), 0b00_0101u64);
+        assert_eq!(select_segment_mask(8 * gib, false, 6, valid, aperture), 0b00_0101u64);
+
+        // Integrated GPU with a dummy dedicated carveout still polls ALL segments
+        assert_eq!(select_segment_mask(128 << 20, true, 4, 0b1111, 0b1011), 0b1111);
 
         // Discrete GPU where a startup segment query failed -> keep polling all segments
-        assert_eq!(select_segment_mask(8 * gib, 2, 0b01, 0b00), 0b11);
-        assert_eq!(select_segment_mask(8 * gib, 6, 0b01_1111, 0b01_1010), 0b11_1111);
+        assert_eq!(select_segment_mask(8 * gib, false, 2, 0b01, 0b00), 0b11);
+        assert_eq!(select_segment_mask(8 * gib, false, 6, 0b01_1111, 0b01_1010), 0b11_1111);
 
         // Discrete GPU where all probed segments are aperture -> fall back to all segments
-        assert_eq!(select_segment_mask(8 * gib, 4, 0b1111, 0b1111), 0b1111);
+        assert_eq!(select_segment_mask(8 * gib, false, 4, 0b1111, 0b1111), 0b1111);
 
-        // Integrated GPU (dedicated_total == 0) always polls all segments
-        assert_eq!(select_segment_mask(0, 4, 0b1111, 0b1100), 0b1111);
+        // Pure UMA integrated GPU (dedicated_total == 0) always polls all segments
+        assert_eq!(select_segment_mask(0, true, 4, 0b1111, 0b1100), 0b1111);
 
         // Boundary segment counts: 0, 64, >64 (no shift overflow)
-        assert_eq!(select_segment_mask(8 * gib, 0, 0, 0), 0);
-        assert_eq!(select_segment_mask(0, 64, u64::MAX, u64::MAX), u64::MAX);
-        assert_eq!(select_segment_mask(0, 128, u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(select_segment_mask(8 * gib, false, 0, 0, 0), 0);
+        assert_eq!(select_segment_mask(0, true, 64, u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(select_segment_mask(0, true, 128, u64::MAX, u64::MAX), u64::MAX);
     }
 }

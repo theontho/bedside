@@ -711,6 +711,8 @@ impl<'a> Daemon<'a> {
             if self.procs.due(now, 100_000_000) {
                 let mean = self.procs_w.take(w);
                 self.procs.scan_with_gpu(now, mean, self.col.nvml());
+                #[cfg(windows)]
+                self.procs.fill_win_gpu(self.col.generic_gpu(), self.col.npu());
             }
         }
         // nobody is asking any more: drop the kept /proc fds and old readings
@@ -722,8 +724,12 @@ impl<'a> Daemon<'a> {
         if self.top_store.is_some() && now >= self.top_next_ns {
             let w = self.cpu_watts();
             let nv = self.col.nvml();
+            #[cfg(windows)]
+            let (gg, npu) = (self.col.generic_gpu(), self.col.npu());
             if let (Some(store), Some(scanner)) = (&mut self.top_store, &mut self.top_scanner) {
                 scanner.scan_with_gpu(now, w, nv);
+                #[cfg(windows)]
+                scanner.fill_win_gpu(gg, npu);
                 if self.top_primed {
                     let rows = scanner.snapshot_top(self.cfg.top_procs.top_n as usize, now);
                     if !rows.is_empty() {

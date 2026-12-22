@@ -3,19 +3,48 @@
 use super::*;
 use crate::proto::marks::MarkKind;
 
-/// Short label for logical CPU `i`: `"E0"`, `"S6"`, `"P8"` on hybrid Apple
-/// Silicon (`cores.e > 0`), or `"C0"`, `"C1"`, ... on homogeneous CPUs.
+/// Core cluster letter for logical CPU `i` out of `nc`:
+/// - `'E'` (efficiency), `'S'` (super), or `'P'` (performance) when the host
+///   advertises heterogeneous core clusters;
+/// - `'C'` on homogeneous hosts or when no valid cluster layout is advertised.
+///
+/// Reads `cores.types` (one char per logical CPU: `E`/`P`/`S`/`C`, supporting
+/// any cluster count or ordering such as P-first Intel Hybrid or Snapdragon X2),
+/// then `cores.e`/`cores.s` prefix counts (Apple Silicon M1–M6: `E`, `S`, `P`).
+pub(super) fn core_kind(st: &State, i: usize, nc: usize) -> char {
+    if i >= nc {
+        return 'C';
+    }
+    if let Some(types) = st.info.get("cores.types") {
+        let b = types.trim().as_bytes();
+        if b.len() >= nc {
+            return match b[i].to_ascii_uppercase() {
+                b'E' => 'E',
+                b'P' => 'P',
+                b'S' => 'S',
+                _ => 'C',
+            };
+        }
+    }
+    let e = st.info.num("cores.e").map_or(0, |v| v.max(0.0) as usize);
+    if e == 0 || e >= nc {
+        return 'C';
+    }
+    if i < e {
+        return 'E';
+    }
+    let s = st.info.num("cores.s").map_or(0, |v| v.max(0.0) as usize);
+    if s > 0 && e.checked_add(s).is_some_and(|es| es <= nc && i < es) {
+        return 'S';
+    }
+    'P'
+}
+
+/// Short label for logical CPU `i`: `"E0"`, `"S6"`, `"P8"` on hybrid CPUs,
+/// or `"C0"`, `"C1"`, ... on homogeneous CPUs.
 pub(super) fn core_label(st: &State, i: usize) -> crate::tui::SBuf<8> {
-    let n_e = st.info.num("cores.e").map_or(0, |n| n.max(0.0) as usize);
-    let prefix = if n_e == 0 {
-        'C'
-    } else if i < n_e {
-        'E'
-    } else {
-        let n_s = st.info.num("cores.s").map_or(0, |n| n.max(0.0) as usize);
-        if n_s > 0 && i < n_e + n_s { 'S' } else { 'P' }
-    };
-    sf!(8, "{prefix}{i}")
+    let nc = st.info.num("cores").map_or(usize::MAX, |n| n.max(0.0) as usize);
+    sf!(8, "{}{i}", core_kind(st, i, nc))
 }
 
 /// "E 36% P 27% · max P2 57% · 3 of 12 ≥90%".
@@ -47,14 +76,16 @@ fn core_summary_inner(st: &State, nc: usize, max_w: Option<usize>) -> crate::tui
     }
     let ep = match (d.get("cpu.e"), d.get("cpu.p"), d.get("cpu.s")) {
         (Some(e), Some(p), Some(su)) => sf!(48, "E {e:.0}% S {su:.0}% P {p:.0}% · "),
+        (None, Some(p), Some(su)) => sf!(48, "S {su:.0}% P {p:.0}% · "),
         (Some(e), Some(p), None) => sf!(48, "E {e:.0}% P {p:.0}% · "),
         _ => sf!(48, ""),
     };
     if let Some(mx) = d.get("cpu.max") {
         topv = mx;
     }
-    let top_lbl = if st.info.num("cores.e").is_some_and(|e| e > 0.0) { core_label(st, top) } else { sf!(8, "c{top}") };
-    let base = sf!(128, "{ep}max {top_lbl} {topv:.0}%");
+    let top_k = core_kind(st, top, nc);
+    let top_ch = if top_k == 'C' { 'c' } else { top_k };
+    let base = sf!(128, "{ep}max {top_ch}{top} {topv:.0}%");
     let hots = if hot > 0 { sf!(32, " · {hot} of {nc} ≥90%") } else { sf!(32, "") };
     if !hots.is_empty() && max_w.is_none_or(|w| ulen(&base) + ulen(&hots) <= w) { sf!(128, "{base}{hots}") } else { base }
 }
@@ -65,7 +96,7 @@ fn count_cores(st: &State) -> usize {
 
 fn cpu_watts(st: &State) -> Option<f64> {
     let d = &st.dir;
-    d.get("p.pkg").or_else(|| d.get("p.apu.cpu")).or_else(|| if d.get("p.sys").is_some() || d.get("p.gpu").is_some() { d.get("p.cpu") } else { None })
+    d.get("p.pkg").or_else(|| d.get("p.apu.cpu")).or_else(|| d.get("p.cpu"))
 }
 
 pub(super) struct GpuRow<'a> {
@@ -126,8 +157,8 @@ pub(super) fn gpu_rows<'a>(st: &'a State<'_>) -> Vec<GpuRow<'a>> {
             let (_, used, total) = g.kind.mem_keys();
             let temp = d.gpu_temp(g.kind, pre);
             let watts = match g.kind {
-                GpuKind::Nvidia | GpuKind::Other => k("pw"),
-                GpuKind::Amd => d.get("p.apu.gfx").or_else(|| k("pw")),
+                GpuKind::Nvidia | GpuKind::Other => k("pw").or_else(|| (ng == 1).then(|| d.get("p.gpu")).flatten()),
+                GpuKind::Amd => d.get("p.apu.gfx").or_else(|| k("pw")).or_else(|| (ng == 1).then(|| d.get("p.gpu")).flatten()),
                 GpuKind::Apple => d.get("p.gpu"),
             };
             let generic = if ng > 1 { sf!(8, "GPU{gi}") } else { sf!(8, "GPU") };
@@ -185,13 +216,13 @@ struct CpuPanelLayout {
     split_on: bool,
 }
 
-fn cpu_panel_layout(st: &State, cx: &Ctx, in_r: Rect, nc: usize, gr: &[GpuRow], has_load: bool) -> CpuPanelLayout {
+fn cpu_panel_layout(st: &State, cx: &Ctx, in_r: Rect, nc: usize, gr: &[GpuRow], has_load: bool, has_npu: bool) -> CpuPanelLayout {
     let d = &st.dir;
     let ng = gr.len();
     let lw = ulen(&sf!(8, "C{}", nc.saturating_sub(1))).max(3);
     // the GPU detail line is optional: only when the cores still fit in two
     // columns with it
-    let base_rows = 1 + ng + usize::from(has_load);
+    let base_rows = 1 + ng + usize::from(has_load) + usize::from(has_npu);
     let ndet_rows = gr.iter().filter(|g| has_detail(st, g)).count();
     let det = usize::from(ndet_rows > 0 && in_r.h >= 2 + base_rows + ndet_rows + nc.div_ceil(2));
     let fixed_rows = base_rows + det * ndet_rows;
@@ -292,7 +323,8 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
     let mut gr = if with_gpu { gpu_rows(st) } else { Vec::new() };
     let ng = gr.len();
     let has_load = d.has("load1");
-    let panel = (!narrow).then(|| cpu_panel_layout(st, cx, in_.r, nc, &gr, has_load));
+    let has_npu = d.has("npu.u");
+    let panel = (!narrow).then(|| cpu_panel_layout(st, cx, in_.r, nc, &gr, has_load, has_npu));
     let graph_w = panel.as_ref().map_or(in_.r.w, |p| p.graph_w);
     // top border: host (and cache age), clock, then from the right the
     // live span / zoom window, battery and total power
@@ -408,8 +440,8 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         let split_graph = !cx.o.single_graph && (ng > 0 || cx.o.cpu_lower != btheme::CpuLower::Auto || cx.o.cpu_upper != btheme::CpuStat::Total);
         let min_gh = if split_graph { 7 } else { 4 };
         let nd = gr.iter().filter(|g| has_detail(st, g)).count();
-        let ndet = usize::from(nd > 0 && in_.r.h >= 1 + num_rows + ng + nd + usize::from(has_load) + min_gh);
-        let mut lines = 1 + num_rows + ng + ndet * nd + usize::from(has_load);
+        let ndet = usize::from(nd > 0 && in_.r.h >= 1 + num_rows + ng + nd + usize::from(has_npu) + usize::from(has_load) + min_gh);
+        let mut lines = 1 + num_rows + ng + ndet * nd + usize::from(has_npu) + usize::from(has_load);
         let summary_on = nc > 0 && in_.r.h > lines + min_gh;
         if summary_on {
             lines += 1;
@@ -445,6 +477,10 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
             if ndet == 1 && y < in_.r.h && gpu_detail(st, s, in_.sub(0, y, w, 1), g) {
                 y += 1;
             }
+        }
+        if has_npu && y < in_.r.h {
+            npu_line(st, s, in_.sub(0, y, w, 1), gr.first().map_or(4, |g| g.lw), cpu_target, Some(hits), graphs);
+            y += 1;
         }
         if has_load && y < in_.r.h {
             load_line(st, s, in_.sub(0, y, w, 1), false);
@@ -516,6 +552,64 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         if det == 1 && y < pin.r.h && gpu_detail(st, s, pin.sub(0, y, pin.r.w, 1), g) {
             y += 1;
         }
+    }
+    if has_npu && y < pin.r.h {
+        npu_line(st, s, pin.sub(0, y, pin.r.w, 1), gr.first().map_or(4, |g| g.lw), cpu_target, Some(hits), graphs);
+    }
+}
+
+/// "NPU ■■■  12% ⣀⣤ 474M/7.8G 1.2W": utilization, sparkline, memory, power.
+fn npu_line(st: &State, s: &mut Screen, g: Reg, lw: usize, target: HoverTarget, hits: Option<&mut Hits>, graphs: &mut GraphZones) {
+    let cx = g.cx;
+    let d = &st.dir;
+    let w = g.r.w;
+    let util = d.get("npu.u");
+    let mem = match (d.get("npu.mem"), d.get("npu.memt")) {
+        (Some(u), Some(tt)) if tt > 0.0 => sf!(32, "{}/{}", cx.mib(u), cx.mib(tt)),
+        _ => sf!(32, ""),
+    };
+    let watts = d.get("p.npu").filter(|&v| v > 0.05).map_or(sf!(16, ""), watts_str);
+    let lw = lw.max(4).min(w.saturating_sub(5).max(4));
+    let mut lens = [6usize, ulen(&mem), ulen(&watts)];
+    let mut right = 5 + lens.iter().filter(|&&l| l > 0).map(|l| 1 + l).sum::<usize>();
+    for k in [2, 1, 0] {
+        if lw + 8 + right <= w {
+            break;
+        }
+        if lens[k] > 0 {
+            right -= 1 + lens[k];
+        }
+        lens[k] = 0;
+    }
+    let mw = w.saturating_sub(lw + right);
+    g.text(s, 0, 0, "NPU", BOLD);
+    if mw > 0 && lw + mw <= w {
+        g.meter_at(s, lw, 0, mw, util);
+    }
+    let mut x = lw + mw;
+    if x + 5 <= w {
+        g.text_r(s, x + 5, 0, &pct_txt(util, ""), cx.pct_style(util));
+    } else if w >= 5 {
+        g.text_r(s, w, 0, &pct_txt(util, ""), cx.pct_style(util));
+    }
+    x += 5;
+    if lens[0] > 0 && x + 6 <= w {
+        let src = track(st, "npu.u");
+        g.graph_at(s, x + 1, 0, 5, 1, &src, spark_opts(cx, cx.th.cpu));
+        let kind = GraphKind::NpuUtilSpark;
+        graphs.add(g.r.x + x + 1, g.r.y, 5, 1, kind);
+        if let Some(col) = st.hover_col(kind, 5) {
+            graph::draw_crosshair(s, g.r.x + x + 1, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
+            draw_gpu_util_spark_hover(st, cx, s, target, 5, col, "NPU", &src, hits, Some(graphs));
+        }
+        x += 6;
+    }
+    if lens[1] > 0 && x + 1 + lens[1] <= w {
+        x += 1;
+        x += g.text(s, x, 0, &mem, PLAIN);
+    }
+    if lens[2] > 0 && x + 1 + lens[2] <= w {
+        g.text(s, x + 1, 0, &watts, PLAIN);
     }
 }
 
@@ -1045,7 +1139,7 @@ pub(super) fn cpu_line(st: &State, s: &mut Screen, g: Reg, target: HoverTarget, 
     }
 }
 
-/// "C0  ⣀⣀⣀⣀⣀⣀⣦⣤  52% ⣀⣀⣀⣤  56°C"
+/// "E0  ⣀⣀⣀⣀⣀⣀⣦⣤  52% ⣀⣀⣀⣤  56°C" (or "P6", "S12", "C0")
 #[allow(clippy::too_many_arguments)]
 fn core_entry(
     st: &State,
@@ -1101,19 +1195,21 @@ fn core_entry(
     }
 }
 
-fn core_tiers(st: &State, nc: usize) -> ([(usize, Option<char>); 3], usize) {
-    let e = st.info.num("cores.e").map_or(0, |n| n.max(0.0) as usize);
-    if e == 0 || e >= nc {
-        return ([(0, None); 3], 0);
+fn core_tiers(st: &State, nc: usize) -> ([(usize, Option<char>); 4], usize) {
+    let mut out = [(0, None); 4];
+    let mut n = 0;
+    let mut prev = 'C';
+    for i in 0..nc {
+        let k = core_kind(st, i, nc);
+        if k != 'C' && (n == 0 || k != prev) {
+            if n < out.len() {
+                out[n] = (i, Some(k));
+                n += 1;
+            }
+            prev = k;
+        }
     }
-    let s = st.info.num("cores.s").map_or(0, |n| n.max(0.0) as usize);
-    if s > 0 && e + s < nc {
-        ([(0, Some('E')), (e, Some('S')), (e + s, Some('P'))], 3)
-    } else if s > 0 {
-        ([(0, Some('E')), (e, Some('S')), (0, None)], 2)
-    } else {
-        ([(0, Some('E')), (e, Some('P')), (0, None)], 2)
-    }
+    (out, n)
 }
 
 /// Core `i`'s compact number and its value.
@@ -1122,7 +1218,8 @@ fn core_number(st: &State, i: usize) -> (Option<f64>, crate::tui::SBuf<8>) {
     (v, sf!(8, "{:.0}", v.unwrap_or(0.0).clamp(0.0, 100.0)))
 }
 
-/// Rows of the compact per-core numbers ("E 51 50 │ P 72 53 ...") at width w.
+/// Rows of the compact per-core numbers ("E 51 50 │ P 72 53 ..." or
+/// "51 50 72 53 ...") at width w.
 fn core_number_rows(st: &State, nc: usize, w: usize) -> usize {
     if nc == 0 {
         return 0;

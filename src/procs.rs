@@ -18,7 +18,7 @@
 //!   every 5 s on a thread of its own while a client sorts by network.
 //! - Windows: NtQuerySystemInformation lists every process of every user:
 //!   CPU time, private working set, I/O bytes (all reads and writes, not
-//!   only disk). No per-process network or energy.
+//!   only disk). No per-process network; CPU power split by CPU time when metered.
 // The Linux readers (procfs, hwmon) are compiled everywhere so their
 // tests run on any host; the few macOS-only items say so one by one.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -908,7 +908,24 @@ pub fn next_period(cur: u64, procs: usize) -> u64 {
     }
 }
 
-/// The mean CPU package power over a scan window, for the Linux energy
+#[cfg(any(windows, test))]
+fn split_cpu_watts(list: &mut [Proc], watts: f64) {
+    let total: f32 = list.iter().filter_map(|p| p.cpu).sum();
+    if total > 0.0 {
+        for p in list {
+            p.watts = p.cpu.map(|cpu| watts as f32 * cpu / total);
+        }
+    }
+}
+
+#[test]
+fn windows_cpu_watts_share() {
+    let mut list = [Proc::default(), Proc { cpu: Some(150.0), ..Default::default() }, Proc { cpu: Some(50.0), ..Default::default() }];
+    split_cpu_watts(&mut list, 8.0);
+    assert_eq!(list.map(|p| p.watts), [None, Some(6.0), Some(2.0)]);
+}
+
+/// The mean CPU package power over a scan window, for the Linux and Windows energy
 /// split: the caller adds each sample taken since the last scan and takes
 /// the mean at the next one, so a 4 s window splits 4 s of power, not the
 /// last second's.
@@ -1128,9 +1145,13 @@ pub struct Scanner {
     /// reusable pid -> index map into `table.procs` (macOS)
     #[cfg(target_os = "macos")]
     table_by_pid: HashMap<i32, usize, sys::FastBuildHasher>,
-    // per-PID GPU (NVML on Linux/Windows; DRM fdinfo on Linux)
+    // per-PID GPU (NVML on Linux/Windows; DRM fdinfo on Linux; WDDM D3DKMT on Windows)
     #[cfg(any(target_os = "linux", windows))]
     nvml: crate::procgpu::NvmlProcScan,
+    #[cfg(windows)]
+    win_gpu_prev: HashMap<i32, (u64, i64), sys::FastBuildHasher>,
+    #[cfg(windows)]
+    win_gpu_next: HashMap<i32, (u64, i64), sys::FastBuildHasher>,
     #[cfg(target_os = "linux")]
     drm: Option<crate::procgpu::ProcDrmScan>,
     // network (macOS nettop), on demand
@@ -1165,7 +1186,7 @@ impl Scanner {
             unreadable: 0,
             period_ns: PERIOD_SMALL_NS,
             users: Users::default(),
-            energy_est: sys::IS_LINUX,
+            energy_est: sys::IS_LINUX || sys::IS_WINDOWS,
             #[cfg(unix)]
             croot: std::ffi::CString::new(root).unwrap_or_default(),
             dtks: Vec::new(),
@@ -1212,6 +1233,10 @@ impl Scanner {
             table_by_pid: HashMap::default(),
             #[cfg(any(target_os = "linux", windows))]
             nvml: Default::default(),
+            #[cfg(windows)]
+            win_gpu_prev: HashMap::default(),
+            #[cfg(windows)]
+            win_gpu_next: HashMap::default(),
             #[cfg(target_os = "linux")]
             drm: (root == "/proc" && crate::procgpu::has_drm()).then(crate::procgpu::ProcDrmScan::new),
             net: NetPoller::default(),
@@ -1300,6 +1325,10 @@ impl Scanner {
         #[cfg(windows)]
         {
             self.win_buf = Vec::new();
+            self.win_gpu_prev.clear();
+            self.win_gpu_prev.shrink_to_fit();
+            self.win_gpu_next.clear();
+            self.win_gpu_next.shrink_to_fit();
         }
         #[cfg(target_os = "macos")]
         {
@@ -1373,7 +1402,7 @@ impl Scanner {
     }
 
     /// Read every process; rates are against the previous scan. `cpu_w` is
-    /// the CPU package power for the Linux energy estimate (None: none).
+    /// the CPU package power for the Linux and Windows energy estimate (None: none).
     #[cfg(test)]
     pub fn scan(&mut self, now_ns: u64, cpu_w: Option<f64>) {
         self.scan_with_gpu(now_ns, cpu_w, None);
@@ -1397,8 +1426,12 @@ impl Scanner {
         }
         #[cfg(windows)]
         {
-            let _ = cpu_w;
             self.scan_win(dt);
+            // CPU percentages cover the same scan window; PID 0 (idle)
+            // is already excluded by scan_raw.
+            if let Some(w) = cpu_w {
+                split_cpu_watts(&mut self.list, w);
+            }
         }
         #[cfg(any(target_os = "linux", windows))]
         if let Some(nv) = nv {
@@ -1438,6 +1471,45 @@ impl Scanner {
                 }
             }
         });
+    }
+
+    /// Populate per-process GPU % and committed GPU memory for non-NVIDIA
+    /// Windows GPUs (Qualcomm Adreno, AMD, Intel, or NVIDIA without NVML) via
+    /// WDDM `D3DKMTQueryStatistics`. Runs right after [`Self::scan_with_gpu`]
+    /// so `self.prev` holds the current scan's process start times and
+    /// `self.window_s` holds the elapsed scan window.
+    #[cfg(windows)]
+    pub(crate) fn fill_win_gpu(&mut self, gpu: Option<&crate::collect::wingpu::WinGpu>, npu: Option<&crate::collect::wingpu::WinNpu>) {
+        if gpu.is_none() && npu.is_none() {
+            return;
+        }
+        self.win_gpu_next.clear();
+        for p in &mut self.list {
+            if p.gpu.is_some() || p.gpu_mem.is_some() || p.pid <= 0 {
+                continue;
+            }
+            let pid = p.pid as u32;
+            let gs = gpu.and_then(|g| g.query_proc_stats(pid));
+            let ns = npu.and_then(|n| n.query_proc_stats(pid));
+            let (cur_rt, cur_mem) = match (gs, ns) {
+                (Some((gr, gm)), Some((nr, nm))) => (gr.saturating_add(nr), gm.saturating_add(nm)),
+                (Some(x), None) | (None, Some(x)) => x,
+                (None, None) => continue,
+            };
+            let cur_start = self.prev.get(&p.pid).map_or(0, |v| v.start);
+            let prev = self.win_gpu_prev.get(&p.pid).copied();
+            let reused = prev.is_some_and(|(old_start, _)| cur_start == 0 || old_start == 0 || old_start != cur_start);
+            let pct = crate::collect::wingpu::proc_gpu_pct(prev.map(|(_, rt)| rt), cur_rt, reused, self.window_s);
+            self.win_gpu_next.insert(p.pid, (cur_start, cur_rt));
+            if cur_mem > 0 || cur_rt > 0 || pct.is_some_and(|v| v > 0.0) {
+                p.gpu = pct;
+                if cur_mem > 0 {
+                    p.gpu_mem = Some(cur_mem);
+                }
+            }
+        }
+        std::mem::swap(&mut self.win_gpu_prev, &mut self.win_gpu_next);
+        self.win_gpu_next.clear();
     }
 
     /// The process root's fd, for openat (None when it could not be opened).
@@ -2563,9 +2635,12 @@ pub fn inspect(pid: i32) -> Inspect {
     #[cfg(target_os = "macos")]
     inspect_mac(pid, &mut out);
     #[cfg(windows)]
-    if let Some((handles, mem)) = crate::win::procs::find_pid(pid as u32) {
-        out.fds = Some(handles as usize);
-        out.resident = Some(mem);
+    {
+        if let Some((handles, mem)) = crate::win::procs::find_pid(pid as u32) {
+            out.fds = Some(handles as usize);
+            out.resident = Some(mem);
+        }
+        out.arch = crate::win::procs::arch_of(pid as u32);
     }
     out
 }

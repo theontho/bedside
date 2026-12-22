@@ -38,9 +38,9 @@ pub const CPU_SYS: &str = "cpu.sys";
 pub const CPU_IOW: &str = "cpu.iow";
 /// CPU time of niced processes: % (scale 1)
 pub const CPU_NICE: &str = "cpu.nice";
-/// Apple efficiency cluster busy: % (scale 1)
+/// Efficiency cluster busy (Apple Silicon, Windows hybrid CPUs): % (scale 1)
 pub const CPU_E: &str = "cpu.e";
-/// Apple performance cluster busy: % (scale 1)
+/// Performance cluster busy (Apple Silicon, Windows hybrid CPUs): % (scale 1)
 pub const CPU_P: &str = "cpu.p";
 /// Apple super cluster busy (3-tier chips such as M6): % (scale 1)
 pub const CPU_S: &str = "cpu.s";
@@ -84,7 +84,7 @@ pub const SWAP_TOTAL: &str = "swap.total";
 /// swap in use: MiB (scale 1)
 pub const SWAP_USED: &str = "swap.used";
 
-/// whole-Mac power from the battery controller: W (scale 10)
+/// whole-machine power (Mac battery controller or Windows Energy Meter): W (scale 10)
 pub const P_SYS: &str = "p.sys";
 /// Linux RAPL platform (`psys`) power: W (scale 10)
 pub const P_PSYS: &str = "p.psys";
@@ -96,17 +96,25 @@ pub const P_CORE: &str = "p.core";
 pub const P_APU: &str = "p.apu";
 /// Jetson AGX Orin module input power: W (scale 10)
 pub const P_MODULE: &str = "p.module";
-/// Apple CPU power: W (scale 10)
+/// Apple or Windows CPU power: W (scale 10)
 pub const P_CPU: &str = "p.cpu";
-/// Apple GPU power: W (scale 10)
+/// Apple or Windows GPU power: W (scale 10)
 pub const P_GPU: &str = "p.gpu";
 /// Apple Neural Engine power: W (scale 10)
 pub const P_ANE: &str = "p.ane";
-/// RAPL or Apple DRAM power: W (scale 10)
+/// Neural processing unit power (Windows Energy Meter): W (scale 10)
+pub const P_NPU: &str = "p.npu";
+/// NPU engine utilization (Windows MCDM/DXCore): % (scale 1)
+pub const NPU_U: &str = "npu.u";
+/// NPU memory used (Windows MCDM/DXCore): MiB (scale 1)
+pub const NPU_MEM: &str = "npu.mem";
+/// NPU memory total (Windows MCDM/DXCore): MiB (scale 1)
+pub const NPU_MEMT: &str = "npu.memt";
+/// RAPL, Apple or Windows DRAM power: W (scale 10)
 pub const P_DRAM: &str = "p.dram";
 /// Mac built-in display backlight power: W (scale 10)
 pub const P_DISPLAY: &str = "p.display";
-/// Mac laptops: power from the adapter: W (scale 10)
+/// Mac or Windows laptop adapter input: W (scale 10)
 pub const P_IN: &str = "p.in";
 
 /// battery charge: % (scale 1)
@@ -261,6 +269,8 @@ pub enum SeriesGroup {
     /// GPU utilization, memory, clocks, temperature, fan, and power (`gN.*`,
     /// `aN.*`, `iN.*`, `mN.*`, `vN.*`).
     Gpu,
+    /// Dedicated accelerator utilization and memory (`npu.*`).
+    Accelerator,
     /// System and component power rails and power alarms (`p.*`, `pi.uv`).
     Power,
     /// Temperatures and thermal pressure (`t.*`, `thermal`).
@@ -310,7 +320,7 @@ pub fn power_role(name: &str) -> Option<PowerRole> {
         P_PKG | P_APU => Some(PowerRole::CpuPackage),
         P_CORE | P_CPU | "p.apu.cpu" => Some(PowerRole::CpuSubrail),
         P_GPU | "p.apu.gfx" => Some(PowerRole::Gpu),
-        P_ANE => Some(PowerRole::Accelerator),
+        P_ANE | P_NPU => Some(PowerRole::Accelerator),
         P_DRAM => Some(PowerRole::Memory),
         P_DISPLAY => Some(PowerRole::Display),
         _ => {
@@ -422,6 +432,7 @@ pub fn group(name: &str) -> SeriesGroup {
         "psi" | "stall" => SeriesGroup::Pressure,
         "procs" | "cg" => SeriesGroup::Process,
         "ane" | "media" => SeriesGroup::Gpu,
+        "npu" => SeriesGroup::Accelerator,
         _ if is_gpu_prefix(head) => SeriesGroup::Gpu,
         _ => SeriesGroup::Other,
     }
@@ -486,6 +497,11 @@ pub fn unit(name: &str) -> Option<&'static str> {
             "cpu" => "%",
             "mem" => "MiB",
             "r" | "w" => "KiB/s",
+            _ => return None,
+        },
+        "npu" => match rest {
+            "u" => "%",
+            "mem" | "memt" => "MiB",
             _ => return None,
         },
         _ if is_gpu_prefix(head) => match rest {
@@ -665,6 +681,10 @@ mod tests {
             ("m0.t", "°C"),
             ("m0.clk", "MHz"),
             ("v0.u", "%"),
+            // NPU
+            (NPU_U, "%"),
+            (NPU_MEM, "MiB"),
+            (NPU_MEMT, "MiB"),
             // Power & Battery
             (P_SYS, "W"),
             (P_PSYS, "W"),
@@ -681,6 +701,7 @@ mod tests {
             (P_CPU, "W"),
             (P_GPU, "W"),
             (P_ANE, "W"),
+            (P_NPU, "W"),
             (P_DRAM, "W"),
             (P_DISPLAY, "W"),
             (P_IN, "W"),
@@ -729,6 +750,7 @@ mod tests {
             ("i1.pw", PowerRole::Gpu, false, true),
             ("m0.pw", PowerRole::Gpu, false, true),
             (P_ANE, PowerRole::Accelerator, false, true),
+            (P_NPU, PowerRole::Accelerator, false, true),
             (P_DRAM, PowerRole::Memory, false, true),
             (P_DISPLAY, PowerRole::Display, false, true),
             ("p.apu.soc", PowerRole::Other, false, true),
@@ -842,6 +864,10 @@ mod tests {
             (MEDIA_ENC, SeriesGroup::Gpu),
             (MEDIA_DEC, SeriesGroup::Gpu),
             ("v0.u", SeriesGroup::Gpu),
+            // Accelerator / NPU
+            (NPU_U, SeriesGroup::Accelerator),
+            (NPU_MEM, SeriesGroup::Accelerator),
+            (NPU_MEMT, SeriesGroup::Accelerator),
             // Power
             (P_SYS, SeriesGroup::Power),
             (P_PSYS, SeriesGroup::Power),
@@ -858,6 +884,7 @@ mod tests {
             (P_CPU, SeriesGroup::Power),
             (P_GPU, SeriesGroup::Power),
             (P_ANE, SeriesGroup::Power),
+            (P_NPU, SeriesGroup::Power),
             (P_DRAM, SeriesGroup::Power),
             (P_DISPLAY, SeriesGroup::Power),
             (P_IN, SeriesGroup::Power),

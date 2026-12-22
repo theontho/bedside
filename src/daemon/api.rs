@@ -174,7 +174,7 @@ impl Daemon<'_> {
         }
     }
 
-    /// CPU package power for the Linux per-process energy estimate.
+    /// CPU power for the Linux and Windows per-process energy estimate.
     pub(super) fn cpu_watts(&self) -> Option<f64> {
         ["p.pkg", "p.apu.cpu", "p.cpu"].iter().find_map(|n| crate::collect::sval(&self.reg, &self.sample, self.reg.find(n)?))
     }
@@ -198,10 +198,14 @@ impl Daemon<'_> {
             self.procs.reset();
             self.procs_w = procs::PowerMean::default();
             self.procs.scan_with_gpu(now, self.cpu_watts(), self.col.nvml());
+            #[cfg(windows)]
+            self.procs.fill_win_gpu(self.col.generic_gpu(), self.col.npu());
         } else if self.procs.due(now, 0) {
             // a request before the next tick: fresh rates
             let mean = self.procs_w.take(self.cpu_watts());
             self.procs.scan_with_gpu(now, mean, self.col.nvml());
+            #[cfg(windows)]
+            self.procs.fill_win_gpu(self.col.generic_gpu(), self.col.npu());
         }
         self.procs_until_ns = sys::mono_ns() + 10_000_000_000;
         let args = disclose(&self.cfg.proc_args, session, false);

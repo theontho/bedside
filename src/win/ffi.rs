@@ -409,6 +409,7 @@ pub const CP_UTF8: u32 = 65001;
 // processes
 pub const PROCESS_TERMINATE: u32 = 0x0001;
 pub const PROCESS_SET_INFORMATION: u32 = 0x0200;
+pub const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 pub const SYNCHRONIZE: u32 = 0x0010_0000;
 pub const WAIT_OBJECT_0: u32 = 0;
@@ -445,6 +446,8 @@ pub const DRIVE_REMOVABLE: u32 = 2;
 pub const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002_usize as HKEY;
 pub const RRF_RT_REG_SZ: u32 = 0x2;
 pub const RRF_RT_REG_DWORD: u32 = 0x10;
+pub const KEY_READ: u32 = 0x0002_0019;
+pub const REG_BINARY: u32 = 3;
 
 // computer name
 pub const ComputerNameDnsHostname: u32 = 1;
@@ -517,6 +520,7 @@ unsafe extern "system" {
     pub fn GetProcessIoCounters(h: HANDLE, io: *mut IO_COUNTERS) -> BOOL;
     pub fn GetActiveProcessorCount(group: u16) -> u32;
     pub fn GetActiveProcessorGroupCount() -> u16;
+    pub fn GetSystemCpuSetInformation(info: *mut c_void, buf_len: u32, ret_len: *mut u32, proc: HANDLE, flags: u32) -> BOOL;
     pub fn GetComputerNameExW(kind: u32, buf: *mut u16, n: *mut u32) -> BOOL;
     pub fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE;
     pub fn TerminateProcess(h: HANDLE, code: u32) -> BOOL;
@@ -572,6 +576,19 @@ unsafe extern "system" {
 #[link(name = "advapi32")]
 unsafe extern "system" {
     pub fn RegGetValueW(key: HKEY, sub: *const u16, value: *const u16, flags: u32, ty: *mut u32, data: *mut c_void, n: *mut u32) -> i32;
+    pub fn RegOpenKeyExW(key: HKEY, sub: *const u16, opts: u32, sam: u32, out: *mut HKEY) -> i32;
+    pub fn RegEnumKeyExW(
+        key: HKEY,
+        idx: u32,
+        name: *mut u16,
+        name_len: *mut u32,
+        reserved: *mut u32,
+        class: *mut u16,
+        class_len: *mut u32,
+        last_write: *mut c_void,
+    ) -> i32;
+    pub fn RegEnumValueW(key: HKEY, idx: u32, name: *mut u16, name_len: *mut u32, reserved: *mut u32, ty: *mut u32, data: *mut u8, data_len: *mut u32) -> i32;
+    pub fn RegCloseKey(key: HKEY) -> i32;
 }
 
 #[link(name = "ntdll")]
@@ -684,6 +701,7 @@ pub struct PROCESS_BASIC_INFORMATION {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     pub fn ReadProcessMemory(h: HANDLE, addr: *const c_void, buf: *mut c_void, n: usize, read: *mut usize) -> BOOL;
+    pub fn GetModuleHandleW(name: *const u16) -> HMODULE;
     pub fn LoadLibraryExW(name: *const u16, file: HANDLE, flags: u32) -> HMODULE;
     pub fn FreeLibrary(module: HMODULE) -> BOOL;
     pub fn GetProcAddress(module: HMODULE, name: *const std::ffi::c_char) -> FARPROC;
