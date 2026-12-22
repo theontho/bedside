@@ -902,11 +902,18 @@ impl BatteryFile {
         Some(BatteryFile { file })
     }
 
-    /// The first power_supply of type Battery under `root` that reports a
-    /// charge or a state, opened, with its reading.
+    /// The first system power_supply of type Battery under `root` that reports a
+    /// charge or a state, opened, with its reading. Skips peripheral batteries
+    /// (`scope == "Device"`, e.g. Bluetooth headsets, mice, keyboards) so they
+    /// never override the host's main battery.
     pub fn find_at(root: &str) -> Option<(BatteryFile, Battery)> {
-        crate::sys::list_dir(root).into_iter().find_map(|name| {
+        let mut names = crate::sys::list_dir(root);
+        names.sort_unstable();
+        names.into_iter().find_map(|name| {
             if read_trim(&format!("{root}/{name}/type"))? != "Battery" {
+                return None;
+            }
+            if read_trim(&format!("{root}/{name}/scope")).as_deref() == Some("Device") {
                 return None;
             }
             let f = BatteryFile::open_at(root, &name)?;
@@ -1455,9 +1462,13 @@ mod tests {
             std::fs::write(path, body).unwrap();
         };
         let text = "POWER_SUPPLY_NAME=BAT0\nPOWER_SUPPLY_STATUS=Discharging\nPOWER_SUPPLY_POWER_NOW=9500000\nPOWER_SUPPLY_ENERGY_FULL_DESIGN=57000000\nPOWER_SUPPLY_ENERGY_FULL=48450000\nPOWER_SUPPLY_ENERGY_NOW=19000000\nPOWER_SUPPLY_CAPACITY=39\n";
+        put("00_mouse/type", "Battery\n");
+        put("00_mouse/scope", "Device\n");
+        put("00_mouse/uevent", "POWER_SUPPLY_STATUS=Discharging\nPOWER_SUPPLY_CAPACITY=85\n");
         put("AC/type", "Mains\n");
         put("AC/uevent", "POWER_SUPPLY_ONLINE=0\n");
         put("BAT0/type", "Battery\n");
+        put("BAT0/scope", "System\n");
         put("BAT0/uevent", text);
         let r = root.0.to_string_lossy().into_owned();
         let (f, b) = BatteryFile::find_at(&r).unwrap();

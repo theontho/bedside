@@ -282,7 +282,13 @@ fn clean_app_scope(seg: &str) -> Option<String> {
     {
         base = head;
     }
-    if let Some(rest) = base.strip_prefix("flatpak-")
+    if let Some(rest) = base
+        .strip_prefix("flatpak-")
+        .or_else(|| base.strip_prefix("Hyprland-"))
+        .or_else(|| base.strip_prefix("hyprland-"))
+        .or_else(|| base.strip_prefix("sway-"))
+        .or_else(|| base.strip_prefix("niri-"))
+        .or_else(|| base.strip_prefix("uwsm-"))
         && !rest.is_empty()
     {
         base = rest;
@@ -417,6 +423,12 @@ pub fn normalize_cgroup_label(relpath: &str) -> Option<String> {
             && let Some(clean) = clean_app_scope(seg)
         {
             return sanitize_cgroup_label(&clean);
+        }
+        if let Some(rest) = seg.strip_prefix("tmux-spawn-").and_then(|s| s.strip_suffix(".scope")) {
+            let parts: Vec<&str> = rest.split('-').collect();
+            if parts.len() == 5 && is_uuid_suffix(&parts) {
+                return Some("tmux".to_string());
+            }
         }
         if seg.ends_with(".service") || seg.ends_with(".scope") {
             return sanitize_cgroup_label(&unescape_systemd_unit(seg));

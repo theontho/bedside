@@ -43,6 +43,9 @@ pub struct Cols {
     idx_power: Option<usize>,
     /// True when power comes from a software power model (`power_method=model`).
     power_est: bool,
+    /// Optional battery-calibrated 2D AC power model `(base_w, cpu_slope_w, gpu_slope_w)`
+    /// from `INFO` `power_est` / `power_est.gpu`, used when `power == "batt.w"` on AC.
+    batt_model: Option<(f64, f64, f64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -120,6 +123,7 @@ impl Cols {
             idx_gpu: None,
             idx_power: None,
             power_est: false,
+            batt_model: None,
         };
         let mut q: Vec<String> = FIXED.iter().map(|s| s.to_string()).collect();
         if press == Press::Stall {
@@ -151,6 +155,11 @@ impl Cols {
 
     pub fn with_power_est(mut self, est: bool) -> Self {
         self.power_est = est;
+        self
+    }
+
+    pub fn with_batt_model(mut self, model: Option<(f64, f64)>, gpu_slope: f64) -> Self {
+        self.batt_model = model.map(|(base, slope)| (base, slope, gpu_slope));
         self
     }
 
@@ -194,8 +203,22 @@ impl Cols {
         let disk_w = sum_range(&self.idx_disk_w);
         let net_rx = sum_range(&self.idx_net_rx);
         let net_tx = sum_range(&self.idx_net_tx);
-        let power = self.idx_power.and_then(at).and_then(|w| if self.power.as_deref() == Some("batt.w") { (w < -0.05).then_some(-w) } else { Some(w) });
         let gpu = self.idx_gpu.map(|[w, tc, u]| [at(w), at(tc), at(u)]);
+        let (power, power_is_est) = if self.power.as_deref() == Some("batt.w") {
+            match self.idx_power.and_then(at) {
+                Some(w) if w < -0.05 => (Some(-w), false),
+                Some(_) => match (self.batt_model, fixed[0]) {
+                    (Some((base, slope, gpu_slope)), Some(cpu)) => {
+                        let gpu_u = gpu.and_then(|[_, _, u]| u).unwrap_or(0.0);
+                        (Some(crate::energy::PowerEst::eval_with_gpu(base, slope, gpu_slope, cpu, gpu_u)), true)
+                    }
+                    _ => (None, false),
+                },
+                None => (None, false),
+            }
+        } else {
+            (self.idx_power.and_then(at), self.power_est)
+        };
         fn push_num(buf: &mut String, v: Option<f64>, d: usize) {
             match v {
                 Some(x) => {
@@ -278,7 +301,7 @@ impl Cols {
         push_col(out, 5, cell);
         cell.clear();
         if let Some(w) = power {
-            if self.power_est {
+            if power_is_est {
                 cell.push('≈');
                 push_num(cell, Some(w), usize::from(w < 10.0));
             } else {
@@ -462,7 +485,10 @@ pub fn run(cfg: &Config, host: Option<&str>, opts: Opts) -> io::Result<()> {
 }
 
 fn cols_of(src: &Source) -> Cols {
-    Cols::new(&src.names, &|i| src.get(&format!("if.{i}")).map(str::to_string)).with_power_est(src.get("power_method") == Some("model"))
+    Cols::new(&src.names, &|i| src.get(&format!("if.{i}")).map(str::to_string)).with_power_est(src.get("power_method") == Some("model")).with_batt_model(
+        src.get("power_est").and_then(crate::energy::PowerEst::parse_info),
+        src.get("power_est.gpu").and_then(crate::energy::PowerEst::parse_gpu_info).unwrap_or(0.0),
+    )
 }
 
 pub fn show_to(out: &mut dyn Write, cfg: &Config, host: Option<&str>, opts: Opts) -> io::Result<()> {
@@ -581,6 +607,33 @@ mod tests {
         assert_eq!(dis.split_whitespace().rev().nth(1), Some("7"), "{dis}");
         let chg = cols.row(0, &|n| (n == "batt.w").then_some(22.0));
         assert_eq!(chg.split_whitespace().rev().nth(1), Some("-"), "{chg}");
+
+        // With a calibrated 2D battery model, AC samples show ≈W (including GPU),
+        // while discharging samples still show exact battery watts without ≈.
+        let modeled = Cols::new(&names(&["cpu", "batt.w", "q0.u", "q0.t"]), &|_| None).with_batt_model(Some((4.0, 20.0)), 10.0);
+        let ac_idle = modeled.row(0, &|n| match n {
+            "cpu" => Some(10.0),
+            "batt.w" => Some(0.0),
+            "q0.u" => Some(20.0),
+            _ => None,
+        });
+        // 4.0 + 20.0 * 0.10 + 10.0 * 0.20 = 8.0 W
+        assert_eq!(ac_idle.split_whitespace().rev().nth(1), Some("≈8.0"), "{ac_idle}");
+        let ac_load = modeled.row(0, &|n| match n {
+            "cpu" => Some(50.0),
+            "batt.w" => Some(0.0),
+            "q0.u" => Some(50.0),
+            _ => None,
+        });
+        // 4.0 + 20.0 * 0.50 + 10.0 * 0.50 = 19.0 W (>=10 -> integer)
+        assert_eq!(ac_load.split_whitespace().rev().nth(1), Some("≈19"), "{ac_load}");
+        let dis_modeled = modeled.row(0, &|n| match n {
+            "cpu" => Some(50.0),
+            "batt.w" => Some(-11.4),
+            "q0.u" => Some(50.0),
+            _ => None,
+        });
+        assert_eq!(dis_modeled.split_whitespace().rev().nth(1), Some("11"), "{dis_modeled}");
     }
 
     #[test]
