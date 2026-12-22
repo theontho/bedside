@@ -148,7 +148,9 @@ pub fn clean_cpu_name(raw: &str) -> String {
         tmp.push(ch);
         rest = &rest[ch.len_utf8()..];
     }
-    let mut out: String = tmp.split(' ').filter(|w| !w.is_empty()).take(4).collect::<Vec<_>>().join(" ");
+    // a lone "-" separates parts ("Snapdragon(R) X2 Elite - X2E88100 -
+    // Qualcomm(R) Oryon(TM) CPU"); it is not a word of the name
+    let mut out: String = tmp.split(' ').filter(|w| !w.is_empty() && *w != "-").take(4).collect::<Vec<_>>().join(" ");
     // String::truncate panics inside a character
     let n = crate::sys::str_prefix(&out, 48).len();
     out.truncate(n);
@@ -161,6 +163,9 @@ mod tests {
     #[test]
     fn cpu_name() {
         assert_eq!(clean_cpu_name("AMD Ryzen 5 5600X 6-Core Processor"), "Ryzen 5 5600X 6-Core");
+        // Windows on Snapdragon: the separating dashes are not words
+        assert_eq!(clean_cpu_name("Snapdragon(R) X2 Elite - X2E88100 - Qualcomm Oryon(TM) CPU"), "Snapdragon X2 Elite X2E88100");
+        assert_eq!(clean_cpu_name("Snapdragon(R) X Elite - X1E78100 - Qualcomm(R) Oryon(TM) CPU"), "Snapdragon X Elite X1E78100");
     }
 
     #[test]

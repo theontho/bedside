@@ -59,9 +59,17 @@ pub(crate) fn unpluggable(bytes: &[u8]) -> bool {
 /// The kind (`if.<name>`) of a Windows interface other than Tailscale's:
 /// physical adapters, and the tunnels of VPN programs once used. Filter
 /// drivers, virtual switches and other software adapters are None.
-/// `ty` is the IANA interface type and `desc` the driver's description.
-pub(crate) fn net_kind(hw: bool, filter: bool, ty: u32, desc: &str, octets: u64) -> Option<&'static str> {
+/// `ty` is the IANA interface type, `desc` the driver's description and
+/// `up` whether its `OperStatus` is `IfOperStatusUp`. A physical adapter
+/// that is down and never carried traffic is None until it does (the 60 s
+/// rescan finds it then): Wi-Fi 7 drivers (Qualcomm FastConnect on
+/// Snapdragon) keep several spare station adapters, absent or disconnected,
+/// that would be empty `wi-fi-2`, `wi-fi-3`, ... series.
+pub(crate) fn net_kind(hw: bool, filter: bool, ty: u32, desc: &str, octets: u64, up: bool) -> Option<&'static str> {
     if filter {
+        return None;
+    }
+    if hw && !up && octets == 0 {
         return None;
     }
     if hw {
@@ -1695,6 +1703,8 @@ mod tests {
             (true, false, 6, "Intel(R) Ethernet", 0, Some("ether")),
             (true, false, 71, "Intel(R) Wi-Fi 6E", 0, Some("wifi")),
             (true, false, 243, "Quectel Mobile Broadband", 0, Some("ether")),
+            // down but once used: kept
+            (true, false, 6, "Intel(R) Ethernet", 7, Some("ether")),
             (true, true, 6, "Intel(R) Ethernet-WFP Filter", 9, None),
             (false, false, 53, "Wintun Userspace Tunnel", 10, Some("vpn")),
             (false, false, 53, "WireGuard Tunnel", 10, Some("vpn")),
@@ -1705,8 +1715,14 @@ mod tests {
             (false, false, 131, "Microsoft Teredo Tunneling Adapter", 10, None),
             (false, false, 53, "Microsoft Wi-Fi Direct Virtual Adapter", 10, None),
         ] {
-            assert_eq!(net_kind(hw, filter, ty, desc, octets), want, "{desc}");
+            assert_eq!(net_kind(hw, filter, ty, desc, octets, octets > 0 || want.is_some()), want, "{desc}");
         }
+        // a Wi-Fi 7 driver's spare station adapters (absent or
+        // disconnected, never used) are not listed until they carry traffic
+        assert_eq!(net_kind(true, false, 71, "Qualcomm FastConnect C7700 NCM820A Wi-Fi 7 Network Adapter", 0, false), None);
+        assert_eq!(net_kind(true, false, 71, "Qualcomm FastConnect C7700 NCM820A Wi-Fi 7 Network Adapter", 0, true), Some("wifi"));
+        assert_eq!(net_kind(true, false, 71, "Qualcomm FastConnect C7700 NCM820A Wi-Fi 7 Network Adapter", 1, false), Some("wifi"));
+        assert_eq!(net_kind(true, false, 6, "Unplugged Ethernet", 0, false), None);
     }
 
     #[test]

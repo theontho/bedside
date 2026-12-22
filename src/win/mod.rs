@@ -87,9 +87,28 @@ fn cycles_to_ns(c: u64) -> u64 {
             let (t1, c1) = (mono_ns(), unsafe { std::arch::x86_64::_rdtsc() });
             ((c1 - c0) as f64 / (t1 - t0).max(1) as f64).max(0.1)
         }
+        // elsewhere (ARM64) the thread's own cycle count against the clock
+        // while it spins: QueryThreadCycleTime counts the core's cycles,
+        // about 4 per ns on a Snapdragon X, not 1
         #[cfg(not(target_arch = "x86_64"))]
         {
-            1.0
+            let cycles = || {
+                let mut c = 0u64;
+                // SAFETY: the pseudo-handle and an out-pointer.
+                unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
+                c
+            };
+            let mut best = 0f64;
+            // the fastest of a few spins: a preempted one counts fewer cycles
+            for _ in 0..3 {
+                let (t0, c0) = (mono_ns(), cycles());
+                while mono_ns() - t0 < 5_000_000 {
+                    std::hint::spin_loop();
+                }
+                let (t1, c1) = (mono_ns(), cycles());
+                best = best.max(c1.saturating_sub(c0) as f64 / (t1 - t0).max(1) as f64);
+            }
+            best.max(0.1)
         }
     });
     (c as f64 / per_ns) as u64

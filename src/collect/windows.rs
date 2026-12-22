@@ -740,7 +740,9 @@ impl Win {
                 "tailscale"
             } else {
                 let octets = r.InOctets.saturating_add(r.OutOctets);
-                let Some(k) = winsensors::net_kind(hw, filter, r.Type, &crate::win::from_wide(&r.Description), octets) else { continue };
+                // IfOperStatusUp
+                let up = r.OperStatus == 1;
+                let Some(k) = winsensors::net_kind(hw, filter, r.Type, &crate::win::from_wide(&r.Description), octets, up) else { continue };
                 k
             };
             if self.nets.len() == MAX_NETS {
