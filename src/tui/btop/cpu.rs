@@ -3,7 +3,22 @@
 use super::*;
 use crate::proto::marks::MarkKind;
 
-/// "E 36% P 27% · max c2 57% · 3 of 12 ≥90%".
+/// Short label for logical CPU `i`: `"E0"`, `"S6"`, `"P8"` on hybrid Apple
+/// Silicon (`cores.e > 0`), or `"C0"`, `"C1"`, ... on homogeneous CPUs.
+pub(super) fn core_label(st: &State, i: usize) -> crate::tui::SBuf<8> {
+    let n_e = st.info.num("cores.e").map_or(0, |n| n.max(0.0) as usize);
+    let prefix = if n_e == 0 {
+        'C'
+    } else if i < n_e {
+        'E'
+    } else {
+        let n_s = st.info.num("cores.s").map_or(0, |n| n.max(0.0) as usize);
+        if n_s > 0 && i < n_e + n_s { 'S' } else { 'P' }
+    };
+    sf!(8, "{prefix}{i}")
+}
+
+/// "E 36% P 27% · max P2 57% · 3 of 12 ≥90%".
 fn core_summary(st: &State, nc: usize) -> crate::tui::SBuf<128> {
     core_summary_inner(st, nc, None)
 }
@@ -38,7 +53,8 @@ fn core_summary_inner(st: &State, nc: usize, max_w: Option<usize>) -> crate::tui
     if let Some(mx) = d.get("cpu.max") {
         topv = mx;
     }
-    let base = sf!(128, "{ep}max c{top} {topv:.0}%");
+    let top_lbl = if st.info.num("cores.e").is_some_and(|e| e > 0.0) { core_label(st, top) } else { sf!(8, "c{top}") };
+    let base = sf!(128, "{ep}max {top_lbl} {topv:.0}%");
     let hots = if hot > 0 { sf!(32, " · {hot} of {nc} ≥90%") } else { sf!(32, "") };
     if !hots.is_empty() && max_w.is_none_or(|w| ulen(&base) + ulen(&hots) <= w) { sf!(128, "{base}{hots}") } else { base }
 }
@@ -997,7 +1013,8 @@ fn core_entry(
     graphs: &mut GraphZones,
 ) {
     let cx = g.cx;
-    g.text(s, 0, 0, &sf!(8, "C{i}"), BOLD);
+    let lbl = core_label(st, i);
+    g.text(s, 0, 0, &lbl, BOLD);
     let mut x = lw + 1;
     let name = sf!(16, "c.{i}");
     let tname = sf!(16, "t.c.{i}");
@@ -1010,7 +1027,7 @@ fn core_entry(
             graph::draw_crosshair(s, g.r.x + x, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
             let tsrc = track(st, &tname);
             let t_opt = (!matches!(tsrc, BSrc::None)).then_some(&tsrc as &dyn Src);
-            draw_core_cpu_hover(st, cx, s, box_r, gw, col, i, &src, t_opt, bottom_left_keep, hits, graphs);
+            draw_core_cpu_hover(st, cx, s, box_r, gw, col, &lbl, &src, t_opt, bottom_left_keep, hits, graphs);
         }
         x += gw;
     }
@@ -1025,7 +1042,6 @@ fn core_entry(
             graphs.add(g.r.x + x + 1, g.r.y, 5, 1, kind);
             if let Some(col) = st.hover_col(kind, 5) {
                 graph::draw_crosshair(s, g.r.x + x + 1, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
-                let lbl = sf!(8, "C{i}");
                 let target = HoverTarget::Box { r: box_r, col: cx.th.cpu_box, bottom_left_keep, bare_left_keep: 9 };
                 draw_temp_spark_hover(st, cx, s, target, 5, col, &lbl, &tsrc, Some(hits), Some(graphs));
             }
@@ -1037,10 +1053,19 @@ fn core_entry(
     }
 }
 
-fn cluster_breaks(st: &State) -> [Option<usize>; 2] {
-    let e = st.info.num("cores.e").map(|n| n.max(0.0) as usize).filter(|&n| n > 0);
-    let s = st.info.num("cores.s").map(|n| n.max(0.0) as usize).filter(|&n| n > 0);
-    [e, e.zip(s).map(|(e, s)| e + s)]
+fn core_tiers(st: &State, nc: usize) -> ([(usize, Option<char>); 3], usize) {
+    let e = st.info.num("cores.e").map_or(0, |n| n.max(0.0) as usize);
+    if e == 0 || e >= nc {
+        return ([(0, None); 3], 0);
+    }
+    let s = st.info.num("cores.s").map_or(0, |n| n.max(0.0) as usize);
+    if s > 0 && e + s < nc {
+        ([(0, Some('E')), (e, Some('S')), (e + s, Some('P'))], 3)
+    } else if s > 0 {
+        ([(0, Some('E')), (e, Some('S')), (0, None)], 2)
+    } else {
+        ([(0, Some('E')), (e, Some('P')), (0, None)], 2)
+    }
 }
 
 /// Core `i`'s compact number and its value.
@@ -1049,12 +1074,13 @@ fn core_number(st: &State, i: usize) -> (Option<f64>, crate::tui::SBuf<8>) {
     (v, sf!(8, "{:.0}", v.unwrap_or(0.0).clamp(0.0, 100.0)))
 }
 
-/// Rows of the compact per-core numbers ("51 50 │ 72 53 ...") at width w.
+/// Rows of the compact per-core numbers ("E 51 50 │ P 72 53 ...") at width w.
 fn core_number_rows(st: &State, nc: usize, w: usize) -> usize {
     if nc == 0 {
         return 0;
     }
-    let mut wr = CoreWrap::new(w, cluster_breaks(st));
+    let (tiers, n) = core_tiers(st, nc);
+    let mut wr = CoreWrap::new(w, &tiers[..n]);
     for i in 0..nc {
         wr.place(i, core_number(st, i).1.len());
     }
@@ -1066,15 +1092,19 @@ fn core_numbers(st: &State, s: &mut Screen, g: Reg, nc: usize) -> usize {
     if nc == 0 {
         return 0;
     }
-    let mut wr = CoreWrap::new(g.r.w, cluster_breaks(st));
+    let (tiers, n) = core_tiers(st, nc);
+    let mut wr = CoreWrap::new(g.r.w, &tiers[..n]);
     for i in 0..nc {
         let (v, txt) = core_number(st, i);
-        let (_, sep_x, x) = wr.place(i, txt.len());
+        let (_, sep_x, tag_pos, x) = wr.place(i, txt.len());
         if wr.row >= g.r.h {
             return wr.row;
         }
         if let Some(sx) = sep_x {
             g.put(s, sx, wr.row, '│', PLAIN);
+        }
+        if let Some((tx, ch)) = tag_pos {
+            g.put(s, tx, wr.row, ch, cx.gtext());
         }
         g.text(s, x, wr.row, &txt, cx.pct_style(v));
     }

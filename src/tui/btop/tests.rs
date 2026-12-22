@@ -1891,14 +1891,28 @@ fn mobile_graphs_are_tall_and_layout_is_clean() {
         assert!(p92.gpu.h >= p91.gpu.h && p92.gpu.h >= 12, "p91.gpu={} p92.gpu={}", p91.gpu.h, p92.gpu.h);
     }
 
-    // core_summary_fit preserves max cN when no core >= 90%
+    // core_summary_fit preserves max core label when no core >= 90%
     let mut st = fake_state(&cfg, true);
     for v in &mut st.dir.vals {
         *v = (*v).min(60);
     }
-    assert!(core_summary_fit(&st, 10, 20).contains("max c"));
+    assert!(core_summary_fit(&st, 10, 20).contains("max E"));
+    assert_eq!(&*cpu::core_label(&st, 0), "E0");
+    assert_eq!(&*cpu::core_label(&st, 1), "E1");
+    assert_eq!(&*cpu::core_label(&st, 2), "P2");
 
-    // 3-tier Apple Silicon (E / P / S) shows S% in summary and two cluster breaks
+    // Homogeneous CPU keeps C0..CN and max cN
+    let linux_st = fake_state(&cfg, false);
+    assert_eq!(&*cpu::core_label(&linux_st, 0), "C0");
+    assert!(core_summary_fit(&linux_st, 8, 40).contains("max c"));
+
+    // 3-tier Apple Silicon (E / S / P) shows E/S/P core labels, S% in summary, and two cluster breaks
+    st.info.set(b"host=mac-mini-m6\nos=macos\ncpu=Apple M6\ncores=12\ncores.e=6\ncores.s=2\n");
+    assert_eq!(&*cpu::core_label(&st, 5), "E5");
+    assert_eq!(&*cpu::core_label(&st, 6), "S6");
+    assert_eq!(&*cpu::core_label(&st, 7), "S7");
+    assert_eq!(&*cpu::core_label(&st, 8), "P8");
+    assert_eq!(&*cpu::core_label(&st, 11), "P11");
     for (k, v) in [("cpu.e", 12), ("cpu.p", 34), ("cpu.s", 88)] {
         if let Some(&idx) = st.dir.map.get(k) {
             st.dir.vals[idx] = v;
@@ -1912,15 +1926,20 @@ fn mobile_graphs_are_tall_and_layout_is_clean() {
     }
     let sum3 = core_summary_fit(&st, 10, 80);
     assert!(sum3.contains("E 12%") && sum3.contains("P 34%") && sum3.contains("S 88%"), "{sum3}");
-    let mut wr = CoreWrap::new(80, [Some(6), Some(8)]);
+    let mut wr = CoreWrap::new(80, &[(0, Some('E')), (6, Some('S')), (8, Some('P'))]);
     let mut seps = Vec::new();
+    let mut tags = Vec::new();
     for i in 0..12 {
-        let (_, sx, _) = wr.place(i, 2);
+        let (_, sx, tag, _) = wr.place(i, 2);
         if sx.is_some() {
             seps.push(i);
         }
+        if let Some((_, ch)) = tag {
+            tags.push((i, ch));
+        }
     }
     assert_eq!(seps, vec![6, 8]);
+    assert_eq!(tags, vec![(0, 'E'), (6, 'S'), (8, 'P')]);
 }
 
 #[test]

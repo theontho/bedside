@@ -138,28 +138,37 @@ pub(super) fn cut(s: &str, n: usize) -> &str {
     s
 }
 
-/// Where compact per-core numbers go ("51 50 │ 72 53 ..."): a space
-/// between numbers, "│ " before each cluster break (`E│P` or `E│S│P`), and a
-/// new row when the next one does not fit in `w` cells. The btop CPU box
-/// and its height measurement both wrap with this.
+/// Where compact per-core numbers go ("51 50 │ 72 53 ...", or with cluster
+/// tags "E 4 4 1 │ S 3 2 │ P 0 0"): a space between numbers, optional cluster
+/// break ("│ ") and cluster tag ("E "/"S "/"P ") before the first core of a
+/// tier, and a new row when the next item does not fit in `w` cells. The btop
+/// CPU box and its height measurement both wrap with this.
 pub(super) struct CoreWrap {
     w: usize,
-    breaks: [Option<usize>; 2],
+    /// `(core_index, tag)` for up to 3 tiers (E, S, P); `tag` is `Some('E'|'S'|'P')`.
+    tiers: [(usize, Option<char>); 3],
+    ntiers: usize,
     x: usize,
     /// the row of the last number placed
     pub(super) row: usize,
 }
 
 impl CoreWrap {
-    pub(super) fn new(w: usize, breaks: [Option<usize>; 2]) -> Self {
-        CoreWrap { w, breaks, x: 0, row: 0 }
+    pub(super) fn new(w: usize, tiers: &[(usize, Option<char>)]) -> Self {
+        let mut arr = [(0, None); 3];
+        let n = tiers.len().min(3);
+        arr[..n].copy_from_slice(&tiers[..n]);
+        CoreWrap { w, tiers: arr, ntiers: n, x: 0, row: 0 }
     }
 
     /// Place core `i`'s number, `len` cells wide: (whether it starts a new
-    /// row, the separator's column if one goes before it, its column).
-    pub(super) fn place(&mut self, i: usize, len: usize) -> (bool, Option<usize>, usize) {
-        let sep = i > 0 && self.breaks.contains(&Some(i));
-        let need = usize::from(self.x > 0) + if sep { 2 } else { 0 } + len;
+    /// row, the separator's column if one goes before it, optional `(col, tag)`
+    /// for the cluster letter, and the number's column).
+    pub(super) fn place(&mut self, i: usize, len: usize) -> (bool, Option<usize>, Option<(usize, char)>, usize) {
+        let tier = self.tiers[..self.ntiers].iter().find(|&&(idx, _)| idx == i);
+        let sep = tier.is_some() && i > 0;
+        let tag = tier.and_then(|&(_, t)| t);
+        let need = usize::from(self.x > 0) + if sep { 2 } else { 0 } + if tag.is_some() { 2 } else { 0 } + len;
         let wrap = self.x > 0 && self.x + need > self.w;
         if wrap {
             self.row += 1;
@@ -172,8 +181,13 @@ impl CoreWrap {
             self.x += 2;
             self.x - 2
         });
+        let tag_pos = tag.map(|ch| {
+            let tx = self.x;
+            self.x += 2;
+            (tx, ch)
+        });
         let x = self.x;
         self.x += len;
-        (wrap, sep_x, x)
+        (wrap, sep_x, tag_pos, x)
     }
 }

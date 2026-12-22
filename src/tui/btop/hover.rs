@@ -758,7 +758,7 @@ pub(super) fn draw_core_cpu_hover(
     r: Rect,
     w: usize,
     col: usize,
-    core_i: usize,
+    core_lbl: &str,
     src: &dyn Src,
     temp_src: Option<&dyn Src>,
     bottom_left_keep: usize,
@@ -771,7 +771,7 @@ pub(super) fn draw_core_cpu_hover(
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
     let v = read_src(src, n, idx, z_bucket);
     let vs = fmt_pct_opt(v);
-    let lbl = sf!(16, "C{core_i} ");
+    let lbl = sf!(16, "{core_lbl} ");
     if let Some(c) = temp_src.and_then(|ts| read_src(ts, n, idx, z_bucket)) {
         let ts = cx.temp(c);
         let tst = cx.temp_style(c);
