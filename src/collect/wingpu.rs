@@ -591,10 +591,11 @@ pub(crate) fn write_nvml_info(out: &mut String, idx: usize, name: &str) {
 }
 
 /// Append `gpu.g{idx}` and `gpu_series.g{idx}` lines for a generic DXGI/D3DKMT GPU.
-pub(crate) fn write_generic_info(out: &mut String, idx: usize, name: &str, vendor: &str, power: Option<&str>) {
+pub(crate) fn write_generic_info(out: &mut String, idx: usize, name: &str, vendor: &str, power: Option<&str>, temp: Option<&str>) {
     use std::fmt::Write as _;
     let pw = power.unwrap_or("");
-    let _ = writeln!(out, "gpu.g{idx}={name}\ngpu_series.g{idx}={vendor},g{idx}.u,g{idx}.mem,g{idx}.memt,{pw},");
+    let tp = temp.unwrap_or("");
+    let _ = writeln!(out, "gpu.g{idx}={name}\ngpu_series.g{idx}={vendor},g{idx}.u,g{idx}.mem,g{idx}.memt,{pw},{tp}");
 }
 
 /// Write a generic DXGI/D3DKMT GPU sample into `s`.
@@ -1587,7 +1588,7 @@ mod tests {
 
         let mut info_text = String::from("os=windows\n");
         write_nvml_info(&mut info_text, 0, "RTX 4090");
-        write_generic_info(&mut info_text, 1, "Intel(R) UHD Graphics 770", vendor_name(VENDOR_INTEL), Some("p.gpu"));
+        write_generic_info(&mut info_text, 1, "Intel(R) UHD Graphics 770", vendor_name(VENDOR_INTEL), Some("p.gpu"), Some("g1.t"));
         let info = crate::proto::info::Info::parse(info_text.as_bytes());
         let gpus = info.gpus();
         assert_eq!(gpus.len(), 2);
@@ -1607,7 +1608,7 @@ mod tests {
         assert_eq!(gpus[1].mem_used.as_deref(), Some("g1.mem"));
         assert_eq!(gpus[1].mem_total.as_deref(), Some("g1.memt"));
         assert_eq!(gpus[1].power.as_deref(), Some("p.gpu"));
-        assert_eq!(gpus[1].temp, None);
+        assert_eq!(gpus[1].temp.as_deref(), Some("g1.t"));
 
         let npu_ids = register_npu_series(&mut reg);
         assert_eq!(reg.get(npu_ids[0]).name, "npu.u");

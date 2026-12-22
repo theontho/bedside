@@ -793,6 +793,243 @@ pub(crate) fn wide_eq_ascii_ci(wide: &[u16], target_lower: &[u8]) -> bool {
     wide.len() == target_lower.len() && wide.iter().zip(target_lower).all(|(&w, &t)| w < 0x80 && (w as u8).to_ascii_lowercase() == t)
 }
 
+// ---------------------------------------------------------------- ACPI DSDT/SSDT ThermalZone _STR & iStat-style names
+
+/// Decode an ACPI AML `PkgLength` starting at `aml[off]`, returning
+/// `(header_bytes, pkg_len)` bounded by `aml.len() - off`.
+fn aml_pkg_len(aml: &[u8], off: usize) -> Option<(usize, usize)> {
+    let lead = *aml.get(off)?;
+    let extra = (lead >> 6) as usize;
+    let hdr = 1 + extra;
+    if off.checked_add(hdr)? > aml.len() {
+        return None;
+    }
+    let len = if extra == 0 {
+        usize::from(lead & 0x3F)
+    } else {
+        let mut v = usize::from(lead & 0x0F);
+        for i in 0..extra {
+            v |= usize::from(aml[off + 1 + i]) << (4 + i * 8);
+        }
+        v
+    };
+    (len >= hdr).then_some((hdr, len))
+}
+
+/// Extract ACPI `ThermalZone` `_STR` description strings from an ACPI DSDT or
+/// SSDT AML table into `out` (keyed by uppercase 4-char NameSeg without
+/// trailing `_`, e.g. `"TZ0"` -> `"CPU Cluster 0 Thermal Zone"`).
+pub(crate) fn parse_acpi_thermal_zone_strs(aml: &[u8], out: &mut std::collections::BTreeMap<String, String>) {
+    if aml.len() < 44 {
+        return;
+    }
+    let mut p = 36usize; // skip 36-byte ACPI SDT header
+    while p + 8 <= aml.len() {
+        // AML ExtOpPrefix (0x5B) + ThermalZoneOp (0x85)
+        if aml[p] != 0x5B || aml[p + 1] != 0x85 {
+            p += 1;
+            continue;
+        }
+        let pkg_start = p + 2;
+        let Some((hdr, pkg_len)) = aml_pkg_len(aml, pkg_start) else {
+            p += 2;
+            continue;
+        };
+        let pkg_end = pkg_start.saturating_add(pkg_len).min(aml.len());
+        let name_off = pkg_start + hdr;
+        if name_off + 4 > pkg_end {
+            p += 2;
+            continue;
+        }
+        let raw_seg = &aml[name_off..name_off + 4];
+        let valid_seg = raw_seg[0].is_ascii_uppercase() || raw_seg[0] == b'_';
+        let valid_rest = raw_seg[1..].iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
+        if !valid_seg || !valid_rest {
+            p += 2;
+            continue;
+        }
+        let zone_seg = std::str::from_utf8(raw_seg).unwrap_or("").trim_end_matches('_').to_ascii_uppercase();
+        if !zone_seg.is_empty() && !out.contains_key(&zone_seg) {
+            // Search inside this ThermalZone's package for `_STR` followed by
+            // a UTF-16LE Unicode string buffer (ACPI spec §6.1.10).
+            let mut k = name_off + 4;
+            while k + 8 < pkg_end {
+                if &aml[k..k + 4] == b"_STR" {
+                    let scan_end = (k + 40).min(pkg_end);
+                    let mut u = k + 4;
+                    while u + 6 <= scan_end {
+                        if (0x20..0x7F).contains(&aml[u]) && aml[u + 1] == 0 {
+                            let mut s = String::new();
+                            let mut uu = u;
+                            while uu + 1 < pkg_end && s.len() < 96 {
+                                let lo = aml[uu];
+                                let hi = aml[uu + 1];
+                                if lo == 0 && hi == 0 {
+                                    break;
+                                }
+                                if (0x20..0x7F).contains(&lo) && hi == 0 {
+                                    s.push(lo as char);
+                                    uu += 2;
+                                } else {
+                                    s.clear();
+                                    break;
+                                }
+                            }
+                            let trimmed = s.trim();
+                            if trimmed.len() >= 3 {
+                                out.insert(zone_seg.clone(), trimmed.to_string());
+                                break;
+                            }
+                        }
+                        u += 1;
+                    }
+                    break;
+                }
+                k += 1;
+            }
+        }
+        p = pkg_end.max(p + 2);
+    }
+}
+
+/// Extract the trailing ACPI segment of a PerfLib thermal zone path
+/// (e.g. `r"\_SB.TZ37"` -> `"TZ37"`, `r"\_TZ.THM0"` -> `"THM0"`).
+pub(crate) fn acpi_zone_seg(raw_path: &str) -> String {
+    let tail = raw_path.rsplit(['.', '\\']).next().unwrap_or(raw_path);
+    tail.trim().trim_end_matches('_').to_ascii_uppercase()
+}
+
+/// Strip noisy trailing words (`Thermal Zone`, `Thermal Sensor`, `Zone`, etc.)
+/// case-insensitively.
+fn strip_thermal_suffixes(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        let lo = trimmed.to_ascii_lowercase();
+        let cut = [" thermal zone", " thermal sensor", " temperature sensor", " temp sensor", " thermal", " sensor", " zone"]
+            .iter()
+            .find_map(|suf| lo.ends_with(suf).then(|| trimmed.len() - suf.len()));
+        match cut {
+            Some(n) if n > 0 => s = &trimmed[..n],
+            _ => return trimmed,
+        }
+    }
+}
+
+/// Map a Windows ACPI thermal zone path (plus optional DSDT/SSDT `_STR`
+/// description) to a canonical `bedside-proto` sensor group (`"cpu"`, `"gpu"`,
+/// `"soc"`, `"memory"`, `"drives"`, `"battery"`, `"board"`) and an
+/// iStat Menus–style friendly label.
+pub(crate) fn friendly_acpi_zone(raw_path: &str, acpi_str: Option<&str>) -> (&'static str, String) {
+    if let Some(raw_str) = acpi_str.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean = strip_thermal_suffixes(raw_str);
+        let lo = clean.to_ascii_lowercase();
+
+        // Well-known Snapdragon / Qualcomm / OEM ACPI _STR descriptions
+        if lo == "soc cpu" || lo == "cpu die" || lo == "cpu package" || lo == "cpu" {
+            return ("cpu", "CPU Die".into());
+        }
+        if lo == "gpu" || lo == "gpu die" {
+            return ("gpu", "GPU Die".into());
+        }
+        if lo == "nsp" || lo == "nsp0" || lo == "cdsp" || lo == "npu" {
+            return ("soc", "NPU".into());
+        }
+        if let Some(rest) = lo.strip_prefix("qmx")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            return ("soc", format!("SoC Matrix {rest}"));
+        }
+        if lo == "qc_tz" || lo == "qctz" {
+            return ("soc", "SoC Thermal".into());
+        }
+        if lo.contains("internal tsens") || lo.contains("all internal") {
+            return ("soc", "SoC Peak".into());
+        }
+        // Board reference designator with parenthesized target, e.g. "U5000(CPU)"
+        if let Some((prefix, inside)) = clean.split_once('(')
+            && let Some(target) = inside.strip_suffix(')')
+        {
+            let p = prefix.trim();
+            let t = target.trim();
+            let tlo = t.to_ascii_lowercase();
+            if tlo == "cpu" {
+                return ("cpu", if p.is_empty() { "CPU Proximity".into() } else { format!("CPU Proximity ({p})") });
+            }
+            if tlo == "gpu" {
+                return ("gpu", if p.is_empty() { "GPU Proximity".into() } else { format!("GPU Proximity ({p})") });
+            }
+            if tlo == "ssd" || tlo == "nvme" {
+                return ("drives", if p.is_empty() { "SSD Proximity".into() } else { format!("SSD Proximity ({p})") });
+            }
+            if tlo == "mem" || tlo == "ddr" || tlo == "ram" {
+                return ("memory", if p.is_empty() { "Memory Proximity".into() } else { format!("Memory Proximity ({p})") });
+            }
+        }
+        // Generic classification by meaningful keywords
+        if lo.contains("cpu") || lo.contains("core") || lo.contains("processor") || lo.contains("package") {
+            return ("cpu", clean.to_string());
+        }
+        if lo.contains("gpu") || lo.contains("gfx") || lo.contains("graphics") || lo.contains("adreno") {
+            return ("gpu", clean.to_string());
+        }
+        if lo.contains("npu") || lo.contains("nsp") || lo.contains("neural") || lo.contains("soc") {
+            return ("soc", clean.to_string());
+        }
+        if lo.contains("ddr") || lo.contains("dram") || lo.contains("dimm") || lo.contains("memory") {
+            return ("memory", clean.to_string());
+        }
+        if lo.contains("nvme") || lo.contains("ssd") || lo.contains("disk") || lo.contains("storage") {
+            return ("drives", clean.to_string());
+        }
+        if lo.contains("batt") {
+            return ("battery", clean.to_string());
+        }
+        if lo.contains("wlan") || lo.contains("wifi") || lo.contains("wi-fi") {
+            return ("board", "Wi-Fi".into());
+        }
+        if !clean.is_empty() {
+            return ("board", clean.to_string());
+        }
+    }
+
+    // Fallback when firmware provides no `_STR`: turn `\_SB.TZ00` / `\_TZ.THM0`
+    // into clean human labels instead of raw ACPI backslash paths.
+    let seg = acpi_zone_seg(raw_path);
+    if let Some(num) = seg.strip_prefix("TZ").or_else(|| seg.strip_prefix("THM"))
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+    {
+        let n = num.parse::<u32>().unwrap_or(0);
+        return ("board", format!("Thermal Zone {n}"));
+    }
+    if seg.starts_with("CPU") {
+        return ("cpu", format!("CPU ({seg})"));
+    }
+    if seg.starts_with("GPU") || seg.starts_with("GFX") {
+        return ("gpu", format!("GPU ({seg})"));
+    }
+    if seg.starts_with("BAT") {
+        return ("battery", format!("Battery ({seg})"));
+    }
+    if seg.starts_with("SSD") || seg.starts_with("NVME") {
+        return ("drives", format!("SSD ({seg})"));
+    }
+    if seg.starts_with("MEM") || seg.starts_with("DDR") {
+        return ("memory", format!("Memory ({seg})"));
+    }
+    if seg.starts_with("SKIN") {
+        return ("board", "Chassis Skin".into());
+    }
+    if seg.starts_with("PCH") {
+        return ("board", "Chipset (PCH)".into());
+    }
+    if seg.starts_with("VRM") {
+        return ("board", "VRM".into());
+    }
+    if !seg.is_empty() { ("board", seg) } else { ("board", raw_path.to_string()) }
+}
+
 // ---------------------------------------------------------------- pure hot-path helpers
 
 /// Initial `SystemProcessInformation` buffer size in 8-byte words (512 KiB).
@@ -1060,6 +1297,16 @@ mod imp {
         SystemPerformanceInformation,
     };
     use std::ffi::c_void;
+
+    /// Read ACPI DSDT/SSDT `_STR` thermal zone descriptions once at startup
+    /// (unprivileged registry read of `HKLM\HARDWARE\ACPI\{DSDT,SSDT}`).
+    pub(crate) fn query_acpi_thermal_names() -> std::collections::BTreeMap<String, String> {
+        let mut map = std::collections::BTreeMap::new();
+        for tbl in crate::win::read_acpi_tables() {
+            parse_acpi_thermal_zone_strs(&tbl, &mut map);
+        }
+        map
+    }
 
     /// Query `GetSystemCpuSetInformation` to classify efficiency vs performance
     /// cores on heterogeneous Windows CPUs (Snapdragon X/X2, Intel Hybrid, AMD).
@@ -1770,7 +2017,8 @@ mod imp {
 
 #[cfg(windows)]
 pub(crate) use imp::{
-    WinBatteryReader, WinWifi, on_removable_bus, query_cpu_clusters, query_drive_temps, query_drive_temps_into, query_nvme_smart, query_sys_perf_info,
+    WinBatteryReader, WinWifi, on_removable_bus, query_acpi_thermal_names, query_cpu_clusters, query_drive_temps, query_drive_temps_into, query_nvme_smart,
+    query_sys_perf_info,
 };
 
 // ---------------------------------------------------------------- account names
@@ -2303,5 +2551,57 @@ mod tests {
         // Truncated / bogus size stops cleanly
         assert_eq!(parse_cpu_sets(&[0u8; 10]), CpuClusters::default());
         assert_eq!(parse_cpu_sets(&[4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), CpuClusters::default());
+    }
+
+    #[test]
+    fn parses_acpi_thermal_zone_strs_and_friendly_names() {
+        // Synthetic DSDT with three ThermalZone packages carrying _STR UTF-16LE buffers
+        let make_tz = |seg: &[u8; 4], desc: &str| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(seg);
+            body.extend_from_slice(b"_STR");
+            body.push(0x11); // BufferOp
+            body.push(0x00); // placeholder
+            for ch in desc.encode_utf16().chain(Some(0)) {
+                body.extend_from_slice(&ch.to_le_bytes());
+            }
+            let mut tz = vec![0x5B, 0x85];
+            if 1 + body.len() < 64 {
+                tz.push((1 + body.len()) as u8);
+            } else {
+                let pkg_len = 2 + body.len();
+                tz.push(0x40 | (pkg_len & 0x0F) as u8);
+                tz.push((pkg_len >> 4) as u8);
+            }
+            tz.extend_from_slice(&body);
+            tz
+        };
+        let mut aml = vec![0u8; 36]; // ACPI SDT header
+        aml.extend_from_slice(&make_tz(b"TZ0_", "CPU Cluster 0 Thermal Zone"));
+        aml.extend_from_slice(&make_tz(b"TZ6_", "GPU Thermal Zone"));
+        aml.extend_from_slice(&make_tz(b"TZ11", "NSP Thermal Zone"));
+        let mut map = std::collections::BTreeMap::new();
+        parse_acpi_thermal_zone_strs(&aml, &mut map);
+        assert_eq!(map.get("TZ0").map(String::as_str), Some("CPU Cluster 0 Thermal Zone"));
+        assert_eq!(map.get("TZ6").map(String::as_str), Some("GPU Thermal Zone"));
+        assert_eq!(map.get("TZ11").map(String::as_str), Some("NSP Thermal Zone"));
+
+        // Truncated AML never panics
+        let mut empty = std::collections::BTreeMap::new();
+        parse_acpi_thermal_zone_strs(&[0x5B, 0x85, 0xFF], &mut empty);
+        assert!(empty.is_empty());
+
+        // Friendly iStat-style names & canonical groups
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ0", Some("CPU Cluster 0 Thermal Zone")), ("cpu", "CPU Cluster 0".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ37", Some("SOC CPU")), ("cpu", "CPU Die".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ33", Some("U5000(CPU)")), ("cpu", "CPU Proximity (U5000)".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ6", Some("GPU Thermal Zone")), ("gpu", "GPU Die".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ11", Some("NSP Thermal Zone")), ("soc", "NPU".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ3", Some("QMX0 Thermal Zone")), ("soc", "SoC Matrix 0".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ91", Some("QC_TZ")), ("soc", "SoC Thermal".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ99", Some("Critical Thermal Zones for All Internal TSENS")), ("soc", "SoC Peak".into()));
+        assert_eq!(friendly_acpi_zone(r"\_TZ.TZ00", None), ("board", "Thermal Zone 0".into()));
+        assert_eq!(friendly_acpi_zone(r"\_TZ.THM1", None), ("board", "Thermal Zone 1".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.PCI0.EC.SKIN", None), ("board", "Chassis Skin".into()));
     }
 }

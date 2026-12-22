@@ -161,6 +161,8 @@ pub struct Win {
     generic_gpu_ids: Vec<(usize, [u32; 3])>,
     /// optional (gN.enc, gN.dec) series ids per generic GPU with video engines
     generic_gpu_enc_dec: Vec<(Option<u32>, Option<u32>)>,
+    /// optional `g{gi}.t` series id for a lone generic GPU with an ACPI GPU thermal zone
+    generic_gpu_temp_id: Option<u32>,
     npu: Option<WinNpu>,
     npu_ids: Option<[u32; 3]>,
     id: Ids,
@@ -261,6 +263,7 @@ impl Win {
             generic_gpu: None,
             generic_gpu_ids: Vec::new(),
             generic_gpu_enc_dec: Vec::new(),
+            generic_gpu_temp_id: None,
             npu: None,
             npu_ids: None,
             id: Ids::default(),
@@ -279,7 +282,7 @@ impl Win {
             power_buf: Vec::new(),
             mhz_last: None,
             queries: Queries::default(),
-            readings: Readings::default(),
+            readings: Readings::with_zone_names(winsensors::query_acpi_thermal_names()),
             fs: Fs::default(),
             cpu_name: String::new(),
             // SAFETY: no arguments.
@@ -360,6 +363,7 @@ impl Win {
         self.nv_mem.clear();
         self.generic_gpu_ids.clear();
         self.generic_gpu_enc_dec.clear();
+        self.generic_gpu_temp_id = None;
         self.nv = Nvml::load();
         if let Some(nv) = &mut self.nv {
             nv.keep_slots(&mut self.gpu_known);
@@ -477,6 +481,14 @@ impl Win {
         let on_battery = self.batt_ids.is_some_and(|ids| s.get(ids[1]) == 0);
         let actual = self.queries.sample(&mut self.readings, on_battery, medium_tick);
         self.readings.record(reg, s);
+        if self.nv.is_none()
+            && self.generic_gpu_ids.len() == 1
+            && let Some(gt) = self.readings.gpu_temp()
+        {
+            let gi = self.generic_gpu_ids[0].0;
+            let tid = *self.generic_gpu_temp_id.get_or_insert_with(|| reg.add(&format!("g{gi}.t"), 1));
+            s.set_f(tid, 1, gt);
+        }
         if actual.is_some() || medium_tick {
             self.mhz_last = actual.or_else(|| cpu_mhz(self.ncores.max(1), &mut self.power_buf));
         }
@@ -1040,9 +1052,9 @@ impl Win {
             for i in 0..nv.n() {
                 let ids = self.nv_ids[i];
                 let name = nv.dev_name(i);
-                crate::sensors::write_row(out, "gpu", &format!("{name} temperature"), "C", sval(ids[6]), None);
-                crate::sensors::write_row(out, "gpu", &format!("{name} fan"), "%", sval(ids[10]), Some(100.0));
-                crate::sensors::write_row(out, "gpu", &format!("{name} power"), "W", sval(ids[4]), sval(ids[5]));
+                crate::sensors::write_row(out, "gpu", &format!("{name} Die"), "C", sval(ids[6]), None);
+                crate::sensors::write_row(out, "gpu", &format!("{name} Fan"), "%", sval(ids[10]), Some(100.0));
+                crate::sensors::write_row(out, "gpu", &format!("{name} Power"), "W", sval(ids[4]), sval(ids[5]));
             }
         }
         if self.batt_ids.is_some() {
@@ -1079,9 +1091,11 @@ impl Win {
             }
         }
         if let Some(gg) = &self.generic_gpu {
-            let p_gpu = (self.nv.is_none() && self.generic_gpu_ids.len() == 1 && self.readings.has_gpu_power()).then_some("p.gpu");
+            let single = self.nv.is_none() && self.generic_gpu_ids.len() == 1;
+            let p_gpu = (single && self.readings.has_gpu_power()).then_some("p.gpu");
+            let t_gpu = (single && self.generic_gpu_temp_id.is_some()).then(|| format!("g{}.t", self.generic_gpu_ids[0].0));
             for (k, &(gi, _)) in self.generic_gpu_ids.iter().enumerate() {
-                wingpu::write_generic_info(out, gi, gg.dev_name(k), gg.dev_vendor(k), p_gpu);
+                wingpu::write_generic_info(out, gi, gg.dev_name(k), gg.dev_vendor(k), p_gpu, t_gpu.as_deref());
             }
         }
         if let Some(npu) = &self.npu {

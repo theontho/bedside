@@ -193,6 +193,88 @@ pub fn reg_string(key: &str, value: &str) -> Option<String> {
     Some(from_wide(&buf).trim().to_string())
 }
 
+/// Read ACPI DSDT and SSDT binary firmware tables from
+/// `HKLM\HARDWARE\ACPI\{DSDT,SSDT}` (readable without administrator rights).
+/// Bounded by depth, table count, and per-table size.
+pub fn read_acpi_tables() -> Vec<Vec<u8>> {
+    struct RegKey(HKEY);
+    impl Drop for RegKey {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: owned HKEY from RegOpenKeyExW.
+                unsafe { RegCloseKey(self.0) };
+            }
+        }
+    }
+    const MAX_TABLES: usize = 16;
+    const MAX_TABLE_BYTES: usize = 4 * 1024 * 1024;
+    fn walk(key: HKEY, depth: usize, out: &mut Vec<Vec<u8>>) {
+        if depth > 4 || out.len() >= MAX_TABLES {
+            return;
+        }
+        // Check REG_BINARY values at this leaf key.
+        let mut vname = [0u16; 128];
+        for idx in 0..16u32 {
+            if out.len() >= MAX_TABLES {
+                return;
+            }
+            let mut vlen = vname.len() as u32;
+            let mut ty = 0u32;
+            let mut dlen = 0u32;
+            // SAFETY: valid HKEY and out-pointers; null data queries size.
+            let rc = unsafe { RegEnumValueW(key, idx, vname.as_mut_ptr(), &mut vlen, std::ptr::null_mut(), &mut ty, std::ptr::null_mut(), &mut dlen) };
+            if rc != 0 {
+                break;
+            }
+            if ty == REG_BINARY && (36..=MAX_TABLE_BYTES).contains(&(dlen as usize)) {
+                let mut buf = vec![0u8; dlen as usize];
+                let mut vlen2 = vname.len() as u32;
+                let mut dlen2 = dlen;
+                // SAFETY: buf holds dlen2 writable bytes.
+                let rc2 = unsafe { RegEnumValueW(key, idx, vname.as_mut_ptr(), &mut vlen2, std::ptr::null_mut(), &mut ty, buf.as_mut_ptr(), &mut dlen2) };
+                if rc2 == 0 {
+                    buf.truncate((dlen2 as usize).min(buf.len()));
+                    out.push(buf);
+                }
+            }
+        }
+        // Recurse into subkeys (OEM / TableId / Revision).
+        let mut sname = [0u16; 128];
+        for idx in 0..32u32 {
+            if out.len() >= MAX_TABLES {
+                return;
+            }
+            let mut slen = sname.len() as u32;
+            // SAFETY: valid HKEY and writable subkey name buffer.
+            let rc = unsafe {
+                RegEnumKeyExW(key, idx, sname.as_mut_ptr(), &mut slen, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+            };
+            if rc != 0 {
+                break;
+            }
+            let n = (slen as usize).min(sname.len().saturating_sub(1));
+            sname[n] = 0;
+            let mut sub: HKEY = std::ptr::null_mut();
+            // SAFETY: sname is NUL-terminated.
+            if unsafe { RegOpenKeyExW(key, sname.as_ptr(), 0, KEY_READ, &mut sub) } == 0 && !sub.is_null() {
+                let sub = RegKey(sub);
+                walk(sub.0, depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for root in [r"HARDWARE\ACPI\DSDT", r"HARDWARE\ACPI\SSDT"] {
+        let w = wide(root);
+        let mut h: HKEY = std::ptr::null_mut();
+        // SAFETY: w is NUL-terminated.
+        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, w.as_ptr(), 0, KEY_READ, &mut h) } == 0 && !h.is_null() {
+            let h = RegKey(h);
+            walk(h.0, 0, &mut out);
+        }
+    }
+    out
+}
+
 /// An owned kernel handle (a process, token, file, event or pipe), closed on Drop.
 pub struct Handle(pub HANDLE);
 

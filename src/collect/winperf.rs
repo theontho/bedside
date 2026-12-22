@@ -130,17 +130,17 @@ fn pair<'a>(map: &'a mut BTreeMap<String, Pair>, name: &str) -> &'a mut Pair {
 const SYSTEM_RAIL_IDX: usize = 4;
 
 const RAILS: [(&str, &str, &str); 6] = [
-    ("cpu_cluster_", "p.cpu", "CPU"),
+    ("cpu_cluster_", "p.cpu", "CPU Package"),
     ("gpu", "p.gpu", "GPU"),
     ("npu", "p.npu", "NPU"),
-    ("memory", "p.dram", "DRAM"),
-    ("system", "p.sys", "System"),
-    ("psu_usb", "p.in", "Adapter input"),
+    ("memory", "p.dram", "Memory"),
+    ("system", "p.sys", "System Total"),
+    ("psu_usb", "p.in", "DC In"),
 ];
 
 /// Additional SoC rails (Snapdragon X / X2, etc.) shown in the Sensors panel
 /// without adding redundant power series or double-counting into `p.sys`.
-const EXTRA_RAILS: [(&str, &str); 4] = [("soc", "SoC"), ("infra", "Infra"), ("multimedia", "Multimedia"), ("usbc_total", "USB-C")];
+const EXTRA_RAILS: [(&str, &str); 4] = [("soc", "SoC Total"), ("infra", "SoC Fabric"), ("multimedia", "Media Engine"), ("usbc_total", "USB-C")];
 
 fn rail(name: &str) -> Option<usize> {
     let key = if let Some(cluster) = name.strip_prefix("cpu_cluster_") {
@@ -181,6 +181,8 @@ pub(super) struct Readings {
     cores: BTreeMap<String, Pair>,
     meters: BTreeMap<String, Pair>,
     zones: Vec<(String, f64)>,
+    /// ACPI DSDT/SSDT `_STR` descriptions keyed by uppercase NameSeg (e.g. "TZ6" -> "GPU Thermal Zone").
+    zone_names: BTreeMap<String, String>,
     passive_min: Option<u64>,
     throttle_reasons: u64,
     watts: [Option<f64>; RAILS.len()],
@@ -191,6 +193,20 @@ pub(super) struct Readings {
 }
 
 impl Readings {
+    pub(super) fn with_zone_names(zone_names: BTreeMap<String, String>) -> Self {
+        Self { zone_names, ..Default::default() }
+    }
+
+    fn resolve_zone(&self, raw_path: &str) -> (&'static str, String) {
+        let seg = super::winsensors::acpi_zone_seg(raw_path);
+        super::winsensors::friendly_acpi_zone(raw_path, self.zone_names.get(&seg).map(String::as_str))
+    }
+
+    /// Hottest active GPU thermal zone (when firmware identifies one via ACPI `_STR`,
+    /// e.g. Snapdragon X2 Elite `TZ6` = `"GPU Thermal Zone"`).
+    pub(super) fn gpu_temp(&self) -> Option<f64> {
+        self.zones.iter().filter_map(|(name, c)| (self.resolve_zone(name).0 == "gpu").then_some(*c)).reduce(f64::max)
+    }
     fn update(&mut self, data: &[u8], order: &[Counter], on_battery: bool) -> Option<f64> {
         let mut nz = 0;
         let mut min_passive: Option<u64> = None;
@@ -295,7 +311,15 @@ impl Readings {
     }
 
     pub(super) fn record(&mut self, reg: &mut Registry, s: &mut Sample) {
-        if let Some(t) = self.zones.iter().map(|z| z.1).reduce(f64::max) {
+        // Prefer the hottest explicitly CPU-labelled ACPI thermal zone when
+        // DSDT `_STR` identifies CPU zones, falling back to hottest active zone.
+        let cpu_t = self
+            .zones
+            .iter()
+            .filter_map(|(name, c)| (self.resolve_zone(name).0 == "cpu").then_some(*c))
+            .reduce(f64::max)
+            .or_else(|| self.zones.iter().map(|z| z.1).reduce(f64::max));
+        if let Some(t) = cpu_t {
             s.set_f(*self.temp_id.get_or_insert_with(|| reg.add("t.cpu", 1)), 1, t);
         }
         if let Some(lvl) = thermal_level(self.passive_min, self.throttle_reasons) {
@@ -324,10 +348,11 @@ impl Readings {
             crate::sensors::write_row(out, "power", label, "W", w, None);
         }
         for (name, c) in &self.zones {
-            crate::sensors::write_row(out, "thermal zones", name, "C", Some(*c), None);
+            let (group, label) = self.resolve_zone(name);
+            crate::sensors::write_row(out, group, &label, "C", Some(*c), None);
         }
         if let Some(p) = self.passive_min.filter(|&p| p < 100) {
-            crate::sensors::write_row(out, "thermal zones", "Passive limit", "%", Some(p as f64), Some(100.0));
+            crate::sensors::write_row(out, "cpu", "Thermal Limit", "%", Some(p as f64), Some(100.0));
         }
     }
 }
@@ -640,7 +665,7 @@ mod tests {
         }
         let mut out = String::new();
         r.write_sensors(&mut out);
-        assert!(out.contains("\\_SB.TZ99") && !out.contains("TZ90") && out.contains("Adapter input"));
+        assert!(out.contains("board\tThermal Zone 99\tC\t") && !out.contains("Thermal Zone 90") && out.contains("DC In"), "{out}");
         assert_eq!(r.update(SECOND, ORDER, false), None);
         assert!(r.watts.iter().all(Option::is_none));
         r.update(FIRST, ORDER, false); // reset
@@ -774,15 +799,26 @@ mod tests {
         assert_eq!(thermal_level(Some(50), 0), Some(3));
         assert_eq!(thermal_level(Some(0), 0), Some(3));
 
-        // Extra Snapdragon X2 SoC rails (soc, infra, multimedia, usbc_total)
-        // are parsed from real captures into Sensors without double-counting p.sys.
-        let mut r = Readings::default();
+        // Extra Snapdragon X2 SoC rails and DSDT-resolved iStat-style names + GPU temp
+        let mut names = BTreeMap::new();
+        names.insert("TZ0".into(), "CPU Cluster 0 Thermal Zone".into());
+        names.insert("TZ6".into(), "GPU Thermal Zone".into());
+        names.insert("TZ11".into(), "NSP Thermal Zone".into());
+        names.insert("TZ37".into(), "SOC CPU".into());
+        names.insert("TZ99".into(), "Critical Thermal Zones for All Internal TSENS".into());
+        let mut r = Readings::with_zone_names(names);
         r.update(FIRST, ORDER, false);
         r.update(SECOND, ORDER, false);
+        assert!(r.gpu_temp().is_some(), "expected GPU temp from TZ6");
         let mut sensors = String::new();
         r.write_sensors(&mut sensors);
-        assert!(sensors.contains("power\tSoC\tW\t"), "expected SoC rail in sensors:\n{sensors}");
-        assert!(sensors.contains("power\tInfra\tW\t"), "expected Infra rail in sensors:\n{sensors}");
+        assert!(sensors.contains("power\tSoC Total\tW\t"), "expected SoC Total rail in sensors:\n{sensors}");
+        assert!(sensors.contains("power\tSoC Fabric\tW\t"), "expected SoC Fabric rail in sensors:\n{sensors}");
+        assert!(sensors.contains("cpu\tCPU Cluster 0\tC\t"), "expected CPU Cluster 0:\n{sensors}");
+        assert!(sensors.contains("cpu\tCPU Die\tC\t"), "expected CPU Die:\n{sensors}");
+        assert!(sensors.contains("gpu\tGPU Die\tC\t"), "expected GPU Die:\n{sensors}");
+        assert!(sensors.contains("soc\tNPU\tC\t"), "expected NPU:\n{sensors}");
+        assert!(sensors.contains("soc\tSoC Peak\tC\t"), "expected SoC Peak:\n{sensors}");
 
         // Synthetic PerfLib V2 buffer with ACPI Power Meter only -> falls back to p.sys
         let build_single = |inst_name: &str, val: u64| -> Vec<u8> {
@@ -826,6 +862,6 @@ mod tests {
         assert_eq!(thermal_level(r2.passive_min, r2.throttle_reasons), Some(2));
         let mut s2 = String::new();
         r2.write_sensors(&mut s2);
-        assert!(s2.contains("thermal zones\tPassive limit\t%\t70\t100\n"), "{s2}");
+        assert!(s2.contains("cpu\tThermal Limit\t%\t70\t100\n"), "{s2}");
     }
 }

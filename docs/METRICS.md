@@ -152,14 +152,18 @@ Server 2016 and newer, which is what Rust supports):
   Processor Information's Actual Frequency across logical processors
   with a reading over the interval. Without it, `CallNtPowerInformation`
   every 5 s gives a rough clock that may miss turbo boost.
-- On machines that expose thermal zones, `t.cpu` is the hottest active
-  ACPI zone, and `thermal` reports the passive throttling level (`0` nominal,
-  `1` fair, `2` serious, `3` critical) from `% Passive Limit` and
-  `Throttle Reasons`. This is a proxy, not necessarily the CPU die: Windows
-  gives paths, not the locations of the sensors. Thermal Zone Information's
-  High Precision Temperature is in tenths of a kelvin; zero (inactive)
-  and readings outside 0–125 °C are ignored. The zones are read every
-  5 s and held between readings.
+- On machines that expose thermal zones, bedside reads ACPI DSDT/SSDT
+  `_STR` descriptions from `HKLM\HARDWARE\ACPI\{DSDT,SSDT}` (unprivileged)
+  to give zones friendly names and canonical groups (`cpu`, `gpu`, `soc`,
+  `board`, etc.) instead of raw ACPI paths. `t.cpu` tracks the hottest active
+  CPU zone (falling back to hottest active zone when firmware provides no
+  `_STR` descriptions), a dedicated GPU thermal zone (such as Qualcomm's
+  `GPU Thermal Zone`) feeds `g0.t` on single-iGPU hosts, and `thermal`
+  reports the passive throttling level (`0` nominal, `1` fair, `2` serious,
+  `3` critical) from `% Passive Limit` and `Throttle Reasons`. Thermal Zone
+  Information's High Precision Temperature is in tenths of a kelvin; zero
+  (inactive) and readings outside 0–125 °C are ignored. The zones are read
+  every 5 s and held between readings.
 - Where available, Energy Meter gives interval-average watts from changes
   in Energy (picowatt-hours) and Time (milliseconds). `p.cpu` sums the
   `cpu_cluster_*` rails; `p.gpu`, `p.npu`, `p.dram` and `p.sys` are the

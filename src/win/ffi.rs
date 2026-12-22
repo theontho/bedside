@@ -446,6 +446,8 @@ pub const DRIVE_REMOVABLE: u32 = 2;
 pub const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002_usize as HKEY;
 pub const RRF_RT_REG_SZ: u32 = 0x2;
 pub const RRF_RT_REG_DWORD: u32 = 0x10;
+pub const KEY_READ: u32 = 0x0002_0019;
+pub const REG_BINARY: u32 = 3;
 
 // computer name
 pub const ComputerNameDnsHostname: u32 = 1;
@@ -574,6 +576,19 @@ unsafe extern "system" {
 #[link(name = "advapi32")]
 unsafe extern "system" {
     pub fn RegGetValueW(key: HKEY, sub: *const u16, value: *const u16, flags: u32, ty: *mut u32, data: *mut c_void, n: *mut u32) -> i32;
+    pub fn RegOpenKeyExW(key: HKEY, sub: *const u16, opts: u32, sam: u32, out: *mut HKEY) -> i32;
+    pub fn RegEnumKeyExW(
+        key: HKEY,
+        idx: u32,
+        name: *mut u16,
+        name_len: *mut u32,
+        reserved: *mut u32,
+        class: *mut u16,
+        class_len: *mut u32,
+        last_write: *mut c_void,
+    ) -> i32;
+    pub fn RegEnumValueW(key: HKEY, idx: u32, name: *mut u16, name_len: *mut u32, reserved: *mut u32, ty: *mut u32, data: *mut u8, data_len: *mut u32) -> i32;
+    pub fn RegCloseKey(key: HKEY) -> i32;
 }
 
 #[link(name = "ntdll")]
