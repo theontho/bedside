@@ -9,12 +9,15 @@ without `--metrics` the per-core ones (`c.N`) are left out.
 every 30 s):
 - CPU: total, per core, the busiest core and how many cores are at or
   above 80 % (`cpu.max`, `cpu.nbusy`: single-thread saturation the average
-  hides), and the user/system/iowait/nice split; interrupt time, time stolen
-  by the hypervisor, context switches and interrupts every 30 s; 1/5/15-minute
-  load; mean frequency and per-core temperatures (Intel coretemp) every 5 s
-  (each core's own frequency is in the sensors box, not stored); PSI
-  pressure from the exact `total` counters, as % of time (`psi.*`) and as
-  stalled ms per second (`stall.*`).
+  hides), and the user/system/iowait/nice split; on hybrid/heterogeneous CPUs
+  (Snapdragon X/X2, Intel Hybrid, ARM big.LITTLE), efficiency, performance,
+  and super cluster averages (`cpu.e`, `cpu.p`, `cpu.s`, `cores.types`) and
+  per-tier clocks (`cpu.e.mhz`, `cpu.p.mhz`, `cpu.s.mhz`); interrupt time,
+  time stolen by the hypervisor, context switches and interrupts every 30 s;
+  1/5/15-minute load; mean frequency and per-core temperatures (Intel coretemp
+  or Qualcomm thermal zones) every 5 s (each core's own frequency is in the
+  sensors box, not stored); PSI pressure from the exact `total` counters, as %
+  of time (`psi.*`) and as stalled ms per second (`stall.*`).
 - Memory split like macOS: app, wired (unreclaimable kernel memory:
   SUnreclaim, kernel stacks, page tables, per-CPU), compressed (zram), cache
   and free; dirty, writeback, slab and huge pages every 30 s; swap and zram;
@@ -39,11 +42,19 @@ every 30 s):
   packets, errors and drops every 30 s, and TCP connections, opens and
   retransmissions for the whole machine. [Tunnels and virtual
   interfaces](#network-interfaces) are reported separately.
-- Wi-Fi signal and noise (`wifi.rssi`, `wifi.noise`) every 10 s.
-- Temperatures: the CPU (`t.cpu`; further packages `t.cpu1`, ...), NVMe and
-  SATA drives. A spinning disk that does no I/O is read only every 30
-  minutes, because reading it may keep it from going to standby.
-- Battery charge, AC state and time left (`batt`, `ac`, `batt.min`).
+- Wi-Fi signal, noise, link rate, channel utilization, and operating channel
+  (`wifi.rssi`, `wifi.noise`, `wifi.rate`, `wifi.cca`, `INFO` `wifi.channel`)
+  every 10 s via unprivileged `nl80211`, falling back to `/proc/net/wireless`
+  for signal and noise.
+- Temperatures and throttling: the CPU (`t.cpu`; further packages `t.cpu1`,
+  ...), NVMe and SATA drives (a spinning disk that does no I/O is read only
+  every 30 minutes, because reading it may keep it from going to standby),
+  and thermal throttling level (`thermal` 0–4) from
+  `/sys/class/thermal/cooling_device*`.
+- Battery charge, AC state, time left (`batt`, `ac`, `batt.min`), automatic
+  debounced AC/battery marks (`power: AC connected` / `power: on battery`),
+  and on laptops without an AC power sensor a battery-calibrated 2D CPU+GPU
+  AC power estimator (`INFO` `power_est`, `power_est.gpu`) marked with `≈`.
 - Raspberry Pi: GPU use (`v0.u`), the firmware's under-voltage alarm
   (`pi.uv`), and on Raspberry Pi 4 / 400 / CM4 (when no hardware power sensor
   is present) a software power model estimating whole-board AC wall power
@@ -70,11 +81,13 @@ every 30 s):
   or `gpu_busy_percent`, clock frequency (`iN.sm`), and on discrete GPUs
   power (`iN.pw` from `power1_*` or `energy1_input`), power limit (`iN.pl`),
   temperature (`iN.t`), and VRAM (`iN.mem`, `iN.memt`) where exposed in sysfs.
-- Qualcomm Snapdragon SoCs (Adreno GPU `qN.*` and Hexagon NPU `npu.u`, `t.npu`):
+- Qualcomm Snapdragon SoCs (Adreno GPU `qN.*`, Hexagon NPU `npu.u`/`t.npu`,
+  and Iris hardware video codec `media.dec`):
   unprivileged Adreno busy % and resident memory from `msm` DRM `fdinfo` (with
   devfreq runtime PM fallback), GPU clock (`qN.sm`), shared GPU memory budget
-  (`qN.memt`), per-core and multi-zone SoC/GPU/NPU temperatures, and Hexagon
-  CDSP online state; with the optional
+  (`qN.memt`), per-core and multi-zone SoC/GPU/NPU temperatures, V4L2 video
+  codec activity (`media.dec`, also supporting Venus/Hantro/RKVDEC), and
+  Hexagon CDSP online state; with the optional
   [bedside-read helper](../INSTALL.md#tier-1-bedside-read-cap_dac_read_search-open-and-drop),
   adds Hexagon NPU active % (`npu.u` from 19.2 MHz XO CDSP sleep residency) and
   authoritative global `msm` GEM resident memory (`q0.mem`).
@@ -87,12 +100,16 @@ every 30 s):
   (`p.pkg`) and DRAM (`p.dram`) readings. Fixture tests cover multi-socket
   summation, multiple child zones (`core` + `dram`), `psys`, `amd_energy`/`zenergy`,
   and legacy 4-field helpers.
-- Process count, and opt-in Linux cgroup v2 / systemd unit historical series
-  (`cg.<label>.cpu`, `.mem`, `.r`, `.w`) when `[cgroups]` is configured
-  (docs/CONFIG.md).
+- Process count, system-wide thread count (`procs.threads`), and opt-in Linux
+  cgroup v2 / systemd unit historical series (`cg.<label>.cpu`, `.mem`, `.r`,
+  `.w`) when `[cgroups]` is configured (docs/CONFIG.md).
 - Every hwmon sensor (temperatures, fans, voltages, currents, power) for the
-  sensors box; chassis fans (`fan.N`), the hottest motherboard sensor
-  (`t.board`) and battery power (`batt.w`) are also stored.
+  sensors box, plus devfreq memory/cache clocks (DDR Clock, DDR Demand,
+  System Cache/LLCC), display brightness, CPU governor, ACPI power profile,
+  battery charge limit, online USB-C PD supplies, and peripheral
+  (`scope=Device`) Bluetooth/HID batteries; chassis fans (`fan.N`), the
+  hottest motherboard sensor (`t.board`) and battery power (`batt.w`) are
+  also stored.
 
 **macOS** (every 2 s, no sudo):
 - CPU per core with efficiency/performance (and on 3-tier M6+ chips, super)

@@ -282,11 +282,15 @@ fn clean_app_scope(seg: &str) -> Option<String> {
     {
         base = head;
     }
-    if let Some(rest) = base.strip_prefix("flatpak-")
+    // Only strip a launcher prefix when its trailing `-` was a literal
+    // separator in `raw` (not an escaped `\x2d` belonging to the app ID,
+    // such as `app-sway\x2dnotification\x2dcenter-1a2b3c4d.scope`).
+    if let Some(rest) =
+        ["flatpak-", "Hyprland-", "hyprland-", "sway-", "niri-", "uwsm-"].into_iter().find_map(|p| raw.starts_with(p).then(|| base.strip_prefix(p)).flatten())
         && !rest.is_empty()
     {
         base = rest;
-    } else if let Some(rest) = base.strip_prefix("gnome-").or_else(|| base.strip_prefix("kde-"))
+    } else if let Some(rest) = ["gnome-", "kde-"].into_iter().find_map(|p| raw.starts_with(p).then(|| base.strip_prefix(p)).flatten())
         && rest.contains('.')
     {
         base = rest;
@@ -417,6 +421,12 @@ pub fn normalize_cgroup_label(relpath: &str) -> Option<String> {
             && let Some(clean) = clean_app_scope(seg)
         {
             return sanitize_cgroup_label(&clean);
+        }
+        if let Some(rest) = seg.strip_prefix("tmux-spawn-").and_then(|s| s.strip_suffix(".scope")) {
+            let parts: Vec<&str> = rest.split('-').collect();
+            if parts.len() == 5 && is_uuid_suffix(&parts) {
+                return Some("tmux".to_string());
+            }
         }
         if seg.ends_with(".service") || seg.ends_with(".scope") {
             return sanitize_cgroup_label(&unescape_systemd_unit(seg));

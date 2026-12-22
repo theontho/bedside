@@ -3339,6 +3339,35 @@ mod tests {
             parse_proc_cgroup_label("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.mozilla.firefox-12345.scope\n").as_deref(),
             Some("org.mozilla.firefox")
         );
+        assert_eq!(
+            parse_proc_cgroup_label("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-graphical.slice/app-Hyprland-foot-fee367ef.scope\n")
+                .as_deref(),
+            Some("foot")
+        );
+        assert_eq!(
+            parse_proc_cgroup_label(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-graphical.slice/app-Hyprland-omarchy\\x2ddrive\\x2dautomount-4faa4c88.scope\n"
+            )
+            .as_deref(),
+            Some("omarchy-drive-automount")
+        );
+        // Escaped hyphen belongs to the app ID, not a launcher prefix
+        assert_eq!(
+            parse_proc_cgroup_label("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-sway\\x2dnotification\\x2dcenter-1a2b3c4d.scope\n")
+                .as_deref(),
+            Some("sway-notification-center")
+        );
+        assert_eq!(
+            parse_proc_cgroup_label("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-sway-foot-1a2b3c4d.scope\n").as_deref(),
+            Some("foot")
+        );
+        assert_eq!(
+            parse_proc_cgroup_label(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-graphical.slice/tmux-spawn-0a72f41a-db34-47f5-ae86-33965b12c739.scope\n"
+            )
+            .as_deref(),
+            Some("tmux")
+        );
         assert_eq!(parse_proc_cgroup_label("0::/user.slice/user-1000.slice/user@1000.service/init.scope\n").as_deref(), Some("user@1000.service"));
         assert_eq!(parse_proc_cgroup_label("0::/init.scope\n").as_deref(), Some("init.scope"));
 

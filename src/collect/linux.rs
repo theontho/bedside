@@ -549,9 +549,33 @@ fn read_backlight_pct_in(root: &Path) -> Option<f64> {
     None
 }
 
+/// Human-friendly label for a peripheral (`scope=Device`) battery under
+/// `/sys/class/power_supply/*` (Bluetooth headset, mouse, keyboard, gamepad).
+fn friendly_device_battery_label(dir_name: &str, model_name: Option<&str>) -> String {
+    if let Some(m) = model_name {
+        let clean: String = m.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let trimmed = clean.trim();
+        if !trimmed.is_empty() {
+            return sys::str_prefix(trimmed, 48).trim_end().to_string();
+        }
+    }
+    if let Some(idx) = dir_name.strip_prefix("hidpp_battery_") {
+        return format!("HID device {idx}");
+    }
+    if let Some(idx) = dir_name.strip_prefix("wacom_battery_") {
+        return format!("Wacom battery {idx}");
+    }
+    if dir_name.starts_with("sony_controller_battery") || dir_name.starts_with("ps-controller-battery") {
+        return "PlayStation controller".into();
+    }
+    let clean: String = dir_name.chars().map(|c| if c == '_' || c.is_control() { ' ' } else { c }).collect();
+    sys::str_prefix(clean.trim(), 48).trim_end().to_string()
+}
+
 /// Write Linux devfreq memory/cache sensors (`ddr`, `llcc`, `ddr-qos`),
-/// display backlight, CPU governor / ACPI platform profile, and online USB-C PD
-/// power supply readings into the sensors panel output.
+/// display backlight, CPU governor / ACPI platform profile, online USB-C PD
+/// power supplies, and peripheral (`scope=Device`) Bluetooth/HID batteries
+/// into the sensors panel output.
 fn write_linux_extra_sensors(devfreq_root: &Path, ps_root: &Path, bl_root: &Path, cpu_root: &Path, acpi_profile: &Path, out: &mut String) {
     let read_mhz = |p: &Path| sys::read_small(p).and_then(|s| parse::parse_u64(&s)).filter(|&hz| hz > 0).map(|hz| hz as f64 / 1e6);
     if let Some(cur) = read_mhz(&devfreq_root.join("ddr/cur_freq")) {
@@ -594,16 +618,46 @@ fn write_linux_extra_sensors(devfreq_root: &Path, ps_root: &Path, bl_root: &Path
             sensors::write_text(out, "power", "Power preference", t);
         }
     }
-    // Online USB-C Power Delivery sources & battery charge-limit threshold.
+    // Online USB-C Power Delivery sources, battery charge-limit threshold, and
+    // peripheral (Bluetooth/HID, `scope == "Device"`) batteries.
     let mut ps_names = sys::list_dir(ps_root);
     ps_names.sort_unstable();
     let mut pd_idx = 0usize;
+    let mut periph_batts = 0usize;
+    let mut periph_labels: Vec<(String, usize)> = Vec::new();
     for name in ps_names {
         let base = ps_root.join(&name);
         let Some(ty) = sys::read_small(base.join("type")) else { continue };
         match ty.trim() {
             "Battery" => {
-                if let Some(lim) = sys::read_small(base.join("charge_control_end_threshold")).and_then(|s| parse::parse_u64(&s))
+                let is_device = sys::read_small(base.join("scope")).is_some_and(|s| s.trim() == "Device");
+                if is_device {
+                    if periph_batts >= 16 {
+                        continue;
+                    }
+                    let cap = sys::read_small(base.join("capacity")).and_then(|s| parse::parse_u64(&s)).filter(|&v| v <= 100);
+                    let level = sys::read_small(base.join("capacity_level"))
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
+                    if cap.is_none() && level.is_none() {
+                        continue;
+                    }
+                    let model = sys::read_small(base.join("model_name"));
+                    let base_lbl = friendly_device_battery_label(&name, model.as_deref());
+                    let lbl = if let Some((_, count)) = periph_labels.iter_mut().find(|(k, _)| k == &base_lbl) {
+                        *count += 1;
+                        format!("{base_lbl} {}", *count)
+                    } else {
+                        periph_labels.push((base_lbl.clone(), 1));
+                        base_lbl
+                    };
+                    if let Some(pct) = cap {
+                        sensors::write_row(out, "battery", &lbl, "%", Some(pct as f64), None);
+                    } else if let Some(lvl) = level {
+                        sensors::write_text(out, "battery", &lbl, &lvl);
+                    }
+                    periph_batts += 1;
+                } else if let Some(lim) = sys::read_small(base.join("charge_control_end_threshold")).and_then(|s| parse::parse_u64(&s))
                     && (1..100).contains(&lim)
                 {
                     sensors::write_row(out, "battery", "Charge limit", "%", Some(lim as f64), Some(100.0));
@@ -3785,6 +3839,18 @@ mod tests {
         put(&stmp.0, "acpi_profile", "balanced\n");
         put(&stmp.0, "ps/bat0/type", "Battery\n");
         put(&stmp.0, "ps/bat0/charge_control_end_threshold", "80\n");
+        put(&stmp.0, "ps/hidpp_battery_0/type", "Battery\n");
+        put(&stmp.0, "ps/hidpp_battery_0/scope", "Device\n");
+        put(&stmp.0, "ps/hidpp_battery_0/model_name", "MX Master 3S\n");
+        put(&stmp.0, "ps/hidpp_battery_0/capacity", "74\n");
+        put(&stmp.0, "ps/hidpp_battery_0/charge_control_end_threshold", "60\n");
+        put(&stmp.0, "ps/hidpp_battery_1/type", "Battery\n");
+        put(&stmp.0, "ps/hidpp_battery_1/scope", "Device\n");
+        put(&stmp.0, "ps/hidpp_battery_1/capacity_level", "High\n");
+        put(&stmp.0, "ps/hidpp_battery_2/type", "Battery\n");
+        put(&stmp.0, "ps/hidpp_battery_2/scope", "Device\n");
+        put(&stmp.0, "ps/hidpp_battery_2/model_name", "MX Master 3S\n");
+        put(&stmp.0, "ps/hidpp_battery_2/capacity", "50\n");
         put(&stmp.0, "ps/ucsi-source-psy-01/type", "USB\n");
         put(&stmp.0, "ps/ucsi-source-psy-01/online", "1\n");
         put(&stmp.0, "ps/ucsi-source-psy-01/voltage_now", "20000000\n");
@@ -3807,6 +3873,10 @@ mod tests {
         assert!(out.contains("power\tPower profile\t\tbalanced"), "{out}");
         assert!(out.contains("power\tCPU governor\t\tschedutil"), "{out}");
         assert!(out.contains("battery\tCharge limit\t%\t80"), "{out}");
+        assert!(!out.contains("battery\tCharge limit\t%\t60"), "{out}");
+        assert!(out.contains("battery\tMX Master 3S\t%\t74"), "{out}");
+        assert!(out.contains("battery\tMX Master 3S 2\t%\t50"), "{out}");
+        assert!(out.contains("battery\tHID device 1\t\tHigh"), "{out}");
         assert!(out.contains("power\tUSB-C PD\tW\t40"), "{out}");
     }
 

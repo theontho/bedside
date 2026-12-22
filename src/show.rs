@@ -43,6 +43,9 @@ pub struct Cols {
     idx_power: Option<usize>,
     /// True when power comes from a software power model (`power_method=model`).
     power_est: bool,
+    /// Optional battery-calibrated 2D AC power model `(base_w, cpu_slope_w, gpu_slope_w)`
+    /// from `INFO` `power_est` / `power_est.gpu`, used when `power == "batt.w"` on AC.
+    batt_model: Option<(f64, f64, f64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -120,6 +123,7 @@ impl Cols {
             idx_gpu: None,
             idx_power: None,
             power_est: false,
+            batt_model: None,
         };
         let mut q: Vec<String> = FIXED.iter().map(|s| s.to_string()).collect();
         if press == Press::Stall {
@@ -149,9 +153,22 @@ impl Cols {
         c
     }
 
+    #[cfg(test)]
     pub fn with_power_est(mut self, est: bool) -> Self {
         self.power_est = est;
         self
+    }
+
+    #[cfg(test)]
+    pub fn with_batt_model(mut self, model: Option<(f64, f64)>, gpu_slope: f64) -> Self {
+        self.batt_model = model.map(|(base, slope)| (base, slope, gpu_slope));
+        self
+    }
+
+    fn apply_power_info(&mut self, src: &Source) {
+        self.power_est = src.get("power_method") == Some("model");
+        let gpu = src.get("power_est.gpu").and_then(crate::energy::PowerEst::parse_gpu_info).unwrap_or(0.0);
+        self.batt_model = src.get("power_est").and_then(crate::energy::PowerEst::parse_info).map(|(b, s)| (b, s, gpu));
     }
 
     pub fn header(&self) -> String {
@@ -194,8 +211,22 @@ impl Cols {
         let disk_w = sum_range(&self.idx_disk_w);
         let net_rx = sum_range(&self.idx_net_rx);
         let net_tx = sum_range(&self.idx_net_tx);
-        let power = self.idx_power.and_then(at).and_then(|w| if self.power.as_deref() == Some("batt.w") { (w < -0.05).then_some(-w) } else { Some(w) });
         let gpu = self.idx_gpu.map(|[w, tc, u]| [at(w), at(tc), at(u)]);
+        let (power, power_is_est) = if self.power.as_deref() == Some("batt.w") {
+            match self.idx_power.and_then(at) {
+                Some(w) if w < -0.05 => (Some(-w), false),
+                Some(_) => match (self.batt_model, fixed[0]) {
+                    (Some((base, slope, gpu_slope)), Some(cpu)) => {
+                        let gpu_u = gpu.and_then(|[_, _, u]| u).unwrap_or(0.0);
+                        (Some(crate::energy::PowerEst::eval_with_gpu(base, slope, gpu_slope, cpu, gpu_u)), true)
+                    }
+                    _ => (None, false),
+                },
+                None => (None, false),
+            }
+        } else {
+            (self.idx_power.and_then(at), self.power_est)
+        };
         fn push_num(buf: &mut String, v: Option<f64>, d: usize) {
             match v {
                 Some(x) => {
@@ -278,7 +309,7 @@ impl Cols {
         push_col(out, 5, cell);
         cell.clear();
         if let Some(w) = power {
-            if self.power_est {
+            if power_is_est {
                 cell.push('≈');
                 push_num(cell, Some(w), usize::from(w < 10.0));
             } else {
@@ -461,8 +492,13 @@ pub fn run(cfg: &Config, host: Option<&str>, opts: Opts) -> io::Result<()> {
     }
 }
 
+/// How often `bedside tail` refreshes `INFO` to pick up live `power_est` updates.
+const INFO_REFRESH_S: i64 = 60;
+
 fn cols_of(src: &Source) -> Cols {
-    Cols::new(&src.names, &|i| src.get(&format!("if.{i}")).map(str::to_string)).with_power_est(src.get("power_method") == Some("model"))
+    let mut c = Cols::new(&src.names, &|i| src.get(&format!("if.{i}")).map(str::to_string));
+    c.apply_power_info(src);
+    c
 }
 
 pub fn show_to(out: &mut dyn Write, cfg: &Config, host: Option<&str>, opts: Opts) -> io::Result<()> {
@@ -497,23 +533,33 @@ fn follow<'a>(out: &mut dyn Write, cfg: &'a Config, host: Option<&'a str>, src: 
     let mut iv = src.interval.max(1) as i64;
     let at = host.unwrap_or(&cfg.socket);
     let mut live = Some(src).filter(Source::is_remote);
+    let mut last_info = sys::now();
     if live.is_none() {
         crate::elog!("no daemon at {at}: waiting for it");
     }
     loop {
         std::thread::sleep(std::time::Duration::from_millis(1000 * iv as u64));
+        let now = sys::now();
         let src = match &mut live {
-            Some(s) => s,
+            Some(s) => {
+                if now.saturating_sub(last_info) >= INFO_REFRESH_S {
+                    last_info = now;
+                    if s.refresh_info().is_ok() {
+                        p.cols.apply_power_info(s);
+                    }
+                }
+                s
+            }
             None => match Source::reconnect(cfg, host) {
                 Ok(s) => {
                     iv = s.interval.max(1) as i64;
-                    // it may record other series than before
+                    last_info = now;
+                    // Refresh columns and power model even when query names are unchanged.
                     let cols = cols_of(&s);
-                    if cols.query != p.cols.query {
-                        p.cols = cols;
-                        if p.style == Style::Table {
-                            writeln!(out, "{}", p.cols.header())?;
-                        }
+                    let changed = cols.query != p.cols.query;
+                    p.cols = cols;
+                    if changed && p.style == Style::Table {
+                        writeln!(out, "{}", p.cols.header())?;
                     }
                     live.insert(s)
                 }
@@ -522,7 +568,6 @@ fn follow<'a>(out: &mut dyn Write, cfg: &'a Config, host: Option<&'a str>, src: 
                 Err(_) => continue,
             },
         };
-        let now = sys::now();
         // what a query reaches at full resolution, after a long absence
         let from = (last + 1).max(now - MAX_SAMPLES as i64 * iv);
         match fetch(src, &p.cols, from, now - now.rem_euclid(iv) + iv) {
@@ -581,6 +626,33 @@ mod tests {
         assert_eq!(dis.split_whitespace().rev().nth(1), Some("7"), "{dis}");
         let chg = cols.row(0, &|n| (n == "batt.w").then_some(22.0));
         assert_eq!(chg.split_whitespace().rev().nth(1), Some("-"), "{chg}");
+
+        // With a calibrated 2D battery model, AC samples show ≈W (including GPU),
+        // while discharging samples still show exact battery watts without ≈.
+        let modeled = Cols::new(&names(&["cpu", "batt.w", "q0.u", "q0.t"]), &|_| None).with_batt_model(Some((4.0, 20.0)), 10.0);
+        let ac_idle = modeled.row(0, &|n| match n {
+            "cpu" => Some(10.0),
+            "batt.w" => Some(0.0),
+            "q0.u" => Some(20.0),
+            _ => None,
+        });
+        // 4.0 + 20.0 * 0.10 + 10.0 * 0.20 = 8.0 W
+        assert_eq!(ac_idle.split_whitespace().rev().nth(1), Some("≈8.0"), "{ac_idle}");
+        let ac_load = modeled.row(0, &|n| match n {
+            "cpu" => Some(50.0),
+            "batt.w" => Some(0.0),
+            "q0.u" => Some(50.0),
+            _ => None,
+        });
+        // 4.0 + 20.0 * 0.50 + 10.0 * 0.50 = 19.0 W (>=10 -> integer)
+        assert_eq!(ac_load.split_whitespace().rev().nth(1), Some("≈19"), "{ac_load}");
+        let dis_modeled = modeled.row(0, &|n| match n {
+            "cpu" => Some(50.0),
+            "batt.w" => Some(-11.4),
+            "q0.u" => Some(50.0),
+            _ => None,
+        });
+        assert_eq!(dis_modeled.split_whitespace().rev().nth(1), Some("11"), "{dis_modeled}");
     }
 
     #[test]
