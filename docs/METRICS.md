@@ -151,10 +151,11 @@ every 30 s):
 **Windows** (every second, no administrator rights; Windows 10 or Windows
 Server 2016 and newer, which is what Rust supports):
 - CPU per logical processor, with the busiest core and the cores at or
-  above 80 % and the user/system split; on hybrid CPUs (Snapdragon X / X2,
-  Intel Hybrid, AMD Zen 4c/5c), efficiency and performance cluster averages
-  (`cpu.e`, `cpu.p`, and `cores.e` when efficiency cores form the leading
-  prefix) from `GetSystemCpuSetInformation`. `cpu.mhz` is the mean of
+  above 80 % and the user/system split, plus DPC/interrupt CPU % (`cpu.irq`)
+  and interrupt rate (`intr`, /s) from `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION`;
+  on hybrid CPUs (Snapdragon X / X2, Intel Hybrid, AMD Zen 4c/5c), efficiency
+  and performance cluster averages (`cpu.e`, `cpu.p`, and `cores.e` when
+  efficiency cores form the leading prefix) from `GetSystemCpuSetInformation`. `cpu.mhz` is the mean of
   Processor Information's Actual Frequency across logical processors
   with a reading over the interval. Without it, `CallNtPowerInformation`
   every 5 s gives a rough clock that may miss turbo boost.
@@ -230,9 +231,19 @@ Server 2016 and newer, which is what Rust supports):
   `IOCTL_BATTERY_*` details (`batt.w` power rate, health, design/full Wh,
   cycles, voltage, current, temperature and time remaining) in the sensors
   panel, where several batteries count as one; and process count.
-- Sensors panel (`sensors=1`) exposing individual thermal zones by ACPI
-  path, power rails, drive temperatures, NVIDIA GPU sensors and battery
-  details when present. No general chassis fan readings.
+- Sensors panel (`sensors=1`) exposing individual thermal zones with
+  iStat-style friendly names, power rails, active Windows Power Plan and
+  Windows 10/11 Power Mode (`PowerGetActiveScheme` /
+  `PowerGetEffectiveOverlayScheme`, plus Energy Saver), drive temperatures,
+  NVIDIA GPU sensors and battery details when present. No general chassis
+  fan readings.
+- Process list & detail card: active Win32 service attribution (`svc:<name>`)
+  for `svchost.exe` and service hosts via `EnumServicesStatusExW` (with
+  automatic fallback to `bedside-helper` in non-interactive S4U sessions),
+  appearing in Group mode, flat args when command lines are unreadable, and
+  the detail card; plus on-demand process inspection of handles, working set,
+  private working set, private commit (`PagefileUsage`), total thread context
+  switches, and Prism/native architecture (`IsWow64Process2`).
 - Canonical IANA timezone name (`tz=`) mapped from
   `GetDynamicTimeZoneInformation` via CLDR `windowsZones.xml`.
 

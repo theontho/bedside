@@ -25,7 +25,7 @@ pub struct WinProcRaw {
 /// by value and the UTF-16 image name borrowed directly from `buf`.
 /// Returning `false` from `f` stops walking early.
 pub fn scan_raw(buf: &mut Vec<u64>, mut f: impl FnMut(WinProcRaw, &[u16]) -> bool) -> bool {
-    walk::<true>(buf, |e, name, state, _, _| {
+    walk::<true>(buf, |e, name, state, _, _, _| {
         f(
             WinProcRaw {
                 pid: e.UniqueProcessId as u32,
@@ -44,19 +44,119 @@ pub fn scan_raw(buf: &mut Vec<u64>, mut f: impl FnMut(WinProcRaw, &[u16]) -> boo
     })
 }
 
-/// Find `(handles, mem)` for a single `pid` without allocating any process
+/// Inspector snapshot for a single Windows process from `SystemProcessInformation`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WinPidInspect {
+    pub handles: u32,
+    pub working_set: u64,
+    pub private_ws: u64,
+    pub pagefile: u64,
+    pub ctx_switches: u64,
+}
+
+/// Find inspector counters for a single `pid` without allocating any process
 /// names and stopping as soon as the entry is visited.
-pub fn find_pid(pid: u32) -> Option<(u32, u64)> {
+pub fn find_pid(pid: u32) -> Option<WinPidInspect> {
     let mut buf = Vec::new();
     let mut found = None;
-    walk::<false>(&mut buf, |e, _, _, _, _| {
+    walk::<false>(&mut buf, |e, _, _, _, _, ctx| {
         if e.UniqueProcessId as u32 == pid {
-            found = Some((e.HandleCount, e.WorkingSetPrivateSize as u64));
+            found = Some(WinPidInspect {
+                handles: e.HandleCount,
+                working_set: e.WorkingSetSize as u64,
+                private_ws: e.WorkingSetPrivateSize as u64,
+                pagefile: e.PagefileUsage as u64,
+                ctx_switches: ctx,
+            });
             return false;
         }
         true
     });
     found
+}
+
+/// Enumerate active Win32 services and map each hosting `dwProcessId` to a
+/// compact `"svc:..."` label (e.g. `svchost.exe` attribution). Returns
+/// `Err(win32_error)` when `OpenSCManagerW` or `EnumServicesStatusExW` fails
+/// (for example `ERROR_ACCESS_DENIED` = 5 in a non-interactive S4U session).
+pub fn service_pids() -> Result<std::collections::HashMap<u32, String>, u32> {
+    struct ScmHandle(HANDLE);
+    impl Drop for ScmHandle {
+        fn drop(&mut self) {
+            // SAFETY: non-null SCM handle from OpenSCManagerW.
+            unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+    // SAFETY: local machine, active database, read-only enumerate access.
+    let raw_scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ENUMERATE_SERVICE) };
+    if raw_scm.is_null() {
+        // SAFETY: no arguments.
+        return Err(unsafe { GetLastError() });
+    }
+    let scm = ScmHandle(raw_scm);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut resume = 0u32;
+    let mut by_pid: std::collections::HashMap<u32, Vec<String>> = std::collections::HashMap::new();
+    for _ in 0..8 {
+        let mut needed = 0u32;
+        let mut count = 0u32;
+        // SAFETY: buf is writable for buf.len() bytes; valid out-pointers.
+        let ok = unsafe {
+            EnumServicesStatusExW(
+                scm.0,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_ACTIVE,
+                buf.as_mut_ptr(),
+                buf.len().min(u32::MAX as usize) as u32,
+                &mut needed,
+                &mut count,
+                &mut resume,
+                std::ptr::null(),
+            )
+        };
+        let err = if ok != 0 { 0 } else { unsafe { GetLastError() } };
+        if ok != 0 || err == ERROR_MORE_DATA {
+            let entry_sz = std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+            let n = (count as usize).min(buf.len() / entry_sz);
+            let base = buf.as_ptr() as usize;
+            let end = base.saturating_add(buf.len());
+            for k in 0..n {
+                // SAFETY: k < n guarantees entry is within buf; aligned to 8 via Vec<u8>? No,
+                // read_unaligned avoids any alignment assumption on Vec<u8>.
+                let ent = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(k * entry_sz).cast::<ENUM_SERVICE_STATUS_PROCESSW>()) };
+                let pid = ent.ServiceStatusProcess.dwProcessId;
+                if pid == 0 || ent.lpServiceName.is_null() {
+                    continue;
+                }
+                let sp = ent.lpServiceName as usize;
+                if sp >= base && sp + 2 <= end && (sp & 1) == 0 {
+                    let max_units = (end - sp) / 2;
+                    // SAFETY: lpServiceName points to a NUL-terminated UTF-16 string inside buf.
+                    let slice = unsafe { std::slice::from_raw_parts(ent.lpServiceName, max_units) };
+                    let name = from_wide(slice);
+                    if !name.is_empty() {
+                        by_pid.entry(pid).or_default().push(name);
+                    }
+                }
+            }
+            if ok != 0 {
+                break;
+            }
+            if needed > 0 && (needed as usize) <= 4 * 1024 * 1024 && (needed as usize) > buf.len() {
+                buf.resize(needed as usize, 0);
+            }
+            continue;
+        }
+        return Err(err);
+    }
+    let mut out = std::collections::HashMap::with_capacity(by_pid.len());
+    for (pid, names) in by_pid {
+        if let Some(lbl) = crate::collect::winsensors::format_win_services(names) {
+            out.insert(pid, lbl);
+        }
+    }
+    Ok(out)
 }
 
 /// Like `scan` with only the image name (UTF-16, borrowed from `buf`), the
@@ -65,7 +165,7 @@ pub fn find_pid(pid: u32) -> Option<(u32, u64)> {
 /// in bytes (used to read the `"Memory Compression"` process with zero extra
 /// syscalls). The calling thread, always running here, is not counted.
 pub fn scan_brief(buf: &mut Vec<u64>, mut f: impl FnMut(&[u16], u32, u32, u64)) -> bool {
-    walk::<false>(buf, |e, name, _, runnable, blocked| {
+    walk::<false>(buf, |e, name, _, runnable, blocked, _| {
         f(name, runnable, blocked, e.WorkingSetSize as u64);
         true
     })
@@ -99,7 +199,7 @@ pub fn arch_of(pid: u32) -> Option<&'static str> {
 /// Every process entry with its image name, state (when `NEED_STATE`),
 /// runnable threads, and paging-blocked threads. Reuses `buf`'s capacity
 /// without zero-filling and bounds the walk strictly by the kernel's `ret`.
-fn walk<const NEED_STATE: bool>(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PROCESS_INFORMATION, &[u16], char, u32, u32) -> bool) -> bool {
+fn walk<const NEED_STATE: bool>(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PROCESS_INFORMATION, &[u16], char, u32, u32, u64) -> bool) -> bool {
     buf.clear();
     if buf.capacity() < PROC_BUF_INIT_WORDS {
         buf.reserve_exact(PROC_BUF_INIT_WORDS);
@@ -155,6 +255,7 @@ fn walk<const NEED_STATE: bool>(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PR
             let mut state = 'S';
             let mut runnable = 0;
             let mut blocked = 0;
+            let mut ctx_switches = 0u64;
             let n = e.NumberOfThreads as usize;
             let tsz = std::mem::size_of::<SYSTEM_THREAD_INFORMATION>();
             let t0 = off + std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>();
@@ -166,6 +267,7 @@ fn walk<const NEED_STATE: bool>(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PR
                 for k in 0..n {
                     // SAFETY: the thread array follows the entry, in bounds.
                     let t = unsafe { &*(base.add(t0 + k * tsz) as *const SYSTEM_THREAD_INFORMATION) };
+                    ctx_switches = ctx_switches.saturating_add(u64::from(t.ContextSwitches));
                     match t.ThreadState {
                         // ready, running, deferred ready (standby threads sit
                         // there steadily on an idle machine: not counted)
@@ -184,7 +286,7 @@ fn walk<const NEED_STATE: bool>(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PR
                     state = 'T';
                 }
             }
-            if !f(e, name, state, runnable, blocked) {
+            if !f(e, name, state, runnable, blocked, ctx_switches) {
                 break;
             }
         }

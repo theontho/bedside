@@ -185,6 +185,8 @@ const _: () = {
     assert!(std::mem::offset_of!(MIB_IF_ROW2, OutOctets) == 1280);
     assert!(std::mem::size_of::<DISK_PERFORMANCE>() == 88);
     assert!(std::mem::size_of::<SERVICE_STATUS>() == 28);
+    assert!(std::mem::size_of::<SERVICE_STATUS_PROCESS>() == 36);
+    assert!(std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>() == 56);
     assert!(std::mem::size_of::<SYSTEMTIME>() == 16);
     assert!(std::mem::size_of::<DYNAMIC_TIME_ZONE_INFORMATION>() == 432);
 };
@@ -600,6 +602,8 @@ unsafe extern "system" {
 #[link(name = "powrprof")]
 unsafe extern "system" {
     pub fn CallNtPowerInformation(level: u32, inb: *mut c_void, in_n: u32, outb: *mut c_void, out_n: u32) -> i32;
+    pub fn PowerGetActiveScheme(user_key: HANDLE, active_policy: *mut *mut GUID) -> u32;
+    pub fn PowerReadFriendlyName(root_key: HANDLE, scheme: *const GUID, subgroup: *const GUID, setting: *const GUID, buf: *mut u8, buf_size: *mut u32) -> u32;
 }
 
 #[link(name = "iphlpapi")]
@@ -741,6 +745,11 @@ pub struct SERVICE_STATUS {
 }
 
 pub const SERVICE_WIN32_OWN_PROCESS: u32 = 0x0000_0010;
+pub const SERVICE_WIN32: u32 = 0x0000_0030;
+pub const SERVICE_ACTIVE: u32 = 0x0000_0001;
+pub const SC_MANAGER_ENUMERATE_SERVICE: u32 = 0x0004;
+pub const SC_ENUM_PROCESS_INFO: u32 = 0;
+pub const ERROR_MORE_DATA: u32 = 234;
 pub const SERVICE_STOPPED: u32 = 1;
 pub const SERVICE_START_PENDING: u32 = 2;
 pub const SERVICE_STOP_PENDING: u32 = 3;
@@ -754,9 +763,45 @@ pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 pub const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: u32 = 1063;
 pub const ERROR_SERVICE_SPECIFIC_ERROR: u32 = 1066;
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SERVICE_STATUS_PROCESS {
+    pub dwServiceType: u32,
+    pub dwCurrentState: u32,
+    pub dwControlsAccepted: u32,
+    pub dwWin32ExitCode: u32,
+    pub dwServiceSpecificExitCode: u32,
+    pub dwCheckPoint: u32,
+    pub dwWaitHint: u32,
+    pub dwProcessId: u32,
+    pub dwServiceFlags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ENUM_SERVICE_STATUS_PROCESSW {
+    pub lpServiceName: *mut u16,
+    pub lpDisplayName: *mut u16,
+    pub ServiceStatusProcess: SERVICE_STATUS_PROCESS,
+}
+
 #[link(name = "advapi32")]
 unsafe extern "system" {
     pub fn StartServiceCtrlDispatcherW(lpServiceStartTable: *const SERVICE_TABLE_ENTRYW) -> BOOL;
     pub fn RegisterServiceCtrlHandlerExW(lpServiceName: *const u16, lpHandlerProc: LPHANDLER_FUNCTION_EX, lpContext: *mut c_void) -> SERVICE_STATUS_HANDLE;
     pub fn SetServiceStatus(hServiceStatus: SERVICE_STATUS_HANDLE, lpServiceStatus: *const SERVICE_STATUS) -> BOOL;
+    pub fn OpenSCManagerW(machine: *const u16, database: *const u16, access: u32) -> HANDLE;
+    pub fn EnumServicesStatusExW(
+        scm: HANDLE,
+        info_level: u32,
+        service_type: u32,
+        service_state: u32,
+        services: *mut u8,
+        buf_size: u32,
+        bytes_needed: *mut u32,
+        services_returned: *mut u32,
+        resume_handle: *mut u32,
+        group_name: *const u16,
+    ) -> BOOL;
+    pub fn CloseServiceHandle(h: HANDLE) -> BOOL;
 }

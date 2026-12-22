@@ -63,6 +63,8 @@ struct Ids {
     cpu: u32,
     usr: u32,
     sys: u32,
+    irq: u32,
+    intr: u32,
     load1: u32,
     load5: u32,
     load15: u32,
@@ -174,6 +176,7 @@ pub struct Win {
     active_cores: usize,
     ncores: usize,
     prev_ns: u64,
+    prev_cpu_ns: u64,
     disks: Vec<Disk>,
     nets: Vec<Net>,
     last_scan: u64,
@@ -204,6 +207,8 @@ pub struct Win {
     batt_reader: WinBatteryReader,
     batt_sensor: Option<Battery>,
     batt_sensor_ns: u64,
+    power_policy: (Option<String>, Option<&'static str>),
+    power_policy_ns: u64,
     /// per-core busy %, kept between samples for its allocation
     busy: Vec<f64>,
     storage_health: super::storage_health::StorageHealth,
@@ -275,6 +280,7 @@ impl Win {
             active_cores: active_processor_count(),
             ncores: 0,
             prev_ns: 0,
+            prev_cpu_ns: 0,
             disks: Vec::new(),
             nets: Vec::new(),
             last_scan: 0,
@@ -305,6 +311,8 @@ impl Win {
             batt_reader: WinBatteryReader::default(),
             batt_sensor: None,
             batt_sensor_ns: 0,
+            power_policy: winsensors::query_power_policy(),
+            power_policy_ns: sys::mono_ns(),
             busy: Vec::new(),
             storage_health: super::storage_health::StorageHealth::default(),
             prof: Prof::new(PHASES, sys::mono_ns),
@@ -314,6 +322,8 @@ impl Win {
         id.cpu = r.add("cpu", 10);
         id.usr = r.add("cpu.usr", 1);
         id.sys = r.add("cpu.sys", 1);
+        id.irq = r.add("cpu.irq", 10);
+        id.intr = r.add("intr", 1);
         id.load1 = r.add("load1", 100);
         id.load5 = r.add("load5", 100);
         id.load15 = r.add("load15", 100);
@@ -438,7 +448,7 @@ impl Win {
             self.last_scan = now_ns;
         }
         let dt = if self.prev_ns != 0 { (now_ns - self.prev_ns) as f64 / 1e9 } else { 0.0 };
-        self.sample_cpu(reg, s);
+        self.sample_cpu(reg, s, now_ns);
         self.prof.mark(0, &mut pt);
         if self.last_load.is_none_or(|t| now_ns - t >= LOAD_NS) {
             let ldt = self.last_load.map_or(0.0, |t| (now_ns - t) as f64 / 1e9);
@@ -564,7 +574,7 @@ impl Win {
         (n > 0).then_some(n)
     }
 
-    fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample) {
+    fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample, now_ns: u64) {
         let n = match self.cpu_times_by_group() {
             Some(n) => n,
             None => match self.cpu_times() {
@@ -572,11 +582,13 @@ impl Win {
                 None => return,
             },
         };
+        let cpu_dt = if self.prev_cpu_ns != 0 { (now_ns.saturating_sub(self.prev_cpu_ns)) as f64 / 1e9 } else { 0.0 };
+        self.prev_cpu_ns = now_ns;
         for i in self.core_ids.len()..n {
             self.core_ids.push(reg.add(&format!("c.{i}"), 1));
         }
         if self.prev.len() == n {
-            let (mut tot, mut idle, mut user) = (0u64, 0u64, 0u64);
+            let (mut tot, mut idle, mut user, mut irq_time, mut intr_cnt) = (0u64, 0u64, 0u64, 0u64, 0u64);
             let (mut e_busy, mut e_tot, mut p_busy, mut p_tot) = (0u64, 0u64, 0u64, 0u64);
             let has_ep = self.cpu_clusters.is_efficiency.len() == n;
             let busy = &mut self.busy;
@@ -585,12 +597,16 @@ impl Win {
                 let di = c.IdleTime.wrapping_sub(p.IdleTime).max(0) as u64;
                 let dk = c.KernelTime.wrapping_sub(p.KernelTime).max(0) as u64;
                 let du = c.UserTime.wrapping_sub(p.UserTime).max(0) as u64;
+                let ddpc = c.DpcTime.wrapping_sub(p.DpcTime).max(0) as u64;
+                let dirq = c.InterruptTime.wrapping_sub(p.InterruptTime).max(0) as u64;
                 let t = dk + du; // kernel time includes idle time
                 let ci = di.min(t);
                 let cb = t - ci;
                 tot += t;
                 idle += ci;
                 user += du;
+                irq_time = irq_time.saturating_add(ddpc.saturating_add(dirq).min(cb));
+                intr_cnt = intr_cnt.saturating_add(u64::from(c.InterruptCount.wrapping_sub(p.InterruptCount)));
                 if has_ep {
                     if self.cpu_clusters.is_efficiency[i] {
                         e_busy += cb;
@@ -611,6 +627,10 @@ impl Win {
                 s.set_f(self.id.cpu, 10, 100.0 * b / tot as f64);
                 s.set_f(self.id.usr, 1, 100.0 * user as f64 / tot as f64);
                 s.set_f(self.id.sys, 1, 100.0 * (b - user as f64).max(0.0) / tot as f64);
+                s.set_f(self.id.irq, 10, (100.0 * irq_time as f64 / tot as f64).clamp(0.0, 100.0));
+            }
+            if cpu_dt > 0.0 {
+                s.set_f(self.id.intr, 1, super::parse::sig(intr_cnt as f64 / cpu_dt, 2));
             }
             if has_ep && (e_tot > 0 || p_tot > 0) {
                 let [e_id, p_id] = *self.cpu_ep_ids.get_or_insert_with(|| [reg.add("cpu.e", 1), reg.add("cpu.p", 1)]);
@@ -1034,14 +1054,27 @@ impl Win {
         self.readings.has_sensors()
             || self.nv.is_some()
             || self.batt_ids.is_some()
+            || self.power_policy.0.is_some()
+            || self.power_policy.1.is_some()
             || self.disks.iter().any(|d| d.temps.as_ref().is_some_and(|t| !t.sensors.is_empty()))
             || self.storage_health.has_sensors()
     }
 
-    /// Thermal zones, power rails, drives, NVIDIA GPU sensors and battery details
-    /// (`IOCTL_BATTERY_*` with `GetSystemPowerStatus` fallback).
+    /// Thermal zones, power rails, power plan/mode, drives, NVIDIA GPU sensors
+    /// and battery details (`IOCTL_BATTERY_*` with `GetSystemPowerStatus` fallback).
     pub fn sensor_list(&mut self, reg: &Registry, s: &Sample, out: &mut String) {
         self.readings.write_sensors(out);
+        let now_ns = sys::mono_ns();
+        if self.power_policy_ns == 0 || now_ns.saturating_sub(self.power_policy_ns) >= 2_000_000_000 {
+            self.power_policy = winsensors::query_power_policy();
+            self.power_policy_ns = now_ns;
+        }
+        if let Some(plan) = &self.power_policy.0 {
+            crate::sensors::write_text(out, "power", "Power Plan", plan);
+        }
+        if let Some(mode) = self.power_policy.1 {
+            crate::sensors::write_text(out, "power", "Power Mode", mode);
+        }
         let sval = |id: u32| super::sval(reg, s, id);
         for d in &self.disks {
             if let Some(t) = &d.temps {

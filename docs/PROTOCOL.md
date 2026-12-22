@@ -1135,9 +1135,9 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 |--------|------|-------|-------|
 | `cpu` | % | 10 | busy, all CPUs (in a CPU-constrained Linux container, normalized to the effective cgroup v2 CPU quota from `cpu.stat`) |
 | `cpu.usr`, `cpu.sys`, `cpu.iow`, `cpu.nice` | % | 1 | split (`iow` Linux only) |
-| `cpu.irq` | % | 10 | Linux: time in hardware and software interrupts (every 30 s; part of `cpu.sys`) |
+| `cpu.irq` | % | 10 | Linux: time in hardware and software interrupts (every 30 s; part of `cpu.sys`); Windows: DPC + interrupt time from `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION` |
 | `cpu.steal` | % | 10 | Linux: time the hypervisor gave to other machines (every 30 s; from the first time there is any) |
-| `ctxt`, `intr` | /s | 1 | Linux: context switches and interrupts; macOS: first-level hardware interrupts (`intr` via `IOReport` `Interrupt Statistics (by index)`) (every 30 s; 2 significant digits) |
+| `ctxt`, `intr` | /s | 1 | context switches (Linux, every 30 s) and interrupts (Linux and macOS `IOReport` `Interrupt Statistics (by index)` every 30 s; Windows `InterruptCount` every sample; 2 significant digits) |
 | `cpu.e`, `cpu.p`, `cpu.s` | % | 1 | efficiency / performance / super clusters (Apple Silicon including 3-tier M6, and Windows hybrid CPUs via `GetSystemCpuSetInformation`) |
 | `c.N` | % | 1 | per logical CPU |
 | `cpu.max` | % | 10 | busiest logical CPU (single-thread saturation the average hides) |
@@ -1154,7 +1154,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `mem.app`, `mem.wired`, `mem.free` | MiB | 1 | all three systems; on Linux `wired` = SUnreclaim + KernelStack + PageTables + Percpu, `free` = MemFree, `app` = total − available − wired − `zram.mem` (≥ 0) |
 | `mem.dirty`, `mem.wback`, `mem.slab` | MiB | 1 | Linux: data waiting to be written, data being written, and kernel slab caches (every 30 s) |
 | `mem.huge`, `mem.hugefree` | MiB | 1 | Linux: memory set aside for huge pages, and the part not in use (every 30 s; only where some is) |
-| `mem.comp` | MiB | 1 | macOS compressor; on Linux the compressed size is `zram.mem` |
+| `mem.comp` | MiB | 1 | macOS compressor; Windows `"Memory Compression"` working set; on Linux the compressed size is `zram.mem` |
 | `mem.comp.orig` | MiB | 1 | macOS: what the compressor holds, uncompressed (`total_uncompressed_pages_in_compressor`); the Linux analogue is `zram.orig` |
 | `mem.press` | | 1 | macOS memory-pressure level: 1 normal, 2 warn, 4 critical (`kern.memorystatus_vm_pressure_level`) |
 | `mem.press.pct` | % | 1 | macOS memory-pressure percentage: `100 − kern.memorystatus_level` (0–100, matching Activity Monitor) |

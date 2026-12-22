@@ -14,6 +14,8 @@
 //! - `V\n` -> version check (`[0, HELPER_VERSION]`)
 //! - `R\n` -> raw PerfLib V2 `RATES` buffer (Energy Meter + Actual Frequency)
 //! - `Z\n` -> raw PerfLib V2 `ZONES` buffer (ACPI Thermal Zones)
+//! - `S\n` -> active Windows service PID map (`pid\tsvc:Name1,Name2\n`) for
+//!   `svchost.exe` attribution in non-interactive S4U sessions
 //!
 //! Returning the raw PerfLib V2 buffer keeps the helper stateless across
 //! multiple concurrent clients (daemon, standalone TUI, `bench-sample`): each
@@ -27,7 +29,7 @@ use crate::collect::winperf::Counter;
 use std::io;
 
 pub const DEFAULT_PIPE: &str = r"\\.\pipe\bedside-win-helper";
-pub const HELPER_VERSION: u8 = 2;
+pub const HELPER_VERSION: u8 = 3;
 pub const MAX_RESP: usize = 1024 * 1024;
 const MAX_ORDER: usize = 8;
 
@@ -126,6 +128,49 @@ pub fn decode_query_slice(bytes: &[u8], order_out: &mut Vec<Counter>, data_out: 
     }
     data_out.extend_from_slice(&bytes[6 + olen..6 + olen + dlen]);
     Ok(true)
+}
+
+/// Encode an `S` (service PID map) reply into `out`:
+/// `status (u8)`, `len (u32 LE)`, `utf8 ("pid\tlabel\n"...)`.
+#[cfg(any(windows, test))]
+pub fn encode_services(out: &mut Vec<u8>, map: Option<&std::collections::HashMap<u32, String>>) {
+    use std::fmt::Write as _;
+    out.clear();
+    let Some(map) = map else {
+        out.extend_from_slice(&[1, 0, 0, 0, 0]);
+        return;
+    };
+    let mut text = String::new();
+    for (&pid, label) in map {
+        if pid == 0 || label.is_empty() {
+            continue;
+        }
+        let line_len = 12 + label.len();
+        if text.len() + line_len > MAX_RESP {
+            break;
+        }
+        let _ = writeln!(text, "{pid}\t{label}");
+    }
+    let bytes = text.as_bytes();
+    out.reserve(5 + bytes.len());
+    out.push(0);
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// Parse the UTF-8 body of an `S` (service PID map) reply.
+#[cfg(any(windows, test))]
+pub fn decode_services_body(body: &[u8]) -> std::collections::HashMap<u32, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(text) = std::str::from_utf8(body) else { return out };
+    for line in text.lines() {
+        let Some((pid_s, lbl)) = line.split_once('\t') else { continue };
+        let Ok(pid) = pid_s.parse::<u32>() else { continue };
+        if pid != 0 && !lbl.is_empty() {
+            out.insert(pid, lbl.to_string());
+        }
+    }
+    out
 }
 
 #[cfg(not(windows))]
@@ -378,15 +423,19 @@ mod imp {
         Ok(n as usize)
     }
 
+    const SVCS_CACHE_NS: u64 = 5_000_000_000;
+
     struct PerfState {
         rates: Option<Query>,
         zones: Option<Query>,
         last_rescan_ns: u64,
+        svcs: Vec<u8>,
+        svcs_ns: u64,
     }
 
     impl PerfState {
         fn new() -> Self {
-            let mut st = Self { rates: None, zones: None, last_rescan_ns: 0 };
+            let mut st = Self { rates: None, zones: None, last_rescan_ns: 0, svcs: Vec::new(), svcs_ns: 0 };
             st.maybe_rescan();
             st
         }
@@ -411,6 +460,17 @@ mod imp {
                 return;
             }
             encode_query(out, &[], &[]);
+        }
+
+        fn query_services(&mut self, out: &mut Vec<u8>) {
+            let now = crate::sys::mono_ns();
+            if self.svcs_ns == 0 || now.saturating_sub(self.svcs_ns) >= SVCS_CACHE_NS {
+                self.svcs_ns = now.max(1);
+                let map = crate::win::procs::service_pids().ok();
+                encode_services(&mut self.svcs, map.as_ref());
+            }
+            out.clear();
+            out.extend_from_slice(&self.svcs);
         }
     }
 
@@ -498,6 +558,15 @@ mod imp {
                     {
                         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                         st.query(req[0], &mut reply);
+                    }
+                    if pipe_write_all(&pipe, &ev, Some(&stop), &reply, 5000).is_err() {
+                        break;
+                    }
+                }
+                b'S' => {
+                    {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.query_services(&mut reply);
                     }
                     if pipe_write_all(&pipe, &ev, Some(&stop), &reply, 5000).is_err() {
                         break;
@@ -737,6 +806,31 @@ mod imp {
             }
             status == 0 && !order_out.is_empty() && !data_out.is_empty()
         }
+
+        pub(crate) fn query_services(&mut self) -> Option<HashMap<u32, String>> {
+            let (pipe, ev) = self.pipe.as_ref()?;
+            if pipe_write_all(pipe, ev, None, b"S\n", 1000).is_err() {
+                self.pipe = None;
+                return None;
+            }
+            let mut head = [0u8; 5];
+            if pipe_read_exact(pipe, ev, None, &mut head, 2000).is_err() {
+                self.pipe = None;
+                return None;
+            }
+            let status = head[0];
+            let dlen = u32::from_le_bytes(head[1..5].try_into().unwrap()) as usize;
+            if dlen > MAX_RESP {
+                self.pipe = None;
+                return None;
+            }
+            let mut body = vec![0u8; dlen];
+            if dlen > 0 && pipe_read_exact(pipe, ev, None, &mut body, 2000).is_err() {
+                self.pipe = None;
+                return None;
+            }
+            (status == 0).then(|| decode_services_body(&body))
+        }
     }
 
     #[cfg(test)]
@@ -831,7 +925,7 @@ mod imp {
             let sd = Sd::for_helper(false).unwrap();
             let pipe = create_instance(&name, &sd, true).unwrap();
             let stop = Arc::new(make_event().unwrap());
-            let state = Arc::new(Mutex::new(PerfState { rates: None, zones: None, last_rescan_ns: 1 }));
+            let state = Arc::new(Mutex::new(PerfState { rates: None, zones: None, last_rescan_ns: 1, svcs: Vec::new(), svcs_ns: 0 }));
             let slots = Arc::new(Mutex::new(ClientSlots::default()));
             assert!(slots.lock().unwrap().try_acquire("idle-user"));
             let (st_srv, sl_srv, stop_srv) = (state.clone(), slots.clone(), stop.clone());
@@ -903,5 +997,17 @@ mod tests {
         assert!(decode_query_slice(&[0, 1, 0], &mut got_order, &mut got_data).is_err());
         assert!(decode_query_slice(&[0, 99, 0, 0, 0, 0], &mut got_order, &mut got_data).is_err());
         assert!(decode_query_slice(&[0, 1, 99, 0, 0, 0, 0], &mut got_order, &mut got_data).is_err());
+
+        // Service PID map codec round-trip
+        let mut svcs = std::collections::HashMap::new();
+        svcs.insert(1234u32, "svc:Audiosrv".to_string());
+        svcs.insert(5678u32, "svc:Dhcp,EventLog".to_string());
+        encode_services(&mut buf, Some(&svcs));
+        assert_eq!(buf[0], 0);
+        let dlen = u32::from_le_bytes(buf[1..5].try_into().unwrap()) as usize;
+        assert_eq!(buf.len(), 5 + dlen);
+        assert_eq!(decode_services_body(&buf[5..]), svcs);
+        encode_services(&mut buf, None);
+        assert_eq!(buf, [1, 0, 0, 0, 0]);
     }
 }
