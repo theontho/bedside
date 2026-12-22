@@ -97,10 +97,14 @@ every 30 s):
   for every 60 s); disk images are skipped; plus unprivileged internal NVMe
   SMART health, wear, spare, power-on hours and media errors every 5 minutes
   via `IOKit` `NVMeSMARTLib.plugin`.
-- From IOReport: CPU, GPU, ANE and DRAM power (with `PMP` / `Energy` fallback
-  for CPU power on M6+ where `Energy Model` omits it), GPU utilization, and
-  Apple Silicon CPU/GPU clock frequencies (`cpu.mhz`, `m0.clk`) mapped from
-  DVFS state residency via `pmgr` / `pmgr-child` `voltage-states*` tables.
+- From IOReport: CPU, GPU, ANE and DRAM power (on M6+, where unprivileged
+  `Energy Model` omits CPU/ANE rails, `macos-helper` vends `powermetrics`
+  power when running and unprivileged `p.cpu` falls back to `PMP` / `Energy`
+  histograms), GPU utilization, Apple Neural Engine active residency (`ane.u`),
+  hardware video encoder/decoder residency (`media.enc`, `media.dec`), unified
+  memory bandwidth (`mem.bw` via `PMP` / `DCS BW`), and Apple Silicon CPU/GPU
+  clock frequencies (`cpu.mhz`, per-tier `cpu.{e,s,p}.mhz`, `m0.clk`) mapped
+  from DVFS state residency via `pmgr` / `pmgr-child` `voltage-states*` tables.
 - GPU unified memory in use and allocated (`AGXAccelerator` PerformanceStatistics)
   on Apple Silicon; on Intel Macs and eGPUs (when Apple Silicon `IOReport` and
   `AGXAccelerator` are absent), generic `IOAccelerator` `PerformanceStatistics`

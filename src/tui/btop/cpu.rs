@@ -463,11 +463,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
     let pin = cx.reg(pr).sub(1, 1, pr.w.saturating_sub(2), pr.h.saturating_sub(2));
     {
         let model = st.cpu_model();
-        let freq = match d.get("cpu.mhz").filter(|_| cx.o.cpu_freq) {
-            Some(m) if m >= 1000.0 => sf!(24, "{:.1} GHz", m / 1000.0),
-            Some(m) => sf!(24, "{m:.0} MHz"),
-            None => sf!(24, ""),
-        };
+        let freq = cpu_freq_tag(d, cx.o.cpu_freq, pr.w, model.len());
         let fw = if freq.is_empty() { 0 } else { ulen(&freq) + 3 };
         let mlen = model.len().min(pr.w.saturating_sub(fw + 6));
         tag(cx, s, pr, 2, 0, th.div_line, &[(cut(&model, mlen), cx.title_st())], false);
@@ -522,9 +518,39 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
     }
 }
 
+/// CPU header frequency tag: per-tier Apple Silicon clocks (`E 1.0 S 3.2 P 2.4 GHz`)
+/// when active and fitting alongside the CPU model, else the single mean `cpu.mhz`.
+pub(super) fn cpu_freq_tag(d: &crate::tui::Dir, enabled: bool, panel_w: usize, model_len: usize) -> crate::tui::SBuf<32> {
+    if !enabled {
+        return sf!(32, "");
+    }
+    let tiers =
+        [("E", d.get("cpu.e.mhz").filter(|&m| m > 0.0)), ("S", d.get("cpu.s.mhz").filter(|&m| m > 0.0)), ("P", d.get("cpu.p.mhz").filter(|&m| m > 0.0))];
+    let n_active = tiers.iter().filter(|(_, v)| v.is_some()).count();
+    if n_active >= 2 {
+        let mut s = crate::tui::SBuf::<32>::new();
+        for (lbl, v) in tiers {
+            let Some(m) = v else { continue };
+            if !s.is_empty() {
+                let _ = write!(s, " ");
+            }
+            let _ = write!(s, "{lbl} {:.1}", m / 1000.0);
+        }
+        let _ = write!(s, " GHz");
+        if panel_w >= model_len.min(12) + ulen(&s) + 8 {
+            return s;
+        }
+    }
+    match d.get("cpu.mhz") {
+        Some(m) if m >= 1000.0 => sf!(32, "{:.1} GHz", m / 1000.0),
+        Some(m) => sf!(32, "{m:.0} MHz"),
+        None => sf!(32, ""),
+    }
+}
+
 /// The GPU details as one dim line under the GPU row: SM clock and throttle
-/// reason (NVIDIA), power against its limit, and the shared-memory pool (AMD
-/// GTT). False when there is nothing.
+/// reason (NVIDIA), power against its limit, Apple Silicon ANE/media engines,
+/// and the shared-memory pool (AMD GTT). False when there is nothing.
 fn has_detail(st: &State, row: &GpuRow) -> bool {
     let d = &st.dir;
     let pre = &row.prefix;
@@ -532,7 +558,7 @@ fn has_detail(st: &State, row: &GpuRow) -> bool {
     match row.kind {
         GpuKind::Nvidia => has("sm") || has("pl"),
         GpuKind::Amd => has("gttt") || has("pl"),
-        GpuKind::Apple => has("clk") || has("pl"),
+        GpuKind::Apple => has("clk") || has("pl") || d.has("ane.u") || d.has("media.enc") || d.has("media.dec"),
         GpuKind::Other => has("sm") || has("pl"),
     }
 }
@@ -552,10 +578,22 @@ fn gpu_detail(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) -> bool {
         let sep = if warn { " · " } else { "" };
         parts.push(sf!(48, "{clk:.0} MHz{sep}{}", why.unwrap_or("")));
     }
-    if row.kind == GpuKind::Apple
-        && let Some(clk) = k("clk")
-    {
-        parts.push(sf!(48, "{clk:.0} MHz"));
+    if row.kind == GpuKind::Apple {
+        if let Some(clk) = k("clk") {
+            parts.push(sf!(48, "{clk:.0} MHz"));
+        }
+        if let Some(u) = d.get("ane.u") {
+            match d.get("p.ane").filter(|&w| w > 0.05) {
+                Some(w) => parts.push(sf!(48, "ANE {u:.0}% {}", watts_str(w))),
+                None => parts.push(sf!(48, "ANE {u:.0}%")),
+            }
+        }
+        match (d.get("media.enc"), d.get("media.dec")) {
+            (Some(e), Some(dc)) => parts.push(sf!(48, "enc {e:.0}% dec {dc:.0}%")),
+            (Some(e), None) => parts.push(sf!(48, "enc {e:.0}%")),
+            (None, Some(dc)) => parts.push(sf!(48, "dec {dc:.0}%")),
+            (None, None) => {}
+        }
     }
     if let (Some(w), Some(l)) = (row.watts, k("pl"))
         && l > 0.0
@@ -647,11 +685,19 @@ pub(super) fn gpu_info_parts(st: &State, cx: &Ctx, row: &GpuRow) -> Vec<(crate::
     if let Some(f) = k("fan") {
         parts.push((sf!(40, "fan {:.0}%", f), false));
     }
-    if let Some(e) = k("enc") {
+    if let Some(e) = k("enc").or_else(|| (row.kind == GpuKind::Apple).then(|| d.get("media.enc")).flatten()) {
         parts.push((sf!(40, "enc {:.0}%", e), false));
     }
-    if let Some(e) = k("dec") {
+    if let Some(e) = k("dec").or_else(|| (row.kind == GpuKind::Apple).then(|| d.get("media.dec")).flatten()) {
         parts.push((sf!(40, "dec {:.0}%", e), false));
+    }
+    if row.kind == GpuKind::Apple
+        && let Some(u) = d.get("ane.u")
+    {
+        match d.get("p.ane").filter(|&w| w > 0.05) {
+            Some(w) => parts.push((sf!(40, "ANE {u:.0}% {}", watts_str(w)), false)),
+            None => parts.push((sf!(40, "ANE {u:.0}%"), false)),
+        }
     }
     if let (Some(w), Some(l)) = (row.watts, k("pl"))
         && l > 0.0

@@ -1907,7 +1907,7 @@ fn mobile_graphs_are_tall_and_layout_is_clean() {
     assert!(core_summary_fit(&linux_st, 8, 40).contains("max c"));
 
     // 3-tier Apple Silicon (E / S / P) shows E/S/P core labels, S% in summary, and two cluster breaks
-    st.info.set(b"host=mac-mini-m6\nos=macos\ncpu=Apple M6\ncores=12\ncores.e=6\ncores.s=2\n");
+    st.info.set(b"host=mac-mini-m6\nos=macos\ncpu=Apple M6\ncores=12\ncores.e=6\ncores.s=2\ngpu.m0=Apple M6 GPU\n");
     assert_eq!(&*cpu::core_label(&st, 5), "E5");
     assert_eq!(&*cpu::core_label(&st, 6), "S6");
     assert_eq!(&*cpu::core_label(&st, 7), "S7");
@@ -1926,6 +1926,40 @@ fn mobile_graphs_are_tall_and_layout_is_clean() {
     }
     let sum3 = core_summary_fit(&st, 10, 80);
     assert!(sum3.contains("E 12% S 88% P 34%"), "{sum3}");
+
+    // Per-tier CPU clocks, Apple ANE/media detail, and unified memory bandwidth
+    for (k, v, sc) in [
+        ("cpu.mhz", 1800, 1),
+        ("cpu.e.mhz", 1000, 1),
+        ("cpu.s.mhz", 3200, 1),
+        ("cpu.p.mhz", 2400, 1),
+        ("ane.u", 42, 1),
+        ("p.ane", 18, 10),
+        ("media.enc", 15, 1),
+        ("media.dec", 30, 1),
+        ("mem.bw", 968, 10),
+    ] {
+        if let Some(&idx) = st.dir.map.get(k) {
+            st.dir.vals[idx] = v;
+            st.dir.scales[idx] = sc;
+        } else {
+            let idx = st.dir.names.len();
+            st.dir.names.push(k.into());
+            st.dir.scales.push(sc);
+            st.dir.vals.push(v);
+            st.dir.map.insert(k.into(), idx);
+        }
+    }
+    assert_eq!(&*cpu::cpu_freq_tag(&st.dir, true, 56, 8), "E 1.0 S 3.2 P 2.4 GHz");
+    assert_eq!(&*cpu::cpu_freq_tag(&st.dir, true, 24, 8), "1.8 GHz");
+    assert_eq!(&*cpu::cpu_freq_tag(&st.dir, false, 56, 8), "");
+    let mut ms = Screen::default();
+    ms.resize(120, 48);
+    st.draw(&mut ms);
+    let rendered = screen_lines(&ms).join("\n");
+    assert!(rendered.contains("E 1.0 S 3.2 P 2.4 GHz"), "per-tier clocks:\n{rendered}");
+    assert!(rendered.contains("ANE 42% 1.8W") && rendered.contains("enc 15% dec 30%"), "ANE/media detail:\n{rendered}");
+    assert!(rendered.contains("96.8 GB/s"), "mem.bw tag:\n{rendered}");
     let mut wr = CoreWrap::new(80, &[(0, Some('E')), (6, Some('S')), (8, Some('P'))]);
     let mut seps = Vec::new();
     let mut tags = Vec::new();

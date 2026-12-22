@@ -1133,6 +1133,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `cpu.nbusy` | | 1 | logical CPUs at or above 80 % busy |
 | `load1`, `load5`, `load15` | | 100 | 1, 5 and 15-minute load averages |
 | `cpu.mhz` | MHz | 1 | mean current frequency over all CPUs (Linux `scaling_cur_freq`, else `/proc/cpuinfo`, every 5 s; Windows `CallNtPowerInformation`, every 5 s; macOS Apple Silicon IOReport DVFS + `pmgr` / `pmgr-child` tables, active-cluster weighted mean every 4 s) |
+| `cpu.e.mhz`, `cpu.p.mhz`, `cpu.s.mhz` | MHz | 1 | Apple Silicon per-tier active-residency weighted frequencies (efficiency, performance, and super on 3-tier chips such as M6; `0` when a tier is idle, every 4 s) |
 | `procs.run`, `procs.blk` | | 1 | runnable / blocked (Linux; Windows: runnable threads and threads waiting on paging/memory I/O) |
 | `forks` | /s | 1 | 2 significant digits |
 | `psi.cpu`, `psi.mem`, `psi.io` (+ `.f` for "full") | % | 1 | share of the interval stalled, from PSI totals |
@@ -1146,6 +1147,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `mem.press` | | 1 | macOS memory-pressure level: 1 normal, 2 warn, 4 critical (`kern.memorystatus_vm_pressure_level`) |
 | `mem.press.pct` | % | 1 | macOS memory-pressure percentage: `100 − kern.memorystatus_level` (0–100, matching Activity Monitor) |
 | `mem.dcmp` | /s | 1 | macOS decompressions per second; 2 significant digits |
+| `mem.bw` | GB/s | 10 | Apple Silicon unified memory bandwidth (read + write, IOReport `PMP` / `DCS BW` `AMCC RD+WR`, every 4 s) |
 | `swap.total`, `swap.used` | MiB | 1 | |
 | `swap.in`, `swap.out`, `majflt` | pages/s | 1 | 2 significant digits; macOS `majflt` = page-ins; Windows emits `majflt` (`PageReadCount`) and `swap.out` (`DirtyPagesWriteCount`) from `SystemPerformanceInformation` |
 | `zram.orig`, `zram.mem` | MiB | 1 | |
@@ -1198,11 +1200,13 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `m0.mem`, `m0.memt` | MiB | 1 | Apple GPU: unified memory it has in use / allocated (every few seconds) |
 | `m0.t` | °C | 1 | Apple GPU temperature |
 | `m0.clk` | MHz | 1 | Apple GPU effective clock while active (`0` when `OFF`; IOReport `GPUPH` + `pmgr` / `pmgr-child` / `sgx` DVFS, every 4 s) |
+| `ane.u` | % | 1 | Apple Neural Engine active residency across ANE blocks (IOReport `SoC Stats` / `Device States` `ANE*_SYS`, every 4 s) |
+| `media.enc`, `media.dec` | % | 1 | Apple Silicon hardware video encoder (`VENC*_SYS`/`AVE*_SYS`) and decoder (`AVD*_SYS`) active residency (IOReport `SoC Stats` / `Device States`, every 4 s) |
 | `p.module` | W | 10 | Jetson AGX Orin module input, sum of all three rails below when available |
 | `p.module.gpu_soc`, `p.module.cpu_cv`, `p.module.5v` | W | 10 | INA3221 VDD_GPU_SOC, VDD_CPU_CV and VIN_SYS_5V0 respectively (mV × mA / 10⁶) |
 | `p.pkg`, `p.core`, `p.psys` | W | 10 | Linux RAPL / `amd_energy` package (summed across sockets), CPU cores, and platform (`psys`) power |
 | `p.apu`, `p.apu.cpu`, `p.apu.soc`, `p.apu.gfx` | W | 10 | AMD APU (gpu_metrics) |
-| `p.cpu`, `p.gpu`, `p.ane`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages; on M6+, where `Energy Model` omits CPU energy, `p.cpu` falls back to `PMP` / `Energy` histograms and absent rails are omitted). On Linux, `p.dram` is RAPL DRAM power. |
+| `p.cpu`, `p.gpu`, `p.ane`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages; on M6+, where unprivileged `Energy Model` omits CPU/ANE energy, `macos-helper` vends `powermetrics` CPU/GPU/ANE/DRAM watts when active, and unprivileged `p.cpu` falls back to `PMP` / `Energy` histograms). On Linux, `p.dram` is RAPL DRAM power. |
 | `p.sys` | W | 10 | whole Mac (SMC `PSTR`, every sample; on desktop Macs without a battery, adds `PowerTelemetryData` `AdapterEfficiencyLoss` for internal AC/DC PSU loss; without `PSTR`, falls back to `WallEnergyEstimate` / `SystemLoad`) |
 | `p.display` | W | 10 | Mac built-in display backlight (SMC `PDBR`, or `PBwo` on M5; about every 5 s, instantaneous); absent without such a key |
 | `p.in` | W | 10 | Mac laptops: power drawn from the adapter, 0 on battery (PowerTelemetryData `SystemPowerIn`, every 10 s) |

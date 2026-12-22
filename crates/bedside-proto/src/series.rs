@@ -50,6 +50,20 @@ pub const CPU_MAX: &str = "cpu.max";
 pub const CPU_NBUSY: &str = "cpu.nbusy";
 /// mean CPU frequency: MHz (scale 1)
 pub const CPU_MHZ: &str = "cpu.mhz";
+/// Apple efficiency cluster frequency: MHz (scale 1)
+pub const CPU_E_MHZ: &str = "cpu.e.mhz";
+/// Apple performance cluster frequency: MHz (scale 1)
+pub const CPU_P_MHZ: &str = "cpu.p.mhz";
+/// Apple super cluster frequency (3-tier chips such as M6): MHz (scale 1)
+pub const CPU_S_MHZ: &str = "cpu.s.mhz";
+/// Apple Neural Engine active residency: % (scale 1)
+pub const ANE_U: &str = "ane.u";
+/// Apple hardware video encoder active residency: % (scale 1)
+pub const MEDIA_ENC: &str = "media.enc";
+/// Apple hardware video decoder active residency: % (scale 1)
+pub const MEDIA_DEC: &str = "media.dec";
+/// unified memory / DRAM bandwidth (read + write): GB/s (scale 10)
+pub const MEM_BW: &str = "mem.bw";
 /// 1-minute load average (scale 100)
 pub const LOAD1: &str = "load1";
 /// 5-minute load average (scale 100)
@@ -407,6 +421,7 @@ pub fn group(name: &str) -> SeriesGroup {
         "batt" => SeriesGroup::Battery,
         "psi" | "stall" => SeriesGroup::Pressure,
         "procs" | "cg" => SeriesGroup::Process,
+        "ane" | "media" => SeriesGroup::Gpu,
         _ if is_gpu_prefix(head) => SeriesGroup::Gpu,
         _ => SeriesGroup::Other,
     }
@@ -420,9 +435,10 @@ pub fn group(name: &str) -> SeriesGroup {
 pub fn unit(name: &str) -> Option<&'static str> {
     let fixed = match name {
         "cpu" | "cpu.usr" | "cpu.sys" | "cpu.iow" | "cpu.nice" | "cpu.e" | "cpu.p" | "cpu.s" | "cpu.max" | "cpu.irq" | "cpu.steal" | "batt" | "arc.hit"
-        | "mem.press.pct" => Some("%"),
+        | "mem.press.pct" | "ane.u" | "media.enc" | "media.dec" => Some("%"),
         "cpu.nbusy" | "load1" | "load5" | "load15" | "procs.run" | "procs.blk" | "mem.press" | "thermal" | "procs" | "ac" | "pi.uv" | "tcp.estab" => Some(""),
-        "cpu.mhz" => Some("MHz"),
+        "cpu.mhz" | "cpu.e.mhz" | "cpu.p.mhz" | "cpu.s.mhz" => Some("MHz"),
+        "mem.bw" => Some("GB/s"),
         "forks" | "mem.dcmp" | "ctxt" | "intr" | "tcp.retrans" | "tcp.active" | "tcp.passive" => Some("/s"),
         "swap.in" | "swap.out" | "majflt" => Some("pages/s"),
         "batt.min" => Some("min"),
@@ -511,6 +527,7 @@ mod tests {
             (CPU_NICE, "%"),
             (CPU_E, "%"),
             (CPU_P, "%"),
+            (CPU_S, "%"),
             (CPU_MAX, "%"),
             (CPU_NBUSY, ""),
             ("cpu.irq", "%"),
@@ -536,6 +553,13 @@ mod tests {
             ("fs.root.iused", ""),
             ("mem.huge", "MiB"),
             (CPU_MHZ, "MHz"),
+            (CPU_E_MHZ, "MHz"),
+            (CPU_P_MHZ, "MHz"),
+            (CPU_S_MHZ, "MHz"),
+            (ANE_U, "%"),
+            (MEDIA_ENC, "%"),
+            (MEDIA_DEC, "%"),
+            (MEM_BW, "GB/s"),
             (LOAD1, ""),
             (LOAD5, ""),
             (LOAD15, ""),
@@ -741,9 +765,13 @@ mod tests {
             (CPU_NICE, SeriesGroup::Cpu),
             (CPU_E, SeriesGroup::Cpu),
             (CPU_P, SeriesGroup::Cpu),
+            (CPU_S, SeriesGroup::Cpu),
             (CPU_MAX, SeriesGroup::Cpu),
             (CPU_NBUSY, SeriesGroup::Cpu),
             (CPU_MHZ, SeriesGroup::Cpu),
+            (CPU_E_MHZ, SeriesGroup::Cpu),
+            (CPU_P_MHZ, SeriesGroup::Cpu),
+            (CPU_S_MHZ, SeriesGroup::Cpu),
             (LOAD1, SeriesGroup::Cpu),
             (LOAD5, SeriesGroup::Cpu),
             (LOAD15, SeriesGroup::Cpu),
@@ -762,6 +790,7 @@ mod tests {
             ("mem.press", SeriesGroup::Memory),
             ("mem.press.pct", SeriesGroup::Memory),
             ("mem.dcmp", SeriesGroup::Memory),
+            (MEM_BW, SeriesGroup::Memory),
             ("zram.orig", SeriesGroup::Memory),
             ("zram.mem", SeriesGroup::Memory),
             ("arc.size", SeriesGroup::Memory),
@@ -807,6 +836,9 @@ mod tests {
             ("m0.mem", SeriesGroup::Gpu),
             ("m0.t", SeriesGroup::Gpu),
             ("m0.clk", SeriesGroup::Gpu),
+            (ANE_U, SeriesGroup::Gpu),
+            (MEDIA_ENC, SeriesGroup::Gpu),
+            (MEDIA_DEC, SeriesGroup::Gpu),
             ("v0.u", SeriesGroup::Gpu),
             // Power
             (P_SYS, SeriesGroup::Power),

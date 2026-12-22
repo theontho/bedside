@@ -12,6 +12,8 @@
 //! - `M <0|1> <pid1,pid2,...>\n` -> metadata (`proc_name`, `BsdShortInfo`,
 //!   optional `KERN_PROCARGS2`) for up to 500 PIDs
 //! - `W\n` -> rate-limited Wi-Fi PHY snapshot from `/usr/bin/wdutil info`
+//! - `R\n` -> rate-limited Apple Silicon power rails from `/usr/bin/powermetrics`
+//!   (CPU/GPU/ANE/DRAM watts; lazily started, stops when idle)
 //! - `S\n` -> listening TCP and unconnected UDP sockets of every process
 //!   (libproc `PROC_PIDFDSOCKETINFO`; `crate::listening`)
 //! - `E <pid1,pid2,...> NAME...\n` -> the named environment variables
@@ -91,6 +93,23 @@ pub struct WifiInfo {
     pub tx_rate: Option<f64>,
     pub cca: Option<i32>,
     pub channel: String,
+}
+
+/// Privileged Apple Silicon power readings from `/usr/bin/powermetrics`
+/// (`com.apple.private.pmgr.nrg.reporting`): watts for CPU, GPU, ANE, and
+/// DRAM when reported.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PowerInfo {
+    pub cpu_w: Option<f64>,
+    pub gpu_w: Option<f64>,
+    pub ane_w: Option<f64>,
+    pub dram_w: Option<f64>,
+}
+
+impl PowerInfo {
+    pub fn is_empty(&self) -> bool {
+        self.cpu_w.is_none() && self.gpu_w.is_none() && self.ane_w.is_none() && self.dram_w.is_none()
+    }
 }
 
 // ---------------------------------------------------------------- wire format
@@ -313,6 +332,91 @@ pub fn parse_wifi_response(text: &str) -> WifiInfo {
         }
     }
     w
+}
+
+/// Parse one power line such as `"CPU Power: 174 mW"` or `"ANE Power: 1.2 W"`
+/// into watts. Returns `None` for non-numeric, negative, or implausible values.
+fn parse_pm_watts(val: &str) -> Option<f64> {
+    let mut parts = val.split_whitespace();
+    let num: f64 = parts.next()?.parse().ok()?;
+    let unit = parts.next().unwrap_or("mW");
+    if !num.is_finite() || num < 0.0 {
+        return None;
+    }
+    let w = match unit {
+        "mW" => num / 1000.0,
+        "W" => num,
+        "uW" => num / 1_000_000.0,
+        _ => return None,
+    };
+    (w < 500.0).then_some(w)
+}
+
+/// Update `p` with a single line of `/usr/bin/powermetrics` text output.
+/// Returns `true` when the line closes a sample block (`Combined Power ...`).
+pub fn apply_powermetrics_line(p: &mut PowerInfo, raw: &str) -> bool {
+    let line = raw.trim();
+    if let Some(v) = line.strip_prefix("CPU Power:") {
+        p.cpu_w = parse_pm_watts(v);
+    } else if let Some(v) = line.strip_prefix("GPU Power:") {
+        p.gpu_w = parse_pm_watts(v);
+    } else if let Some(v) = line.strip_prefix("ANE Power:") {
+        p.ane_w = parse_pm_watts(v);
+    } else if let Some(v) = line.strip_prefix("DRAM Power:") {
+        p.dram_w = parse_pm_watts(v);
+    } else if line.starts_with("Combined Power") {
+        return true;
+    }
+    false
+}
+
+/// Parse a complete `/usr/bin/powermetrics` text sample into [`PowerInfo`].
+#[cfg(test)]
+pub fn parse_powermetrics_sample(text: &str) -> PowerInfo {
+    let mut p = PowerInfo::default();
+    for line in text.lines() {
+        apply_powermetrics_line(&mut p, line);
+    }
+    p
+}
+
+pub fn format_power(out: &mut String, p: &PowerInfo) {
+    if let Some(v) = p.cpu_w {
+        let _ = writeln!(out, "cpu_w={v:.3}");
+    }
+    if let Some(v) = p.gpu_w {
+        let _ = writeln!(out, "gpu_w={v:.3}");
+    }
+    if let Some(v) = p.ane_w {
+        let _ = writeln!(out, "ane_w={v:.3}");
+    }
+    if let Some(v) = p.dram_w {
+        let _ = writeln!(out, "dram_w={v:.3}");
+    }
+}
+
+/// Parse an `R` helper answer; returns `None` if the helper rejected the query
+/// (for example an older v2 helper answering `err unknown`).
+pub fn parse_power_response(text: &str) -> Option<PowerInfo> {
+    if text.starts_with("err ") {
+        return None;
+    }
+    let mut p = PowerInfo::default();
+    let ok_w = |v: &str| v.parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0 && *x < 500.0);
+    for line in text.split('\n') {
+        if line.is_empty() {
+            break;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        match k {
+            "cpu_w" => p.cpu_w = ok_w(v),
+            "gpu_w" => p.gpu_w = ok_w(v),
+            "ane_w" => p.ane_w = ok_w(v),
+            "dram_w" => p.dram_w = ok_w(v),
+            _ => {}
+        }
+    }
+    Some(p)
 }
 
 // ---------------------------------------------------------------- macOS client & server
@@ -640,6 +744,106 @@ mod imp {
         }
     }
 
+    /// Background poller for privileged Apple Silicon power rails (`R`),
+    /// matching [`WifiPoller`]: never blocks the sampling thread.
+    pub struct PowerPoller {
+        path: String,
+        shared: Option<std::sync::Arc<PowerShared>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[derive(Default)]
+    struct PowerShared {
+        last: std::sync::Mutex<Option<PowerInfo>>,
+        active: AtomicBool,
+        stop: AtomicBool,
+    }
+
+    /// How often the poller thread asks the helper (matching `IOR_EVERY_NS` and
+    /// powermetrics' 4 s sample window).
+    const POWER_EVERY: Duration = Duration::from_secs(4);
+    /// Wait longer if an older v2 helper rejects `R` with `err unknown`.
+    const POWER_UNSUPPORTED_WAIT: Duration = Duration::from_secs(60);
+
+    impl PowerPoller {
+        pub fn new(path: String) -> Self {
+            PowerPoller { path, shared: None, thread: None }
+        }
+
+        pub fn default_path() -> Self {
+            Self::new(socket_path())
+        }
+
+        /// The last privileged power reading (`None` before the first sample or
+        /// without a helper); starts the polling thread on the first call.
+        pub fn latest(&mut self) -> Option<PowerInfo> {
+            let sh = match &self.shared {
+                Some(sh) => sh,
+                None => {
+                    let sh = std::sync::Arc::new(PowerShared::default());
+                    let (t, path) = (sh.clone(), self.path.clone());
+                    let spawned = std::thread::Builder::new().name("helper-power".into()).spawn(move || {
+                        let mut c = Client::new(path);
+                        while !t.stop.load(Ordering::Relaxed) {
+                            let wait = match c.call(b"R\n", 400) {
+                                Some(text) => {
+                                    t.active.store(c.is_active(), Ordering::Relaxed);
+                                    match parse_power_response(&text) {
+                                        Some(p) => {
+                                            if let Ok(mut l) = t.last.lock() {
+                                                *l = (!p.is_empty()).then_some(p);
+                                            }
+                                            POWER_EVERY
+                                        }
+                                        // Older v2 helper answered `err unknown`
+                                        None => {
+                                            if let Ok(mut l) = t.last.lock() {
+                                                *l = None;
+                                            }
+                                            POWER_UNSUPPORTED_WAIT
+                                        }
+                                    }
+                                }
+                                None => {
+                                    t.active.store(false, Ordering::Relaxed);
+                                    if let Ok(mut l) = t.last.lock() {
+                                        *l = None;
+                                    }
+                                    POWER_EVERY
+                                }
+                            };
+                            std::thread::park_timeout(wait);
+                        }
+                    });
+                    match spawned {
+                        Ok(h) => {
+                            self.shared = Some(sh);
+                            self.thread = Some(h);
+                        }
+                        Err(_) => return None,
+                    }
+                    self.shared.as_ref()?
+                }
+            };
+            sh.last.lock().ok().and_then(|l| *l)
+        }
+
+        pub fn is_active(&self) -> bool {
+            self.shared.as_ref().is_some_and(|sh| sh.active.load(Ordering::Relaxed))
+        }
+    }
+
+    impl Drop for PowerPoller {
+        fn drop(&mut self) {
+            if let Some(sh) = &self.shared {
+                sh.stop.store(true, Ordering::Relaxed);
+            }
+            if let Some(h) = self.thread.take() {
+                h.thread().unpark();
+            }
+        }
+    }
+
     /// Quick one-shot check whether a helper responds on the configured socket.
     pub fn probe_path(path: &str) -> bool {
         // a one-shot client: a helper of another version is logged by the
@@ -655,6 +859,21 @@ mod imp {
 
     // ------------------------------------------------------------ server
 
+    use std::sync::atomic::AtomicU64;
+
+    /// Idle shutdown timeout for the lazy `powermetrics` child (ns).
+    const PM_IDLE_NS: u64 = 60_000_000_000;
+    /// Maximum age of a cached `powermetrics` sample before returning empty (ns).
+    const PM_FRESH_NS: u64 = 15_000_000_000;
+
+    #[derive(Default)]
+    struct PowerRunner {
+        cache: std::sync::Mutex<(u64, PowerInfo)>,
+        last_req_ns: AtomicU64,
+        running: AtomicBool,
+        stop: AtomicBool,
+    }
+
     struct HelperState {
         rusage: crate::rusage::RusageReader,
         pids: Vec<i32>,
@@ -664,8 +883,16 @@ mod imp {
         wifi_cache: std::sync::Arc<std::sync::Mutex<WifiInfo>>,
         /// a `wdutil` run is in progress
         wifi_running: std::sync::Arc<AtomicBool>,
+        /// lazy background `powermetrics` sampler for `R`
+        power: std::sync::Arc<PowerRunner>,
         /// `E` is answered (`--allow-env`)
         env: bool,
+    }
+
+    impl Drop for HelperState {
+        fn drop(&mut self) {
+            self.power.stop.store(true, Ordering::Release);
+        }
     }
 
     /// The effective, real and saved user of `pid`.
@@ -695,6 +922,7 @@ mod imp {
                 wifi_last_ns: 0,
                 wifi_cache: Default::default(),
                 wifi_running: Default::default(),
+                power: Default::default(),
             }
         }
 
@@ -724,6 +952,11 @@ mod imp {
             }
             if line == "W" {
                 self.handle_wifi(out);
+                out.push('\n');
+                return;
+            }
+            if line == "R" {
+                self.handle_power(out);
                 out.push('\n');
                 return;
             }
@@ -830,6 +1063,105 @@ mod imp {
                 format_wifi(out, &w);
             }
         }
+
+        /// Return the freshest cached `powermetrics` reading immediately.
+        /// Spawns a single long-lived `/usr/bin/powermetrics` reader on first
+        /// request when running as root; it exits automatically after 60 s
+        /// without requests or when the helper stops.
+        fn handle_power(&mut self, out: &mut String) {
+            let now = sys::mono_ns();
+            self.power.last_req_ns.store(now, Ordering::Relaxed);
+            // SAFETY: geteuid cannot fail.
+            if unsafe { libc::geteuid() } == 0 && !self.power.running.swap(true, Ordering::AcqRel) {
+                let runner = self.power.clone();
+                let spawned = std::thread::Builder::new().name("powermetrics".into()).spawn(move || {
+                    run_powermetrics(&runner);
+                    runner.running.store(false, Ordering::Release);
+                });
+                if spawned.is_err() {
+                    self.power.running.store(false, Ordering::Release);
+                }
+            }
+            if let Ok(c) = self.power.cache.lock()
+                && c.0 != 0
+                && now.saturating_sub(c.0) <= PM_FRESH_NS
+            {
+                format_power(out, &c.1);
+            }
+        }
+    }
+
+    fn run_powermetrics(runner: &PowerRunner) {
+        use std::process::{Command, Stdio};
+        let Ok(mut child) = Command::new("/usr/bin/powermetrics")
+            .args(["--samplers", "cpu_power,gpu_power,ane_power", "-b", "1", "-i", "4000"])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        let Some(mut so) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        };
+        let mut line_buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        let mut cur = PowerInfo::default();
+        loop {
+            if runner.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let now = sys::mono_ns();
+            let last_req = runner.last_req_ns.load(Ordering::Relaxed);
+            if last_req != 0 && now.saturating_sub(last_req) > PM_IDLE_NS {
+                break;
+            }
+            let mut pfd = libc::pollfd { fd: so.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd.
+            let pr = unsafe { libc::poll(&mut pfd, 1, 500) };
+            if pr < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if pr == 0 {
+                continue;
+            }
+            match so.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    line_buf.extend_from_slice(&chunk[..n]);
+                    while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
+                        let line = String::from_utf8_lossy(&line_buf[..nl]).into_owned();
+                        line_buf.drain(..=nl);
+                        let trimmed = line.trim();
+                        if trimmed.starts_with("*** Sampled system activity") {
+                            if !cur.is_empty()
+                                && let Ok(mut c) = runner.cache.lock()
+                            {
+                                *c = (sys::mono_ns(), cur);
+                            }
+                            cur = PowerInfo::default();
+                        } else if apply_powermetrics_line(&mut cur, trimmed)
+                            && !cur.is_empty()
+                            && let Ok(mut c) = runner.cache.lock()
+                        {
+                            *c = (sys::mono_ns(), cur);
+                        }
+                    }
+                    if line_buf.len() > 64 * 1024 {
+                        line_buf.clear();
+                    }
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     fn run_wdutil(ms: u64) -> Option<Vec<u8>> {
@@ -1047,7 +1379,7 @@ mod imp {
 #[cfg(all(target_os = "macos", test))]
 pub use imp::serve;
 #[cfg(target_os = "macos")]
-pub use imp::{Client, WifiPoller, probe_default, probe_path, run};
+pub use imp::{Client, PowerPoller, WifiPoller, probe_default, probe_path, run};
 
 #[cfg(not(target_os = "macos"))]
 pub fn run(_sock_path: Option<&str>, _allow_uid: Option<u32>, _allow_gid: Option<u32>, _env: bool) -> std::io::Result<()> {
@@ -1110,6 +1442,30 @@ BLUETOOTH
         format_wifi(&mut wire, &w);
         wire.push('\n');
         assert_eq!(parse_wifi_response(&wire), w);
+    }
+
+    #[test]
+    fn powermetrics_and_power_wire_parse() {
+        let sample = "\
+*** Sampled system activity (Mon Dec 21 21:02:40 2026 -0800) (4003.07ms elapsed) ***
+
+CPU Power: 174 mW
+GPU Power: 42 mW
+ANE Power: 1250 mW
+DRAM Power: 512 mW
+Combined Power (CPU + GPU + ANE): 1466 mW
+";
+        let p = parse_powermetrics_sample(sample);
+        assert_eq!(p.cpu_w, Some(0.174));
+        assert_eq!(p.gpu_w, Some(0.042));
+        assert_eq!(p.ane_w, Some(1.25));
+        assert_eq!(p.dram_w, Some(0.512));
+        let mut wire = String::new();
+        format_power(&mut wire, &p);
+        wire.push('\n');
+        assert_eq!(parse_power_response(&wire), Some(p));
+        assert_eq!(parse_power_response("err unknown\n\n"), None);
+        assert_eq!(parse_power_response("\n"), Some(PowerInfo::default()));
     }
 
     #[test]
@@ -1381,6 +1737,37 @@ BLUETOOTH
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(p.latest().and_then(|w| w.rssi), Some(-60));
+        assert!(p.is_active());
+        drop(p);
+        let _ = h.join();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn power_poller_reads_r_and_handles_err_unknown() {
+        use std::io::{Read as _, Write as _};
+        let dir = crate::store::TmpDir::new("hlpp");
+        let sock = dir.0.join("h.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut b = [0u8; 16];
+            let _ = c.read(&mut b);
+            let _ = c.write_all(format!("ok {HELPER_VERSION}\n\n").as_bytes());
+            let _ = c.read(&mut b);
+            let _ = c.write_all(b"cpu_w=0.320\ngpu_w=0.100\nane_w=1.450\n\n");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        });
+        let mut p = PowerPoller::new(sock.to_string_lossy().into_owned());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while p.latest().is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let got = p.latest().expect("power reading from helper");
+        assert_eq!(got.cpu_w, Some(0.32));
+        assert_eq!(got.gpu_w, Some(0.1));
+        assert_eq!(got.ane_w, Some(1.45));
+        assert_eq!(got.dram_w, None);
         assert!(p.is_active());
         drop(p);
         let _ = h.join();
