@@ -768,6 +768,9 @@ pub fn bench_sample(args: &Args) -> io::Result<()> {
     s.reset(reg.count(), sys::now());
     col.sample(&mut reg, &mut s);
     col.set_profile(true);
+    // Warm up any one-time CPU clock calibration (e.g. ARM64 cycle-to-ns)
+    // before starting either wall or CPU benchmark timers.
+    let _ = rusage_us();
     let t0 = sys::mono_ns();
     let r0 = rusage_us();
     for _ in 0..n {

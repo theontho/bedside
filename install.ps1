@@ -258,19 +258,25 @@ function Stop-NamedWinService {
 }
 
 function Stop-RunningServiceIfNeeded {
-    param([switch]$UseSystem, [switch]$UseHelper)
+    param([switch]$UseSystem, [switch]$UseService, [switch]$UseHelper)
     $restartedHelper = $false
+    $restartedTask = $false
     if ($UseSystem) {
         $null = Stop-NamedWinService -Name "bedside"
         $restartedHelper = Stop-NamedWinService -Name "bedside-helper"
     } else {
-        & schtasks.exe /End /TN bedside *> $null
-        Start-Sleep -Milliseconds 300
+        $tq = & schtasks.exe /Query /TN bedside /FO LIST 2>&1
+        $taskWasRunning = ($LASTEXITCODE -eq 0) -and (($tq -join "`n") -match 'Status:\s+Running')
+        if ($UseService -or $taskWasRunning) {
+            & schtasks.exe /End /TN bedside *> $null
+            Start-Sleep -Milliseconds 300
+            $restartedTask = $taskWasRunning
+        }
         if ($UseHelper) {
             $restartedHelper = Stop-NamedWinService -Name "bedside-helper"
         }
     }
-    return $restartedHelper
+    return @{ Helper = $restartedHelper; Task = $restartedTask }
 }
 
 if (-not $Prefix) {
@@ -363,9 +369,9 @@ try {
 
     New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
 
-    $restartHelper = $false
+    $stopped = @{ Helper = $false; Task = $false }
     if (($Service -or $Helper) -and (Test-Path $DestExe)) {
-        $restartHelper = Stop-RunningServiceIfNeeded -UseSystem:$System -UseHelper:$Helper
+        $stopped = Stop-RunningServiceIfNeeded -UseSystem:$System -UseService:$Service -UseHelper:$Helper
     }
 
     $stagedExe = "$DestExe.new"
@@ -403,13 +409,15 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "$DestExe $($svcArgs -join ' ') failed with exit code $LASTEXITCODE"
         }
+    } elseif ($stopped.Task) {
+        & schtasks.exe /Run /TN bedside *> $null
     }
     if ($Helper) {
         & $DestExe service enable --helper
         if ($LASTEXITCODE -ne 0) {
             throw "$DestExe service enable --helper failed with exit code $LASTEXITCODE"
         }
-    } elseif ($restartHelper) {
+    } elseif ($stopped.Helper) {
         & sc.exe start bedside-helper *> $null
     }
 } finally {

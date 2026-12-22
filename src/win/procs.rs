@@ -180,11 +180,12 @@ pub fn env_lines_utf16(block: &[u16], max_lines: usize) -> Vec<String> {
 }
 
 /// Read the environment variables (`NAME=value`, sorted) of an accessible
-/// Windows process (`pid`), using `std::env::vars()` for self and reading the
-/// 64-bit PEB `RTL_USER_PROCESS_PARAMETERS.Environment` block otherwise.
+/// Windows process (`pid`), using `std::env::vars_os()` (lossy UTF-8) for self
+/// and reading the 64-bit PEB `RTL_USER_PROCESS_PARAMETERS.Environment` block
+/// otherwise.
 pub fn env_of(pid: u32, max_lines: usize) -> Option<Vec<String>> {
     if pid == std::process::id() {
-        let mut v: Vec<String> = std::env::vars().take(max_lines).map(|(k, v)| format!("{k}={v}")).collect();
+        let mut v: Vec<String> = std::env::vars_os().take(max_lines).map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect();
         v.sort();
         return Some(v);
     }

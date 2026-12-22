@@ -537,15 +537,25 @@ pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, 
     }
     let host_info = crate::proto::info::Info::parse(info.as_bytes());
     if host_info.serves_marks() && !stop() {
-        let keep_ret = t.m1_retention.max(t.m15_retention).max(86400);
-        let floor = host_now.saturating_sub(keep_ret);
-        let mut f = Vec::with_capacity(21);
-        crate::proto::marks::request_frame(&mut f, floor, host_now.saturating_add(60));
-        if let Ok(raw) = sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).request(&f, crate::proto::resp::MARKS) {
-            p.requests += 1;
-            p.bytes = p.bytes.saturating_add(raw.len() as u64);
-            if let Ok(got) = crate::proto::marks::parse(&raw) {
-                let _ = crate::marks::merge_to_dir(&dir, &got.marks, floor);
+        let keep_ret = t.m1_retention.max(t.m15_retention);
+        if keep_ret > 0 {
+            let floor = host_now.saturating_sub(keep_ret.max(86400));
+            let mut f = Vec::with_capacity(21);
+            crate::proto::marks::request_frame(&mut f, floor, host_now.saturating_add(60));
+            match sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).request(&f, crate::proto::resp::MARKS) {
+                Ok(raw) => {
+                    p.requests += 1;
+                    p.bytes = p.bytes.saturating_add(raw.len() as u64);
+                    match crate::proto::marks::parse(&raw) {
+                        Ok(got) => {
+                            if let Err(e) = crate::marks::merge_to_dir(&dir, &got.marks, floor) {
+                                errs.push(format!("marks: {e}"));
+                            }
+                        }
+                        Err(e) => errs.push(format!("marks: {e}")),
+                    }
+                }
+                Err(e) => errs.push(format!("marks: {e}")),
             }
         }
     }
@@ -556,12 +566,16 @@ pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, 
             let mut from = if st.next_top > 0 && st.next_top <= host_now.saturating_add(MAX_SKEW + 2 * interval) {
                 st.next_top.max(floor)
             } else {
-                host_now.saturating_sub(opts.catchup.min(top_ret)).max(floor)
+                // Start an uninitialized cursor at the retention floor so full
+                // history is backfilled across rounds, bounded per round by catchup.
+                floor
             };
             let limit = from.saturating_add(opts.catchup).min(host_now);
             let top_dir = dir.join(crate::top_procs::DIR);
-            // Pull in 6 h windows so each answer stays well under MAX_SNAPSHOTS (720) without downsampling.
-            const TOP_SPAN: i64 = 6 * 3600;
+            // Pull in 4 h windows: at the minimum supported `[top_procs] every = "10s"`,
+            // 4 h is at most 1,440 snapshots, safely below MAX_SNAPSHOTS (2,048) with
+            // zero downsampling loss.
+            const TOP_SPAN: i64 = 4 * 3600;
             while from < limit && !stop() {
                 let to = from.saturating_add(TOP_SPAN).min(limit);
                 let mut f = Vec::with_capacity(21);
@@ -570,13 +584,27 @@ pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, 
                     Ok(raw) => {
                         p.requests += 1;
                         p.bytes = p.bytes.saturating_add(raw.len() as u64);
-                        if let Ok(got) = crate::proto::top_procs::parse(&raw) {
-                            let _ = crate::top_procs::merge_snapshots(&top_dir, &got.snapshots);
+                        match crate::proto::top_procs::parse(&raw) {
+                            Ok(got) => match crate::top_procs::merge_snapshots(&top_dir, &got.snapshots) {
+                                Ok(()) => {
+                                    from = to;
+                                    st.next_top = to;
+                                }
+                                Err(e) => {
+                                    errs.push(format!("top_procs: {e}"));
+                                    break;
+                                }
+                            },
+                            Err(e) => {
+                                errs.push(format!("top_procs: {e}"));
+                                break;
+                            }
                         }
-                        from = to;
-                        st.next_top = to;
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        errs.push(format!("top_procs: {e}"));
+                        break;
+                    }
                 }
             }
         }
@@ -695,14 +723,19 @@ pub struct Enforced {
 pub fn enforce(opts: &Opts, now: i64) -> Enforced {
     let mut done = Enforced::default();
     let mut cats: Vec<Cat> = Vec::new();
+    let mut host_meta: Vec<(PathBuf, i64, i64)> = Vec::new();
     for d in sys::list_dir(&opts.dir) {
         let hdir = opts.dir.join(&d);
         if !hdir.is_dir() {
             continue;
         }
         let t = opts.targets.iter().find(|t| copy::dir_name(&t.name) == d);
-        let rets = [t.map_or(opts.m1_retention, |t| t.m1_retention), t.map_or(opts.m15_retention, |t| t.m15_retention)];
-        cats.extend([copy::M1, copy::M15].into_iter().zip(rets).map(|(tier, retention)| budget::tier_cat(&hdir, &Tier { retention, ..tier }, now)));
+        let m1_ret = t.map_or(opts.m1_retention, |t| t.m1_retention);
+        let m15_ret = t.map_or(opts.m15_retention, |t| t.m15_retention);
+        cats.extend(
+            [copy::M1, copy::M15].into_iter().zip([m1_ret, m15_ret]).map(|(tier, retention)| budget::tier_cat(&hdir, &Tier { retention, ..tier }, now)),
+        );
+        host_meta.push((hdir, m1_ret, m15_ret));
     }
     let trusted = store::trusted_now(&last_hours(&cats, now), now);
     done.doubted = now.saturating_sub(trusted);
@@ -714,6 +747,43 @@ pub fn enforce(opts: &Opts, now: i64) -> Enforced {
         }
         gone
     };
+    // Add top_procs daily TSVs and marks files to the same retention and budget
+    // accounting pass so zero retention removes them and budget covers them.
+    for (hdir, m1_ret, m15_ret) in &host_meta {
+        let max_ret = (*m1_ret).max(*m15_ret);
+        let marks_path = hdir.join(crate::marks::FILE);
+        if max_ret <= 0 {
+            if let Some(sz) = sys::file_size(&marks_path) {
+                let _ = remove(marks_path, sz);
+            }
+        } else {
+            crate::marks::expire_dir(hdir, trusted.saturating_sub(max_ret));
+            if let Some(sz) = sys::file_size(&marks_path) {
+                cats.push(Cat {
+                    dir: hdir.clone(),
+                    span: 86400,
+                    retention: max_ret,
+                    files: vec![DataFile { name: crate::marks::FILE.into(), start: now, end: now + 86400, size: sz, keep: true }],
+                });
+            }
+        }
+        let top_ret = (*m1_ret).min(30 * 86400);
+        let top_dir = hdir.join(crate::top_procs::DIR);
+        let day_files = crate::top_procs::list_day_files(&top_dir);
+        if !day_files.is_empty() {
+            let last_idx = day_files.len() - 1;
+            let files = day_files
+                .into_iter()
+                .enumerate()
+                .map(|(i, (day, name, size))| {
+                    let start = day.saturating_mul(86400);
+                    let end = start.saturating_add(86400);
+                    DataFile { name, start, end, size, keep: i == last_idx || end > now }
+                })
+                .collect();
+            cats.push(Cat { dir: top_dir, span: 86400, retention: top_ret, files });
+        }
+    }
     for c in &mut cats {
         // a tier kept 0 days is not kept at all
         let old = |f: &DataFile| c.retention <= 0 || f.end <= trusted.saturating_sub(c.retention);
@@ -725,25 +795,6 @@ pub fn enforce(opts: &Opts, now: i64) -> Enforced {
             remove(cats[c].dir.join(&f.name), f.size)
         });
         done.over = left.saturating_sub(budget);
-    }
-    for d in sys::list_dir(&opts.dir) {
-        let hdir = opts.dir.join(&d);
-        if !hdir.is_dir() {
-            continue;
-        }
-        let t = opts.targets.iter().find(|t| copy::dir_name(&t.name) == d);
-        let m1_ret = t.map_or(opts.m1_retention, |t| t.m1_retention);
-        let m15_ret = t.map_or(opts.m15_retention, |t| t.m15_retention);
-        let max_ret = m1_ret.max(m15_ret);
-        if max_ret > 0 {
-            crate::marks::expire_dir(&hdir, trusted.saturating_sub(max_ret));
-        }
-        let top_ret = m1_ret.min(30 * 86400);
-        if top_ret > 0 {
-            let (tf, tb) = crate::top_procs::prune_dir(&hdir.join(crate::top_procs::DIR), top_ret, trusted);
-            done.files += tf;
-            done.bytes = done.bytes.saturating_add(tb);
-        }
     }
     done
 }
@@ -781,6 +832,14 @@ pub fn usage(dir: &Path) -> Vec<(String, usize, u64, State)> {
                 files += 1;
                 bytes += sys::file_size(tdir.join(store::chunk_name(s))).unwrap_or(0);
             }
+        }
+        for (_, _, sz) in crate::top_procs::list_day_files(&hdir.join(crate::top_procs::DIR)) {
+            files += 1;
+            bytes = bytes.saturating_add(sz);
+        }
+        if let Some(sz) = sys::file_size(hdir.join(crate::marks::FILE)) {
+            files += 1;
+            bytes = bytes.saturating_add(sz);
         }
         out.push((d, files, bytes, State::load(&hdir)));
     }

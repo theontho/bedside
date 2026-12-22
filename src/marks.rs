@@ -204,8 +204,25 @@ pub fn merge_to_dir(dir: &Path, incoming: &[Mark], keep_since: i64) -> io::Resul
         Err(e) => return Err(e),
     };
     let mut merged: Vec<Mark> = existing.iter().chain(incoming.iter()).filter(|m| m.overlaps(keep_since, i64::MAX)).cloned().collect();
-    merged.sort_by(|a, b| a.t.cmp(&b.t).then_with(|| a.end.cmp(&b.end)).then_with(|| a.kind.name().cmp(b.kind.name())).then_with(|| a.text.cmp(&b.text)));
+    merged.sort_by(|a, b| a.t.cmp(&b.t).then_with(|| a.kind.name().cmp(b.kind.name())).then_with(|| a.end.cmp(&b.end)).then_with(|| a.text.cmp(&b.text)));
     merged.dedup();
+    // Suspend marks are mutable (`Marks::suspended` extends `end` when another
+    // suspend occurs within five minutes). Coalesce suspend marks sharing the
+    // same start time to the latest `end` without collapsing independent notes.
+    let mut coalesced: Vec<Mark> = Vec::with_capacity(merged.len());
+    for m in merged {
+        if m.kind == MarkKind::Suspend
+            && let Some(prev) = coalesced.last_mut()
+            && prev.kind == MarkKind::Suspend
+            && prev.t == m.t
+            && prev.text == m.text
+        {
+            prev.end = prev.end.max(m.end);
+            continue;
+        }
+        coalesced.push(m);
+    }
+    let mut merged = coalesced;
     if merged.len() > MAX_MARKS {
         merged.drain(..merged.len() - MAX_MARKS);
     }
@@ -355,9 +372,22 @@ mod tests {
         let (list2, _) = read(&dir.0.join(FILE)).unwrap();
         assert_eq!(list2, vec![a, b, c.clone()]);
 
-        // expire_dir drops old marks
-        expire_dir(&dir.0, T + 25);
+        // Updated suspend mark with the same start time coalesces to the latest end,
+        // while independent notes at the same timestamp stay distinct.
+        let s1 = Mark::new(T + 40, MarkKind::Suspend).with_end(T + 100);
+        let s2 = Mark::new(T + 40, MarkKind::Suspend).with_end(T + 220);
+        let n1 = Mark::new(T + 40, MarkKind::Note).with_text("note A");
+        let n2 = Mark::new(T + 40, MarkKind::Note).with_text("note B");
+        merge_to_dir(&dir.0, &[s1, n1.clone()], T).unwrap();
+        merge_to_dir(&dir.0, &[s2.clone(), n2.clone()], T).unwrap();
         let (list3, _) = read(&dir.0.join(FILE)).unwrap();
-        assert_eq!(list3, vec![c]);
+        assert_eq!(list3.iter().filter(|m| m.kind == MarkKind::Suspend).count(), 1);
+        assert_eq!(list3.iter().find(|m| m.kind == MarkKind::Suspend), Some(&s2));
+        assert!(list3.contains(&n1) && list3.contains(&n2));
+
+        // expire_dir drops old marks
+        expire_dir(&dir.0, T + 35);
+        let (list4, _) = read(&dir.0.join(FILE)).unwrap();
+        assert_eq!(list4, vec![n1, n2, s2]);
     }
 }

@@ -374,27 +374,20 @@ pub fn merge_snapshots(dir: &Path, incoming: &[TopSnapshot]) -> io::Result<()> {
     Ok(())
 }
 
-/// Prune daily TSV files in `dir` older than `retention` seconds before `now`
-/// (always keeping today's file). Returns `(removed_files, removed_bytes)`.
-pub fn prune_dir(dir: &Path, retention: i64, now: i64) -> (usize, u64) {
-    let Ok(rd) = fs::read_dir(dir) else { return (0, 0) };
-    let today = day_index(now);
-    let min_keep_day = if retention > 0 { day_index(now.saturating_sub(retention)) } else { today };
-    let mut files = 0usize;
-    let mut bytes = 0u64;
+/// List daily UTC TSV files in `dir` as `(day_index, filename, size_bytes)`,
+/// sorted oldest first.
+#[cfg_attr(not(feature = "collector"), allow(dead_code))]
+pub fn list_day_files(dir: &Path) -> Vec<(i64, String, u64)> {
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    let mut out = Vec::new();
     for ent in rd.flatten() {
-        let path = ent.path();
-        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else { continue };
-        let Some(day) = parse_day_filename(fname) else { continue };
-        if day < min_keep_day && day < today {
-            let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
-            if fs::remove_file(&path).is_ok() {
-                files += 1;
-                bytes = bytes.saturating_add(sz);
-            }
-        }
+        let Some(fname) = ent.file_name().into_string().ok() else { continue };
+        let Some(day) = parse_day_filename(&fname) else { continue };
+        let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+        out.push((day, fname, sz));
     }
-    (files, bytes)
+    out.sort_unstable_by_key(|(day, _, _)| *day);
+    out
 }
 
 #[cfg(test)]
@@ -506,12 +499,10 @@ mod tests {
         assert_eq!(got[1].t, t0 + 60);
         assert_eq!(got[2].t, t0 + 3 * 86400);
 
-        // prune_dir removes the older day file while keeping the newer day
-        let (removed, bytes) = prune_dir(&dir.0, 86400, t0 + 3 * 86400 + 100);
-        assert_eq!(removed, 1);
-        assert!(bytes > 0);
-        let after = query_dir(&dir.0, t0 - 1, t0 + 4 * 86400).unwrap();
-        assert_eq!(after.len(), 1);
-        assert_eq!(after[0].t, t0 + 3 * 86400);
+        // list_day_files reports both day files sorted oldest first with non-zero sizes
+        let listed = list_day_files(&dir.0);
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0].0 < listed[1].0);
+        assert!(listed[0].2 > 0 && listed[1].2 > 0);
     }
 }
