@@ -47,20 +47,18 @@ case :$PATH: in
   *) echo "  $prefix/bin is not on your PATH: add it in your shell's profile (export PATH=\"$prefix/bin:\$PATH\")" ;;
 esac
 if [ "$(uname -s)" = Linux ]; then
-  has_all_caps() {
-    out=$(getcap "$1" 2> /dev/null) || return 1
-    [ -n "$out" ] || return 1
-    old_ifs=$IFS
+  has_all_caps() (
+    caps_out=$(getcap "$1" 2> /dev/null) || exit 1
+    [ -n "$caps_out" ] || exit 1
     IFS=,
     for c in $2; do
-      case "$out" in
+      case "$caps_out" in
         *"$c"*) ;;
-        *) IFS=$old_ifs; return 1 ;;
+        *) exit 1 ;;
       esac
     done
-    IFS=$old_ifs
-    return 0
-  }
+    exit 0
+  )
   install_helper() {
     hname=$1
     cap=$2

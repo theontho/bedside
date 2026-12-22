@@ -90,20 +90,18 @@ as_root() {
   sudo -n "$@" 2> /dev/null && return 0
   command -v sudo-session > /dev/null && sudo-session status > /dev/null 2>&1 && sudo-session run -- "$@"
 }
-has_all_caps() {
-  out=$(getcap "$1" 2> /dev/null) || return 1
-  [ -n "$out" ] || return 1
-  old_ifs=$IFS
+has_all_caps() (
+  caps_out=$(getcap "$1" 2> /dev/null) || exit 1
+  [ -n "$caps_out" ] || exit 1
   IFS=,
   for c in $2; do
-    case "$out" in
+    case "$caps_out" in
       *"$c"*) ;;
-      *) IFS=$old_ifs; return 1 ;;
+      *) exit 1 ;;
     esac
   done
-  IFS=$old_ifs
-  return 0
-}
+  exit 0
+)
 restore_helper() {
   hname=$1
   cap_name=$2
