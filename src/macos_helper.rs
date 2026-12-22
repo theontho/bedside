@@ -583,44 +583,26 @@ pub fn parse_inspect_response(text: &str) -> Option<InspectInfo> {
         return None;
     }
     let mut d = InspectInfo::default();
-    let mut any = false;
     for line in text.split('\n') {
         if line.is_empty() {
             break;
         }
         let Some((k, v)) = line.split_once('=') else { continue };
         match k {
-            "idle_wakeups" => {
-                d.idle_wakeups = v.parse().ok();
-                any |= d.idle_wakeups.is_some();
-            }
-            "resident" => {
-                d.resident = v.parse().ok();
-                any |= d.resident.is_some();
-            }
-            "footprint" => {
-                d.footprint = v.parse().ok();
-                any |= d.footprint.is_some();
-            }
-            "threads" => {
-                d.threads = v.parse().ok();
-                any |= d.threads.is_some();
-            }
-            "csw" => {
-                d.csw = v.parse().ok();
-                any |= d.csw.is_some();
-            }
-            "fds" => {
-                d.fds = v.parse().ok();
-                any |= d.fds.is_some();
-            }
+            "idle_wakeups" => d.idle_wakeups = v.parse().ok(),
+            "resident" => d.resident = v.parse().ok(),
+            "footprint" => d.footprint = v.parse().ok(),
+            "threads" => d.threads = v.parse().ok(),
+            "csw" => d.csw = v.parse().ok(),
+            "fds" => d.fds = v.parse().ok(),
             "files" => d.files = v.parse().unwrap_or(0),
             "sockets" => d.sockets = v.parse().unwrap_or(0),
             "pipes" => d.pipes = v.parse().unwrap_or(0),
             _ => {}
         }
     }
-    any.then_some(d)
+    let has_any = d.idle_wakeups.is_some() || d.resident.is_some() || d.footprint.is_some() || d.threads.is_some() || d.csw.is_some() || d.fds.is_some();
+    has_any.then_some(d)
 }
 
 pub fn format_thread_row(out: &mut String, r: &ThreadRow) {
@@ -699,6 +681,9 @@ mod imp {
     pub struct Client {
         path: String,
         stream: Option<UnixStream>,
+        /// Incremented on every freshly established helper connection so
+        /// callers can invalidate cached helper capabilities across reconnects.
+        conn_gen: u64,
         last_try_ns: u64,
         /// how long after `last_try_ns` to connect again
         wait_ns: u64,
@@ -710,7 +695,16 @@ mod imp {
 
     impl Client {
         pub fn new(path: String) -> Self {
-            Client { path, stream: None, last_try_ns: 0, wait_ns: RECONNECT_NS, active: false, buf: Vec::with_capacity(64 * 1024), version_logged: false }
+            Client {
+                path,
+                stream: None,
+                conn_gen: 0,
+                last_try_ns: 0,
+                wait_ns: RECONNECT_NS,
+                active: false,
+                buf: Vec::with_capacity(64 * 1024),
+                version_logged: false,
+            }
         }
 
         pub fn default_path() -> Self {
@@ -719,6 +713,10 @@ mod imp {
 
         pub fn is_active(&self) -> bool {
             self.active
+        }
+
+        pub fn conn_gen(&self) -> u64 {
+            self.conn_gen
         }
 
         fn ensure_conn(&mut self, timeout_ms: u64) -> bool {
@@ -755,6 +753,7 @@ mod imp {
                     }
                 }
                 self.stream = Some(s);
+                self.conn_gen = self.conn_gen.wrapping_add(1).max(1);
             }
             if let Some(s) = self.stream.as_mut() {
                 let _ = s.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
@@ -990,8 +989,8 @@ mod imp {
         /// IEEE 802.11 channel number from CoreWLAN (`<= 0` when unassociated),
         /// used by the unprivileged IOReport CCA fallback when helper lacks `cca`.
         cca_channel: std::sync::atomic::AtomicI32,
-        /// Latest unprivileged IOReport CCA % (`-1` when unavailable).
-        last_cca: std::sync::atomic::AtomicI32,
+        /// Latest unprivileged IOReport `(sampled_channel, cca_pct)` pair.
+        last_cca: std::sync::Mutex<Option<(i32, i32)>>,
         active: AtomicBool,
         stale: AtomicBool,
         stop: AtomicBool,
@@ -1012,7 +1011,7 @@ mod imp {
 
         fn ensure_started(&mut self) -> Option<&std::sync::Arc<WifiShared>> {
             if self.shared.is_none() {
-                let sh = std::sync::Arc::new(WifiShared { last_cca: std::sync::atomic::AtomicI32::new(-1), ..Default::default() });
+                let sh = std::sync::Arc::new(WifiShared::default());
                 let (t, path) = (sh.clone(), self.path.clone());
                 let spawned = std::thread::Builder::new().name("helper-wifi".into()).spawn(move || {
                     let mut c = Client::new(path);
@@ -1020,47 +1019,57 @@ mod imp {
                     let mut cca_tried = false;
                     let mut cca_reader: Option<d::WifiCcaReader> = None;
                     let mut stale_logged = false;
-                    let mut caps_checked_active = false;
+                    let mut caps_checked_gen: u64 = 0;
                     while !t.stop.load(Ordering::Relaxed) {
                         let w = c.wifi();
                         let active = c.is_active();
                         t.active.store(active, Ordering::Relaxed);
-                        if active && !caps_checked_active {
-                            caps_checked_active = true;
-                            let stale = c.call(b"C\n", 250).is_none_or(|txt| caps_are_stale(&txt));
-                            t.stale.store(stale, Ordering::Relaxed);
-                            if stale && !stale_logged {
-                                stale_logged = true;
-                                if !io::IsTerminal::is_terminal(&io::stderr()) {
-                                    crate::elog!(
-                                        "macOS helper at {} is older than this bedside (missing newer capabilities such as TCP stats, .app bundles, or thread counts); update {} and run: sudo launchctl kickstart -k system/{}",
-                                        c.path,
-                                        crate::service::HELPER_BIN,
-                                        crate::service::HELPER_LABEL
-                                    );
+                        if active && c.conn_gen() != caps_checked_gen {
+                            match c.call(b"C\n", 250) {
+                                Some(txt) => {
+                                    caps_checked_gen = c.conn_gen();
+                                    let stale = caps_are_stale(&txt);
+                                    t.stale.store(stale, Ordering::Relaxed);
+                                    if !stale {
+                                        stale_logged = false;
+                                    } else if !stale_logged {
+                                        stale_logged = true;
+                                        if !io::IsTerminal::is_terminal(&io::stderr()) {
+                                            crate::elog!(
+                                                "macOS helper at {} is older than this bedside (missing newer capabilities such as TCP stats, .app bundles, or thread counts); update {} and run: sudo launchctl kickstart -k system/{}",
+                                                c.path,
+                                                crate::service::HELPER_BIN,
+                                                crate::service::HELPER_LABEL
+                                            );
+                                        }
+                                    }
+                                }
+                                None => {
+                                    caps_checked_gen = 0;
+                                    t.stale.store(false, Ordering::Relaxed);
                                 }
                             }
                         } else if !active {
-                            caps_checked_active = false;
+                            caps_checked_gen = 0;
                             t.stale.store(false, Ordering::Relaxed);
                         }
                         let helper_has_cca = w.as_ref().is_some_and(|x| x.cca.is_some());
                         if let Ok(mut l) = t.last.lock() {
                             *l = w;
                         }
-                        if helper_has_cca {
-                            t.last_cca.store(-1, Ordering::Relaxed);
+                        let ch = t.cca_channel.load(Ordering::Relaxed);
+                        if helper_has_cca || ch <= 0 {
+                            if let Ok(mut lc) = t.last_cca.lock() {
+                                *lc = None;
+                            }
                         } else {
-                            let ch = t.cca_channel.load(Ordering::Relaxed);
-                            if ch > 0 {
-                                if !cca_tried {
-                                    cca_tried = true;
-                                    cca_reader = d::WifiCcaReader::open();
-                                }
-                                let val = cca_reader.as_mut().and_then(|r| r.read_cca(ch)).unwrap_or(-1);
-                                t.last_cca.store(val, Ordering::Relaxed);
-                            } else {
-                                t.last_cca.store(-1, Ordering::Relaxed);
+                            if !cca_tried {
+                                cca_tried = true;
+                                cca_reader = d::WifiCcaReader::open();
+                            }
+                            let val = cca_reader.as_mut().and_then(|r| r.read_cca(ch)).filter(|v| (0..=100).contains(v)).map(|v| (ch, v));
+                            if let Ok(mut lc) = t.last_cca.lock() {
+                                *lc = if t.cca_channel.load(Ordering::Relaxed) == ch { val } else { None };
                             }
                         }
                         // Also poll kernel TCP stats (`T`) every 30 s on the same helper connection.
@@ -1093,23 +1102,42 @@ mod imp {
         }
 
         /// Update the active Wi-Fi channel number (from unprivileged CoreWLAN)
-        /// for the background IOReport CCA fallback. Unparks the poller once
-        /// when transitioning from unassociated (`<= 0`) to a valid channel.
+        /// for the background IOReport CCA fallback. Invalidates any CCA cached
+        /// for a different channel and unparks the poller when changing to a
+        /// positive channel number.
         pub fn set_cca_channel(&mut self, ch: i32) {
             let Some(sh) = self.ensure_started() else { return };
             let prev = sh.cca_channel.swap(ch, Ordering::Relaxed);
-            if prev <= 0
-                && ch > 0
-                && let Some(h) = &self.thread
-            {
-                h.thread().unpark();
+            if prev != ch {
+                if let Ok(mut lc) = sh.last_cca.lock()
+                    && lc.is_some_and(|(sampled_ch, _)| sampled_ch != ch)
+                {
+                    *lc = None;
+                }
+                if ch > 0
+                    && let Some(h) = &self.thread
+                {
+                    h.thread().unpark();
+                }
             }
         }
 
-        /// Latest unprivileged IOReport CCA % (`0..=100`), when available.
-        pub fn latest_cca(&self) -> Option<i32> {
-            let v = self.shared.as_ref()?.last_cca.load(Ordering::Relaxed);
-            (0..=100).contains(&v).then_some(v)
+        /// Latest unprivileged IOReport CCA % (`0..=100`) sampled for `ch`.
+        pub fn latest_cca(&self, ch: i32) -> Option<i32> {
+            if ch <= 0 {
+                return None;
+            }
+            let (sampled_ch, pct) = (*self.shared.as_ref()?.last_cca.lock().ok()?)?;
+            (sampled_ch == ch && (0..=100).contains(&pct)).then_some(pct)
+        }
+
+        #[cfg(test)]
+        pub(super) fn seed_cca_for_test(&self, ch: i32, pct: i32) {
+            if let Some(sh) = self.shared.as_ref()
+                && let Ok(mut lc) = sh.last_cca.lock()
+            {
+                *lc = Some((ch, pct));
+            }
         }
 
         /// The last TCP statistics reading from `T` with its monotonic capture
@@ -2054,6 +2082,17 @@ WIFI
         assert_eq!(parse_inspect_response(&s), Some(orig));
         assert_eq!(parse_inspect_response("err unknown\n\n"), None);
         assert_eq!(parse_inspect_response("\n"), None);
+        // Malformed duplicate clearing the only populated counter must return None.
+        assert_eq!(parse_inspect_response("threads=1\nthreads=x\n\n"), None);
+        assert_eq!(parse_inspect_response("rssw=1i=i6.0\ncsw=0\ncsw=bps\n\n"), None);
+        // If another counter stays populated, the response remains valid and round-trips.
+        let partial = parse_inspect_response("threads=2\ncsw=0\ncsw=bps\n\n").expect("threads still populated");
+        assert_eq!(partial.threads, Some(2));
+        assert_eq!(partial.csw, None);
+        let mut ps = String::new();
+        format_inspect(&mut ps, &partial);
+        ps.push('\n');
+        assert_eq!(parse_inspect_response(&ps), Some(partial));
 
         let mut ts = String::new();
         format_thread_row(&mut ts, &ThreadRow { tid: 123, state: "running".into(), cpu_ns: 5_000_000_000, name: "worker\t1".into() });
@@ -2414,6 +2453,102 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         assert_eq!(got.ane_w, Some(1.45));
         assert_eq!(got.dram_w, None);
         assert!(p.is_active());
+        drop(p);
+        let _ = h.join();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wifi_poller_rechecks_caps_after_internal_reconnect_and_tags_cca_by_channel() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let dir = crate::store::TmpDir::new("hlpc");
+        let sock = dir.0.join("h.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+
+        let h = std::thread::spawn(move || {
+            // Connection 1: stale helper (does not know `C`), then closes after `T`
+            // so the next `W` forces an internal reconnect inside `Client::call`.
+            let (mut c1, _) = l.accept().unwrap();
+            let mut r1 = BufReader::new(c1.try_clone().unwrap());
+            let mut line = String::new();
+            for _ in 0..4 {
+                line.clear();
+                if r1.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                match line.trim() {
+                    "V" => {
+                        let _ = c1.write_all(format!("ok {HELPER_VERSION}\n\n").as_bytes());
+                    }
+                    "W" => {
+                        let _ = c1.write_all(b"rssi=-61\nnoise=-90\ncca=5\n\n");
+                    }
+                    "C" => {
+                        let _ = c1.write_all(b"err unknown\n\n");
+                    }
+                    "T" => {
+                        let _ = c1.write_all(b"estab=1\nretrans=0\nactive=1\npassive=0\n\n");
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            drop(r1);
+            drop(c1);
+
+            // Connection 2: upgraded helper answering `C` with full capabilities.
+            let (mut c2, _) = l.accept().unwrap();
+            let mut r2 = BufReader::new(c2.try_clone().unwrap());
+            loop {
+                line.clear();
+                if r2.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                match line.trim() {
+                    "V" => {
+                        let _ = c2.write_all(format!("ok {HELPER_VERSION}\n\n").as_bytes());
+                    }
+                    "W" => {
+                        let _ = c2.write_all(b"rssi=-55\nnoise=-90\ncca=5\n\n");
+                    }
+                    "C" => {
+                        let _ = c2.write_all(format!("{HELPER_CAPS}\n\n").as_bytes());
+                    }
+                    "T" => {
+                        let _ = c2.write_all(b"estab=2\nretrans=0\nactive=2\npassive=0\n\n");
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let mut p = WifiPoller::new(sock.to_string_lossy().into_owned());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !p.is_stale() && std::time::Instant::now() < until {
+            let _ = p.latest();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(p.is_active());
+        assert!(p.is_stale(), "first connection should be detected as stale");
+
+        // Verify channel-tagged CCA lookup and invalidation on channel change.
+        p.seed_cca_for_test(36, 18);
+        assert_eq!(p.latest_cca(36), Some(18));
+        assert_eq!(p.latest_cca(153), None);
+        assert_eq!(p.latest_cca(0), None);
+        // Changing channel clears the cached channel-36 CCA and unparks the poller,
+        // which also drives the immediate internal reconnect to connection 2!
+        p.set_cca_channel(153);
+        assert_eq!(p.latest_cca(36), None);
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while p.is_stale() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(p.is_active());
+        assert!(!p.is_stale(), "stale flag must clear after internal reconnect to upgraded helper");
+        assert_eq!(p.latest().and_then(|w| w.rssi), Some(-55));
+
         drop(p);
         let _ = h.join();
     }

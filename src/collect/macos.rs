@@ -3109,7 +3109,7 @@ impl Mac {
         }
         let phy = self.cw?.read_phy()?;
         let ch_num = if phy.power_on && phy.associated && phy.channel_num > 0 { phy.channel_num as i32 } else { 0 };
-        let w = parse_corewlan_phy(phy, self.wifi.latest_cca())?;
+        let w = parse_corewlan_phy(phy, self.wifi.latest_cca(ch_num))?;
         Some((w, ch_num))
     }
 
