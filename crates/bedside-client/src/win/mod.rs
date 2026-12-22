@@ -28,34 +28,34 @@ impl Drop for Handle {
     }
 }
 
-/// The user SID of this process's token; it points into `buf`.
-fn token_user(buf: &mut [u64; 64]) -> Option<*mut std::ffi::c_void> {
+/// The user SID of a process token.
+fn process_sid(process: HANDLE) -> Option<String> {
     let mut tok: HANDLE = std::ptr::null_mut();
-    // SAFETY: the pseudo-handle of this process needs no closing; tok is an
+    // SAFETY: process is a process handle; tok is an
     // out-pointer.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) } == 0 {
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut tok) } == 0 {
         return None;
     }
-    let tok = Handle(tok);
+    token_sid(&Handle(tok))
+}
+
+fn token_sid(tok: &Handle) -> Option<String> {
+    let mut buf = [0u64; 64];
     let mut n = 0u32;
     // SAFETY: buf holds 512 bytes, 8-aligned.
     if unsafe { GetTokenInformation(tok.0, TokenUser, buf.as_mut_ptr().cast(), 512, &mut n) } == 0 {
         return None;
     }
     // TOKEN_USER starts with SID_AND_ATTRIBUTES { PSID Sid; DWORD Attributes }
-    Some(buf[0] as usize as *mut std::ffi::c_void)
+    // SAFETY: the SID points into buf, which still holds TOKEN_USER.
+    unsafe { sid_string(buf[0] as usize as *mut std::ffi::c_void) }
 }
 
 /// This program's user as a SID string ("S-1-5-21-...").
 pub(crate) fn my_sid() -> Option<String> {
     static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    SID.get_or_init(|| {
-        let mut buf = [0u64; 64];
-        let sid = token_user(&mut buf)?;
-        // SAFETY: sid points into buf, which holds the TOKEN_USER.
-        unsafe { sid_string(sid) }
-    })
-    .clone()
+    // SAFETY: pseudo-handle of this process, no arguments.
+    SID.get_or_init(|| process_sid(unsafe { GetCurrentProcess() })).clone()
 }
 
 /// A SID as text ("S-1-5-21-...").

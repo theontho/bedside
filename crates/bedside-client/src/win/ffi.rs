@@ -17,6 +17,9 @@ pub const TokenUser: u32 = 1;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    pub fn GetCurrentThread() -> HANDLE;
+    pub fn GetNamedPipeClientProcessId(pipe: HANDLE, pid: *mut u32) -> BOOL;
+    pub fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE;
     pub fn GetLastError() -> u32;
     pub fn CloseHandle(h: HANDLE) -> BOOL;
     pub fn GetCurrentProcess() -> HANDLE;
@@ -31,6 +34,11 @@ unsafe extern "system" {
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
+    pub fn ImpersonateNamedPipeClient(pipe: HANDLE) -> BOOL;
+    pub fn RevertToSelf() -> BOOL;
+    pub fn OpenThreadToken(thread: HANDLE, access: u32, as_self: BOOL, token: *mut HANDLE) -> BOOL;
+    pub fn CheckTokenMembership(token: HANDLE, sid: *mut c_void, member: *mut BOOL) -> BOOL;
+    pub fn CreateWellKnownSid(kind: u32, domain: *mut c_void, sid: *mut c_void, len: *mut u32) -> BOOL;
     pub fn OpenProcessToken(h: HANDLE, access: u32, token: *mut HANDLE) -> BOOL;
     pub fn GetTokenInformation(t: HANDLE, class: u32, buf: *mut c_void, n: u32, ret: *mut u32) -> BOOL;
     pub fn ConvertSidToStringSidW(sid: *mut c_void, out: *mut *mut u16) -> BOOL;

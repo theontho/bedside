@@ -131,6 +131,7 @@ pub(super) struct Client {
     pub(super) events: Option<Box<super::events::Queue>>,
     pub(super) dir_gen: u32,
     pub(super) tcp: bool,
+    pub(super) read_only_pipe: bool,
     pub(super) dead: bool,
     /// last accept, complete request or successful write (monotonic ns)
     pub(super) active_ns: u64,
@@ -168,7 +169,12 @@ pub(super) struct Client {
 
 impl Client {
     pub(super) fn new(stream: proto::Stream, tcp: bool, now: u64) -> Client {
+        #[cfg(windows)]
+        let read_only_pipe = matches!(&stream, proto::Stream::Local(s) if s.read_only());
+        #[cfg(unix)]
+        let read_only_pipe = false;
         Client {
+            read_only_pipe,
             stream,
             inbuf: Vec::new(),
             in_pos: 0,
@@ -204,7 +210,7 @@ impl Client {
         // a token name is set only by a successful handshake (`X`), which
         // sets up the encrypted session
         let authenticated = self.tcp && !self.user.is_empty() && self.gate == Gate::Open;
-        Session { local: !self.tcp, authenticated }
+        Session { local: !self.tcp && !self.read_only_pipe, authenticated, read_only_pipe: self.read_only_pipe }
     }
 
     /// The handshake is done: serve requests of every size.
@@ -518,6 +524,11 @@ fn tcp_count(clients: &[Client]) -> usize {
 /// (dropped).
 pub(super) fn add_client(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, new: Option<IpAddr>, now: u64) -> Result<(), &'static str> {
     clients.retain(|c| !c.dead);
+    // Unprivileged local users cannot evict a fleet or admin connection.
+    #[cfg(windows)]
+    if clients.len() >= MAX_CLIENTS - 4 && matches!(&s, proto::Stream::Local(pipe) if pipe.read_only()) {
+        return Err("Full");
+    }
     if clients.len() >= MAX_CLIENTS || tcp && tcp_count(clients) >= TCP_SLOTS {
         let v = victim(clients, tcp, new).ok_or("Full")?;
         clients.swap_remove(v);
@@ -632,7 +643,11 @@ pub(super) fn listen_local(path: &str) -> io::Result<LocalListener> {
             sys::mkdirp(parent)?;
         }
     }
-    let l = LocalListener::bind(path).map_err(|e| if e.kind() == ErrorKind::AddrInUse { io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning") } else { e })?;
+    #[cfg(windows)]
+    let listener = LocalListener::bind_daemon(path);
+    #[cfg(unix)]
+    let listener = LocalListener::bind(path);
+    let l = listener.map_err(|e| if e.kind() == ErrorKind::AddrInUse { io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning") } else { e })?;
     #[cfg(unix)]
     {
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
@@ -700,9 +715,11 @@ pub(super) fn local_uid_allowed(uid: Option<u32>) -> bool {
 
 impl Daemon<'_> {
     pub(super) fn accept(&mut self, li: usize) {
-        loop {
+        let tcp = matches!(self.listeners[li], Listener::Tcp(_));
+        // A continuous stream of pipe opens must not starve the sampling loop.
+        let limit = if cfg!(windows) && !tcp { MAX_CLIENTS } else { usize::MAX };
+        for _ in 0..limit {
             let Ok((s, peer)) = self.listeners[li].accept() else { return };
-            let tcp = matches!(self.listeners[li], Listener::Tcp(_));
             #[cfg(unix)]
             if !tcp {
                 let uid = peer_uid(s.as_raw_fd());
@@ -953,6 +970,8 @@ mod tests {
         d.accept(0);
         assert_eq!(d.clients.len(), 1);
         assert!(!d.refused_local);
+        assert!(!d.clients[0].read_only_pipe);
+        assert!(d.clients[0].session().local);
     }
 
     /// Many small requests sent back to back, cut across reads at odd
