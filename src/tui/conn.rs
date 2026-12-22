@@ -302,6 +302,12 @@ impl<'c> State<'c> {
             let names = [self.host_name_at(0).into_owned(), self.host_name_at(1).into_owned()];
             self.set_conn_status(true, |p| format!("reconnected; waiting for data from {}…", names[usize::from(p >= 1)]));
         }
+        #[cfg(windows)]
+        if let Some(proto::Stream::Local(pipe)) = self.conn.as_ref().map(Conn::stream)
+            && let Some(name) = pipe.system_pipe()
+        {
+            self.set_status(format_args!("connected to system service on {name}"));
+        }
         self.pend_live.clear();
         self.late_prefill = None;
         // answers asked for on the last connection never come
@@ -358,6 +364,18 @@ impl<'c> State<'c> {
             }
             Err(ConnError::Auth(why)) => self.auth_failed(&why),
             Err(e @ ConnError::Version { .. }) => self.wrong_version(&e),
+            #[cfg(windows)]
+            Err(ConnError::Io(e)) if self.host_i == 0 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let wait = self.schedule_reconnect();
+                self.start_local();
+                self.set_conn_status(true, |p| {
+                    if p == 0 {
+                        format!("{e}; sampling locally, retrying in {wait}s")
+                    } else {
+                        format!("daemon pipe access denied; sampling locally, retrying in {wait}s")
+                    }
+                });
+            }
             Err(_) => self.connect_failed(),
         }
         true

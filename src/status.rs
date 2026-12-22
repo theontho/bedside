@@ -16,6 +16,8 @@ use std::io;
 
 /// What `status` finds, before it is formatted.
 struct Status {
+    socket: String,
+    denied: bool,
     /// a daemon answered the connection (perhaps in another version)
     running: bool,
     /// why its info could not be read
@@ -24,16 +26,28 @@ struct Status {
 }
 
 fn ask(cfg: &Config) -> Status {
-    match crate::proto::open(&cfg.socket) {
+    let socket = cfg.socket.clone();
+    match crate::proto::open(&socket) {
         Ok(mut cn) => {
+            #[cfg(windows)]
+            let socket = match cn.stream() {
+                proto::Stream::Local(pipe) => pipe.system_pipe().map(String::from).unwrap_or(socket),
+                _ => socket,
+            };
             let mut b = Vec::new();
             proto::empty_frame(&mut b, proto::req::INFO);
             match cn.request(&b, resp::INFO, crate::proto::ms(3000)) {
-                Ok(i) => Status { running: true, error: None, info: Some(String::from_utf8_lossy(&i).into_owned()) },
-                Err(e) => Status { running: true, error: Some(crate::proto::conn_why(&e)), info: None },
+                Ok(i) => Status { socket, denied: false, running: true, error: None, info: Some(String::from_utf8_lossy(&i).into_owned()) },
+                Err(e) => Status { socket, denied: false, running: true, error: Some(crate::proto::conn_why(&e)), info: None },
             }
         }
-        Err(e) => Status { running: crate::proto::is_version_error(&e), error: Some(e.to_string()), info: None },
+        Err(e) => Status {
+            socket,
+            denied: cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied,
+            running: crate::proto::is_version_error(&e),
+            error: Some(e.to_string()),
+            info: None,
+        },
     }
 }
 
@@ -50,9 +64,10 @@ pub fn status(cfg: &Config, as_json: bool) -> io::Result<bool> {
 fn status_text(cfg: &Config, st: &Status, now: i64) -> String {
     let mut o = String::new();
     let _ = match &st.error {
-        None => writeln!(o, "daemon     running ({})", cfg.socket),
-        Some(e) if st.running => writeln!(o, "daemon     running ({}), but {e}", cfg.socket),
-        Some(_) => writeln!(o, "daemon     not running (no answer on {})", cfg.socket),
+        None => writeln!(o, "daemon     running ({})", st.socket),
+        Some(e) if st.running => writeln!(o, "daemon     running ({}), but {e}", st.socket),
+        Some(e) if st.denied => writeln!(o, "daemon     {e}"),
+        Some(_) => writeln!(o, "daemon     not running (no answer on {})", st.socket),
     };
     // store.* is the table below; storage_cfg is for clients
     for line in st.info.iter().flat_map(|i| i.split('\n')).filter(|l| !l.is_empty() && !l.starts_with("store.") && !l.starts_with("storage_cfg=")) {
@@ -83,7 +98,7 @@ fn status_json(cfg: &Config, st: &Status, now: i64) -> String {
         "{{\"running\":{},\"answered\":{},\"socket\":{},\"error\":{},\"info\":",
         st.running,
         st.info.is_some(),
-        json::quote(&cfg.socket),
+        json::quote(&st.socket),
         opt(st.error.as_deref().map(json::quote))
     );
     match &st.info {
@@ -848,13 +863,16 @@ mod tests {
     fn status_as_json() {
         let data = store::TmpDir::new("status-json");
         let cfg = Config { data_dir: data.0.clone(), socket: "no \"daemon\"".into(), ..Config::default() };
-        let gone = Status { running: false, error: Some("no".into()), info: None };
+        let gone = Status { socket: cfg.socket.clone(), denied: false, running: false, error: Some("no".into()), info: None };
         let v = json::parse(&status_json(&cfg, &gone, 1_796_601_600)).unwrap();
         assert_eq!(v.get("info"), Some(&json::Value::Null));
         assert_eq!(v.get("socket").and_then(json::Value::as_str), Some("no \"daemon\""));
         assert_eq!(v.get("storage") == Some(&json::Value::Null), !cfg!(feature = "storage"));
-        let live = Status { running: true, error: None, info: Some("host=h\nstorage=memory\nhost=again\nnote=a=b\n".into()) };
+        let live =
+            Status { socket: "actual".into(), denied: false, running: true, error: None, info: Some("host=h\nstorage=memory\nhost=again\nnote=a=b\n".into()) };
         let v = json::parse(&status_json(&cfg, &live, 1_796_601_600)).unwrap();
+        assert_eq!(v.get("socket").and_then(json::Value::as_str), Some("actual"));
+        assert!(status_text(&cfg, &live, 1_796_601_600).contains("running (actual)"));
         let info = |k: &str| v.get("info").and_then(|i| i.get(k)).and_then(json::Value::as_str);
         assert_eq!((info("host"), info("note")), (Some("h"), Some("a=b")));
         assert_eq!(v.get("storage"), Some(&json::Value::Null), "a daemon that keeps nothing on disk");
