@@ -1538,6 +1538,10 @@ mod tests {
         assert_eq!(parse_power_mode(None, None, Some(1)), Some("Low Power"));
         assert_eq!(parse_power_mode(None, None, Some(0)), Some("Automatic"));
         assert_eq!(parse_power_mode(None, None, None), None);
-        assert!(read_power_mode(true).is_some(), "IOPMCopyActivePMPreferences should report a power mode");
+        // macOS VMs (such as GitHub Actions macos-latest runners) may omit
+        // power-management preferences; validate the returned label when present.
+        if let Some(m) = read_power_mode(true) {
+            assert!(matches!(m, "Low Power" | "Automatic" | "High Power"), "unexpected power mode: {m}");
+        }
     }
 }
