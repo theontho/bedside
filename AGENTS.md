@@ -24,3 +24,13 @@ shootout pages in `site/`.
   documents refer to bedside-testlangs. The Rust port's development notes
   (build, size, footprint and storage measured against Zig) are in
   bedside-testlangs at `testlangs/rust/docs/DEV-NOTES.md`.
+
+## Adding new hardware or OS support
+
+When adding or upgrading support for a hardware platform, SoC, GPU/NPU,
+laptop/SBC, or OS, read and follow the repo skill at
+`.agents/skills/add-platform-support/SKILL.md` (and
+`docs/PLATFORM-SUPPORT.md`). It defines bedside's target parity bar,
+engineering taste (unprivileged first, no fabricated zeros/proxies, honest
+`≈` estimates, read-only tiered helpers, iStat-grade sensor naming), hardware
+probes, and pre-push review checklist.

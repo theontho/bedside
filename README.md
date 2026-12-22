@@ -178,6 +178,9 @@ binary sizes and memory of each feature set):
   without each one does, their measured cost, and the workspace's crates.
 - [docs/FORMAT.md](docs/FORMAT.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md):
   the on-disk format and the daemon's wire protocol.
+- [docs/PLATFORM-SUPPORT.md](docs/PLATFORM-SUPPORT.md): adding support for
+  new hardware platforms, SoCs, GPUs/NPUs, or operating systems (and the
+  repo's `add-platform-support` agent skill).
 - [docs/FUZZING.md](docs/FUZZING.md): the fuzz targets.
 - [the Rust port's DEV-NOTES](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/rust/docs/DEV-NOTES.md): build times, code size, tests,
   footprint, storage size, dependencies and bugs.
