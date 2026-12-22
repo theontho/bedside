@@ -2517,6 +2517,8 @@ pub struct Inspect {
     pub pipes: usize,
     /// macOS: "Apple" or "Intel" (Rosetta 2 translated, or an Intel Mac)
     pub arch: Option<&'static str>,
+    /// macOS: thread count from `PROC_PIDTASKINFO`
+    pub threads: Option<u32>,
     /// macOS: package idle wakeups since start (ri_pkg_idle_wkups)
     pub idle_wakeups: Option<u64>,
     /// macOS: resident and footprint bytes
@@ -2529,6 +2531,8 @@ pub struct Inspect {
     pub swap: Option<u64>,
     /// Linux: voluntary / involuntary context switches
     pub ctx: Option<(u64, u64)>,
+    /// macOS: total context switches from `PROC_PIDTASKINFO`
+    pub csw: Option<u64>,
 }
 
 /// Fields of /proc/<pid>/status the inspector shows (kB values in bytes).
@@ -2709,6 +2713,10 @@ fn inspect_mac(pid: i32, out: &mut Inspect) {
         out.idle_wakeups = Some(ri.f[2]);
         out.resident = Some(ri.f[6]);
         out.footprint = Some(ri.f[7]);
+    }
+    if let Some((threads, csw)) = d::read_task_info(pid) {
+        out.threads = Some(threads);
+        out.csw = Some(csw);
     }
     // PROC_PIDLISTFDS: an array of proc_fdinfo { int32 fd; uint32 type }
     let mut cap = 1024usize;

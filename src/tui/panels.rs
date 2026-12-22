@@ -880,6 +880,8 @@ impl PanelState {
             }
             let (is_cgroup, key_str) = if !r.cgroup.is_empty() {
                 (true, r.cgroup.as_str())
+            } else if let Some(bundle) = mac_app_bundle(&r.args) {
+                (false, bundle)
             } else if !r.name.is_empty() {
                 (false, r.name.as_str())
             } else {
@@ -1196,6 +1198,34 @@ fn row_rank(r: &procs::Row, k: Key) -> Option<f64> {
         Key::Energy => r.watts,
         Key::Time => r.time,
     }
+}
+
+/// Extract the outermost macOS `.app` bundle name (e.g. `"Brave Browser.app"`)
+/// from a process command line whose executable lives inside `<dir>/<Name>.app/Contents/<subdir>/`.
+///
+/// Nested helper bundles (e.g. `.../Brave Browser.app/Contents/Frameworks/Brave Browser Helper.app/...`)
+/// roll up to the outer `.app` bundle so Activity Monitor–style app grouping merges
+/// renderers, GPU helpers, and XPC services under one row.
+fn mac_app_bundle(args: &str) -> Option<&str> {
+    if !args.starts_with('/') {
+        return None;
+    }
+    const MARKER: &str = ".app/Contents/";
+    let at = args.find(MARKER)?;
+    let prefix = &args[..at];
+    // Reject commands whose argument happens to mention a `.app/Contents/` path
+    // (e.g. `/usr/bin/open /Applications/Safari.app/Contents/Info.plist` or
+    // `/usr/bin/ls -l /Applications/Safari.app/Contents/...`).
+    if prefix.contains(" /") || prefix.contains(" -") {
+        return None;
+    }
+    let rest = &args[at + MARKER.len()..];
+    if !["MacOS/", "Frameworks/", "Helpers/", "XPCServices/", "Library/", "PlugIns/", "Resources/", "SharedSupport/"].iter().any(|sub| rest.starts_with(sub)) {
+        return None;
+    }
+    let slash = prefix.rfind('/')?;
+    let name = &args[slash + 1..at + 4];
+    (!name.starts_with('.') && name.len() > 4).then_some(name)
 }
 
 fn group_display_label<'a>(cx: &btop::Ctx, g: &'a GroupRollup<'_>) -> Cow<'a, str> {
@@ -2274,6 +2304,10 @@ fn inspect_line(cx: &btop::Ctx, d: &procs::Inspect, wake_rate: Option<f64>) -> S
         sep(&mut l);
         l.push_str(a);
     }
+    if let Some(t) = d.threads {
+        sep(&mut l);
+        let _ = write!(l, "{t} thr");
+    }
     if let Some(w) = d.idle_wakeups {
         sep(&mut l);
         match wake_rate {
@@ -2305,6 +2339,9 @@ fn inspect_line(cx: &btop::Ctx, d: &procs::Inspect, wake_rate: Option<f64>) -> S
     if let Some((v, i)) = d.ctx {
         sep(&mut l);
         let _ = write!(l, "ctxsw {v}/{i}");
+    } else if let Some(c) = d.csw {
+        sep(&mut l);
+        let _ = write!(l, "ctxsw {c}");
     }
     l
 }
@@ -3930,5 +3967,57 @@ mod tests {
         let _ = render(&mut st, 90, 20);
         assert_eq!(st.pv.view_len, 501, "header + all 500 members must fit in glines");
         assert_eq!(st.pv.max_scroll(), 501 - st.pv.visible, "all 501 lines must be reachable");
+    }
+
+    #[test]
+    fn mac_app_bundle_extracts_outer_bundle_and_groups_helpers() {
+        assert_eq!(mac_app_bundle("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser --flag"), Some("Brave Browser.app"));
+        assert_eq!(
+            mac_app_bundle(
+                "/Applications/Brave Browser.app/Contents/Frameworks/Brave Browser Helper (Renderer).app/Contents/MacOS/Brave Browser Helper (Renderer) --type=renderer"
+            ),
+            Some("Brave Browser.app")
+        );
+        assert_eq!(mac_app_bundle("/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"), Some("Terminal.app"));
+        // Must not treat a `.app/Contents/` CLI argument as the running process's bundle.
+        assert_eq!(mac_app_bundle("/usr/bin/open /Applications/Safari.app/Contents/Info.plist"), None);
+        assert_eq!(mac_app_bundle("/bin/ls -la /Applications/Safari.app/Contents/MacOS/Safari"), None);
+        assert_eq!(mac_app_bundle("open /Applications/Safari.app/Contents/MacOS/Safari"), None);
+        assert_eq!(mac_app_bundle("/usr/local/bin/rustc"), None);
+
+        // Verify groups_of merges main app + nested helper bundles into one app group.
+        let cfg = crate::config::Config::default();
+        let mut st = State::new(&cfg);
+        st.info.set(b"host=mac\nos=macos\ncores=12\nprocs=cpu,mem\n");
+        let payload = b"sort=cpu\nkeys=cpu,mem\nprocs=3\nwindow=2.00\n\n\
+            100\tmac\t15.0\t2000\t-\t-\t-\t-\t-\tBrave Browser\t/Applications/Brave Browser.app/Contents/MacOS/Brave Browser\t0\tS\t1\t10.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n\
+            101\tmac\t25.0\t3000\t-\t-\t-\t-\t-\tBrave Browser Helper\t/Applications/Brave Browser.app/Contents/Frameworks/Brave Browser Helper (Renderer).app/Contents/MacOS/Brave Browser Helper (Renderer) --type=renderer\t0\tS\t1\t20.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n\
+            102\tmac\t5.0\t1000\t-\t-\t-\t-\t-\tzsh\t/bin/zsh\t0\tS\t1\t1.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n";
+        st.pv.on_procs(payload);
+        let groups = PanelState::groups_of(&st.pv.rows, &st.pv, &btop::Ctx::DEFAULT);
+        assert_eq!(groups.len(), 2);
+        assert_eq!((groups[0].id.key.as_str(), groups[0].id.is_cgroup, groups[0].count), ("Brave Browser.app", false, 2));
+        assert_eq!(groups[0].agg.cpu, Some(40.0));
+        assert_eq!(groups[0].agg.mem, Some(5000.0));
+        assert_eq!((groups[1].id.key.as_str(), groups[1].id.is_cgroup, groups[1].count), ("zsh", false, 1));
+    }
+
+    #[test]
+    fn inspect_line_renders_macos_threads_and_csw() {
+        let ins = procs::Inspect {
+            nice: Some(0),
+            fds: Some(12),
+            sockets: 3,
+            files: 7,
+            pipes: 2,
+            arch: Some("Apple"),
+            threads: Some(9),
+            idle_wakeups: Some(500),
+            csw: Some(4200),
+            ..Default::default()
+        };
+        let line = inspect_line(&btop::Ctx::DEFAULT, &ins, Some(15.0));
+        assert!(line.contains("Apple · 9 thr · 15 wakeups/s"), "unexpected inspect line: {line}");
+        assert!(line.ends_with(" · ctxsw 4200"), "expected ctxsw in inspect line: {line}");
     }
 }

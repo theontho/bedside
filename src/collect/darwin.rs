@@ -105,6 +105,49 @@ pub struct BsdShortInfo {
 
 const _: () = assert!(std::mem::size_of::<BsdShortInfo>() == 64, "proc_bsdshortinfo must be 64 bytes");
 
+/// Subset of `struct proc_taskinfo` (`PROC_PIDTASKINFO = 4`, 96 bytes):
+/// `pti_csw` at offset 80 (`i32`) and `pti_threadnum` at offset 84 (`i32`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ProcTaskInfo {
+    pub _pad0: [u8; 80],
+    pub pti_csw: i32,
+    pub pti_threadnum: i32,
+    pub _pad1: [u8; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<ProcTaskInfo>() == 96, "proc_taskinfo must be 96 bytes");
+
+/// Read `(threads, context_switches)` for a process via `PROC_PIDTASKINFO`.
+pub fn read_task_info(pid: c_int) -> Option<(u32, u64)> {
+    // SAFETY: ProcTaskInfo is plain old data.
+    let mut ti: ProcTaskInfo = unsafe { std::mem::zeroed() };
+    let sz = std::mem::size_of::<ProcTaskInfo>() as c_int;
+    // SAFETY: ti is a 96-byte proc_taskinfo buffer.
+    let n = unsafe { proc_pidinfo(pid, 4, 0, (&mut ti as *mut ProcTaskInfo).cast(), sz) };
+    if n != sz || ti.pti_threadnum < 0 || ti.pti_csw < 0 {
+        return None;
+    }
+    Some((ti.pti_threadnum as u32, ti.pti_csw as u64))
+}
+
+/// System-wide thread count from Mach `processor_set_statistics(PROCESSOR_SET_LOAD_INFO)`.
+pub fn system_thread_count(host: mach_port_t) -> Option<u32> {
+    let mut pset: mach_port_t = 0;
+    // SAFETY: `host` is a live mach host port; `pset` is a valid out-pointer.
+    if unsafe { processor_set_default(host, &mut pset) } != 0 || pset == 0 {
+        return None;
+    }
+    // `struct processor_set_load_info`: [task_count, thread_count, load_average, mach_factor]
+    let mut info = [0u32; 4];
+    let mut count = info.len() as c_uint;
+    // SAFETY: `info` has 4 u32 slots matching `PROCESSOR_SET_LOAD_INFO_COUNT` (4).
+    let kr = unsafe { processor_set_statistics(pset, 4, info.as_mut_ptr().cast(), &mut count) };
+    // SAFETY: release send right obtained from `processor_set_default`.
+    unsafe { mach_port_deallocate(mach_task_self(), pset) };
+    (kr == 0 && count >= 2 && info[1] > 0).then_some(info[1])
+}
+
 /// Every pid, in a buffer grown to what the kernel reports (plus slack for
 /// processes started meanwhile; a full buffer is grown and asked again).
 pub fn list_all_pids(buf: &mut Vec<c_int>) -> &[c_int] {
@@ -135,6 +178,8 @@ unsafe extern "C" {
     pub safe fn mach_task_self() -> mach_port_t;
     pub fn host_processor_info(host: mach_port_t, flavor: c_int, out_count: *mut natural_t, info: *mut *mut c_int, info_count: *mut c_uint) -> kern_return_t;
     pub fn host_statistics64(host: mach_port_t, flavor: c_int, info: *mut c_void, count: *mut c_uint) -> kern_return_t;
+    pub fn processor_set_default(host: mach_port_t, default_set: *mut mach_port_t) -> kern_return_t;
+    pub fn processor_set_statistics(pset: mach_port_t, flavor: c_int, info: *mut c_void, count: *mut c_uint) -> kern_return_t;
     pub fn vm_deallocate(task: mach_port_t, addr: usize, size: usize) -> kern_return_t;
     pub fn proc_listallpids(buf: *mut c_void, size: c_int) -> c_int;
     pub fn proc_name(pid: c_int, buf: *mut c_void, size: u32) -> c_int;
@@ -221,6 +266,8 @@ unsafe extern "C" {
     pub fn IOServiceGetMatchingService(main: mach_port_t, matching: CFTypeRef) -> io_object_t;
     /// Consumes `matching`.
     pub fn IOServiceGetMatchingServices(main: mach_port_t, matching: CFTypeRef, it: *mut io_object_t) -> kern_return_t;
+    pub fn IOBSDNameMatching(main: mach_port_t, options: u32, bsd_name: *const c_char) -> CFTypeRef;
+    pub fn IORegistryEntryCreateIterator(entry: io_object_t, plane: *const c_char, options: u32, it: *mut io_object_t) -> kern_return_t;
     pub safe fn IOIteratorNext(it: io_object_t) -> io_object_t;
     pub safe fn IOObjectRelease(o: io_object_t) -> kern_return_t;
     /// Nonzero when both refer to the same kernel object.
@@ -278,6 +325,64 @@ pub struct IONVMeSMARTInterface {
     pub version: u16,
     pub revision: u16,
     pub smart_read_data: unsafe extern "C" fn(*mut c_void, *mut [u8; 512]) -> kern_return_t,
+}
+
+/// Resolve a macOS BSD disk/container name (such as APFS container `disk3` or
+/// partition `disk4s1`) to its backing physical whole-disk BSD names (such as
+/// `["disk0"]`, or multiple disks for a multi-store APFS container) by walking
+/// ancestor `IOMedia` entries with `Whole = true` in IOKit's `IOService` plane.
+pub fn physical_whole_disks(bsd_name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(c_name) = CString::new(bsd_name) else { return out };
+    // SAFETY: `c_name` is NUL-terminated; `IOServiceGetMatchingService` consumes the dict.
+    let matching = unsafe { IOBSDNameMatching(0, 0, c_name.as_ptr()) };
+    if matching.is_null() {
+        return out;
+    }
+    // SAFETY: `matching` is a non-null matching dictionary (+1, consumed).
+    let svc = unsafe { IOServiceGetMatchingService(0, matching) };
+    if svc == 0 {
+        return out;
+    }
+    let k_bsd = CfStr::new("BSD Name");
+    let k_whole = CfStr::new("Whole");
+    let mut parents: io_object_t = 0;
+    // kIORegistryIterateRecursively (1) | kIORegistryIterateParents (2) = 3
+    // SAFETY: `svc` is live, plane is static NUL-terminated, `parents` is out-pointer.
+    if unsafe { IORegistryEntryCreateIterator(svc, c"IOService".as_ptr(), 3, &mut parents) } == 0 && parents != 0 {
+        loop {
+            let obj = IOIteratorNext(parents);
+            if obj == 0 {
+                break;
+            }
+            // SAFETY: `obj` is live; `k_whole`/`k_bsd` are valid CFStrings.
+            let whole = unsafe { IORegistryEntryCreateCFProperty(obj, k_whole.ptr(), std::ptr::null(), 0) };
+            let is_whole = !whole.is_null() && unsafe { CFGetTypeID(whole) == CFBooleanGetTypeID() && CFBooleanGetValue(whole) != 0 };
+            if !whole.is_null() {
+                // SAFETY: `whole` was retained by CreateCFProperty (+1).
+                unsafe { CFRelease(whole) };
+            }
+            if is_whole {
+                // SAFETY: `obj` is live and `k_bsd` is a valid CFString.
+                let bsd = unsafe { IORegistryEntryCreateCFProperty(obj, k_bsd.ptr(), std::ptr::null(), 0) };
+                if !bsd.is_null() {
+                    let s = to_string(bsd);
+                    // SAFETY: `bsd` was retained by CreateCFProperty (+1).
+                    unsafe { CFRelease(bsd) };
+                    if s.starts_with("disk") && s[4..].bytes().all(|b| b.is_ascii_digit()) && !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+            }
+            IOObjectRelease(obj);
+            if out.len() >= 16 {
+                break;
+            }
+        }
+        IOObjectRelease(parents);
+    }
+    IOObjectRelease(svc);
+    out
 }
 
 /// Read NVMe SMART / Health Information (Log Page `0x02`) from all internal
@@ -1039,6 +1144,7 @@ pub struct IOReport {
     pub channel_get_sub_group: unsafe extern "C" fn(D) -> D,
     pub channel_get_channel_name: unsafe extern "C" fn(D) -> D,
     pub channel_get_unit_label: unsafe extern "C" fn(D) -> D,
+    pub channel_get_format: unsafe extern "C" fn(D) -> i32,
     pub simple_get_integer_value: unsafe extern "C" fn(D, i32) -> i64,
     pub state_get_count: unsafe extern "C" fn(D) -> i32,
     pub state_get_name_for_index: unsafe extern "C" fn(D, i32) -> D,
@@ -1060,6 +1166,7 @@ impl IOReport {
                 channel_get_sub_group: dl_sym(h, c"IOReportChannelGetSubGroup")?,
                 channel_get_channel_name: dl_sym(h, c"IOReportChannelGetChannelName")?,
                 channel_get_unit_label: dl_sym(h, c"IOReportChannelGetUnitLabel")?,
+                channel_get_format: dl_sym(h, c"IOReportChannelGetFormat")?,
                 simple_get_integer_value: dl_sym(h, c"IOReportSimpleGetIntegerValue")?,
                 state_get_count: dl_sym(h, c"IOReportStateGetCount")?,
                 state_get_name_for_index: dl_sym(h, c"IOReportStateGetNameForIndex")?,

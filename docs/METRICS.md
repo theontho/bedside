@@ -133,7 +133,13 @@ every 30 s):
   (`WallEnergyEstimate` on desktop Macs, else `SystemLoad`) when the SMC is
   unavailable.
 - Temperatures (IOHID and AppleSMC die sensors, including per-core `t.c.N`
-  on Apple Silicon), thermal pressure, battery and AC state.
+  on Apple Silicon), thermal pressure, battery and AC state, hardware
+  interrupt rate (`intr` via `IOReport` `Interrupt Statistics (by index)` every
+  30 s), and system-wide thread count (`procs.threads` via Mach
+  `processor_set_statistics` every 30 s).
+- Filesystems (`fs.<label>.*`) linked to their backing physical whole disk(s)
+  via IOKit (`fs.<label>.dev`, enabling SMART badges on APFS volumes) plus
+  fixed-table inodes on non-APFS volumes (HFS+, UFS).
 - Fans (`fan.N`, plus target RPM `F<N>Tg` in sensors), Bluetooth/Apple HID
   peripheral batteries (`AppleDeviceManagementHIDEventService` in sensors),
   battery power (`batt.w`, + charging / − discharging) and
