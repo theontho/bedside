@@ -331,7 +331,9 @@ impl<'c> State<'c> {
         if self.loaded != Some(self.host_i) {
             self.opener = Opener::default(); // another host's
         }
-        let since = self.switch_state();
+        // Local sampling continues across failed background probes. Only
+        // switch away from its live state once the daemon really has room.
+        let since = if retry && self.local.is_some() { None } else { self.switch_state() };
         self.auth_err = None;
         self.version_err = None;
         self.connecting = true;
@@ -365,6 +367,7 @@ impl<'c> State<'c> {
         let (retry, since) = self.opening;
         match res {
             Ok(cn) => {
+                let since = if retry && self.local.is_some() { self.switch_state() } else { since };
                 self.connected(cn, retry);
                 self.start_prefill(since);
             }

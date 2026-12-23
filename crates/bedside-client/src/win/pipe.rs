@@ -924,6 +924,28 @@ mod tests {
         system.join().unwrap();
     }
 
+    #[test]
+    fn full_user_pipe_never_falls_back_to_the_system_service() {
+        if !elevated() {
+            return; // a trusted scratch system listener must be administrators-owned
+        }
+        let _scratch = Scratch::enter();
+        let user = default_name();
+        let system = shared(&scratch_address(SYSTEM_PIPE));
+        let listener = LocalListener::bind(scratch_address(&user)).unwrap();
+        let server = std::thread::spawn(move || {
+            listener.notify.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.read_exact(&mut [0; 9]).unwrap();
+            s.write_all(b"\x05\0\0\0EFull").unwrap();
+        });
+        assert!(matches!(handshake(LocalStream::connect(&user).unwrap()), Err(crate::ConnError::Server(crate::ServerError::Full))));
+        server.join().unwrap();
+        system.set_nonblocking(true).unwrap();
+        assert_eq!(system.accept().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+    }
+
     fn medium_client(name: &str) -> LocalStream {
         // The pipe captures the static identity on open. Set up the loopback
         // bridge only after reverting (Winsock rejects restricted tokens).

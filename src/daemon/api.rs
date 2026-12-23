@@ -391,6 +391,35 @@ impl Daemon<'_> {
         c
     }
 
+    pub(super) fn info_frame(&self, session: Session, diagnostic: bool, out: &mut Vec<u8>) {
+        let at = proto::begin(out, resp::INFO);
+        if session.read_only_pipe {
+            for line in self.info.split_inclusive(|&b| b == b'\n') {
+                if !line.starts_with(b"storage_cfg=") {
+                    out.extend_from_slice(line);
+                }
+            }
+        } else {
+            out.extend_from_slice(&self.info);
+        }
+        if session.local {
+            out.extend_from_slice(b"clients=");
+            out.extend_from_slice(self.client_counts().as_bytes());
+            out.push(b'\n');
+            if diagnostic {
+                out.extend_from_slice(b"clients.full=1\n");
+            }
+        }
+        if let Some(id) = &self.machine_id
+            && send_machine_id(session)
+        {
+            out.extend_from_slice(b"machine_id=");
+            out.extend_from_slice(id.as_bytes());
+            out.push(b'\n');
+        }
+        proto::end(out, at);
+    }
+
     /// Answer one request into `out`; Err(name) becomes an 'E' frame.
     pub(super) fn handle(&mut self, ci: usize, ty: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
         if self.gate(ci, ty, payload, out)? {
@@ -402,29 +431,7 @@ impl Daemon<'_> {
         match ty {
             req::INFO => {
                 no_payload(payload)?;
-                let at = proto::begin(out, resp::INFO);
-                if self.clients[ci].read_only_pipe {
-                    for line in self.info.split_inclusive(|&b| b == b'\n') {
-                        if !line.starts_with(b"storage_cfg=") {
-                            out.extend_from_slice(line);
-                        }
-                    }
-                } else {
-                    out.extend_from_slice(&self.info);
-                }
-                if self.clients[ci].session().local {
-                    out.extend_from_slice(b"clients=");
-                    out.extend_from_slice(self.client_counts().as_bytes());
-                    out.push(b'\n');
-                }
-                if let Some(id) = &self.machine_id
-                    && send_machine_id(self.clients[ci].session())
-                {
-                    out.extend_from_slice(b"machine_id=");
-                    out.extend_from_slice(id.as_bytes());
-                    out.push(b'\n');
-                }
-                proto::end(out, at);
+                self.info_frame(self.clients[ci].session(), false, out);
             }
             req::SUBSCRIBE => {
                 let sub = proto::Subscribe::decode(payload).map_err(|_| "Corrupt")?;

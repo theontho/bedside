@@ -46,6 +46,8 @@ pub(super) const AUTH_DEADLINE_NS: u64 = 10_000_000_000;
 const LINGER_NS: u64 = 2_000_000_000;
 /// Refusals draining a hello after sending Full; never service their requests.
 const MAX_REFUSALS: usize = 8;
+/// The trusted local overflow connection gets a hello and one INFO only.
+const DIAGNOSTIC_NS: u64 = 2_000_000_000;
 /// Reads of one client per poll round (each at most 16 KiB, or the rest of
 /// one request). A client that sent small requests as fast as it read the
 /// answers kept the loop to itself (it stops only when a read leaves the
@@ -227,7 +229,7 @@ impl Client {
         self.limit = MAX_REQ;
     }
 
-    /// End the connection once the queued output (an `E` frame) is sent.
+    /// End the connection once the queued output is sent.
     pub(super) fn close(&mut self, now: u64) {
         self.closing = true;
         self.close_at_ns = now + LINGER_NS;
@@ -635,7 +637,12 @@ fn sweep_at(clients: &mut [Client], now: u64, awake: u64) {
         // Requests are not evidence of output progress. A quiet subscriber
         // with nothing to send, however, can stay connected indefinitely.
         if c.subscribed && c.pending() > 0 && awake.saturating_sub(*c.stalled_since.get_or_insert(awake)) >= IDLE_NS {
-            c.dead = true;
+            // The daemon itself may have been paused in poll. Give a reader
+            // that caught up meanwhile a chance before expiring its slot.
+            c.flush();
+            if c.stalled_since.is_some() {
+                c.dead = true;
+            }
         }
         if !c.subscribed && now.saturating_sub(c.active_ns) >= IDLE_NS {
             c.dead = true;
@@ -812,7 +819,55 @@ impl Daemon<'_> {
             let transport = if c.tcp { "TCP" } else { "local" };
             elog!("{transport} connection refused (Full): {}; suppressing further refusals for one minute", self.client_counts());
         }
+        if c.session().local && self.diagnostic.is_none() {
+            self.diagnostic = Some(c);
+            return;
+        }
         proto::frame(&mut c.out, resp::ERR, proto::err::FULL.as_bytes());
+        self.finish_refusal(c, now);
+    }
+
+    /// Never enter the regular request dispatcher or displace a subscriber.
+    /// The deadline runs from accept, including time spent waiting for INFO.
+    pub(super) fn serve_diagnostic(&mut self, revents: i16, now: u64) {
+        use crate::sys::{POLLERR, POLLHUP, POLLIN, POLLNVAL};
+        let Some(mut c) = self.diagnostic.take() else { return };
+        if now.saturating_sub(c.born_ns) >= DIAGNOSTIC_NS || revents & (POLLERR | POLLNVAL) != 0 {
+            return;
+        }
+        if revents & (POLLIN | POLLHUP) != 0 {
+            c.read_input(&mut self.read_buf);
+            while let Some(size) = c.next_frame() {
+                let frame = &c.unanswered()[4..size];
+                if c.gate == Gate::Hello && frame[0] == auth::req::HELLO && frame[1..] == proto::VERSION.to_le_bytes() {
+                    c.open();
+                    c.in_pos += size;
+                    auth::challenge_frame(&mut c.out, Mode::Off, None);
+                    continue;
+                }
+                if c.gate == Gate::Open && frame == [proto::req::INFO] {
+                    self.info_frame(c.session(), true, &mut c.out);
+                    c.in_pos += size;
+                    // A pipelined subscribe must see Full, not silent EOF.
+                    if c.unanswered().is_empty() {
+                        self.finish_refusal(c, now);
+                        return;
+                    }
+                }
+                proto::frame(&mut c.out, resp::ERR, proto::err::FULL.as_bytes());
+                self.finish_refusal(c, now);
+                return;
+            }
+        }
+        if !c.dead && !c.eof {
+            c.flush();
+            if !c.dead {
+                self.diagnostic = Some(c);
+            }
+        }
+    }
+
+    fn finish_refusal(&mut self, mut c: Client, now: u64) {
         c.close(now);
         c.flush();
         // Closing a socket with an unread hello can reset it, losing Full.
@@ -1272,11 +1327,29 @@ mod tests {
             clients[0].out.push(2);
             sweep_at(&mut clients, 101 * IDLE_NS, 3 * IDLE_NS);
             assert!(!clients[0].dead);
-            // Even a peer sending requests cannot keep the slot this way.
-            clients[0].active_ns = 102 * IDLE_NS;
+            // The daemon paused before seeing POLLOUT; the peer is ready.
             sweep_at(&mut clients, 102 * IDLE_NS, 4 * IDLE_NS);
-            assert!(clients[0].dead);
+            assert!(!clients[0].dead);
+            assert_eq!(clients[0].pending(), 0);
+            assert!(clients[0].stalled_since.is_none());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_output_progress_expires_even_a_subscriber_sending_requests() {
+        let (_peer, stream) = pair_stream();
+        stream.set_nonblocking(true).unwrap();
+        let mut clients = [Client::new(stream, false, 0)];
+        clients[0].open();
+        clients[0].subscribed = true;
+        clients[0].out.resize(4 << 20, 0);
+        clients[0].flush();
+        assert!(clients[0].pending() > 0);
+        sweep_at(&mut clients, 0, 0);
+        clients[0].active_ns = IDLE_NS;
+        sweep_at(&mut clients, IDLE_NS, IDLE_NS);
+        assert!(clients[0].dead);
     }
 
     #[test]
@@ -1295,7 +1368,10 @@ mod tests {
             let (mut a, b) = pair_stream();
             b.set_nonblocking(true).unwrap();
             a.write_all(b"\x05\0\0\0a\x04\0\0\0\x01\0\0\0s").unwrap();
-            d.admit(Client::new(b, i % 2 == 0, i));
+            let mut incoming = Client::new(b, i % 2 == 0, i);
+            incoming.read_only_pipe = !incoming.tcp;
+            d.admit(incoming);
+            assert!(d.diagnostic.is_none());
             if i < MAX_REFUSALS as u64 {
                 a.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
                 let mut reply = Vec::new();
@@ -1317,6 +1393,63 @@ mod tests {
         assert!(d.refusals.len() < MAX_REFUSALS);
         d.drain_refusals(&ready(), LINGER_NS + 100);
         assert!(d.refusals.is_empty());
+    }
+
+    #[test]
+    fn half_closing_a_refusal_does_not_hang_up_the_unread_hello() {
+        let (_root, cfg) = test_cfg("dlinger");
+        let mut d = test_daemon(&cfg);
+        let (mut peer, stream) = pair_stream();
+        stream.set_nonblocking(true).unwrap();
+        let mut c = Client::new(stream, false, 0);
+        proto::frame(&mut c.out, resp::ERR, b"Full");
+        let mut polled = [sys::pollfd(c.stream.as_raw_fd(), sys::POLLIN)];
+        d.finish_refusal(c, 0);
+        peer.write_all(b"\x05\0\0\0a\x04\0\0\0").unwrap();
+        assert_eq!(sys::poll(&mut polled, 2000), 1);
+        assert_ne!(polled[0].revents & sys::POLLIN, 0);
+        assert_eq!(polled[0].revents & (sys::POLLHUP | sys::POLLERR), 0);
+        d.drain_refusals(&polled, 1);
+        assert_eq!(d.refusals.len(), 1);
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let mut frame = Vec::new();
+        peer.read_to_end(&mut frame).unwrap();
+        assert_eq!(frame, b"\x05\0\0\0EFull");
+    }
+
+    #[test]
+    fn diagnostic_deadline_and_pipelined_subscribe() {
+        let (_root, cfg) = test_cfg("ddiagnostic");
+        let mut d = test_daemon(&cfg);
+        let (mut a, b) = pair_stream();
+        b.set_nonblocking(true).unwrap();
+        d.diagnostic = Some(Client::new(b, false, 0));
+        a.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        d.serve_diagnostic(0, DIAGNOSTIC_NS);
+        assert!(d.diagnostic.is_none());
+        assert_eq!(a.read(&mut [0]).unwrap(), 0);
+
+        let (mut a, b) = pair_stream();
+        b.set_nonblocking(true).unwrap();
+        let mut c = Client::new(b, false, 0);
+        proto::auth::hello_frame(&mut c.inbuf);
+        proto::empty_frame(&mut c.inbuf, proto::req::INFO);
+        proto::empty_frame(&mut c.inbuf, proto::req::SUBSCRIBE);
+        d.diagnostic = Some(c);
+        d.serve_diagnostic(sys::POLLIN, 1);
+        assert!(d.diagnostic.is_none() && d.clients.is_empty());
+        a.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let mut reply = Vec::new();
+        a.read_to_end(&mut reply).unwrap();
+        for ty in [proto::auth::resp::CHALLENGE, resp::INFO, resp::ERR] {
+            let n = proto::frame_size(&reply, proto::MAX_FRAME as usize).unwrap().unwrap();
+            assert_eq!(reply[4], ty);
+            if ty == resp::ERR {
+                assert_eq!(&reply[5..n], b"Full");
+            }
+            reply.drain(..n);
+        }
+        assert!(reply.is_empty());
     }
 
     #[test]
@@ -1738,6 +1871,9 @@ mod tests {
         let payload_len = 512 * 1024;
         cl.out.resize(payload_len, b'Q');
         assert!(cl.out.capacity() > OUT_BUF_KEEP);
+        cl.stalled_since = Some(1);
+        cl.flush();
+        assert!(cl.stalled_since.is_none(), "a sealed write is output progress");
 
         let mut buf = [0u8; 65536];
         let mut plain = Vec::new();

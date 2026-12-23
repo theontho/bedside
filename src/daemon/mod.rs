@@ -183,6 +183,7 @@ pub struct Daemon<'a> {
     asleep_ns: u64,
     listeners: Vec<Listener>,
     clients: Vec<Client>,
+    diagnostic: Option<Client>,
     refusals: Vec<Client>,
     full_count: u64,
     next_full_log: u64,
@@ -298,6 +299,7 @@ impl<'a> Daemon<'a> {
             asleep_ns: sys::asleep_ns(),
             listeners: Vec::new(),
             clients: Vec::new(),
+            diagnostic: None,
             refusals: Vec::new(),
             full_count: 0,
             next_full_log: 0,
@@ -736,7 +738,7 @@ impl<'a> Daemon<'a> {
             }
             pfds.clear();
             pfds.extend(self.listeners.iter().map(|l| crate::sys::PollFd { fd: l.fd(), events: crate::sys::POLLIN, revents: 0 }));
-            pfds.extend(self.clients.iter().chain(&self.refusals).map(|c| crate::sys::PollFd {
+            pfds.extend(self.clients.iter().chain(&self.refusals).chain(&self.diagnostic).map(|c| crate::sys::PollFd {
                 fd: c.stream.as_raw_fd(),
                 // over the output cap: only write until the client catches up;
                 // after its EOF there is nothing more to read, and while its
@@ -751,7 +753,11 @@ impl<'a> Daemon<'a> {
             let n = sys::poll(&mut pfds, held.map_or(ms, |h| h.min(ms)));
             let now = sys::mono_ns();
             let end = self.listeners.len() + self.clients.len();
-            self.drain_refusals(&pfds[end..], now);
+            let (refusals, diagnostic) = pfds[end..].split_at(self.refusals.len());
+            self.drain_refusals(refusals, now);
+            if let Some(p) = diagnostic.first() {
+                self.serve_diagnostic(p.revents, now);
+            }
             sweep_idle(&mut self.clients, now);
             if n <= 0 && held.is_none() {
                 self.clients.retain(|c| !c.dead);

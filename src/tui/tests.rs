@@ -515,7 +515,7 @@ fn after_a_reconnect_the_status_says_so_until_data_arrives() {
     // daemon showed a plain "loading…"
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    // a daemon that answers the hello and then nothing
+    // a daemon that answers the local opening probe and then nothing
     let path = format!("/tmp/bedside-test-stall-{}.sock", std::process::id());
     let _ = std::fs::remove_file(&path);
     let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
@@ -530,6 +530,12 @@ fn after_a_reconnect_the_status_says_so_until_data_arrives() {
             let mut ch = Vec::new();
             crate::proto::auth::challenge_frame(&mut ch, crate::proto::auth::Mode::Off, None);
             let _ = std::io::Write::write_all(&mut s, &ch);
+            let mut probe = [0; 5];
+            std::io::Read::read_exact(&mut s, &mut probe).unwrap();
+            assert_eq!(probe[4], proto::req::INFO);
+            let mut answer = Vec::new();
+            proto::empty_frame(&mut answer, proto::resp::INFO);
+            std::io::Write::write_all(&mut s, &answer).unwrap();
             held.push(s);
         }
         std::thread::sleep(std::time::Duration::from_secs(5));
@@ -912,6 +918,48 @@ fn opening_a_connection_has_a_deadline() {
     tx.send(Ok(Conn::new(proto::Stream::Local(a)))).unwrap();
     assert!(st.finish_connect());
     assert!(st.conn.is_some() && st.reconnect_at_ns == 0 && st.prefill.is_some());
+}
+
+#[test]
+fn finish_connect_on_full_keeps_local_sampling_and_backoff() {
+    use std::io::{Read, Write};
+    let root = crate::store::TmpDir::new("tfull");
+    std::fs::create_dir_all(&root.0).unwrap();
+    let socket = root.0.join("s");
+    let l = crate::sys::LocalListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || {
+        for i in 0..6 {
+            let (mut s, _) = l.accept().unwrap();
+            s.set_read_timeout(proto::ms(3000)).unwrap();
+            s.read_exact(&mut [0; 9]).unwrap();
+            let mut b = Vec::new();
+            if i % 2 == 0 {
+                proto::frame(&mut b, proto::resp::ERR, b"Full");
+            } else {
+                proto::auth::challenge_frame(&mut b, proto::auth::Mode::Off, None);
+                s.write_all(&b).unwrap();
+                b.clear();
+                s.read_exact(&mut [0; 5]).unwrap();
+                proto::frame(&mut b, proto::resp::INFO, b"clients.full=1\n");
+            }
+            s.write_all(&b).unwrap();
+        }
+    });
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    st.hosts.push(Host { name: "local".into(), addr: socket.to_string_lossy().into_owned(), token: String::new() });
+    st.connect_host();
+    assert!(st.status.contains("daemon is full") && st.local.is_some());
+    let local = std::ptr::from_ref(st.local.as_deref().unwrap());
+    st.h_cpu.push(Some(42.0));
+    for wait in [2000, 4000, 8000, 10000, 10000] {
+        st.connect_host();
+        assert_eq!(st.backoff_ms, wait);
+        assert!(st.conn.is_none() && st.status.contains("sampling locally"));
+        assert_eq!(std::ptr::from_ref(st.local.as_deref().unwrap()), local);
+        assert_eq!(st.h_cpu.at(1, 0), Some(42.0));
+    }
+    server.join().unwrap();
 }
 
 /// The host view opens its connection beside the loop: switching away from

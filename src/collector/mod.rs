@@ -450,6 +450,14 @@ pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, 
     let mut b = Vec::with_capacity(8);
     crate::proto::empty_frame(&mut b, crate::proto::req::INFO);
     let info_raw = c.request(&b, crate::proto::resp::INFO).map_err(|e| why(&e))?;
+    // A local or stdio peer reports live slot diagnostics (including PIDs).
+    // Never cache them or rewrite the copy just because the caller changed.
+    let info_raw: Vec<u8> = info_raw
+        .split_inclusive(|&b| b == b'\n')
+        .filter(|line| !line.starts_with(b"clients=") && !line.starts_with(b"clients.full="))
+        .flatten()
+        .copied()
+        .collect();
     let info = String::from_utf8_lossy(&info_raw).into_owned();
     let proto_v = copy::kv(&info, "proto").unwrap_or("");
     if proto_v != crate::proto::VERSION.to_string() {

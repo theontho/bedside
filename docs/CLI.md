@@ -289,8 +289,12 @@ retention or delete its data unless asked.
 Fields may be added; a consumer should ignore those it does not know. A
 number that is not known is `null`. Times are Unix seconds.
 
-`status --json` (exit status as `status`: 0 when a daemon answered, else
-1):
+`status` can still report the holders of a full daemon's slots on a trusted
+local connection. It retries briefly if the diagnostic connection is busy.
+If that fails, look for `connection refused (Full)` in the daemon log.
+
+`status --json` (exit status as `status`: 0 when a daemon answered with
+INFO, including `clients.full=1` on the diagnostic connection, else 1):
 
 | Field | |
 |---|---|

@@ -75,7 +75,9 @@ Limits:
   disconnected. When the slots a new connection may take are all taken, it
   displaces the longest-idle client that has not subscribed; if all have,
   a TCP connection is closed at once, and a local one displaces the oldest
-  TCP subscriber. One source address (IPv6 by /64) holds at most 32 TCP
+  TCP subscriber. The diagnostic connection below is only for trusted local
+  peers that would otherwise be refused; it never evicts a subscriber.
+  One source address (IPv6 by /64) holds at most 32 TCP
   connections (a new one displaces its longest-idle, or is closed when all
   have subscribed), and one token at most 16 (a new one displaces the
   token's own oldest, an idle one first). On the local socket the daemon
@@ -86,12 +88,20 @@ Limits:
   For these readers request intake pauses above 1 MiB of unread output;
   the subscription allows an additional 16 MiB for one draining answer.
   Subscriptions occupy a client slot even while idle. Reader admission
-  cannot evict an existing TCP client. When no slot can be made available,
-  the daemon sends `E Full` before closing (best effort during a burst).
-  Trusted local `i` replies include a `clients` line with usage including
-  the caller, subscription and backlog counts, slot refusals since startup
+  cannot evict an existing TCP client. If a slot cannot be made available,
+  the daemon sends `E Full` before closing (best effort during a burst),
+  with one exception for diagnostics.
+- **Local diagnostics.** One additional trusted local connection (never TCP
+  or a restricted Windows reader) may complete the ordinary protocol 4 hello
+  and request `i` once within two seconds. Its `I` includes the additive
+  `clients.full=1` line: this connection ends after INFO. Other requests,
+  including a pipelined subscribe, get `E Full`. No subscriber is displaced
+  to serve diagnostics. Trusted local `I` replies include a `clients` line:
+  slots used (including the caller only if it occupies a regular slot),
+  subscription and backlog counts, regular-slot refusals since startup,
   and up to three leading local PIDs at connect time (when available).
-  PIDs are diagnostic only; handles may be inherited and PIDs reused.
+  These fields are transient and omitted from collector copies. PIDs are
+  diagnostic only; handles may be inherited and PIDs reused.
 - **Turns.** The daemon answers one client's pipelined requests for up to
   50 ms, then the other clients, and stops for the sample when it is due;
   the rest of the requests wait for the client's next turn, and are all

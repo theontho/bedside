@@ -166,6 +166,7 @@ fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: 
             proto::auth::req::HELLO => proto::auth::challenge_frame(&mut out, proto::auth::Mode::Off, None),
             req::INFO => {
                 let at = proto::begin(&mut out, resp::INFO);
+                out.extend_from_slice(format!("clients=1 from pid {t}\nclients.full=0\n").as_bytes());
                 let interval = if fault == SILENT { 3600 } else { 1 };
                 out.extend_from_slice(format!("host=src\nversion=0.4.0\nproto={}\ninterval={interval}\nbaseline_watts=30\n", proto::VERSION).as_bytes());
                 if machine != 0 {
@@ -266,6 +267,8 @@ fn incremental_pulls_copy_the_history_exactly_and_ask_only_for_whats_new() {
     assert!(!p.behind, "{p:?}");
     assert_eq!(p.series, 2);
     let c = copy_of(&o);
+    let saved = std::fs::read_to_string(o.dir.join("src/info")).unwrap();
+    assert!(!saved.contains("clients") && saved.contains("host=src"), "{saved}");
     let names = ["cpu", "mem.total"];
     let (a, b) = (T0, T0 + 3 * 86400 + 480);
     let host_now = T0 + 3 * 86400 + 600;

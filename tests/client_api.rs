@@ -182,6 +182,49 @@ fn client_on_the_local_socket() {
     exercise(Client::open(&sock(&s.0), None).unwrap());
 }
 
+/// A full daemon still answers status on its trusted local address. Other
+/// commands must not mistake either kind of refusal for a missing daemon.
+#[test]
+fn status_names_holders_without_displacing_any_of_64_subscriptions() {
+    let s = scratch("full");
+    let _d = start_daemon(&s.0);
+    let open = || Client::open(&sock(&s.0), None).unwrap();
+    let mut held: Vec<_> = (0..64).map(|_| open().subscribe().unwrap()).collect();
+    let command = |args: &[&str]| {
+        let mut cmd = Command::new(bin());
+        cmd.args(args);
+        scratch_args(&mut cmd, &s.0);
+        cmd.output().unwrap()
+    };
+    let assert_full = |args: &[&str]| {
+        let out = command(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("daemon is full") && !err.contains("no daemon"), "{args:?}: {err}");
+    };
+    // Once through the diagnostic hello, once refused at hello itself.
+    for busy in [false, true] {
+        let _busy = busy.then(open);
+        assert_full(&["reload"]);
+        #[cfg(feature = "storage")]
+        assert_full(&["storage", "--target", "1G"]);
+        assert_eq!(std::fs::read(s.0.join("config.toml")).unwrap(), b"");
+    }
+    assert!(matches!(open().subscribe().err().unwrap().error(), ConnError::Server(ServerError::Full)));
+    // Another client has completed hello and not requested INFO yet.
+    let busy = open();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(350));
+        drop(busy);
+    });
+    let out = command(&["status"]);
+    release.join().unwrap();
+    let status = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && status.contains("clients=64/64 clients, 64 subscribed") && status.contains("clients.full=1"), "{status}");
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    assert!(status.contains(&format!("64 from pid {}", std::process::id())), "{status}");
+    assert_eq!(held[0].info().unwrap().get("clients.full"), None);
+}
+
 /// The child-process transport: what `ssh HOST bedside connect --stdio`
 /// does, without ssh. The daemon sees a client of its local socket.
 #[test]
