@@ -1225,6 +1225,20 @@ pub const M1_CORE_KEYS: [(&[u8; 4], &str); 10] = [
     (b"Tp0T", "E-core"),
 ];
 
+/// Apple M6 (T8152, 6E + 2S + 4P) per-core SMC temperature keys, matching
+/// the `temp-sensor` hardware map (`dom=0x03` EACC 6 diodes, `dom=0x04 sub=0`
+/// Everest Super-core primary hotspot pairs, `dom=0x04 sub=2` Sawtooth-M
+/// Performance-core 4 diodes). M6 omits IOHID MTR core sensors, so the macOS
+/// collector reads these SMC keys directly for per-core `t.c.0..11`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const M6_E_CORE_KEYS: [&[u8; 4]; 6] = [b"Te07", b"Te08", b"Te09", b"Te0e", b"Te0h", b"Te0i"];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const M6_S_CORE_KEY_GROUPS: [&[&[u8; 4]]; 2] = [&[b"Tp07", b"Tp09"], &[b"Tp0g", b"Tp0j"]];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const M6_P_CORE_KEYS: [&[u8; 4]; 4] = [b"Tp0E", b"Tp0G", b"Tp0I", b"Tp0L"];
+
 /// An M1-family chip, by its brand string ("Apple M1 Pro").
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn is_m1_family(cpu_name: &str) -> bool {
@@ -1857,6 +1871,23 @@ mod tests {
             ("other", Raw, *b"TX9Z"),
         ]);
         assert_eq!(labels, ["CPU Die", "Efficiency Core 1", "Efficiency Core 2", "Thunderbolt", "TX9Z"]);
+
+        // M6 per-core SMC key tables match their respective SmcChip::M6 core families and are disjoint
+        let mut seen_m6 = std::collections::HashSet::new();
+        for k in M6_E_CORE_KEYS {
+            assert_eq!(smc_describe_for(k, M6), Some(("cpu", Family("Efficiency Core"))));
+            assert!(seen_m6.insert(*k));
+        }
+        for grp in M6_S_CORE_KEY_GROUPS {
+            for &k in grp {
+                assert_eq!(smc_describe_for(k, M6), Some(("cpu", Family("Super Core"))));
+                assert!(seen_m6.insert(*k));
+            }
+        }
+        for k in M6_P_CORE_KEYS {
+            assert_eq!(smc_describe_for(k, M6), Some(("cpu", Family("Performance Core"))));
+            assert!(seen_m6.insert(*k));
+        }
     }
 
     #[test]
