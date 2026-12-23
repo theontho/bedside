@@ -111,6 +111,30 @@ when it changes, not every round. A request is given up after 60 s of
 silence or 10 minutes in all, the wait for a host's first sample after at
 most 60 s, so a host that hangs does not hold up the others for long.
 
+### Multi-boot siblings and manually disconnected hosts
+
+The collector honours `[hosts]` `disconnected = true` and `machine = "..."`
+groups (docs/CONFIG.md, docs/FLEET.md):
+
+- **Manually disconnected (`disconnected = true`)**: never dialed by the
+  collector (no connection attempts or error logs), while any previously
+  pulled copy keeps its configured retention and budget accounting.
+- **Multi-boot groups (`machine = "..."` with 2, 3, or more hosts)**:
+  all targets sharing a non-empty `machine` group are scheduled together so
+  siblings never race under `concurrency`. Once one OS in the group is
+  successfully pulled, its offline siblings are skipped on subsequent rounds
+  (zero dials, zero error logs, and their `state` files stay clean). When the
+  active OS becomes unreachable (for example, rebooting Windows to Linux),
+  the collector immediately probes the remaining non-`disconnected` siblings
+  in that same round (bypassing prior backoff) so collection fails over
+  without missing a round. On a fresh daemon start, the collector probes the
+  most recently pulled sibling first. Single-host `machine` entries behave
+  like ordinary ungrouped hosts.
+- **Copy safety (`machine_id`) stays separate**: each OS profile still keeps
+  its own copy directory and daemon `machine_id` check (`state`'s `machine`
+  key); a `machine_id` mismatch or other post-connect error is always
+  recorded and reported, never hidden as standby.
+
 After every round the retention of each copy (its host's, or the defaults
 for a copy whose host is no longer configured) and then the `budget` are
 enforced: while all copies together are over it, the oldest file of the
