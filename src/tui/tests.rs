@@ -3016,3 +3016,176 @@ fn hosts_settings_overlay_disconnects_persists_and_skips_in_tab() {
     st.set_host_disconnected(3, true);
     assert!(st.hosts_view.msg.contains("session only"), "{}", st.hosts_view.msg);
 }
+
+#[test]
+fn solo_panel_zoom_works_for_every_panel_and_preserves_panel_toggles() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, true);
+    fake_panels(&mut st);
+    let saved_toggles = st.panel_show;
+
+    let draw_at = |st: &mut State, w: usize, h: usize| {
+        let mut s = Screen::default();
+        s.resize(w, h);
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped at {w}x{h} focus={:?}", st.focus_panel);
+        (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
+    };
+
+    // Click `⁶proc` title tag on dashboard to zoom full-screen
+    let _dash = draw_at(&mut st, 160, 40);
+    let proc_hit = hit_of(&st, Act::FocusPanel(btop::BOX_PROCS)).expect("proc title hit");
+    let mut s = Screen::default();
+    s.resize(160, 40);
+    st.draw(&mut s);
+    assert!(click(&mut st, &mut s, proc_hit.x + 1, proc_hit.y));
+    assert_eq!(st.focus_panel, Some(btop::BOX_PROCS));
+
+    // Switch through every panel 1..=8 (including `8 gpu`, which is off by default in panel_show)
+    for (k, expected) in [
+        (b'1', btop::BOX_CPU),
+        (b'2', btop::BOX_MEM),
+        (b'3', btop::BOX_DISKS),
+        (b'4', btop::BOX_NET),
+        (b'5', btop::BOX_POWER),
+        (b'6', btop::BOX_PROCS),
+        (b'7', btop::BOX_SENSORS),
+        (b'8', btop::BOX_GPU),
+    ] {
+        assert!(st.on_keys(&[k]), "key {}", k as char);
+        assert_eq!(st.focus_panel, Some(expected));
+        for (w, h) in [(160, 40), (90, 24), (44, 36)] {
+            let txt = draw_at(&mut st, w, h);
+            assert!(txt.contains(btop::BOX_NAMES[expected]), "panel {} missing at {w}x{h}", btop::BOX_NAMES[expected]);
+        }
+    }
+    assert_eq!(st.panel_show, saved_toggles, "solo zoom must never mutate saved panel_show");
+
+    // Pressing the active panel number again exits solo mode
+    assert!(st.on_keys(b"8") && st.focus_panel.is_none());
+    // `M` re-enters last focused panel; `]` and `[` step through available panels; `Esc` exits
+    assert!(st.on_keys(b"M") && st.focus_panel == Some(btop::BOX_GPU));
+    assert!(st.on_keys(b"]") && st.focus_panel == Some(btop::BOX_CPU));
+    assert!(st.on_keys(b"[") && st.focus_panel == Some(btop::BOX_GPU));
+    assert!(st.on_esc() && st.focus_panel.is_none());
+}
+
+#[test]
+fn solo_sensors_scrolls_filters_sorts_and_respects_privacy() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, true);
+    fake_panels(&mut st);
+    let mut payload = String::from("t=1\n\n");
+    for i in 0..30 {
+        let _ = writeln!(payload, "cpu\tCPU core {i:02}\tC\t{:.1}\t-", 40.0 + i as f64);
+    }
+    for i in 0..15 {
+        let _ = writeln!(payload, "power\tRail {i:02}\tW\t{:.1}\t-", 2.0 + i as f64);
+    }
+    payload.push_str("fans\tSystem Fan\trpm\t1800\t5000\n");
+    st.pv.on_sensors(payload.as_bytes());
+
+    let draw_txt = |st: &mut State, w: usize, h: usize| {
+        let mut s = Screen::default();
+        s.resize(w, h);
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
+        (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
+    };
+
+    // Zoom into `⁷sensors`
+    assert!(st.on_keys(b"M") && st.on_keys(b"7"));
+    assert_eq!(st.focus_panel, Some(btop::BOX_SENSORS));
+    let top_page = draw_txt(&mut st, 90, 20);
+    assert!(top_page.contains("46 sensors") && top_page.contains("CPU core 00") && !top_page.contains("System Fan"), "{top_page}");
+    assert!(st.pv.sensor_total > st.pv.sensor_visible);
+
+    // End key scrolls all the way down to reveal the last group (`power` / Rail 14)
+    assert!(st.on_keys(b"\x1b[F"));
+    let bot_page = draw_txt(&mut st, 90, 20);
+    assert!(bot_page.contains("Rail 14") && bot_page.contains("16.0W"), "{bot_page}");
+
+    // Home returns to top; `s` switches to hottest-first sort (CPU core 29 = 69°C on top)
+    assert!(st.on_keys(b"\x1b[H") && st.pv.sensor_scroll == 0);
+    assert!(st.on_keys(b"s") && st.pv.sensor_sort == panels::SensorSort::Value);
+    let hot_page = draw_txt(&mut st, 90, 20);
+    let p29 = hot_page.find("CPU core 29").expect("hottest core visible");
+    let p00 = hot_page.find("CPU core 00");
+    assert!(p00.is_none_or(|i| p29 < i), "hottest sensor should sort first:\n{hot_page}");
+
+    // `/` filter finds System Fan directly; first Esc clears filter (stays in solo), second Esc exits solo
+    assert!(st.on_keys(b"/fan\r"));
+    assert!(!st.pv.sensor_filter_edit && st.pv.sensor_filter == "fan");
+    let flt = draw_txt(&mut st, 90, 20);
+    assert!(flt.contains("1/46") && flt.contains("System Fan") && !flt.contains("CPU core"), "{flt}");
+    assert!(st.on_esc() && st.pv.sensor_filter.is_empty() && st.focus_panel == Some(btop::BOX_SENSORS));
+
+    // Privacy 2 masks sensor labels
+    st.privacy = 2;
+    let priv_txt = draw_txt(&mut st, 90, 20);
+    assert!(!priv_txt.contains("CPU core 29"), "{priv_txt}");
+    st.privacy = 0;
+
+    // Second Esc exits solo sensors back to dashboard
+    assert!(st.on_esc() && st.focus_panel.is_none());
+}
+
+#[test]
+fn solo_panel_review_edge_cases_mobile_filter_menu_and_unavailable_host() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, true);
+    fake_panels(&mut st);
+    st.pv.on_sensors(b"t=1\n\ncpu\tCPU Die\tC\t52.0\t-\nfans\tSystem Fan\trpm\t1800\t5000\n");
+
+    let draw_txt = |st: &mut State, w: usize, h: usize| {
+        let mut s = Screen::default();
+        s.resize(w, h);
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
+        (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
+    };
+
+    // 1) Narrow 44x36 phone: live `/fan▏` prompt stays visible over the touch dock while typing,
+    // and `/fan` stays visible in the top border after pressing Enter.
+    assert!(st.on_keys(b"M") && st.on_keys(b"7"));
+    assert_eq!(st.focus_panel, Some(btop::BOX_SENSORS));
+    assert!(st.on_keys(b"/fan"));
+    assert!(st.pv.sensor_filter_edit);
+    let typing = draw_txt(&mut st, 44, 36);
+    assert!(typing.contains("/fan▏"), "mobile filter prompt hidden:\n{typing}");
+    assert!(st.on_keys(b"\r") && !st.pv.sensor_filter_edit);
+    let kept = draw_txt(&mut st, 44, 36);
+    assert!(kept.contains("/fan") && kept.contains("BACK") && kept.contains("PANEL"), "narrow header/dock wrong:\n{kept}");
+
+    // 2) Touch Menu (`Overlay::Menu`) `Act::Key(b's')` toggles net_sync instead of solo sensor_sort.
+    st.overlay = Overlay::Menu;
+    let sort_before = st.pv.sensor_sort;
+    let sync_before = st.net_sync;
+    assert!(st.act(Act::Key(b's')));
+    assert_eq!(st.pv.sensor_sort, sort_before, "menu `s` must not change solo sensor_sort");
+    assert_ne!(st.net_sync, sync_before, "menu `s` must toggle net_sync");
+    st.overlay = Overlay::None;
+
+    // 3) Host without sensors while `focus_panel == Some(BOX_SENSORS)` behaves as dashboard:
+    //    `s`/`/`/arrows do not hit solo sensors, `1` toggles panel_show[BOX_CPU], touch dock
+    //    exits solo labels (`BACK`/`PANEL` absent), and `M` enters solo on an available panel.
+    let no_sens = st.info.as_str().replace("sensors=1\n", "");
+    st.info.set(no_sens.as_bytes());
+    assert_eq!(st.active_focus_panel(st.has_power()), None);
+    let sort_before = st.pv.sensor_sort;
+    let sync_before = st.net_sync;
+    assert!(st.on_keys(b"s"));
+    assert_eq!(st.pv.sensor_sort, sort_before);
+    assert_ne!(st.net_sync, sync_before);
+    let cpu_before = st.panel_show[btop::BOX_CPU];
+    assert!(st.on_keys(b"1"));
+    assert_ne!(st.panel_show[btop::BOX_CPU], cpu_before, "1 should toggle CPU panel when focused panel is unavailable");
+    assert!(st.on_keys(b"1"));
+    let phone_dash = draw_txt(&mut st, 44, 36);
+    assert!(!phone_dash.contains("BACK") && !phone_dash.contains("PANEL"), "touch dock stayed in solo mode:\n{phone_dash}");
+    assert!(st.on_keys(b"M"));
+    assert!(st.active_focus_panel(st.has_power()).is_some(), "M should focus an available panel");
+}

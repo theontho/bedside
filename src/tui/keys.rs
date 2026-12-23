@@ -68,7 +68,16 @@ impl<'c> State<'c> {
             }
             return true;
         }
+        let active_focus = self.active_focus_panel(self.has_power());
+        if self.view == View::Host && active_focus == Some(btop::BOX_SENSORS) && self.pv.on_sensor_esc() {
+            return true;
+        }
         if self.clear_hover() {
+            return true;
+        }
+        if self.view == View::Host && active_focus.is_some() {
+            self.focus_panel = None;
+            self.vscroll = 0;
             return true;
         }
         self.clear_notice()
@@ -251,6 +260,17 @@ impl<'c> State<'c> {
                 changed = true;
                 continue;
             }
+            // full-screen solo `⁷sensors`: `/` filter, `s` sort, `j`/`k` scroll
+            // (only when no overlay/menu lies over it, and only when sensors are active on this host)
+            if self.overlay == Overlay::None
+                && self.view == View::Host
+                && self.active_focus_panel(self.has_power()) == Some(btop::BOX_SENSORS)
+                && self.pv.on_sensor_key(k)
+            {
+                self.hover = None;
+                changed = true;
+                continue;
+            }
             if self.pv.want_procs && self.view == View::Host {
                 // step 2 of a process action: y runs it, any other key cancels
                 if let Some((kpid, act)) = self.pv.kill_confirm {
@@ -425,6 +445,21 @@ impl<'c> State<'c> {
                     self.persist_btop_opts();
                 }
                 b'f' | b'F' => self.toggle_fleet(),
+                b'M' if self.view == View::Host => {
+                    if !self.toggle_focus_panel() {
+                        continue;
+                    }
+                }
+                b'[' if self.view == View::Host => {
+                    if !self.step_focus_panel(-1) {
+                        continue;
+                    }
+                }
+                b']' if self.view == View::Host => {
+                    if !self.step_focus_panel(1) {
+                        continue;
+                    }
+                }
                 b'p' | b'P' => self.cycle_privacy(),
                 b'0' if self.overlay == Overlay::Menu => self.apply_preset(0),
                 b'1'..=b'9' => {
@@ -436,6 +471,10 @@ impl<'c> State<'c> {
                                 self.switch_host(idx);
                             }
                         } else {
+                            continue;
+                        }
+                    } else if self.active_focus_panel(self.has_power()).is_some() {
+                        if !self.focus_or_unfocus_panel(idx) {
                             continue;
                         }
                     } else if !self.toggle_panel(idx) {
@@ -580,6 +619,9 @@ impl<'c> State<'c> {
         if self.view == View::Ports {
             return self.ports.filter_edit && self.ports.on_key(b);
         }
+        if self.view == View::Host && self.active_focus_panel(self.has_power()) == Some(btop::BOX_SENSORS) && self.pv.sensor_filter_edit {
+            return self.pv.on_sensor_filter_key(b);
+        }
         self.pv.want_procs && self.pv.on_filter_key(b)
     }
 
@@ -718,6 +760,9 @@ impl<'c> State<'c> {
                 return true;
             }
             return false;
+        }
+        if self.view == View::Host && self.active_focus_panel(self.has_power()) == Some(btop::BOX_SENSORS) {
+            return self.pv.sensor_nav(n);
         }
         if !page && self.pv.want_procs && self.procs_on_screen && n != Nav::Home && n != Nav::End {
             let before = self.pv.scroll;
@@ -897,6 +942,16 @@ impl<'c> State<'c> {
                 if self.overlay == Overlay::Hosts && idx < self.hosts.len() {
                     self.hosts_view.sel = idx;
                     self.toggle_host_disconnected(idx);
+                    true
+                } else {
+                    false
+                }
+            }
+            Act::FocusPanel(idx) => self.focus_or_unfocus_panel(idx),
+            Act::UnfocusPanel => {
+                if self.focus_panel.take().is_some() {
+                    self.hover = None;
+                    self.vscroll = 0;
                     true
                 } else {
                     false

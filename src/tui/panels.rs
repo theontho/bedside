@@ -73,6 +73,33 @@ enum GroupLine<'r> {
     Member { row: &'r procs::Row, is_last: bool },
 }
 
+/// Ordering of sensor rows in the full-screen solo `⁷sensors` view (`s`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SensorSort {
+    #[default]
+    Group,
+    Value,
+    Name,
+}
+
+impl SensorSort {
+    pub fn next(self) -> Self {
+        match self {
+            SensorSort::Group => SensorSort::Value,
+            SensorSort::Value => SensorSort::Name,
+            SensorSort::Name => SensorSort::Group,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SensorSort::Group => "group",
+            SensorSort::Value => "hot",
+            SensorSort::Name => "name",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct PanelState {
     pub key: Key,
@@ -152,6 +179,14 @@ pub struct PanelState {
     pub hist_sort: u8,
     /// True when the latest `proc_box` frame rendered `top-procs` history or `units` (`view_len` owns scroll).
     custom_view_len: bool,
+    /// Full-screen solo `⁷sensors` interactive view state: scroll, sort and filter.
+    pub sensor_scroll: usize,
+    pub sensor_visible: usize,
+    pub sensor_total: usize,
+    pub sensor_sort: SensorSort,
+    pub sensor_filter: String,
+    pub sensor_filter_edit: bool,
+    sensor_typed: Typed,
 }
 
 /// A host's last process list and sensor readings, kept in the host cache.
@@ -227,6 +262,87 @@ impl PanelState {
         self.units_mode = false;
         self.hist_sort = 0;
         self.custom_view_len = false;
+        self.sensor_scroll = 0;
+        self.sensor_visible = 0;
+        self.sensor_total = 0;
+        self.sensor_filter_edit = false;
+    }
+
+    /// Key input while editing the solo `⁷sensors` `/` filter.
+    pub fn on_sensor_filter_key(&mut self, k: u8) -> bool {
+        match k {
+            3 => return false,
+            8 | 127 => {
+                self.sensor_filter.pop();
+                self.sensor_scroll = 0;
+            }
+            b'\r' | b'\n' => {
+                self.sensor_filter_edit = false;
+            }
+            0x1b => {
+                self.sensor_filter_edit = false;
+                self.sensor_filter.clear();
+                self.sensor_scroll = 0;
+            }
+            _ => {
+                if let Some(c) = self.sensor_typed.push(k).filter(|_| self.sensor_filter.len() < 48) {
+                    self.sensor_filter.push(c);
+                    self.sensor_scroll = 0;
+                }
+            }
+        }
+        true
+    }
+
+    /// Interactive keys for the full-screen solo `⁷sensors` view (`/` filter,
+    /// `s` sort cycle, `j`/`k` scroll).
+    pub fn on_sensor_key(&mut self, k: u8) -> bool {
+        if self.sensor_filter_edit {
+            return self.on_sensor_filter_key(k);
+        }
+        match k {
+            b'/' => {
+                self.sensor_filter_edit = true;
+                true
+            }
+            b's' => {
+                self.sensor_sort = self.sensor_sort.next();
+                self.sensor_scroll = 0;
+                true
+            }
+            b'j' => self.sensor_nav(super::input::Nav::Down),
+            b'k' => self.sensor_nav(super::input::Nav::Up),
+            _ => false,
+        }
+    }
+
+    /// `Esc` inside solo `⁷sensors`: clears the filter first before exiting solo mode.
+    pub fn on_sensor_esc(&mut self) -> bool {
+        if self.sensor_filter_edit || !self.sensor_filter.is_empty() {
+            self.sensor_filter_edit = false;
+            self.sensor_filter.clear();
+            self.sensor_scroll = 0;
+            return true;
+        }
+        false
+    }
+
+    /// Scroll the full-screen solo `⁷sensors` list (`↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`/wheel).
+    pub fn sensor_nav(&mut self, n: super::input::Nav) -> bool {
+        use super::input::Nav;
+        let vis = self.sensor_visible.max(1);
+        let max = self.sensor_total.saturating_sub(vis);
+        let old = self.sensor_scroll.min(max);
+        let page = vis.saturating_sub(1).max(1);
+        self.sensor_scroll = match n {
+            Nav::Up => old.saturating_sub(1),
+            Nav::Down => (old + 1).min(max),
+            Nav::PageUp => old.saturating_sub(page),
+            Nav::PageDown => (old + page).min(max),
+            Nav::Home => 0,
+            Nav::End => max,
+        };
+        self.sensor_scroll != old
     }
 
     pub fn on_procs(&mut self, payload: &[u8]) {
@@ -3061,8 +3177,12 @@ struct GroupSpan<'a> {
 /// The sensors box: groups (cpu, gpu, soc, memory, drives, battery, fans,
 /// board, power, other, voltage, current) flowing down columns. When not
 /// every reading fits, each group shows its hottest (largest) readings and
-/// how many more it has.
-pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
+/// how many more it has. In full-screen solo mode (`solo == true`), shows a
+/// scrollable, filterable, sortable table of every single sensor reading.
+pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, solo: bool) {
+    if solo {
+        return sensors_box_solo(st, cx, s, r);
+    }
     let loading = st.loading_msg();
     st.pv.want_sensors = true;
     let pv = &st.pv;
@@ -3226,6 +3346,241 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
         let segs = [(&*tag_s, cx.inactive())];
         if r.w > 13 + btop::tag_width(&segs) {
             btop::tag_r(cx, s, r, r.w.saturating_sub(1), 0, col, &segs, false);
+        }
+    }
+}
+
+enum SensorLine<'a> {
+    GroupHeader { name: &'a str, count: usize, max_temp: Option<f64> },
+    Row { idx: usize, group_name: &'a str, group_ord: usize },
+}
+
+/// Full-screen interactive solo `⁷sensors` view: shows every sensor reading in
+/// a scrollable table with `/` live filtering, `s` sort (`group` / `hot` /
+/// `name`), temperature heat meters, and a scrollbar + range indicator.
+fn sensors_box_solo(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
+    let loading = st.loading_msg();
+    st.pv.want_sensors = true;
+    let col = cx.th.cpu_box;
+    let in_ = btop::box_(cx, s, r, col, btop::BOX_SENSORS, "sensors");
+    if in_.r.w < 12 || in_.r.h < 1 {
+        st.pv.sensor_visible = 0;
+        st.pv.sensor_total = 0;
+        return;
+    }
+    if !st.pv.have_sensors {
+        st.pv.sensor_visible = in_.r.h;
+        st.pv.sensor_total = 0;
+        let m = loading.as_deref().unwrap_or("loading…");
+        in_.text_mid(s, m, PLAIN);
+        return;
+    }
+    if st.pv.ents.is_empty() {
+        st.pv.sensor_visible = in_.r.h;
+        st.pv.sensor_total = 0;
+        in_.text(s, 0, 0, "no sensors readable on this host", cx.inactive());
+        return;
+    }
+
+    let ents = &st.pv.ents;
+    let needle = st.pv.sensor_filter.to_lowercase();
+    let sort = st.pv.sensor_sort;
+
+    // Assign per-group 1-based ordinal for privacy >= 2 masking
+    let mut group_counts: HashMap<&str, usize> = HashMap::new();
+    let mut matched: Vec<(usize, &str, usize)> = Vec::with_capacity(ents.len());
+    for (idx, ent) in ents.iter().enumerate() {
+        let gname = ent.group.name();
+        let ord = {
+            let c = group_counts.entry(gname).or_insert(0);
+            *c += 1;
+            *c
+        };
+        if !needle.is_empty() {
+            let label_lc = if cx.privacy >= 2 { format!("{gname} {ord}") } else { ent.label.to_lowercase() };
+            if !gname.to_lowercase().contains(&needle) && !label_lc.contains(&needle) {
+                continue;
+            }
+        }
+        matched.push((idx, gname, ord));
+    }
+
+    let total_all = ents.len();
+    let total_matched = matched.len();
+    let mut lines: Vec<SensorLine<'_>> = Vec::with_capacity(total_matched + 16);
+    match sort {
+        SensorSort::Group => {
+            let mut gi = 0;
+            while gi < matched.len() {
+                let gname = matched[gi].1;
+                let start = gi;
+                let mut max_temp: Option<f64> = None;
+                while gi < matched.len() && matched[gi].1 == gname {
+                    let e = &ents[matched[gi].0];
+                    if e.unit == Unit::Celsius
+                        && let Some(v) = e.number()
+                    {
+                        max_temp = Some(max_temp.map_or(v, |m| m.max(v)));
+                    }
+                    gi += 1;
+                }
+                lines.push(SensorLine::GroupHeader { name: gname, count: gi - start, max_temp });
+                for &(idx, gn, ord) in &matched[start..gi] {
+                    lines.push(SensorLine::Row { idx, group_name: gn, group_ord: ord });
+                }
+            }
+        }
+        SensorSort::Value => {
+            let keys: Vec<_> = matched.iter().map(|&(idx, _, _)| urgency(ents, &ents[idx])).collect();
+            let mut order: Vec<usize> = (0..matched.len()).collect();
+            order.sort_by(|&a, &b| keys[b].partial_cmp(&keys[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+            for oi in order {
+                let (idx, gn, ord) = matched[oi];
+                lines.push(SensorLine::Row { idx, group_name: gn, group_ord: ord });
+            }
+        }
+        SensorSort::Name => {
+            let mut order: Vec<usize> = (0..matched.len()).collect();
+            order.sort_by(|&a, &b| {
+                let (ia, ga, oa) = matched[a];
+                let (ib, gb, ob) = matched[b];
+                if cx.privacy >= 2 { ga.cmp(gb).then(oa.cmp(&ob)) } else { ents[ia].label.to_lowercase().cmp(&ents[ib].label.to_lowercase()).then(ga.cmp(gb)) }
+            });
+            for oi in order {
+                let (idx, gn, ord) = matched[oi];
+                lines.push(SensorLine::Row { idx, group_name: gn, group_ord: ord });
+            }
+        }
+    }
+
+    // Top-right border tags: filter badge first (so active filters stay visible
+    // even on narrow phones), then sort (clickable), then count.
+    let mut end = r.w.saturating_sub(1);
+    let min_x = 14usize;
+    if !needle.is_empty() {
+        let fl = sf!(40, "/{}", cut(&st.pv.sensor_filter, 18));
+        if end > min_x + ulen(&fl) + 3 {
+            end = end.saturating_sub(btop::tag_r(cx, s, r, end, 0, col, &[(&fl, cx.hi_st())], false));
+        }
+    }
+    let sort_lbl = sf!(24, "sort:{}", sort.as_str());
+    let sort_segs: [Seg; 2] = [("s", cx.hi_st()), (&sf!(24, " {sort_lbl}"), cx.gtext())];
+    let sort_w = btop::tag_width(&sort_segs);
+    if end > min_x + sort_w {
+        let w_drawn = btop::tag_r(cx, s, r, end, 0, col, &sort_segs, false);
+        if w_drawn > 0 {
+            st.hits.add(r.x + end - w_drawn, r.y, w_drawn, 1, Act::Key(b's'));
+            end = end.saturating_sub(w_drawn);
+        }
+    }
+    let cnt_lbl = if !needle.is_empty() { sf!(32, "{total_matched}/{total_all}") } else { sf!(32, "{total_all} sensors") };
+    if end > min_x + ulen(&cnt_lbl) + 3 {
+        btop::tag_r(cx, s, r, end, 0, col, &[(&cnt_lbl, cx.gtext())], false);
+    }
+
+    let head = in_.r.h >= 3;
+    let body_y = usize::from(head);
+    let body_h = in_.r.h.saturating_sub(body_y);
+    st.pv.sensor_visible = body_h;
+    st.pv.sensor_total = lines.len();
+    let max_scroll = lines.len().saturating_sub(body_h);
+    st.pv.sensor_scroll = st.pv.sensor_scroll.min(max_scroll);
+    let scroll = st.pv.sensor_scroll;
+
+    let has_sb = lines.len() > body_h && body_h >= 2 && in_.r.w >= 20;
+    let content_w = in_.r.w.saturating_sub(usize::from(has_sb) * 2);
+
+    // Columns: GROUP | SENSOR | VALUE | optional BAR (for temps & % / max-bounded sensors)
+    let show_group = content_w >= 34;
+    let group_w = if show_group { 10 } else { 0 };
+    let val_w = 12usize.min(content_w / 3).max(8);
+    let bar_w = if content_w >= 58 { (content_w / 5).clamp(10, 22) } else { 0 };
+    let bar_gap = usize::from(bar_w > 0);
+    let grp_gap = usize::from(show_group);
+    let label_w = content_w.saturating_sub(group_w + grp_gap + val_w + 1 + bar_w + bar_gap).max(6);
+    let x_grp = 0;
+    let x_lbl = if show_group { group_w + 1 } else { 0 };
+    let x_val_end = x_lbl + label_w + 1 + val_w;
+    let x_bar = x_val_end + 1;
+
+    if head {
+        let hst = cx.gtext();
+        if show_group {
+            in_.text(s, x_grp, 0, cut("GROUP", group_w), hst);
+        }
+        in_.text(s, x_lbl, 0, cut("SENSOR", label_w), hst);
+        in_.text_r(s, x_val_end.min(content_w), 0, "VALUE", hst);
+        if bar_w > 0 && x_bar < content_w {
+            in_.text(s, x_bar, 0, cut("LEVEL", bar_w), hst);
+        }
+    }
+
+    if lines.is_empty() && body_h > 0 {
+        let msg = sf!(64, "no sensor matches \"{}\"", cut(&st.pv.sensor_filter, 32));
+        in_.text(s, 0, body_y, &msg, cx.inactive());
+    }
+
+    for (k, line) in lines.iter().skip(scroll).take(body_h).enumerate() {
+        let y = body_y + k;
+        match *line {
+            SensorLine::GroupHeader { name, count, max_temp } => {
+                let hdr = match max_temp {
+                    Some(m) => sf!(64, "── {name} ({count}) · max {} ", cx.temp(m)),
+                    None => sf!(64, "── {name} ({count}) "),
+                };
+                let used = in_.text(s, 0, y, cut(&hdr, content_w), cx.title_st());
+                for x in used..content_w {
+                    in_.put(s, x, y, '─', btop::st_(cx.th.div_line));
+                }
+            }
+            SensorLine::Row { idx, group_name, group_ord } => {
+                let ent = &ents[idx];
+                if show_group {
+                    in_.text(s, x_grp, y, cut(group_name, group_w), cx.gtext());
+                }
+                let masked;
+                let label: &str = if cx.privacy >= 2 {
+                    masked = super::fmt_cut(40, format_args!("{group_name} {group_ord}"));
+                    &masked
+                } else {
+                    &ent.label
+                };
+                in_.text(s, x_lbl, y, cut(label, label_w), PLAIN);
+                let val = unit_text(cx, ent);
+                in_.text_r(s, x_val_end.min(content_w), y, cut(&val, val_w), value_style(cx, ent));
+                if bar_w > 0 && x_bar + bar_w <= content_w {
+                    let pct = if ent.unit == Unit::Celsius {
+                        ent.number().map(|c| c.clamp(0.0, 100.0))
+                    } else if ent.unit == Unit::Percent {
+                        ent.number().map(|p| p.clamp(0.0, 100.0))
+                    } else if let Some(m) = ent.max.filter(|&m| m > 0.0) {
+                        ent.number().map(|v| (100.0 * v / m).clamp(0.0, 100.0))
+                    } else {
+                        None
+                    };
+                    if let Some(p) = pct {
+                        let grad = if ent.unit == Unit::Celsius { cx.th.temp } else { cx.th.cpu };
+                        in_.meter_g(s, x_bar, y, bar_w, Some(p), grad);
+                    }
+                }
+            }
+        }
+    }
+
+    // Vertical scrollbar + bottom-right range indicator when list exceeds height
+    if has_sb {
+        let sx = in_.r.w - 1;
+        let thumb = (body_h * body_h).div_ceil(lines.len()).clamp(1, body_h);
+        let top = (scroll * (body_h - thumb)).div_ceil(max_scroll.max(1));
+        for y in 0..body_h {
+            let (ch, sty) = if y >= top && y < top + thumb { ('┃', cx.hi_st()) } else { ('│', cx.div_st()) };
+            in_.put(s, sx, body_y + y, ch, sty);
+        }
+    }
+    if lines.len() > body_h && r.h >= 3 && !cx.bare {
+        let range = sf!(24, "{}-{}/{}", scroll + 1, (scroll + body_h).min(lines.len()), lines.len());
+        if r.w > ulen(&range) + 6 {
+            btop::tag_r(cx, s, r, r.w.saturating_sub(1), r.h - 1, col, &[(&range, cx.gtext())], true);
         }
     }
 }
@@ -3445,7 +3800,7 @@ mod tests {
         let mut s = Screen::default();
         s.resize(30, 10);
         let cx = btop::Ctx { privacy: 2, ..btop::Ctx::DEFAULT };
-        sensors_box(&mut tui, &cx, &mut s, Rect { x: 0, y: 0, w: 30, h: 9 });
+        sensors_box(&mut tui, &cx, &mut s, Rect { x: 0, y: 0, w: 30, h: 9 }, false);
         let all: String = s.back.chunks(30).map(|l| l.iter().map(|c| c.ch).collect::<String>() + "\n").collect();
         // 7 rows: 3 headers and 4 readings, the rear fan being the second one
         assert!(all.contains("fans 2") && all.contains("drives 4") && !all.contains("fans 1 "), "{all}");

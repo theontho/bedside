@@ -2741,7 +2741,7 @@ fn graph_hover_review_edge_cases_zoom_bucket_staleness_scroll_hits_and_sumsrc() 
     assert!(st.on_keys(format!("\x1b[<35;{};{}M", cz0.x + cz0.w / 2 + 1, cz0.y + 1).as_bytes()));
     st.draw(&mut s);
     assert!(!st.hits.has(Act::HelpOpt(11)), "bare hover readout removes overwritten live-span hit");
-    assert!(st.hits.items.iter().all(|h| h.y != 0), "bare hover readout removes all overwritten row-0 header hits");
+    assert!(st.hits.items.iter().all(|h| h.y != 0 || matches!(h.act, Act::FocusPanel(_))), "bare hover readout removes all overwritten row-0 header hits");
 
     // Scroll down 3 rows so CPU box's top border (y=0) is cropped above viewport, then hover CPU graph.
     st.vscroll = 3;

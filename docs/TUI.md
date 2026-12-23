@@ -67,7 +67,8 @@ that row back to the view.
 | `i` / `I` | net box: cycle the interface shown / disk box: mirrored read and write graphs |
 | `↑` `↓` `PgUp` `PgDn` | scroll the process list while it is on screen, else a page taller than the window |
 | `Home` `End`, `shift-↑` `shift-↓`, `shift-PgUp` `shift-PgDn` | scroll the page |
-| `1`–`8` | show or hide individual panels in the btop view (`¹cpu`, `²mem`, `³disks`, `⁴net`, `⁵power`, `⁶proc`, `⁷sensors`, `⁸gpu`); saved as `panels` in `[btop]` |
+| `1`–`8` | show or hide individual panels in the btop view (`¹cpu`, `²mem`, `³disks`, `⁴net`, `⁵power`, `⁶proc`, `⁷sensors`, `⁸gpu`); saved as `panels` in `[btop]`. While zoomed into a full-screen solo panel, `1`–`8` switches directly to that panel (pressing the same number again exits) without changing your saved panel toggles |
+| `M` / `[` `]` / click title | zoom any single panel to full-screen solo view (`M` toggles, `[`/`]` steps through available panels, or click any box title tag like `⁶proc` / `⁷sensors`; `Esc` returns to the dashboard). In solo `⁷sensors`, `↑`/`↓`/`j`/`k`/`PgUp`/`PgDn`/wheel scroll through every sensor reading, `/` filters by group or name, and `s` cycles sorting (`group`, `hot`, `name`) |
 
 Which panels show is up to you (`1`–`8`, `0` in `?` for the defaults, or
 `panels` in `[btop]`, docs/CONFIG.md#btop), never the window size. When the panels you have on
