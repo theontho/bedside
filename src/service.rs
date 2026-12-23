@@ -53,6 +53,7 @@ pub struct Opts {
     pub system: bool,
     /// Windows: manage the optional LocalSystem PerfLib V2 helper service (`bedside-helper`)
     pub helper: bool,
+    pub pawnio: bool,
     /// `helper-plist`: the helper also reads environments
     pub allow_env: bool,
     pub config: Option<String>,
@@ -345,7 +346,10 @@ fn plan(env: &Env, verb: &str, opts: &Opts) -> Option<Vec<Step>> {
     if opts.helper {
         return match (env.os, verb) {
             (Os::Windows, "enable") => {
-                let bin_path = render_win_helper_bin_path(&env.bin, opts.socket.as_deref());
+                let mut bin_path = render_win_helper_bin_path(&env.bin, opts.socket.as_deref());
+                if opts.pawnio {
+                    bin_path.push_str(" --pawnio");
+                }
                 Some(vec![
                     Step::Try(cmd(&["sc.exe", "stop", WIN_HELPER_SERVICE])),
                     Step::WaitServiceStopped(WIN_HELPER_SERVICE.into()),
@@ -640,8 +644,12 @@ fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
             {
                 if crate::win_helper::probe_pipe(&pipe) {
                     println!("helper pipe {pipe}: active");
+                    println!("PawnIO CPU power: {}", crate::win_helper::power_status(&pipe));
                 } else {
                     println!("helper pipe {pipe}: not answering");
+                    if cfg!(target_arch = "x86_64") {
+                        println!("Optional CPU power: see INSTALL.md before enabling --helper --pawnio");
+                    }
                 }
                 warn_if_win_helper_stale(&env.bin);
             }
@@ -676,8 +684,12 @@ fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
                 let hpipe = crate::win_helper::pipe_path();
                 if crate::win_helper::probe_pipe(&hpipe) {
                     println!("{WIN_HELPER_SERVICE}: active ({hpipe})");
+                    println!("PawnIO CPU power: {}", crate::win_helper::power_status(&hpipe));
                 } else {
                     println!("{WIN_HELPER_SERVICE}: not running (optional; 'bedside service enable --helper' as Administrator for PerfLib V2)");
+                    if cfg!(target_arch = "x86_64") {
+                        println!("Optional CPU power: see INSTALL.md before enabling --helper --pawnio");
+                    }
                 }
                 warn_if_win_helper_stale(&env.bin);
             }
@@ -917,6 +929,18 @@ pub fn run(cfg: &Config, verb: Option<&str>, mut opts: Opts) -> io::Result<()> {
     if (opts.system || opts.helper) && env.os != Os::Windows {
         crate::elog!("--system and --helper are only supported on Windows (on Linux/macOS, bedside service manages the user service)");
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
+    }
+    if opts.pawnio {
+        if !opts.helper || verb != "enable" || !cfg!(all(windows, target_arch = "x86_64")) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "--pawnio requires service enable --helper on Windows x64"));
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if !opts.dry_run {
+            crate::win_helper::check_install()?;
+        }
+        println!(
+            "Opting into CPU power for local readers via a separately installed kernel driver. See INSTALL.md for trust and crash risks; no driver will be installed."
+        );
     }
     if opts.system && opts.helper {
         crate::elog!("--system and --helper cannot be combined");
@@ -1300,6 +1324,9 @@ SERVICE_NAME: bedside
         );
         assert_eq!(hsteps[7], Step::Run(cmd(&["sc.exe", "start", WIN_HELPER_SERVICE])));
 
+        let opted = plan(&e, "enable", &Opts { pawnio: true, ..helper_opts.clone() }).unwrap();
+        let Step::Run(cmd) = &opted[3] else { panic!() };
+        assert_eq!(cmd[4], format!("{expected_hbin} --pawnio"));
         let hoff: Vec<String> = plan(&e, "disable", &helper_opts).unwrap().iter().map(describe).collect();
         assert_eq!(
             hoff,

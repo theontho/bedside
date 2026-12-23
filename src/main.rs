@@ -116,13 +116,13 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
        bedside token add NAME | list | revoke NAME        API client tokens ([api] tokens)
        bedside import-btop [--from PATH] [--theme NAME] [--dry-run]
                                                        import btop.conf + theme into config.toml
-       bedside service enable | disable | status | helper-plist [--system | --helper] [--dry-run] [--allow-env]
+       bedside service enable | disable | status | helper-plist [--system | --helper [--pawnio]] [--dry-run] [--allow-env]
                                                        run the daemon as a user service (or --system / --helper
                                                        headless Windows Service)
        bedside macos-helper [--socket PATH] [--uid UID] [--gid GID] [--allow-env]
                                                        optional read-only root helper (macOS)
-       bedside win-helper [--socket PATH] [--windows-service]
-                                                       optional read-only PerfLib V2 helper (Windows)
+       bedside win-helper [--socket PATH] [--windows-service [--pawnio]]
+                                                       read-only PerfLib V2 helper; --pawnio opts into CPU power (Windows x64)
        bedside completions bash|zsh|fish|powershell       a completion script for the shell
        bedside man                                        this list as a man page (roff)
 
@@ -233,6 +233,7 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--repair", Val::Flag),
     ("--system", Val::Flag),
     ("--helper", Val::Flag),
+    ("--pawnio", Val::Flag),
     ("--windows-service", Val::Flag),
     ("--target", Val::Text("SIZE|auto|off")),
     ("--sort", Val::Text("KEY")),
@@ -285,10 +286,10 @@ const COMMANDS: &[Cmd] = &[
     cmd("fsck", false, &["--repair"], 0),
     cmd("connect", false, &["--stdio"], 0),
     cmd("token", false, &[], 2),
-    cmd("service", false, &["--dry-run", "--system", "--helper", "--allow-env"], 1),
+    cmd("service", false, &["--dry-run", "--system", "--helper", "--pawnio", "--allow-env"], 1),
     Cmd { name: "import-btop", common: false, host: false, own: &["--config", "--from", "--theme", "--dry-run"], args: 0 },
     Cmd { name: "macos-helper", common: false, host: false, own: &["--socket", "--uid", "--gid", "--allow-env"], args: 0 },
-    Cmd { name: "win-helper", common: false, host: false, own: &["--socket", "--windows-service"], args: 0 },
+    Cmd { name: "win-helper", common: false, host: false, own: &["--socket", "--windows-service", "--pawnio"], args: 0 },
     Cmd { name: "completions", common: false, host: false, own: &[], args: 1 },
     Cmd { name: "man", common: false, host: false, own: &[], args: 0 },
     // development
@@ -571,7 +572,7 @@ fn main() {
     }
     if cmd == "win-helper" {
         sys::stamp_logs();
-        if let Err(e) = win_helper::run(args.opt("--socket"), args.flag("--windows-service")) {
+        if let Err(e) = win_helper::run(args.opt("--socket"), args.flag("--windows-service"), args.flag("--pawnio")) {
             fail(e);
         }
         return;
@@ -725,6 +726,7 @@ fn main() {
                 dry_run: args.flag("--dry-run"),
                 system: args.flag("--system"),
                 helper: args.flag("--helper"),
+                pawnio: args.flag("--pawnio"),
                 allow_env: args.flag("--allow-env"),
                 config: args.opt("--config").map(str::to_string),
                 data: args.opt("--data").map(str::to_string),
@@ -920,6 +922,7 @@ mod tests {
             "service disable --system",
             "service status --system",
             "service enable --helper",
+            "service enable --helper --pawnio",
             "service enable --helper --dry-run",
             "service disable --helper",
             "service status --helper",

@@ -42,6 +42,10 @@
     power rails, ACPI thermal zones, and Actual Frequency (requires an elevated
     Administrator shell; installs under Program Files by default).
 
+.PARAMETER PawnIO
+    With -Helper, opt into read-only x64 CPU power via a separately installed
+    kernel driver. Read INSTALL.md first. Never installs drivers or modules.
+
 .PARAMETER NoPath
     Do not add PREFIX\bin to the User PATH environment variable.
 
@@ -63,6 +67,7 @@ param(
     [switch]$Service,
     [switch]$System,
     [switch]$Helper,
+    [switch]$PawnIO,
     [switch]$NoPath,
     [switch]$Help
 )
@@ -74,7 +79,7 @@ if ($Help) {
     if ($MyInvocation.MyCommand.Path) {
         Get-Help $MyInvocation.MyCommand.Path -Detailed
     } else {
-        Write-Host "usage: install.ps1 [-Version VERSION] [-Prefix DIR] [-Lite] [-FromSource] [-Service [-System]] [-Helper] [-NoPath] [-Help]"
+        Write-Host "usage: install.ps1 [-Version VERSION] [-Prefix DIR] [-Lite] [-FromSource] [-Service [-System]] [-Helper [-PawnIO]] [-NoPath] [-Help]"
     }
     exit 0
 }
@@ -83,6 +88,9 @@ if ($System -and -not $Service) {
     throw "-System requires -Service (use: .\install.ps1 -Service -System)"
 }
 
+if ($PawnIO -and -not $Helper) {
+    throw "-PawnIO requires -Helper"
+}
 $NeedsElevation = $System -or $Helper
 
 # -System / -Helper write to Program Files, the Machine PATH and the service
@@ -413,7 +421,9 @@ try {
         & schtasks.exe /Run /TN bedside *> $null
     }
     if ($Helper) {
-        & $DestExe service enable --helper
+        $helperArgs = @("service", "enable", "--helper")
+        if ($PawnIO) { $helperArgs += "--pawnio" }
+        & $DestExe @helperArgs
         if ($LASTEXITCODE -ne 0) {
             throw "$DestExe service enable --helper failed with exit code $LASTEXITCODE"
         }

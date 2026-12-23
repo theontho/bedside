@@ -572,7 +572,7 @@ pub(crate) fn power_of<'a>(info: &'a Info, look: Look) -> Power<'a> {
     if let Some(sysw) = look("p.sys") {
         let model = info.get("power_method") == Some("model");
         // Whole machine from the battery controller, Windows Energy Meter, or Linux software model.
-        p.add("CPU", look("p.cpu"), None);
+        p.add("CPU", look("p.cpu").or_else(|| look("p.pkg")), None);
         p.add("GPU", look("p.gpu"), None);
         if let Some(a) = look("p.ane").filter(|&a| a > 0.05) {
             p.add("ANE", Some(a), None);
@@ -848,6 +848,21 @@ fn windows_meter_power() {
     assert_eq!(p.total, Some(6.0));
     assert!(p.parts.iter().any(|part| part.label == "NPU" && part.w == Some(1.0)));
     assert!(p.parts.iter().any(|part| part.label == "Other" && part.w == Some(3.0)));
+}
+
+#[test]
+fn windows_package_is_a_component_not_extra_system_power() {
+    let mut info = Info::default();
+    info.set(b"os=windows\n");
+    let p = power_of(&info, &|name| match name {
+        "p.sys" => Some(40.0),
+        "p.pkg" => Some(12.0),
+        "p.core" => Some(6.0),
+        _ => None,
+    });
+    assert_eq!(p.total, Some(40.0));
+    assert!(p.parts.iter().any(|part| part.label == "CPU" && part.w == Some(12.0)));
+    assert!(p.parts.iter().any(|part| part.label == "Other" && part.w == Some(28.0)));
 }
 
 #[test]

@@ -419,6 +419,27 @@ impl Readings {
         }
     }
 
+    /// A working Energy Meter CPU rail wins. Never publish two packages
+    /// (and never add the core subdomain to the package total).
+    fn rapl(&self, power: Option<crate::win_helper::power::Power>) -> [Option<i32>; 2] {
+        let Some(power) = power else { return [None, None] };
+        [power.package.filter(|_| self.watts[0].is_none()), power.cores]
+    }
+
+    pub(super) fn record_rapl(&self, power: Option<crate::win_helper::power::Power>, reg: &mut Registry, s: &mut Sample) {
+        for (name, watts) in ["p.pkg", "p.core"].into_iter().zip(self.rapl(power)) {
+            if let Some(v) = watts {
+                s.set(reg.add(name, 10), v.into());
+            }
+        }
+    }
+
+    pub(super) fn write_rapl(&self, power: Option<crate::win_helper::power::Power>, out: &mut String) {
+        for (label, watts) in ["CPU Package", "CPU Cores"].into_iter().zip(self.rapl(power)) {
+            crate::sensors::write_row(out, "power", label, "W", watts.map(|v| f64::from(v) / 10.0), None);
+        }
+    }
+
     /// Each logical processor's Actual Frequency over the last interval, in
     /// the sensors panel's `frequency` group (live only, as on Linux: a
     /// series per core would be the largest part of the store). Hybrid CPUs
@@ -807,6 +828,28 @@ mod tests {
         let mut sensors = String::new();
         r.write_sensors(&mut sensors);
         (reg.find("t.cpu").map(|id| s.get(id)), reg.find("thermal").map(|id| s.get(id)), sensors)
+    }
+
+    #[test]
+    fn rapl_fallback_is_per_domain_and_not_held() {
+        let mut r = Readings::default();
+        let (mut reg, mut s) = (Registry::new(), Sample::new());
+        let power = Some(crate::win_helper::power::Power { ms: 30, package: Some(122), cores: Some(66) });
+        r.record_rapl(power, &mut reg, &mut s);
+        assert_eq!(s.get(reg.find("p.pkg").unwrap()), 122);
+        assert_eq!(s.get(reg.find("p.core").unwrap()), 66);
+        let mut sensors = String::new();
+        r.write_rapl(power, &mut sensors);
+        assert!(sensors.contains("CPU Package") && sensors.contains("CPU Cores") && sensors.contains("12.2"), "{sensors}");
+        r.watts[0] = Some(12.0);
+        s.reset(reg.count(), 31);
+        r.record(&mut reg, &mut s);
+        r.record_rapl(power, &mut reg, &mut s);
+        assert_eq!(s.get(reg.find("p.cpu").unwrap()), 120);
+        assert_eq!(s.get(reg.find("p.pkg").unwrap()), crate::series::MISSING);
+        s.reset(reg.count(), 32);
+        r.record_rapl(None, &mut reg, &mut s);
+        assert_eq!(s.get(reg.find("p.core").unwrap()), crate::series::MISSING);
     }
 
     #[test]

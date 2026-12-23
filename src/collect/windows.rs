@@ -203,6 +203,7 @@ pub struct Win {
     power_buf: Vec<PROCESSOR_POWER_INFORMATION>,
     mhz_last: Option<f64>,
     queries: Queries,
+    rapl: crate::win_helper::PowerPoller,
     readings: Readings,
     fs: Fs,
     cpu_name: String,
@@ -313,6 +314,7 @@ impl Win {
             power_buf: Vec::new(),
             mhz_last: None,
             queries: Queries::default(),
+            rapl: crate::win_helper::PowerPoller::new(),
             readings: Readings::with_acpi_zones(winsensors::query_acpi_thermal_zones()),
             fs: Fs::default(),
             cpu_name: String::new(),
@@ -530,6 +532,7 @@ impl Win {
         let on_battery = self.batt_ids.is_some_and(|ids| s.get(ids[1]) == 0);
         let actual = self.queries.sample(&mut self.readings, on_battery, medium_tick);
         self.readings.record(reg, s);
+        self.readings.record_rapl(self.rapl.latest(), reg, s);
         if self.nv.is_none()
             && self.generic_gpu_ids.len() == 1
             && let Some(gt) = self.readings.gpu_temp()
@@ -1195,6 +1198,7 @@ impl Win {
 
     pub(crate) fn has_sensors(&self) -> bool {
         self.readings.has_sensors()
+            || self.rapl.latest().is_some()
             || self.nv.is_some()
             || self.batt_ids.is_some()
             || self.power_policy.0.is_some()
@@ -1207,6 +1211,7 @@ impl Win {
     /// NVIDIA GPU sensors and battery details (`IOCTL_BATTERY_*` with `GetSystemPowerStatus` fallback).
     pub fn sensor_list(&mut self, reg: &Registry, s: &Sample, out: &mut String) {
         self.readings.write_sensors(out);
+        self.readings.write_rapl(self.rapl.latest(), out);
         self.readings.write_core_clocks(&self.cpu_clusters, out);
         let now_ns = sys::mono_ns();
         if self.power_policy_ns == 0 || now_ns.saturating_sub(self.power_policy_ns) >= 2_000_000_000 {
@@ -1294,7 +1299,7 @@ impl Win {
         if self.has_sensors() {
             out.push_str("sensors=1\n");
         }
-        if self.queries.using_helper() {
+        if self.queries.using_helper() || self.rapl.latest().is_some() {
             out.push_str("helper=1\n");
         } else if self.queries.access_denied() {
             out.push_str("note.power=PerfLib V2 denied; install helper ('bedside service enable --helper' as Administrator)\n");

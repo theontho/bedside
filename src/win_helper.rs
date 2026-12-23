@@ -9,9 +9,10 @@
 //! Scheduled Task, SSH, or Rex sessions) unless the account is in
 //! `Performance Monitor Users` or elevated. When `bedside-helper` is running,
 //! it listens on `\\.\pipe\bedside-win-helper` (`PIPE_REJECT_REMOTE_CLIENTS`,
-//! local `Authenticated Users` read/write) and serves only three narrow
+//! local `Authenticated Users` read/write) and serves narrow
 //! read-only queries:
 //! - `V\n` -> version check (`[0, HELPER_VERSION]`)
+//! - `C\n`, `H\n` -> optional CPU power capabilities and cached snapshot
 //! - `R\n` -> raw PerfLib V2 `RATES` buffer (Energy Meter + Actual Frequency)
 //! - `Z\n` -> raw PerfLib V2 `ZONES` buffer (ACPI Thermal Zones)
 //! - `S\n` -> active Windows service PID map (`pid\tsvc:Name1,Name2\n`) for
@@ -27,6 +28,12 @@
 #[cfg(any(windows, test))]
 use crate::collect::winperf::Counter;
 use std::io;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod pawnio;
+pub(crate) mod power;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use pawnio::check_install;
 
 pub const DEFAULT_PIPE: &str = r"\\.\pipe\bedside-win-helper";
 pub const HELPER_VERSION: u8 = 3;
@@ -174,7 +181,7 @@ pub fn decode_services_body(body: &[u8]) -> std::collections::HashMap<u32, Strin
 }
 
 #[cfg(not(windows))]
-pub fn run(_pipe: Option<&str>, _windows_service: bool) -> io::Result<()> {
+pub fn run(_pipe: Option<&str>, _windows_service: bool, _pawnio: bool) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "win-helper is only supported on Windows"))
 }
 
@@ -261,7 +268,7 @@ mod imp {
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(s: *const u16, rev: u32, sd: *mut *mut c_void, len: *mut u32) -> BOOL;
-        fn GetSecurityInfo(
+        pub(super) fn GetSecurityInfo(
             h: HANDLE,
             kind: u32,
             info: u32,
@@ -541,10 +548,15 @@ mod imp {
         "unknown".to_string()
     }
 
+    struct HelperState {
+        perf: Mutex<PerfState>,
+        power: Arc<Mutex<power::Cache>>,
+    }
+
     fn serve_client(
         pipe: Handle,
         stop: Arc<Handle>,
-        state: Arc<Mutex<PerfState>>,
+        state: Arc<HelperState>,
         slots: Arc<Mutex<ClientSlots>>,
         user: String,
         first_timeout_ms: u32,
@@ -580,9 +592,18 @@ mod imp {
                         break;
                     }
                 }
+                b'C' | b'H' => {
+                    // SAFETY: uptime shared with the capture worker. No driver
+                    // calls, PerfLib query or pipe write under the cache lock.
+                    let now = unsafe { GetTickCount64() };
+                    state.power.lock().unwrap_or_else(|e| e.into_inner()).reply(req[0], now, &mut reply);
+                    if pipe_write_all(&pipe, &ev, Some(&stop), &reply, 5000).is_err() {
+                        break;
+                    }
+                }
                 b'R' | b'Z' => {
                     {
-                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = state.perf.lock().unwrap_or_else(|e| e.into_inner());
                         st.query(req[0], &mut reply);
                     }
                     if pipe_write_all(&pipe, &ev, Some(&stop), &reply, 5000).is_err() {
@@ -591,7 +612,7 @@ mod imp {
                 }
                 b'S' => {
                     {
-                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut st = state.perf.lock().unwrap_or_else(|e| e.into_inner());
                         st.query_services(&mut reply);
                     }
                     if pipe_write_all(&pipe, &ev, Some(&stop), &reply, 5000).is_err() {
@@ -603,7 +624,7 @@ mod imp {
         }
     }
 
-    fn run_loop(pipe_name: &str, allow_local_users: bool, on_ready: impl FnOnce()) -> io::Result<()> {
+    fn run_loop(pipe_name: &str, allow_local_users: bool, pawnio: bool, on_ready: impl FnOnce()) -> io::Result<()> {
         crate::win::enable_efficiency_mode();
         STOP.store(false, Ordering::Release);
         let stop = Arc::new(make_event()?);
@@ -618,7 +639,15 @@ mod imp {
 
         let sd = Sd::for_helper(allow_local_users)?;
         let mut cur = create_instance(pipe_name, &sd, true)?;
-        let state = Arc::new(Mutex::new(PerfState::new()));
+        let state = Arc::new(HelperState { perf: Mutex::new(PerfState::new()), power: Arc::default() });
+        if pawnio {
+            #[cfg(target_arch = "x86_64")]
+            super::pawnio::start(state.power.clone(), stop.clone());
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                state.power.lock().unwrap_or_else(|e| e.into_inner()).state = power::State::Unsupported;
+            }
+        }
         let slots = Arc::new(Mutex::new(ClientSlots::default()));
         let ev = make_event()?;
         on_ready();
@@ -683,15 +712,18 @@ mod imp {
         Ok(())
     }
 
-    pub fn run(pipe: Option<&str>, windows_service: bool) -> io::Result<()> {
+    pub fn run(pipe: Option<&str>, windows_service: bool, pawnio: bool) -> io::Result<()> {
+        if pawnio && !windows_service {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "--pawnio requires the LocalSystem helper service"));
+        }
         let name = pipe.map(bedside_client::transport::pipe_name).unwrap_or_else(pipe_path);
         if windows_service {
-            return crate::win::service::run_named_service(crate::service::WIN_HELPER_SERVICE, request_stop, move |ready| run_loop(&name, true, ready));
+            return crate::win::service::run_named_service(crate::service::WIN_HELPER_SERVICE, request_stop, move |ready| run_loop(&name, true, pawnio, ready));
         }
         // SAFETY: ctrl_handler matches CtrlHandler signature.
         unsafe { SetConsoleCtrlHandler(Some(ctrl_handler), 1) };
         crate::elog!("win-helper listening on {name}");
-        run_loop(&name, true, || {})
+        run_loop(&name, true, false, || {})
     }
 
     /// Check that the helper pipe belongs to `SYSTEM` (`S-1-5-18`) or
@@ -759,6 +791,73 @@ mod imp {
     pub fn probe_pipe(name: &str) -> bool {
         let allow_self = crate::sys::getenv("BEDSIDE_WIN_HELPER_PIPE").is_some_and(|v| !v.is_empty());
         connect_pipe(name, allow_self).is_ok()
+    }
+
+    fn capabilities(pipe: &Handle, ev: &Handle) -> Option<(power::State, u8)> {
+        let mut caps = [0; 4];
+        pipe_write_all(pipe, ev, None, b"C\n", 1000).ok()?;
+        pipe_read_exact(pipe, ev, None, &mut caps, 1000).ok()?;
+        power::State::parse(&caps)
+    }
+
+    pub fn power_status(name: &str) -> &'static str {
+        if !cfg!(target_arch = "x86_64") {
+            return "unsupported architecture";
+        }
+        let caps = connect_pipe(name, false).ok().and_then(|(pipe, ev)| capabilities(&pipe, &ev));
+        caps.map_or("capability unknown (old helper or probe failed)", |(state, mask)| state.message(mask))
+    }
+
+    /// A separate connection: old helpers close the pipe on an unknown verb.
+    /// Keep all I/O off the sampler, including reconnects and status probes.
+    pub(crate) struct PowerPoller(Arc<Mutex<Option<power::Power>>>);
+
+    impl PowerPoller {
+        pub(crate) fn new() -> Self {
+            let poller = Self(Arc::default());
+            if cfg!(target_arch = "x86_64") {
+                let shared = Arc::downgrade(&poller.0);
+                let _ = std::thread::Builder::new().name("bedside helper power".into()).spawn(move || {
+                    let mut conn = None;
+                    while shared.strong_count() > 0 {
+                        let result = poll_power(&mut conn);
+                        let Some(cache) = shared.upgrade() else { break };
+                        *cache.lock().unwrap_or_else(|e| e.into_inner()) = result.flatten();
+                        drop(cache);
+                        if result.is_none() {
+                            conn = None;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(if conn.is_some() { 500 } else { 30000 }));
+                    }
+                });
+            }
+            poller
+        }
+
+        pub(crate) fn latest(&self) -> Option<power::Power> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).filter(|p| p.fresh(unsafe { GetTickCount64() }))
+        }
+    }
+
+    fn poll_power(conn: &mut Option<(Handle, Handle)>) -> Option<Option<power::Power>> {
+        if conn.is_none() {
+            let (pipe, ev) = connect_pipe(&pipe_path(), false).ok()?;
+            match capabilities(&pipe, &ev)?.0 {
+                power::State::Warming | power::State::Active | power::State::Fault => *conn = Some((pipe, ev)),
+                _ => return None,
+            }
+        }
+        let (pipe, ev) = conn.as_ref()?;
+        let mut buf = [0; power::MAX_REPLY];
+        pipe_write_all(pipe, ev, None, b"H\n", 1000).ok()?;
+        pipe_read_exact(pipe, ev, None, &mut buf[..5], 1000).ok()?;
+        let len = u32::from_le_bytes(buf[1..5].try_into().ok()?) as usize;
+        let bytes = buf.get_mut(..len.checked_add(5)?)?;
+        pipe_read_exact(pipe, ev, None, &mut bytes[5..], 1000).ok()?;
+        let sample = power::decode(bytes)?;
+        // SAFETY: all local processes share the same uptime epoch. Reject
+        // future samples here so they can never age into the cache.
+        Some(sample.filter(|p| p.fresh(unsafe { GetTickCount64() })))
     }
 
     /// Persistent client connection to `bedside win-helper`.
@@ -890,6 +989,12 @@ mod imp {
                             let v = encode_version();
                             pipe_write_all(&pipe, &ev, Some(&stop_srv), &v, 5000).unwrap();
                         }
+                        b'C' | b'H' => {
+                            let now = unsafe { GetTickCount64() };
+                            let cache = power::Cache { state: power::State::Active, power: Some(power::Power { ms: now, package: Some(123), cores: None }) };
+                            cache.reply(req[0], now, &mut out);
+                            pipe_write_all(&pipe, &ev, Some(&stop_srv), &out, 5000).unwrap();
+                        }
                         b'R' => {
                             encode_query(&mut out, &[Counter::Energy, Counter::Time], &[1, 2, 3, 4, 5, 6, 7, 8]);
                             pipe_write_all(&pipe, &ev, Some(&stop_srv), &out, 5000).unwrap();
@@ -910,6 +1015,9 @@ mod imp {
             assert_eq!(data, [1, 2, 3, 4, 5, 6, 7, 8]);
             assert!(!client.query(b'Z', &mut order, &mut data));
             assert!(client.connected());
+            let (p, ev) = client.pipe.as_ref().unwrap();
+            assert_eq!(capabilities(p, ev), Some((power::State::Active, 8)));
+            assert_eq!(poll_power(&mut client.pipe).flatten().unwrap().package, Some(123));
             drop(client);
             unsafe { SetEvent(stop.0) };
             srv.join().unwrap();
@@ -952,17 +1060,20 @@ mod imp {
             let sd = Sd::for_helper(false).unwrap();
             let pipe = create_instance(&name, &sd, true).unwrap();
             let stop = Arc::new(make_event().unwrap());
-            let state = Arc::new(Mutex::new(PerfState {
-                rates: None,
-                zones: None,
-                last_rescan_ns: 1,
-                rates_reply: Vec::new(),
-                rates_ns: 0,
-                zones_reply: Vec::new(),
-                zones_ns: 0,
-                svcs: Vec::new(),
-                svcs_ns: 0,
-            }));
+            let state = Arc::new(HelperState {
+                power: Arc::default(),
+                perf: Mutex::new(PerfState {
+                    rates: None,
+                    zones: None,
+                    last_rescan_ns: 1,
+                    rates_reply: Vec::new(),
+                    rates_ns: 0,
+                    zones_reply: Vec::new(),
+                    zones_ns: 0,
+                    svcs: Vec::new(),
+                    svcs_ns: 0,
+                }),
+            });
             let slots = Arc::new(Mutex::new(ClientSlots::default()));
             assert!(slots.lock().unwrap().try_acquire("idle-user"));
             let (st_srv, sl_srv, stop_srv) = (state.clone(), slots.clone(), stop.clone());
@@ -1004,7 +1115,9 @@ mod imp {
 #[cfg(windows)]
 pub(crate) use imp::Client;
 #[cfg(windows)]
-pub use imp::{probe_pipe, run};
+pub(crate) use imp::PowerPoller;
+#[cfg(windows)]
+pub use imp::{power_status, probe_pipe, run};
 
 #[cfg(test)]
 mod tests {
