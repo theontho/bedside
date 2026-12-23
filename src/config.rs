@@ -1092,17 +1092,17 @@ pub fn set_host_disconnected_text(text: &str, host: &str, disconnected: bool) ->
             let comment = &l.text[l.code.len()..];
             let eq = l.code.find('=').unwrap_or(l.code.len());
             let lhs = l.code[..eq].trim_end();
-            let new_val = if let Some(Ok(items)) = toml::inline_table(v) {
+            let new_val = if let Some(Ok(items)) = toml::inline_table_raw(v) {
                 let mut pairs: Vec<String> = Vec::new();
                 let mut had_disc = false;
-                for (ik, iv) in items {
-                    if ik == "disconnected" {
+                for it in items {
+                    if it.key == "disconnected" {
                         had_disc = true;
                         if disconnected {
-                            pairs.push("disconnected = true".into());
+                            pairs.push(format!("{} = true", it.raw_key));
                         }
                     } else {
-                        pairs.push(format!("{ik} = {iv}"));
+                        pairs.push(format!("{} = {}", it.raw_key, it.val));
                     }
                 }
                 if disconnected && !had_disc {
@@ -1189,21 +1189,21 @@ pub fn set_host_machine_text(raw: &str, host_name: &str, machine: &str) -> Resul
             let comment = &l.text[l.code.len()..];
             let eq = l.code.find('=').unwrap_or(l.code.len());
             let lhs = l.code[..eq].trim_end();
-            let new_val = if let Some(Ok(items)) = toml::inline_table(v) {
+            let new_val = if let Some(Ok(items)) = toml::inline_table_raw(v) {
                 let mut pairs: Vec<String> = Vec::new();
                 let mut had_machine = false;
                 let mut disc_pos: Option<usize> = None;
-                for (ik, iv) in items {
-                    if ik == "machine" {
+                for it in items {
+                    if it.key == "machine" {
                         had_machine = true;
                         if !clean.is_empty() {
-                            pairs.push(format!("machine = \"{clean}\""));
+                            pairs.push(format!("{} = \"{clean}\"", it.raw_key));
                         }
                     } else {
-                        if ik == "disconnected" && disc_pos.is_none() {
+                        if it.key == "disconnected" && disc_pos.is_none() {
                             disc_pos = Some(pairs.len());
                         }
-                        pairs.push(format!("{ik} = {iv}"));
+                        pairs.push(format!("{} = {}", it.raw_key, it.val));
                     }
                 }
                 if !clean.is_empty() && !had_machine {
@@ -1874,5 +1874,28 @@ nas = "100.64.0.2:7777"  # simple
 
         assert!(!save_host_machine(&path, "adhoc:7777", "box").unwrap());
         assert_eq!(save_host_machine(&path, "nas", "bad\"toml").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+        // 8. Quoted inline-table keys containing `#` or quotes stay quoted across rewrites
+        //    so comments/braces/tokens are never corrupted (regression for both machine & disconnected).
+        let quoted_raw = "[hosts]\nlab = { addr = \"100.64.0.3:7777\", \"owner#tag\" = \"keep\", 'token' = \"file:/keys/lab\" }  # note\n";
+        let (q1, qhit1) = set_host_machine_text(quoted_raw, "lab", "rack-1").unwrap();
+        assert!(
+            qhit1
+                && q1.contains("\"owner#tag\" = \"keep\"")
+                && q1.contains("'token' = \"file:/keys/lab\"")
+                && q1.contains("machine = \"rack-1\"")
+                && q1.contains("# note"),
+            "{q1}"
+        );
+        let mut qcfg = Config::default();
+        apply(&mut qcfg, &q1).unwrap();
+        assert_eq!(qcfg.hosts.len(), 1);
+        assert_eq!((qcfg.hosts[0].machine.as_str(), qcfg.hosts[0].token.as_str()), ("rack-1", "file:/keys/lab"));
+
+        let (q2, qhit2) = set_host_disconnected_text(&q1, "lab", true);
+        assert!(qhit2 && q2.contains("\"owner#tag\" = \"keep\"") && q2.contains("'token' = \"file:/keys/lab\"") && q2.contains("disconnected = true"), "{q2}");
+        let mut qcfg2 = Config::default();
+        apply(&mut qcfg2, &q2).unwrap();
+        assert!(qcfg2.hosts[0].disconnected && qcfg2.hosts[0].machine == "rack-1" && qcfg2.hosts[0].token == "file:/keys/lab");
     }
 }

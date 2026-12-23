@@ -152,9 +152,17 @@ pub fn array(v: &str) -> Vec<String> {
     split_top(inner).into_iter().map(|t| string(t.trim()).into_owned()).filter(|t| !t.is_empty()).collect()
 }
 
-/// `{ a = 1, b = "x" }`: its keys and raw values; None when `v` is not an
-/// inline table, Err for an item that is not `key = value`.
-pub fn inline_table(v: &str) -> Option<Result<Vec<(&str, &str)>, ()>> {
+/// One entry inside an inline table (`{ k = v }`), keeping both the unquoted
+/// key name and the raw key token (preserving quotes such as `"owner#tag"`).
+pub struct TableItem<'a> {
+    pub key: &'a str,
+    pub raw_key: &'a str,
+    pub val: &'a str,
+}
+
+/// `{ a = 1, b = "x" }`: its entries with raw key tokens preserved; None when
+/// `v` is not an inline table, Err for an item that is not `key = value`.
+pub fn inline_table_raw(v: &str) -> Option<Result<Vec<TableItem<'_>>, ()>> {
     let inner = v.trim().strip_prefix('{')?.strip_suffix('}')?;
     let mut out = Vec::new();
     for item in split_top(inner) {
@@ -163,9 +171,16 @@ pub fn inline_table(v: &str) -> Option<Result<Vec<(&str, &str)>, ()>> {
             continue;
         }
         let Some((k, val)) = item.split_once('=') else { return Some(Err(())) };
-        out.push((key(k), val.trim()));
+        let raw_key = k.trim_matches(|c| c == ' ' || c == '\t');
+        out.push(TableItem { key: key(raw_key), raw_key, val: val.trim() });
     }
     Some(Ok(out))
+}
+
+/// `{ a = 1, b = "x" }`: its keys and raw values; None when `v` is not an
+/// inline table, Err for an item that is not `key = value`.
+pub fn inline_table(v: &str) -> Option<Result<Vec<(&str, &str)>, ()>> {
+    inline_table_raw(v).map(|r| r.map(|items| items.into_iter().map(|it| (it.key, it.val)).collect()))
 }
 
 #[cfg(test)]

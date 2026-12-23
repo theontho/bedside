@@ -392,8 +392,19 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
         if cx.privacy >= 1 {
             in_.text(s, 0, fy, cut("machine group: [hidden in privacy mode]", w), Style { bg, ..cx.hi_st() });
         } else {
-            let prefix = sf!(64, "group ({host_lbl}): ");
-            let mut x = in_.text(s, 0, fy, cut(&prefix, w), Style { bg, ..cx.gtext() });
+            // Reserve room for the draft + `▏` cursor so long hostnames on narrow
+            // terminals never push the typed input off-screen.
+            let min_input = (w / 2).clamp(8, 24).min(w.saturating_sub(2));
+            let max_prefix = w.saturating_sub(min_input);
+            let prefix = if max_prefix >= 12 {
+                let host_room = max_prefix - 10;
+                sf!(64, "group ({}): ", cut(host_lbl, host_room))
+            } else if max_prefix >= 7 {
+                sf!(64, "group: ")
+            } else {
+                sf!(64, "> ")
+            };
+            let mut x = in_.text(s, 0, fy, cut(&prefix, max_prefix), Style { bg, ..cx.gtext() });
             if x < w {
                 let room = w.saturating_sub(x).saturating_sub(1);
                 let tail: String = if ulen(draft) > room {
@@ -799,5 +810,21 @@ mod tests {
         let priv_edit = screen_lines(&s).join("\n");
         assert!(!priv_edit.contains("secret-box"), "privacy >= 1 must never render raw draft:\n{priv_edit}");
         assert!(priv_edit.contains("hidden in privacy mode"), "{priv_edit}");
+
+        // Narrow 36-col terminal with a long hostname still reserves room for the draft and `▏` cursor.
+        let long_rows = vec![
+            row(0, "local", "/tmp/bedside.sock", "", "local", false, true, true),
+            row(1, "production-windows-workstation", "100.64.0.10:7777", "", "live", false, false, true),
+        ];
+        let v_long = View { sel: 1, sel_host: Some(1), edit_machine: Some((1, "gpu-box".into())), ..View::default() };
+        for (sw, sh) in [(36, 16), (24, 14)] {
+            let mut ns = Screen::default();
+            ns.resize(sw, sh);
+            let mut nhits = Hits::default();
+            draw(&v_long, &long_rows, &Ctx::DEFAULT, &mut ns, &mut nhits);
+            assert_eq!(ns.clipped, 0, "{sw}x{sh}");
+            let nout = screen_lines(&ns).join("\n");
+            assert!(nout.contains("gpu-box▏"), "draft + cursor must stay visible with long hostname at {sw}x{sh}:\n{nout}");
+        }
     }
 }
