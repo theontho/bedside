@@ -37,7 +37,8 @@ get `AdminRequired`. Use an elevated shell for administration. The daemon
 limits pending connections to 32 (8 per SID, 2 with unknown SID), waits one
 second for the first byte and admits up to 32 readers (4 per SID). It bounds
 blocked writes, pauses requests above 1 MiB of unsent output and logs drops
-at most once a minute. One complete answer can cross the threshold. Storage
+at most once a minute. One complete answer can cross the threshold: a
+subscriber is dropped at a sampling tick only above 17 MiB of backlog. Storage
 settings, marks and reloads never automatically switch to the service.
 
 The optional `bedside-helper` Windows Service

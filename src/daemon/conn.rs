@@ -28,9 +28,9 @@ pub(super) const MAX_PER_TOKEN: usize = 16;
 /// How long one client's requests are answered before the others (and the
 /// sampling tick) get their turn; at least one request is.
 const TURN_NS: u64 = 50_000_000;
-/// A client whose unread output passes this is dropped (cannot happen to a
-/// client that sends requests: see `MAX_OUT`; a stalled subscriber is
-/// dropped at `MAX_OUT`).
+/// Request intake pauses earlier for unprivileged system pipe readers.
+const READER_MAX_OUT: usize = 1 << 20;
+/// Last-resort bound beyond the request and subscription limits.
 const MAX_OUT_HARD: usize = MAX_OUT + proto::MAX_FRAME as usize + (1 << 20);
 /// A client that has not subscribed and has neither sent a request nor
 /// taken output for this long is closed.
@@ -244,7 +244,13 @@ impl Client {
     /// Backpressure, not an answer-size limit. One complete response can
     /// cross the threshold; no new request is served until it drains.
     pub(super) fn output_blocked(&self) -> bool {
-        self.pending() > if self.read_only_pipe { 1 << 20 } else { MAX_OUT }
+        self.pending() > if self.read_only_pipe { READER_MAX_OUT } else { MAX_OUT }
+    }
+
+    /// A history answer can still be draining at the next sampling tick.
+    /// Allow one full frame beyond the reader's smaller intake threshold.
+    pub(super) fn subscriber_stalled(&self) -> bool {
+        self.pending() > if self.read_only_pipe { READER_MAX_OUT + proto::MAX_FRAME as usize } else { MAX_OUT }
     }
 
     /// Whether the connection is encrypted.

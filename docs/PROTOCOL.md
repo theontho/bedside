@@ -59,8 +59,9 @@ Limits:
   the daemon stops reading that client's requests (pipelined requests wait
   in the socket); it answers them once the client has read enough. So one
   answer of up to 16 MiB always goes out whole, beyond the 8 MiB backlog.
-  A subscriber whose unread output passes 8 MiB (it stopped reading the
-  live stream) is disconnected. Events wait in a queue of their own
+  A subscriber whose unread output passes 8 MiB (17 MiB for Windows
+  system pipe readers, below) is disconnected at the next sample. Events
+  wait in a queue of their own
   ([Events](#events-s-with-flag-1--h)): they go out only while less than
   256 KiB of the output is unread, and a queue past its bound is dropped
   for one `resync`.
@@ -78,9 +79,10 @@ Limits:
   daemon also allows [local readers](SECURITY.md#the-local-socket): after
   the hello, only `i`, `s`, `c`, `p`, `n`, `t` with zero names, `y`, `r`,
   `m` and `j`. They never get command lines, including in `H` events.
-  These readers pause above 1 MiB of unread output instead of 8 MiB; a
-  single answer can still reach 16 MiB. Subscriptions occupy a client slot
-  even while idle. Reader admission cannot evict an existing TCP client.
+  For these readers request intake pauses above 1 MiB of unread output;
+  the subscription allows an additional 16 MiB for one draining answer.
+  Subscriptions occupy a client slot even while idle. Reader admission
+  cannot evict an existing TCP client.
 - **Turns.** The daemon answers one client's pipelined requests for up to
   50 ms, then the other clients, and stops for the sample when it is due;
   the rest of the requests wait for the client's next turn, and are all
@@ -614,7 +616,7 @@ dropped, and the next frame that goes out begins with one `resync`
 counting the events lost; what the client holds may be stale, so it asks
 for the state again (`t`). A look that finds more than 4096
 changes at once sends a `resync` instead. A subscriber is never
-disconnected for its events (the 8 MiB rule above still holds for its
+disconnected for its events (the backlog limits above still hold for its
 samples).
 
 **Cost.** The looking is done once for all subscribers: on an M1 Pro

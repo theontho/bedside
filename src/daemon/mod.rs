@@ -917,7 +917,7 @@ impl<'a> Daemon<'a> {
                 continue;
             }
             // a subscriber that stopped reading
-            if self.clients[i].output_blocked() {
+            if self.clients[i].subscriber_stalled() {
                 self.clients[i].dead = true;
                 continue;
             }
@@ -1323,6 +1323,31 @@ mod tests {
 
     pub(super) fn read_answer(d: &mut Daemon, c: &mut LocalStream) -> (u8, Vec<u8>) {
         read_answer_of(d, 0, c)
+    }
+
+    #[test]
+    fn subscribed_reader_drains_a_large_answer_across_ticks_but_not_an_unbounded_backlog() {
+        let (_root, cfg) = test_cfg("reader-tick");
+        let mut d = test_daemon(&cfg);
+        let mut peer = attach(&mut d);
+        let reader = &mut d.clients[0];
+        reader.subscribed = true;
+        reader.read_only_pipe = true;
+        let answer = vec![42; 2 << 20];
+        proto::frame(&mut reader.out, resp::COMPACT, &answer);
+        assert!(reader.output_blocked());
+        let now = sys::now();
+        for t in [now, now + 1] {
+            d.tick(t).unwrap();
+            assert_eq!(d.clients.len(), 1);
+        }
+        assert_eq!(read_answer(&mut d, &mut peer), (resp::COMPACT, answer));
+        assert!(!d.clients[0].output_blocked());
+
+        let reader = &mut d.clients[0];
+        reader.out.resize(reader.out_pos + (1 << 20) + proto::MAX_FRAME as usize + 1, 0);
+        d.tick(now + 2).unwrap();
+        assert!(d.clients.is_empty());
     }
 
     /// ST-4: a sample that cannot be stored still goes to the subscribers.
