@@ -653,7 +653,12 @@ pub(crate) fn power_of<'a>(info: &'a Info, look: Look) -> Power<'a> {
         (None, true) => {
             p.total = Some(gsum);
             p.label = "GPU only";
-            p.note = info.get("note.rapl").unwrap_or("CPU power: RAPL is root-only (install bedside-read)");
+            p.note = match (info.get("note.rapl"), info.get("os")) {
+                (Some(why), _) => why,
+                (None, Some("linux")) => "CPU power: RAPL is root-only (install bedside-read)",
+                (None, Some("windows")) => "CPU power: Windows has no Energy Meter for this CPU",
+                (None, _) => "",
+            };
         }
         (Some(x), false) => {
             p.total = Some(x);
@@ -843,6 +848,21 @@ fn windows_meter_power() {
     assert_eq!(p.total, Some(6.0));
     assert!(p.parts.iter().any(|part| part.label == "NPU" && part.w == Some(1.0)));
     assert!(p.parts.iter().any(|part| part.label == "Other" && part.w == Some(3.0)));
+}
+
+#[test]
+fn gpu_only_power_explains_the_missing_cpu_per_os() {
+    let note = |os: &[u8]| {
+        let mut info = Info::default();
+        info.set(&[os, b"gpu.g0=RTX 3090\ngpu_series.g0=nvidia,g0.u,g0.mem,g0.memt,g0.pw,g0.t\n"].concat());
+        let p = power_of(&info, &|n| (n == "g0.pw").then_some(29.0));
+        assert_eq!((p.label, p.total), ("GPU only", Some(29.0)));
+        p.note.to_string()
+    };
+    assert_eq!(note(b"os=linux\n"), "CPU power: RAPL is root-only (install bedside-read)");
+    assert_eq!(note(b"os=linux\nnote.rapl=no RAPL domains\n"), "no RAPL domains");
+    assert_eq!(note(b"os=windows\n"), "CPU power: Windows has no Energy Meter for this CPU");
+    assert_eq!(note(b"os=macos\n"), "");
 }
 
 #[test]

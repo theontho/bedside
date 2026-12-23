@@ -936,18 +936,6 @@ fn build_qcom_core_labels(cpu_root: &Path, tiers: &[u8]) -> std::collections::Ha
     out
 }
 
-/// Human-readable label for a logical CPU in the frequency sensor list
-/// (`E-core 0`, `P-core 0`, `S-core 0`, or `CPU 0` when homogeneous).
-fn cpu_freq_label(tiers: &[u8], cpu: usize) -> String {
-    match tiers.get(cpu).copied() {
-        Some(k @ (b'E' | b'P' | b'S')) => {
-            let idx = tiers[..cpu].iter().filter(|&&t| t == k).count();
-            format!("{}-core {idx}", k as char)
-        }
-        _ => format!("CPU {cpu}"),
-    }
-}
-
 /// Map Qualcomm `cpu_<cluster>_<core>[_<sensor>]_thermal` entries onto logical
 /// CPU indices using `/sys/devices/system/cpu/cpuN/topology/{cluster_id,core_id}`.
 fn build_qcom_core_map(cpu_root: &Path, cpu_multi: &[(String, String)]) -> Vec<(usize, Vec<String>)> {
@@ -1955,7 +1943,7 @@ impl Linux {
         }
         // live only: a series per core would be the largest part of the store
         for (cpu, f) in &self.freq {
-            sensors::write_row(out, "frequency", &cpu_freq_label(&self.core_tiers, *cpu), "MHz", read_u64(f).map(|khz| (khz / 1000) as f64), None);
+            sensors::write_row(out, "frequency", &sensors::cpu_freq_label(&self.core_tiers, *cpu), "MHz", read_u64(f).map(|khz| (khz / 1000) as f64), None);
         }
         if self.rapl.mode != Mode::None {
             if let Some(id) = self.id.pkg {

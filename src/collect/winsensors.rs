@@ -964,10 +964,10 @@ fn aml_name_string(aml: &[u8], off: usize, end: usize) -> Option<(String, usize)
     (!seg.is_empty()).then_some((seg, next))
 }
 
-/// Extract ACPI `ThermalZone` `_STR` description strings from an ACPI DSDT or
-/// SSDT AML table into `out` (keyed by uppercase 4-char NameSeg without
-/// trailing `_`, e.g. `"TZ0"` -> `"CPU Cluster 0 Thermal Zone"`).
-pub(crate) fn parse_acpi_thermal_zone_strs(aml: &[u8], out: &mut std::collections::BTreeMap<String, String>) {
+/// Call `f(zone_seg, body)` for every ACPI `ThermalZone` in a DSDT or SSDT
+/// AML table, where `body` is the zone's package after its name. Each zone
+/// is bounded by its own `PkgLength`, clipped to the table.
+fn for_each_acpi_thermal_zone(aml: &[u8], mut f: impl FnMut(String, &[u8])) {
     if aml.len() < 44 {
         return;
     }
@@ -989,46 +989,159 @@ pub(crate) fn parse_acpi_thermal_zone_strs(aml: &[u8], out: &mut std::collection
             p += 2;
             continue;
         };
-        if !out.contains_key(&zone_seg) {
-            // Search inside this ThermalZone's package for `_STR` followed by
-            // a UTF-16LE Unicode string buffer (ACPI spec §6.1.10).
-            let mut k = body_off;
-            while k + 8 < pkg_end {
-                if &aml[k..k + 4] == b"_STR" {
-                    let scan_end = (k + 40).min(pkg_end);
-                    let mut u = k + 4;
-                    while u + 6 <= scan_end {
-                        if (0x20..0x7F).contains(&aml[u]) && aml[u + 1] == 0 {
-                            let mut s = String::new();
-                            let mut uu = u;
-                            while uu + 1 < pkg_end && s.len() < 96 {
-                                let lo = aml[uu];
-                                let hi = aml[uu + 1];
-                                if lo == 0 && hi == 0 {
-                                    break;
-                                }
-                                if (0x20..0x7F).contains(&lo) && hi == 0 {
-                                    s.push(lo as char);
-                                    uu += 2;
-                                } else {
-                                    s.clear();
-                                    break;
-                                }
+        f(zone_seg, &aml[body_off..pkg_end]);
+        p = pkg_end.max(p + 2);
+    }
+}
+
+/// Extract ACPI `ThermalZone` `_STR` description strings from an ACPI DSDT or
+/// SSDT AML table into `out` (keyed by uppercase 4-char NameSeg without
+/// trailing `_`, e.g. `"TZ0"` -> `"CPU Cluster 0 Thermal Zone"`).
+pub(crate) fn parse_acpi_thermal_zone_strs(aml: &[u8], out: &mut std::collections::BTreeMap<String, String>) {
+    for_each_acpi_thermal_zone(aml, |zone_seg, body| {
+        if out.contains_key(&zone_seg) {
+            return;
+        }
+        // Search inside this ThermalZone's package for `_STR` followed by
+        // a UTF-16LE Unicode string buffer (ACPI spec §6.1.10).
+        let pkg_end = body.len();
+        let mut k = 0;
+        while k + 8 < pkg_end {
+            if &body[k..k + 4] == b"_STR" {
+                let scan_end = (k + 40).min(pkg_end);
+                let mut u = k + 4;
+                while u + 6 <= scan_end {
+                    if (0x20..0x7F).contains(&body[u]) && body[u + 1] == 0 {
+                        let mut s = String::new();
+                        let mut uu = u;
+                        while uu + 1 < pkg_end && s.len() < 96 {
+                            let lo = body[uu];
+                            let hi = body[uu + 1];
+                            if lo == 0 && hi == 0 {
+                                break;
                             }
-                            let trimmed = s.trim();
-                            if trimmed.len() >= 3 {
-                                out.insert(zone_seg.clone(), trimmed.to_string());
+                            if (0x20..0x7F).contains(&lo) && hi == 0 {
+                                s.push(lo as char);
+                                uu += 2;
+                            } else {
+                                s.clear();
                                 break;
                             }
                         }
-                        u += 1;
+                        let trimmed = s.trim();
+                        if trimmed.len() >= 3 {
+                            out.insert(zone_seg, trimmed.to_string());
+                            return;
+                        }
                     }
-                    break;
+                    u += 1;
                 }
-                k += 1;
+                return;
             }
+            k += 1;
         }
-        p = pkg_end.max(p + 2);
+    });
+}
+
+/// The value of an AML integer constant (`Zero`, `One`, `Ones`, `ByteConst`,
+/// `WordConst`, `DWordConst` or `QWordConst`) that exactly fills `b`.
+fn aml_integer_const(b: &[u8]) -> Option<u64> {
+    let (&op, data) = b.split_first()?;
+    let width = match op {
+        0x00 | 0x01 | 0xFF => return data.is_empty().then_some(if op == 0xFF { u64::MAX } else { u64::from(op) }),
+        0x0A => 1,
+        0x0B => 2,
+        0x0C => 4,
+        0x0E => 8,
+        _ => return None,
+    };
+    (data.len() == width).then(|| data.iter().rev().fold(0u64, |v, &x| (v << 8) | u64::from(x)))
+}
+
+/// The constant a ThermalZone's `_TMP` always returns, in tenths of a kelvin,
+/// when firmware defines it as a fixed number rather than a sensor read.
+/// Desktop boards publish such placeholder zones (one returns 2900, 16.9 °C,
+/// at any load). `body` is the zone's package after its name.
+///
+/// Any doubt means `None` (a real sensor): `_TMP` must be defined exactly
+/// once in the zone, as `Name (_TMP, Integer)` or as a method whose only
+/// `ReturnOp` byte is its final `Return (Integer)`. A stray `0xA4` inside
+/// other data can only hide a constant zone, never invent one.
+pub(crate) fn aml_thermal_zone_constant_tmp(body: &[u8]) -> Option<u64> {
+    const METHOD_OP: u8 = 0x14;
+    const NAME_OP: u8 = 0x08;
+    const RETURN_OP: u8 = 0xA4;
+    let mut found: Option<Option<u64>> = None;
+    let mut at = 0;
+    while let Some(rel) = body.get(at..)?.windows(4).position(|w| w == b"_TMP") {
+        let seg = at + rel;
+        at = seg + 4;
+        let verdict = if let Some(method_end) = (1..=4usize).find_map(|n| {
+            // MethodOp PkgLength(n bytes) _TMP MethodFlags TermList
+            let len_off = seg.checked_sub(n)?;
+            (len_off >= 1 && body[len_off - 1] == METHOD_OP).then_some(())?;
+            let (hdr, len) = aml_pkg_len(body, len_off)?;
+            (hdr == n).then(|| len_off.checked_add(len))?
+        }) {
+            let terms = body.get(at + 1..method_end)?;
+            [2usize, 3, 4, 6, 10].into_iter().find_map(|k| {
+                let ret = terms.len().checked_sub(k)?;
+                (terms[ret] == RETURN_OP && !terms[..ret].contains(&RETURN_OP)).then(|| aml_integer_const(&terms[ret + 1..]))?
+            })
+        } else if seg >= 1 && body[seg - 1] == NAME_OP {
+            // Name (_TMP, Integer): the longest integer encoding is 9 bytes.
+            (1..=9).find_map(|n| body.get(at..at + n).and_then(aml_integer_const))
+        } else {
+            continue; // a reference to _TMP, not its definition
+        };
+        if found.is_some() {
+            return None; // defined twice: not sure which one Windows reads
+        }
+        found = Some(verdict);
+    }
+    found.flatten()
+}
+
+/// Collect each ACPI ThermalZone's constant `_TMP` (see
+/// [`aml_thermal_zone_constant_tmp`]) from one AML table into `out`, keyed
+/// like [`parse_acpi_thermal_zone_strs`]. A NameSeg whose zones disagree
+/// across tables (one constant, one not, or two constants) maps to `None`;
+/// [`AcpiThermalZones::from_tables`] drops those.
+fn parse_acpi_constant_zones(aml: &[u8], out: &mut std::collections::BTreeMap<String, Option<u64>>) {
+    for_each_acpi_thermal_zone(aml, |zone_seg, body| {
+        let verdict = aml_thermal_zone_constant_tmp(body);
+        out.entry(zone_seg).and_modify(|v| *v = v.filter(|&c| Some(c) == verdict).and(verdict)).or_insert(verdict);
+    });
+}
+
+/// What the ACPI tables say about thermal zones, read once at startup:
+/// `_STR` descriptions and placeholder zones whose `_TMP` is a constant.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct AcpiThermalZones {
+    /// `_STR` descriptions keyed by uppercase NameSeg (`"TZ6"` -> `"GPU Thermal Zone"`).
+    pub names: std::collections::BTreeMap<String, String>,
+    /// The fixed `_TMP` value, tenths of a kelvin, keyed by uppercase NameSeg.
+    pub constant_tmp: std::collections::BTreeMap<String, u64>,
+}
+
+impl AcpiThermalZones {
+    pub(crate) fn from_tables<'a>(tables: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        let mut names = std::collections::BTreeMap::new();
+        let mut constant = std::collections::BTreeMap::new();
+        for aml in tables {
+            parse_acpi_thermal_zone_strs(aml, &mut names);
+            parse_acpi_constant_zones(aml, &mut constant);
+        }
+        let constant_tmp = constant.into_iter().filter_map(|(seg, v)| Some((seg, v?))).collect();
+        Self { names, constant_tmp }
+    }
+
+    /// Whether the PerfLib zone `zone_path` (`\_TZ.TZ10`) reads `raw` (tenths
+    /// of a kelvin), the constant its ACPI `_TMP` returns: a placeholder, not
+    /// a sensor. Both must agree, so a misread table or a NameSeg shared with
+    /// a real zone keeps the zone.
+    pub(crate) fn is_constant(&self, zone_path: &str, raw: u64) -> bool {
+        !self.constant_tmp.is_empty() && self.constant_tmp.get(&acpi_zone_seg(zone_path)) == Some(&raw)
     }
 }
 
@@ -1549,14 +1662,12 @@ mod imp {
     };
     use std::ffi::c_void;
 
-    /// Read ACPI DSDT/SSDT `_STR` thermal zone descriptions once at startup
-    /// (unprivileged registry read of `HKLM\HARDWARE\ACPI\{DSDT,SSDT}`).
-    pub(crate) fn query_acpi_thermal_names() -> std::collections::BTreeMap<String, String> {
-        let mut map = std::collections::BTreeMap::new();
-        for tbl in crate::win::read_acpi_tables() {
-            parse_acpi_thermal_zone_strs(&tbl, &mut map);
-        }
-        map
+    /// Read ACPI DSDT/SSDT thermal zone `_STR` descriptions and constant
+    /// `_TMP` placeholders once at startup (unprivileged registry read of
+    /// `HKLM\HARDWARE\ACPI\{DSDT,SSDT}`).
+    pub(crate) fn query_acpi_thermal_zones() -> AcpiThermalZones {
+        let tables = crate::win::read_acpi_tables();
+        AcpiThermalZones::from_tables(tables.iter().map(Vec::as_slice))
     }
 
     /// Query `GetSystemCpuSetInformation` to classify efficiency vs performance
@@ -2337,7 +2448,7 @@ mod imp {
 
 #[cfg(windows)]
 pub(crate) use imp::{
-    WinBatteryReader, WinWifi, on_removable_bus, query_acpi_thermal_names, query_cpu_clusters, query_drive_temps, query_drive_temps_into, query_nvme_smart,
+    WinBatteryReader, WinWifi, on_removable_bus, query_acpi_thermal_zones, query_cpu_clusters, query_drive_temps, query_drive_temps_into, query_nvme_smart,
     query_power_policy, query_sys_perf_info,
 };
 
@@ -2872,6 +2983,121 @@ mod tests {
         // Truncated / bogus size stops cleanly
         assert_eq!(parse_cpu_sets(&[0u8; 10]), CpuClusters::default());
         assert_eq!(parse_cpu_sets(&[4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), CpuClusters::default());
+    }
+
+    /// A ThermalZone package: `ThermalZone (name) { body }`.
+    fn thermal_zone(name: &[u8], body: &[u8]) -> Vec<u8> {
+        let inner = name.len() + body.len();
+        let mut tz = vec![0x5B, 0x85];
+        if inner + 1 < 64 {
+            tz.push((inner + 1) as u8);
+        } else {
+            let pkg_len = inner + 2;
+            tz.push(0x40 | (pkg_len & 0x0F) as u8);
+            tz.push((pkg_len >> 4) as u8);
+        }
+        tz.extend_from_slice(name);
+        tz.extend_from_slice(body);
+        tz
+    }
+
+    /// `Method (seg, 0, Serialized) { terms }` with a one-byte PkgLength.
+    fn aml_method(seg: &[u8; 4], terms: &[u8]) -> Vec<u8> {
+        let mut m = vec![0x14, (1 + 4 + 1 + terms.len()) as u8];
+        m.extend_from_slice(seg);
+        m.push(0x08);
+        m.extend_from_slice(terms);
+        m
+    }
+
+    fn ssdt(zones: &[Vec<u8>]) -> Vec<u8> {
+        let mut aml = b"SSDT".to_vec();
+        aml.resize(36, 0);
+        zones.iter().for_each(|z| aml.extend_from_slice(z));
+        aml
+    }
+
+    // A Gigabyte AM4 desktop board's only ACPI thermal zone (`\_TZ.TZ10`, from
+    // its SSDT), behind a blank table header. Its `_TMP` calls a method, may
+    // Notify, then returns 0x0B54 (290.0 K, 16.9 °C) whatever the load;
+    // `_PSV` returns the same constant, so Windows also reports Throttle
+    // Reasons = 1 forever.
+    const CONSTANT_TZ10: &[u8] = include_bytes!("../../tests/fixtures/gigabyte-am4-tz10.aml");
+
+    #[test]
+    fn constant_tmp_placeholder_zone_from_a_desktop_board() {
+        let zones = AcpiThermalZones::from_tables([CONSTANT_TZ10]);
+        assert_eq!(zones.constant_tmp, [("TZ10".to_string(), 2900)].into());
+        assert!(zones.names.is_empty());
+        assert!(zones.is_constant(r"\_TZ.TZ10", 2900));
+        assert!(!zones.is_constant(r"\_TZ.TZ10", 2901), "a reading that moves is a sensor");
+        assert!(!zones.is_constant(r"\_TZ.TZ11", 2900));
+        assert!(!AcpiThermalZones::default().is_constant(r"\_TZ.TZ10", 2900));
+    }
+
+    #[test]
+    fn constant_tmp_needs_a_single_definition_returning_only_an_integer() {
+        let one = |body: &[u8]| AcpiThermalZones::from_tables([ssdt(&[thermal_zone(b"TZ00", body)]).as_slice()]).constant_tmp.get("TZ00").copied();
+        // Name (_TMP, 0x0BB8) and Method (_TMP) { Return (0x0BB8) }, with each integer encoding.
+        assert_eq!(one(&[&[0x08][..], b"_TMP", &[0x0B, 0xB8, 0x0B]].concat()), Some(3000));
+        assert_eq!(one(&aml_method(b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B])), Some(3000));
+        assert_eq!(one(&aml_method(b"_TMP", &[0xA4, 0x0A, 0x64])), Some(100));
+        assert_eq!(one(&aml_method(b"_TMP", &[0xA4, 0x0C, 0xB8, 0x0B, 0, 0])), Some(3000));
+        assert_eq!(one(&aml_method(b"_TMP", &[0xA4, 0x0E, 0xB8, 0x0B, 0, 0, 0, 0, 0, 0])), Some(3000));
+        assert_eq!(one(&aml_method(b"_TMP", &[0xA4, 0x00])), Some(0));
+        // The constant itself may contain the ReturnOp byte.
+        assert_eq!(one(&aml_method(b"_TMP", &[0xA4, 0x0B, 0xA4, 0x0B])), Some(0x0BA4));
+        // Sensor reads: Return (Local0), Return (\_SB.TMPV), Return (Add (…)).
+        assert_eq!(one(&aml_method(b"_TMP", &[0x70, 0x0B, 0xB8, 0x0B, 0x60, 0xA4, 0x60])), None);
+        assert_eq!(one(&aml_method(b"_TMP", &[&[0xA4, 0x5C, 0x2E][..], b"_SB_TMPV"].concat())), None);
+        assert_eq!(one(&aml_method(b"_TMP", &[0xA4, 0x72, 0x60, 0x0B, 0xAC, 0x0A, 0x00])), None);
+        // A sensor read with a constant fallback: If (ECOK) { Return (Local0) } Return (0x0BB8).
+        assert_eq!(one(&aml_method(b"_TMP", &[0xA0, 0x04, 0x45, 0xA4, 0x60, 0xA4, 0x0B, 0xB8, 0x0B])), None);
+        // Defined twice, not defined, or a trailing term after the Return.
+        let twice = [aml_method(b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B]), aml_method(b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B])].concat();
+        assert_eq!(one(&twice), None);
+        assert_eq!(one(&aml_method(b"_PSV", &[0xA4, 0x0B, 0xB8, 0x0B])), None);
+        assert_eq!(one(&aml_method(b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B, 0x5B, 0x22, 0x0A, 0x0A])), None);
+        // A method whose PkgLength runs past the zone.
+        let mut long = aml_method(b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B]);
+        long[1] += 8;
+        assert_eq!(one(&long), None);
+        // A reference to _TMP elsewhere in the zone is not a definition.
+        let referenced =
+            [aml_method(b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B]), aml_method(b"_CRT", &[&[0xA4, 0x72][..], b"_TMP", &[0x0A, 0x64, 0x00]].concat())].concat();
+        assert_eq!(one(&referenced), Some(3000));
+    }
+
+    #[test]
+    fn constant_tmp_zones_must_agree_across_tables() {
+        let constant = ssdt(&[thermal_zone(b"TZ00", &aml_method(b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B]))]);
+        let other = ssdt(&[thermal_zone(b"TZ00", &aml_method(b"_TMP", &[0xA4, 0x0B, 0x00, 0x0C]))]);
+        let sensor = ssdt(&[thermal_zone(b"\\\x2E_SB_TZ00", &aml_method(b"_TMP", &[0xA4, 0x60]))]);
+        let agree = AcpiThermalZones::from_tables([constant.as_slice(), constant.as_slice()]);
+        assert_eq!(agree.constant_tmp.get("TZ00"), Some(&3000));
+        for tables in [[constant.as_slice(), sensor.as_slice()], [sensor.as_slice(), constant.as_slice()], [constant.as_slice(), other.as_slice()]] {
+            assert!(AcpiThermalZones::from_tables(tables).constant_tmp.is_empty());
+        }
+    }
+
+    #[test]
+    fn constant_tmp_parser_survives_truncated_and_corrupted_tables() {
+        // A table cut inside `_TMP` gives nothing; one cut after it still has it.
+        let tmp_end = CONSTANT_TZ10.windows(4).rposition(|w| w == [0xA4, 0x0B, 0x54, 0x0B]).unwrap() + 4;
+        for n in 0..=CONSTANT_TZ10.len() {
+            let zones = AcpiThermalZones::from_tables([&CONSTANT_TZ10[..n]]);
+            let want = if n >= tmp_end { Some(&2900) } else { None };
+            assert_eq!(zones.constant_tmp.get("TZ10"), want, "prefix {n}: {zones:?}");
+        }
+        let mut b = CONSTANT_TZ10.to_vec();
+        for i in 36..b.len() {
+            for x in [0x00, 0x14, 0x40, 0xA4, 0xFF] {
+                let old = std::mem::replace(&mut b[i], x);
+                let zones = AcpiThermalZones::from_tables([b.as_slice()]);
+                assert!(zones.constant_tmp.len() <= 1, "byte {i} = {x:#x}: {zones:?}");
+                b[i] = old;
+            }
+        }
     }
 
     #[test]

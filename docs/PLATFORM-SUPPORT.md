@@ -4,7 +4,8 @@ This guide explains how to bring a new hardware platform, SoC, GPU/NPU, laptop,
 SBC, or operating system up to first-class support in `bedside`. It distills the
 engineering taste, target parity bar, helper architecture, and real lessons
 from bringing up Apple M1 Pro, Apple M6, Qualcomm Snapdragon X2 Elite (on both
-Windows 11 ARM64 and Linux aarch64), and Raspberry Pi 4.
+Windows 11 ARM64 and Linux aarch64), an AMD Ryzen desktop on Windows 11 x64,
+and Raspberry Pi 4.
 
 If you are using an AI coding agent in this repository, invoke the repo skill
 [`.agents/skills/add-platform-support/SKILL.md`](../.agents/skills/add-platform-support/SKILL.md)
@@ -134,6 +135,49 @@ security boundary rather than by hardware vendor:
 - **Taste call:** Consolidated per-vendor helpers into a single capability-based
   Tier-1 helper (`bedside-read`) instead of proliferating `bedside-qcom`,
   `bedside-amd`, etc.
+
+### AMD Ryzen desktop on Windows 11 x64 (`#308`)
+- **What made it different:** the first bare-metal x64 desktop on Windows:
+  Ryzen 5 5600X (Zen 3, 6 cores / 12 threads, homogeneous), a Gigabyte AM4
+  (B550) board with an ITE IT8688E SuperIO, RTX 3090 (NVML), NVMe and SATA
+  SSDs, Ethernet and Wi-Fi 6, no battery, Windows 11 build 26300 with Memory
+  Integrity (HVCI) and the vulnerable-driver blocklist on. No Energy Meter,
+  Power Meter or CPU thermal zone exists. The board's only ACPI thermal zone,
+  `\_TZ.TZ10` in an OEM SSDT, is a placeholder: its `_TMP` method returns
+  the constant `0x0B54` (290.0 K, 16.9 °C) and `_PSV` returns the same value,
+  so bedside published `t.cpu = 17` through 100 % CPU load and a permanent
+  `thermal = 1` (Windows reports Throttle Reasons = 1 while `% Passive Limit`
+  stays at 100). Linux on the same hardware reads Tctl at 40–45 °C at idle.
+- **What we built:** the DSDT/SSDT parser that already reads `_STR` now also
+  finds a ThermalZone whose `_TMP` is defined once and returns only an integer
+  constant. When the zone also reads exactly that value, it is dropped from
+  `t.cpu`, `thermal` and the sensors panel. Any doubt keeps the zone, and the
+  parser is fixture-tested on the board's real `TZ10` bytes, every truncation
+  and byte corruption. The "hottest zone" fallback for unnamed zones
+  now needs a zone that has changed at least once, which catches frozen
+  zones that read a stale field. The power box no longer tells Windows users
+  to install the Linux `bedside-read` helper. The sensors panel lists each
+  logical processor's clock, as on Linux.
+- **Taste call:** the honest answer for this desktop is "no CPU temperature
+  and no CPU power without a driver", not a plausible-looking 17 °C. Both
+  need ring-0 reads (SMN, MSRs, SuperIO ports), so they're left to an opt-in,
+  read-only helper ([#309](https://github.com/theontho/bedside/issues/309)).
+
+Survey (unprivileged daemon at Medium integrity; ✓ = reported before this
+work, **new** = added or fixed here):
+
+| Area | A: unprivileged | B: read-only helper | C: honest estimate | D: absent |
+| --- | --- | --- | --- | --- |
+| CPU & topology | ✓ `cpu`, `c.N`, `cpu.max`, `cpu.nbusy`, `cpu.irq`, `intr`, `ctxt`, `procs`, `procs.threads`, `cpu.mhz` (Actual Frequency, 4.4–4.6 GHz under load); **new** per-core clocks in the sensors panel | | | `cores.types`: Zen 3 is homogeneous |
+| GPU & media | ✓ NVML `g0.u`, `mu`, `mem`, `memt`, `pw`, `pl`, `t`, `sm`, `mclk`, `thr`, `fan`, `ps`, `enc`, `dec`; per-process GPU % | | | Per-process VRAM: NVML gives N/A under WDDM; D3DKMT could supply it ([#310](https://github.com/theontho/bedside/issues/310), Bucket A follow-up) |
+| NPU | | | | No NPU on a Zen 3 desktop |
+| Memory | ✓ app, wired, compressed, cache, free, commit pressure, page files, `swap.in`/`swap.out`, `majflt` | | | `mem.bw`: AMD Data Fabric counters must be programmed (MSR writes), which a read-only helper can't do |
+| Power & battery | ✓ GPU board power (`g0.pw`), Power Plan and Power Mode; **new** the power note names the real reason on Windows | `p.pkg`/`p.core` from the RAPL energy MSRs `0xC001029B`/`0xC001029A` (unit `0xC0010299`) ([#309](https://github.com/theontho/bedside/issues/309)) | ✓ `summary` energy as (measured parts + `baseline_watts`) / `psu_efficiency` | `p.sys`, `p.in`: no Energy Meter, Power Meter or battery. The fleet shows GPU-only watts as host power ([#311](https://github.com/theontho/bedside/issues/311)) |
+| Storage | ✓ per-disk rates and busy %, `rio`/`wio`/`await`, NVMe SMART and Composite temperature, `fs.<label>.dev` | SATA SMART and temperature: `SMART_RCV_DRIVE_DATA` needs a read/write handle on the physical drive (works elevated, access denied at Medium integrity); ATA protocol-specific queries fail even elevated | | |
+| Network & Wi-Fi | ✓ Ethernet, Wi-Fi and Tailscale rates, packets, errors and drops; TCP counters; Wi-Fi signal and rate when associated (the adapter was idle during the survey) | | | Wi-Fi noise and channel utilization: no Windows API |
+| Thermal & sensors | ✓ GPU die and fan (NVML), NVMe temperatures; **fixed** the constant ACPI zone no longer appears as `t.cpu`, `thermal` or a sensor | Tctl/Tdie (SMN `0x59800`) and per-CCD temperatures (SMN `0x59954`+); IT8688E fans, board temperatures and voltages ([#309](https://github.com/theontho/bedside/issues/309)) | | `thermal`: the board has no real ACPI passive zone |
+| Processes | ✓ threads, `svc:<name>` grouping, architecture badges, inspector, `ports` | Per-process energy (`W est`) once CPU package power exists ([#309](https://github.com/theontho/bedside/issues/309)) | | |
+| Service & helpers | ✓ `bedside service status` (task, service, optional `bedside-helper`), EcoQoS | ring-0 reader behind `win-helper`: no PawnIO or WinRing0 driver present; HVCI and the vulnerable-driver blocklist are on, so the driver must be HVCI-compatible and not blocklisted ([#309](https://github.com/theontho/bedside/issues/309)) | | |
 
 ### Raspberry Pi 4 (`#295`)
 - **What made it different:** Zero hardware current/power sensors anywhere on
