@@ -654,7 +654,7 @@ sort=cpu                       the key actually used (an unsupported key falls b
 keys=cpu,mem,disk,energy,time  sort keys this host supports (net only where per-process
                                network counters exist: macOS with nettop)
 energy=est|measured            measured: macOS per-process energy (rusage ri_energy_nj);
-                               est: CPU-time share × CPU power (Linux RAPL/APU or Windows Energy Meter)
+                               est: CPU-time share × CPU power (Linux RAPL/APU or Windows Energy Meter/RAPL)
 procs=412                      processes seen
 unreadable=3                   processes whose counters could not be read (other users' on macOS)
 window=2.00                    seconds the rates are averaged over (0: first scan, no rates)
@@ -1236,7 +1236,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `media.enc`, `media.dec` | % | 1 | hardware video encoder/decoder active residency (Apple Silicon `VENC*_SYS`/`AVE*_SYS`/`AVD*_SYS` every 4 s; Linux V4L2 video codec runtime PM such as Qualcomm Iris `media.dec` every 5 s) |
 | `p.module` | W | 10 | Jetson AGX Orin module input (sum of all three rails below) or external I²C `ina2xx` (`ina219`/`ina226`/`ina260`) hwmon `power1_input` |
 | `p.module.gpu_soc`, `p.module.cpu_cv`, `p.module.5v` | W | 10 | INA3221 VDD_GPU_SOC, VDD_CPU_CV and VIN_SYS_5V0 respectively (mV × mA / 10⁶) |
-| `p.pkg`, `p.core`, `p.psys` | W | 10 | Linux RAPL / `amd_energy` package (summed across sockets), CPU cores, and platform (`psys`) power; Windows x64 optional helper RAPL `p.pkg` and `p.core` only |
+| `p.pkg`, `p.core`, `p.psys` | W | 10 | Linux RAPL / `amd_energy` package (summed across sockets), CPU cores, and platform (`psys`) power; Windows x64 optional AMD RAPL `p.pkg`, plus `p.core` on bare metal only |
 | `p.apu`, `p.apu.cpu`, `p.apu.soc`, `p.apu.gfx` | W | 10 | AMD APU (gpu_metrics) |
 | `p.cpu`, `p.gpu`, `p.ane`, `p.npu`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages, `p.ane` for the Neural Engine; on M6+, where unprivileged `Energy Model` omits CPU/ANE energy, `macos-helper` vends `powermetrics` CPU/GPU/ANE/DRAM watts when active, and unprivileged `p.cpu` falls back to `PMP` / `Energy` histograms) or Windows Energy Meter (interval averages, `p.npu` for the NPU). On Linux, `p.dram` is RAPL DRAM power. |
 | `p.sys` | W | 10 | whole-system power: Windows Energy Meter system rail; macOS SMC `PSTR` (on desktop Macs without a battery, adds `PowerTelemetryData` `AdapterEfficiencyLoss` for internal AC/DC PSU loss; without `PSTR`, falls back to `WallEnergyEstimate` / `SystemLoad`); on Raspberry Pi 4 without a hardware power sensor, estimated AC wall power (`power_method=model`) |

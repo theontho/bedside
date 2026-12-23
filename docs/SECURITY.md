@@ -47,9 +47,21 @@ over `\\.\pipe\bedside-win-helper` to local authenticated users
 (`PIPE_REJECT_REMOTE_CLIENTS`; clients verify SYSTEM/Administrators
 ownership before sending anything). With the separate administrator opt-in
 `--helper --pawnio` on x64, these same readers also get cached CPU watts.
-No client names a module, path, CPU, register or operation, or controls poll
-frequency. Local processes can still infer workload activity. Only the
-LocalSystem worker opens the admin-only driver; it checks device permissions,
+The package and, on bare metal with recent reader demand, the sum across
+physical cores are sampled at most once per second, rounded to 0.1 W and
+expired after two seconds. No raw counters or individual cores cross the
+pipe. A client can keep the core sweep active but cannot speed it up or
+choose a module, path, CPU, register or driver operation. The daemon also
+exposes these series and their history to permitted remote clients, including
+those authenticated by token (or anyone with access if TCP auth is off).
+
+[Linux restricted RAPL energy counters to root](https://github.com/torvalds/linux/commit/949dd0104c496fa7c14991a23c03c62e44637e71)
+because fine-grained energy data can reveal information about other workloads.
+Averaging, aggregation and rounding reduce that exposure but don't prevent
+activity inference, statistical averaging or low-bandwidth covert channels.
+Leave the reader disabled where that disclosure is unacceptable.
+
+Only the LocalSystem worker opens the admin-only driver; it checks device permissions,
 the pinned on-disk driver and exact signed module bytes before loading. The
 helper only requests fixed energy/unit MSR reads. Neither the driver nor its
 signed modules are inherently read-only. Administrators, Windows Code

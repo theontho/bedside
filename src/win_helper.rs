@@ -313,7 +313,7 @@ mod imp {
         1
     }
 
-    struct Sd(*mut c_void);
+    pub(super) struct Sd(pub(super) *mut c_void);
     // SAFETY: LocalAlloc'd security descriptor, read-only after creation.
     unsafe impl Send for Sd {}
     unsafe impl Sync for Sd {}
@@ -336,7 +336,7 @@ mod imp {
     }
 
     impl Sd {
-        fn from_sddl(sddl_str: &str) -> io::Result<Sd> {
+        pub(super) fn from_sddl(sddl_str: &str) -> io::Result<Sd> {
             let sddl = crate::win::wide(sddl_str);
             let mut sd = null_mut();
             // SAFETY: NUL-terminated SDDL; sd receives a LocalAlloc'd block.
@@ -991,7 +991,11 @@ mod imp {
                         }
                         b'C' | b'H' => {
                             let now = unsafe { GetTickCount64() };
-                            let cache = power::Cache { state: power::State::Active, power: Some(power::Power { ms: now, package: Some(123), cores: None }) };
+                            let mut cache = power::Cache {
+                                last_poll_ms: None,
+                                state: power::State::Active,
+                                power: Some(power::Power { ms: now, package: Some(123), cores: None }),
+                            };
                             cache.reply(req[0], now, &mut out);
                             pipe_write_all(&pipe, &ev, Some(&stop_srv), &out, 5000).unwrap();
                         }

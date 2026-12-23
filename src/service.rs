@@ -859,9 +859,13 @@ fn warn_if_win_helper_stale(current_bin: &str) {
     let Some(svc_bin) = parse_sc_binary_path(&qc) else { return };
     let svc_path = Path::new(&svc_bin);
     if !svc_path.exists() {
-        println!("warning: {WIN_HELPER_SERVICE} points to missing binary {svc_bin} (update with: bedside service enable --helper as Administrator)");
+        println!(
+            "warning: {WIN_HELPER_SERVICE} points to missing binary {svc_bin} (update with: bedside service enable --helper as Administrator; add --pawnio to opt back in)"
+        );
     } else if helper_binary_stale(Path::new(current_bin), svc_path) == Some(true) {
-        println!("warning: {WIN_HELPER_SERVICE} binary ({svc_bin}) differs from {current_bin} (update with: bedside service enable --helper as Administrator)");
+        println!(
+            "warning: {WIN_HELPER_SERVICE} binary ({svc_bin}) differs from {current_bin} (update with: bedside service enable --helper as Administrator; add --pawnio to opt back in)"
+        );
     }
 }
 
@@ -935,8 +939,13 @@ pub fn run(cfg: &Config, verb: Option<&str>, mut opts: Opts) -> io::Result<()> {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "--pawnio requires service enable --helper on Windows x64"));
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
-        if !opts.dry_run {
-            crate::win_helper::check_install()?;
+        {
+            if crate::win::procs::arch_of(std::process::id()) != Some("x64") {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "--pawnio requires native x64, not emulation"));
+            }
+            if !opts.dry_run {
+                crate::win_helper::check_install()?;
+            }
         }
         println!(
             "Opting into CPU power for local readers via a separately installed kernel driver. See INSTALL.md for trust and crash risks; no driver will be installed."

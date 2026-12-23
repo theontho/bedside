@@ -4,37 +4,43 @@
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Cpu {
-    Amd,
-    Intel,
+    BareMetal,
+    HyperVRoot,
 }
 
 impl Cpu {
-    pub(super) fn detect(vendor: &[u8; 12], signature: u32) -> Option<Self> {
+    /// A recognized Hyper-V root can read the package, but even there
+    /// virtual processor indices do not establish physical core identity.
+    pub(super) fn detect(vendor: &[u8; 12], signature: u32, hypervisor: Option<([u32; 3], u32)>) -> Result<Self, State> {
+        if vendor == b"GenuineIntel" {
+            return Err(State::Intel);
+        }
         let base = (signature >> 8) & 15;
         let family = base + if base == 15 { (signature >> 20) & 255 } else { 0 };
         let model = ((signature >> 12) & 0xf0) | ((signature >> 4) & 15);
-        match (vendor, family, model) {
-            (b"AuthenticAMD", 0x17, 0x60 | 0x68 | 0x71) | (b"AuthenticAMD", 0x19, 0x21 | 0x40..=0x7f) | (b"AuthenticAMD", 0x1a, 0x40..=0x4f) => Some(Self::Amd),
-            (
-                b"GenuineIntel",
-                6,
-                0x2a | 0x3a | 0x3c | 0x45 | 0x46 | 0x3d | 0x47 | 0x4e | 0x5e | 0x8e | 0x9e | 0x7d | 0x7e | 0xa5 | 0xa6 | 0x8c | 0x8d | 0x97 | 0x9a | 0xb7
-                | 0xba | 0xbf,
-            ) => Some(Self::Intel),
-            _ => None,
+        if vendor != b"AuthenticAMD" || !matches!((family, model), (0x17, 0x60 | 0x68 | 0x71) | (0x19, 0x21 | 0x40..=0x7f) | (0x1a, 0x40..=0x4f)) {
+            return Err(State::Unsupported);
+        }
+        match hypervisor {
+            None => Ok(Self::BareMetal),
+            // "Microsoft Hv" and CreatePartitions.
+            Some(([0x7263694d, 0x666f736f, 0x76482074], flags)) if flags & 1 != 0 => Ok(Self::HyperVRoot),
+            _ => Err(State::Unsupported),
         }
     }
 
-    /// The only possible EXECUTE_FN payloads. No address, name or size comes from IPC.
-    pub(super) fn request(self, counter: Counter) -> [u8; 40] {
-        let msrs: [u64; 3] = match self {
-            Self::Amd => [0xc0010299, 0xc001029b, 0xc001029a],
-            Self::Intel => [0x606, 0x611, 0x639],
+    /// Only the AMD energy MSRs. Keep the core restriction at dispatch too.
+    pub(super) fn request(self, counter: Counter) -> Option<[u8; 40]> {
+        let msr: u64 = match counter {
+            Counter::Units => 0xc0010299,
+            Counter::Package => 0xc001029b,
+            Counter::Cores if self == Self::BareMetal => 0xc001029a,
+            Counter::Cores => return None,
         };
         let mut buf = [0; 40];
         buf[..14].copy_from_slice(b"ioctl_read_msr");
-        buf[32..].copy_from_slice(&msrs[counter as usize].to_le_bytes());
-        buf
+        buf[32..].copy_from_slice(&msr.to_le_bytes());
+        Some(buf)
     }
 }
 
@@ -70,33 +76,41 @@ pub(super) fn core_masks(entries: impl Iterator<Item = (u32, usize)>, active: u3
 
 #[derive(Default)]
 pub(super) struct Energy {
+    pub ns: u64,
     pub ms: u64,
     pub exponent: u8,
     pub package: Option<u32>,
-    /// One per physical core on AMD, just the aggregate PP0 on Intel.
+    /// Empty unless every physical core was sampled.
     pub cores: Vec<u32>,
 }
 
 impl Energy {
     pub(super) fn delta(&self, prev: &Self) -> Option<Power> {
-        let dt = self.ms.checked_sub(prev.ms)?;
-        if !(500..=2000).contains(&dt) || self.exponent != prev.exponent || !(1..=31).contains(&self.exponent) {
+        let dt = self.ns.checked_sub(prev.ns)?;
+        if !(500_000_000..=2_000_000_000).contains(&dt) || self.exponent != prev.exponent || !(1..=31).contains(&self.exponent) {
             return None;
         }
+        // At the power cap less than one full counter period must fit in
+        // the interval. A reset far from the wrap would imply >1000 W.
+        let units = 1u64 << self.exponent;
+        let max_ticks = (MAX_TENTHS as u128 * dt as u128 * units as u128 / 10_000_000_000) as u64;
+        if max_ticks > u32::MAX as u64 {
+            return None;
+        }
+        let delta = |n: u32, p: u32| {
+            let ticks = u64::from(n.wrapping_sub(p));
+            (n != 0 && p != 0 && (1..=max_ticks).contains(&ticks)).then_some(ticks)
+        };
         let tenths = |ticks: u64| {
-            let value = (ticks as f64 * 10000.0 / (1u64 << self.exponent) as f64 / dt as f64).round();
+            let value = (ticks as f64 * 10_000_000_000.0 / units as f64 / dt as f64).round();
             (1.0..=MAX_TENTHS as f64).contains(&value).then_some(value as i32)
         };
-        let package = self.package.zip(prev.package).and_then(|(n, p)| tenths(n.checked_sub(p)?.into()));
-        let cores = (self.cores.len() == prev.cores.len())
-            .then_some(())
-            .and_then(|_| {
-                self.cores.iter().zip(&prev.cores).try_fold(0u64, |sum, (n, p)| {
-                    let d = n.checked_sub(*p)?;
-                    (d != 0).then_some(sum + u64::from(d))
-                })
-            })
-            .and_then(tenths);
+        let package = self.package.zip(prev.package).and_then(|(n, p)| delta(n, p)).and_then(tenths);
+        let cores = if self.cores.len() == prev.cores.len() {
+            self.cores.iter().zip(&prev.cores).try_fold(0u64, |sum, (&n, &p)| sum.checked_add(delta(n, p)?)).and_then(tenths)
+        } else {
+            None
+        };
         Power::new(self.ms, package, cores)
     }
 }
@@ -136,6 +150,8 @@ pub enum State {
     Warming,
     Active,
     Fault,
+    Busy,
+    Intel,
 }
 
 impl State {
@@ -145,7 +161,8 @@ impl State {
 
     pub fn parse(bytes: &[u8]) -> Option<(Self, u8)> {
         let &[0, 1, state, mask] = bytes else { return None };
-        let state = *[Self::Off, Self::Unsupported, Self::Driver, Self::Trust, Self::Module, Self::Warming, Self::Active, Self::Fault].get(state as usize)?;
+        let state = *[Self::Off, Self::Unsupported, Self::Driver, Self::Trust, Self::Module, Self::Warming, Self::Active, Self::Fault, Self::Busy, Self::Intel]
+            .get(state as usize)?;
         (mask & !(PACKAGE | CORES) == 0 && (state == Self::Active) == (mask != 0)).then_some((state, mask))
     }
 
@@ -160,25 +177,54 @@ impl State {
             Self::Active if mask == PACKAGE => "package only",
             Self::Active if mask == CORES => "cores only",
             Self::Active => "package and cores",
-            Self::Fault => "no fresh reading (check device, then restart helper)",
+            Self::Fault => "no fresh reading (check device if persistent)",
+            Self::Busy => "sharing violation (close conflicting handles; restart helper if persistent)",
+            Self::Intel => "unsupported: Intel CPU power disabled pending hardware validation",
         }
     }
 }
 
 #[derive(Default)]
+pub(super) struct Sampler {
+    prev: Option<(Energy, u64)>,
+}
+
+impl Sampler {
+    pub fn sample(&mut self, energy: Energy, asleep_ns: u64) -> (State, Option<Power>) {
+        let old = self.prev.take().filter(|(_, sleep)| sleep.abs_diff(asleep_ns) <= 50_000_000);
+        let power = old.as_ref().and_then(|(prev, _)| energy.delta(prev));
+        self.prev = Some((energy, asleep_ns));
+        let state = if power.is_some() {
+            State::Active
+        } else if old.is_none() {
+            State::Warming
+        } else {
+            State::Fault
+        };
+        (state, power)
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Cache {
+    pub last_poll_ms: Option<u64>,
     pub state: State,
     pub power: Option<Power>,
 }
 
 impl Cache {
-    pub(super) fn reply(&self, command: u8, now: u64, out: &mut Vec<u8>) {
+    pub fn wants_cores(&self, cpu: Cpu, now: u64) -> bool {
+        cpu == Cpu::BareMetal && self.last_poll_ms.and_then(|t| now.checked_sub(t)).is_some_and(|age| age <= 5000)
+    }
+
+    pub(super) fn reply(&mut self, command: u8, now: u64, out: &mut Vec<u8>) {
         let power = self.power.filter(|p| p.fresh(now));
         if command == b'C' {
             let state = if self.state == State::Active && power.is_none() { State::Fault } else { self.state };
             out.clear();
             out.extend(state.caps(power.map_or(0, Power::mask)));
         } else {
+            self.last_poll_ms = Some(now);
             encode(power, out);
         }
     }
@@ -240,20 +286,37 @@ mod tests {
     #[test]
     fn cpu_allowlist_and_requests() {
         for sig in [0x870f10, 0xa20f12, 0xa60f12, 0xb40f40] {
-            assert_eq!(Cpu::detect(b"AuthenticAMD", sig), Some(Cpu::Amd));
+            assert_eq!(Cpu::detect(b"AuthenticAMD", sig, None), Ok(Cpu::BareMetal));
         }
-        assert_eq!(Cpu::detect(b"GenuineIntel", 0x906ea), Some(Cpu::Intel));
-        assert_eq!(Cpu::detect(b"GenuineIntel", 0xa20f12), None);
-        assert_eq!(Cpu::detect(b"AuthenticAMD", 0x800f11), None);
-        assert_eq!(Cpu::detect(b"GenuineIntel", 0x50654), None);
-        for (cpu, msrs) in [(Cpu::Amd, [0xc0010299u64, 0xc001029b, 0xc001029a]), (Cpu::Intel, [0x606, 0x611, 0x639])] {
-            for (counter, msr) in [Counter::Units, Counter::Package, Counter::Cores].into_iter().zip(msrs) {
-                let buf = cpu.request(counter);
-                assert_eq!(&buf[..14], b"ioctl_read_msr");
-                assert_eq!(buf[14..32], [0; 18]);
-                assert_eq!(buf[32..], msr.to_le_bytes());
-            }
+        for sig in [0x800f11, 0x830f10, 0xa00f10, 0xa10f80, 0xb20f00, 0xa30f00, 0xc40f00] {
+            assert_eq!(Cpu::detect(b"AuthenticAMD", sig, None), Err(State::Unsupported));
         }
+        assert_eq!(Cpu::detect(b"GenuineIntel", 0x906ea, None), Err(State::Intel));
+        assert_eq!(Cpu::detect(b"UnknownMaker", 0xa20f10, None), Err(State::Unsupported));
+        for (counter, msr) in [(Counter::Units, 0xc0010299u64), (Counter::Package, 0xc001029b), (Counter::Cores, 0xc001029a)] {
+            let buf = Cpu::BareMetal.request(counter).unwrap();
+            assert_eq!(&buf[..14], b"ioctl_read_msr");
+            assert_eq!(buf[14..32], [0; 18]);
+            assert_eq!(buf[32..], msr.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn hypervisor_gate_and_recent_poll() {
+        let hv = [0x7263694d, 0x666f736f, 0x76482074];
+        let detect = |h| Cpu::detect(b"AuthenticAMD", 0xa20f10, Some(h));
+        assert_eq!(detect((hv, 0)), Err(State::Unsupported));
+        assert_eq!(detect(([0; 3], 1)), Err(State::Unsupported));
+        let root = detect((hv, 1)).unwrap();
+        assert_eq!(root.request(Counter::Cores), None);
+        assert!(root.request(Counter::Package).is_some());
+        let mut cache = Cache::default();
+        cache.reply(b'C', 100, &mut Vec::new());
+        assert!(!cache.wants_cores(Cpu::BareMetal, 101));
+        cache.reply(b'H', 102, &mut Vec::new());
+        assert!(cache.wants_cores(Cpu::BareMetal, 103));
+        assert!(!cache.wants_cores(root, 103));
+        assert!(!cache.wants_cores(Cpu::BareMetal, 5103));
     }
 
     #[test]
@@ -267,16 +330,18 @@ mod tests {
     }
 
     #[test]
-    fn ryzen_5600x_package_and_six_physical_cores() {
-        // Consecutive Windows captures with 12 logical CPUs. Only uptime
-        // is rebased. The package is a separate domain, not a seventh core.
+    fn ryzen_5600x_captured_counter_arithmetic() {
+        // Legacy VBS capture: distinct counters test the arithmetic, NOT
+        // physical identity. Under Hyper-V we now only read the package.
         let prev = Energy {
+            ns: 0,
             ms: 0,
             exponent: 16,
             package: Some(2_028_730_135),
             cores: vec![1_277_513_185, 281_563_372, 3_600_495_192, 2_824_149_777, 1_966_108_594, 49_686_819],
         };
         let next = Energy {
+            ns: 1_000_000_000,
             ms: 1000,
             exponent: 16,
             package: Some(2_033_755_257),
@@ -290,8 +355,8 @@ mod tests {
 
     #[test]
     fn energy_domains_fail_independently() {
-        let prev = Energy { ms: 200, exponent: 16, package: Some(123), cores: vec![10, 20] };
-        let mut next = Energy { ms: 1700, exponent: 16, package: Some(123 + 18 * 65536), cores: vec![10 + 3 * 65536, 20 + 6 * 65536] };
+        let prev = Energy { ns: 200_000_000, ms: 200, exponent: 16, package: Some(123), cores: vec![10, 20] };
+        let mut next = Energy { ns: 1_700_000_000, ms: 1700, exponent: 16, package: Some(123 + 18 * 65536), cores: vec![10 + 3 * 65536, 20 + 6 * 65536] };
         assert_eq!(next.delta(&prev), Power::new(1700, Some(120), Some(60)));
         next.package = Some(1);
         assert_eq!(next.delta(&prev), Power::new(1700, None, Some(60)));
@@ -303,13 +368,61 @@ mod tests {
         next.exponent = 15;
         assert_eq!(next.delta(&prev), None);
         next.exponent = 16;
-        next.ms = 3200;
+        next.ns = 3_200_000_000;
         assert_eq!(next.delta(&prev), None);
     }
 
     #[test]
+    fn sampler_resets_after_sleep_or_a_missing_domain() {
+        let mut s = Sampler::default();
+        let sample = |i: u64, cores: bool| Energy {
+            ns: i * 1_000_000_000,
+            ms: i * 1000,
+            exponent: 16,
+            package: Some(i as u32 * 65536),
+            cores: if cores { vec![i as u32 * 32768] } else { Vec::new() },
+        };
+        assert_eq!(s.sample(sample(1, true), 0), (State::Warming, None));
+        assert_eq!(s.sample(sample(2, true), 0), (State::Active, Power::new(2000, Some(10), Some(5))));
+        assert_eq!(s.sample(sample(3, false), 0), (State::Active, Power::new(3000, Some(10), None)));
+        assert_eq!(s.sample(sample(4, true), 0), (State::Active, Power::new(4000, Some(10), None)));
+        assert_eq!(s.sample(sample(5, true), 100_000_000), (State::Warming, None));
+        assert_eq!(s.sample(sample(6, true), 100_000_000).0, State::Active);
+        assert_eq!(s.sample(Energy::default(), 100_000_000), (State::Fault, None));
+        assert_eq!(s.sample(sample(8, true), 100_000_000), (State::Fault, None));
+        assert_eq!(s.sample(sample(9, true), 100_000_000).0, State::Active);
+    }
+
+    #[test]
+    fn precise_interval_single_wrap_and_reset() {
+        let mut prev = Energy { ns: 1, ms: 1000, exponent: 16, package: Some(0xffff_0000), cores: vec![0xffff_8000] };
+        let mut next = Energy { ns: 1_250_000_001, ms: 2257, exponent: 16, package: Some(99 * 65536), cores: vec![49 * 65536 + 32768] };
+        assert_eq!(next.delta(&prev), Power::new(2257, Some(800), Some(400)));
+        next.package = Some(0);
+        next.cores[0] = 0;
+        assert_eq!(next.delta(&prev), None);
+        prev.package = Some(0x8000_0000);
+        next.package = Some(65536);
+        assert_eq!(next.delta(&prev), None);
+        prev.exponent = 24;
+        next.exponent = 24;
+        assert_eq!(next.delta(&prev), None); // multiple wraps could fit
+    }
+
+    #[test]
+    fn ryzen_5600x_live_package_wrap_stays_active() {
+        // VBS enabled, package only. Wire uptime advanced 1016 ms, but the
+        // actual QPC interval was 1.0093156 s (5,015,089 ticks at 2^-16 J).
+        let mut sampler = Sampler::default();
+        let prev = Energy { package: Some(4_293_921_609), exponent: 16, ..Default::default() };
+        let next = Energy { package: Some(3_969_402), exponent: 16, ns: 1_009_315_600, ms: 1016, ..Default::default() };
+        assert_eq!(sampler.sample(prev, 0), (State::Warming, None));
+        assert_eq!(sampler.sample(next, 0), (State::Active, Power::new(1016, Some(758), None)));
+    }
+
+    #[test]
     fn snapshot_wire_and_expiry() {
-        let cache = Cache { state: State::Active, power: Power::new(100, Some(110), Some(63)) };
+        let mut cache = Cache { last_poll_ms: None, state: State::Active, power: Power::new(100, Some(110), Some(63)) };
         let mut bytes = Vec::new();
         cache.reply(b'H', 102, &mut bytes);
         assert_eq!(decode(&bytes), Some(cache.power));
