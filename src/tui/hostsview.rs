@@ -827,4 +827,46 @@ mod tests {
             assert!(nout.contains("gpu-box▏"), "draft + cursor must stay visible with long hostname at {sw}x{sh}:\n{nout}");
         }
     }
+
+    #[test]
+    fn live_disk_warning_renders_in_warn_style_and_preserves_cluster_live_sort() {
+        let mut live_disk = row(2, "win-minipc", "100.77.201.81:7777", "minipc", "live (!DISK)", false, false, true);
+        live_disk.warn = true;
+        let rows = cluster_rows(vec![
+            row(0, "local", "/tmp/bedside.sock", "", "local", false, true, true),
+            row(1, "lin-minipc", "100.86.204.19:7777", "minipc", "standby (win-minipc)", false, false, false),
+            live_disk,
+            row(3, "lin-nas", "100.109.19.22:7777", "", "live", false, false, true),
+        ]);
+        // live (!DISK) keeps live=true so it sorts first in its multi-boot cluster ahead of standby.
+        assert_eq!(rows[1].name, "win-minipc");
+        assert_eq!(rows[1].cluster, ClusterPos::First);
+        assert_eq!(rows[2].name, "lin-minipc");
+        assert_eq!(rows[2].cluster, ClusterPos::Last);
+
+        let cx = Ctx::DEFAULT;
+        let v = View::default();
+        for (sw, sh) in [(100, 24), (56, 20)] {
+            let mut s = Screen::default();
+            s.resize(sw, sh);
+            let mut hits = Hits::default();
+            draw(&v, &rows, &cx, &mut s, &mut hits);
+            assert_eq!(s.clipped, 0, "{sw}x{sh}");
+            let out = screen_lines(&s).join("\n");
+            assert!(out.contains("live (!DISK)"), "missing live (!DISK) at {sw}x{sh}:\n{out}");
+            // Verify `live (!DISK)` is painted in warn_st (fg == th.available.e).
+            let needle: Vec<char> = "live (!DISK)".chars().collect();
+            let mut found_warn = false;
+            for y in 0..s.h {
+                let line = &s.back[y * s.w..(y + 1) * s.w];
+                for x in 0..=s.w.saturating_sub(needle.len()) {
+                    if line[x..x + needle.len()].iter().map(|c| c.ch).eq(needle.iter().copied()) {
+                        assert_eq!(line[x].st.fg, cx.warn_st().fg, "live (!DISK) must use warn style at {sw}x{sh}");
+                        found_warn = true;
+                    }
+                }
+            }
+            assert!(found_warn, "failed to locate live (!DISK) cells at {sw}x{sh}");
+        }
+    }
 }
