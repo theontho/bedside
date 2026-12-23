@@ -349,10 +349,11 @@ restarts the daemon on it. The files it installs (or copy them by hand):
   ```
 
   `bedside-helper` listens only locally on `\\.\pipe\bedside-win-helper`
-  (`PIPE_REJECT_REMOTE_CLIENTS`) and serves only raw PerfLib V2 counter
-  reads (no files, configs, process arguments, or writes). Unprivileged
+  (`PIPE_REJECT_REMOTE_CLIENTS`) and serves PerfLib V2 counters and the active
+  service PID map (no files, configs, process arguments, or writes). Unprivileged
   `bedside` daemons and standalone TUIs use it automatically when direct
-  PerfLib V2 returns access denied.
+  PerfLib V2 returns access denied. [CPU power](#windows-x64-optional-cpu-power)
+  requires a separate admin opt-in; `--helper` alone never opens a driver.
 
 Manifest templates for Homebrew, Scoop (`packaging/scoop/bedside.json`),
 winget (`packaging/winget/`) and pacman are rendered for a release with
@@ -364,6 +365,63 @@ this. For tests, use `--data DIR --socket PATH`.
 The TCP API, when enabled in the config, needs per-client tokens
 (`bedside token add NAME`; docs/SECURITY.md). See README.md for what to do
 next, and docs/CONFIG.md for the configuration.
+
+### Windows x64: optional CPU power
+
+**Experimental, off by default.** Only for supported single-socket AMD Zen
+models on native Windows x64. Intel is disabled pending hardware validation.
+A supported Hyper-V root partition (including VBS) gets package power only:
+virtual processor affinity does not prove physical core identity. The optional
+kernel driver is machine-wide and can control hardware outside bedside;
+a driver fault can crash Windows. Authenticated local users and permitted
+remote daemon clients can infer workload activity from these readings. They
+see package and, when available, aggregate core watts at about 1 Hz in 0.1 W
+steps, not raw energy or individual cores. [Linux restricted RAPL to root
+because fine-grained counters can leak information](docs/SECURITY.md#the-local-socket).
+Coarser readings reduce but do not eliminate that risk. Read the
+[trust model, supported models and exact SHA-256 pins](docs/WINDOWS-RING0.md)
+before deciding. No CPU temperature, fan controls or SuperIO probes.
+
+1. As administrator, use the official signed [PawnIO 2.2.0 setup](https://github.com/namazso/PawnIO.Setup/releases/tag/2.2.0)
+   and [official modules 0.2.12 ZIP](https://github.com/namazso/PawnIO.Modules/releases/tag/0.2.12).
+   Verify both hashes with `Get-FileHash -Algorithm SHA256` and confirm
+   `Get-AuthenticodeSignature` reports a valid namazso.eu installer signature.
+   Run the installer yourself with official defaults, **not** the unrestricted
+   edition. Keep the admin/SYSTEM-only device permissions, Memory Integrity,
+   driver blocklist and signing protections intact. If blocked, stop. Don't
+   downgrade or replace a shared driver to enable telemetry.
+2. From the ZIP copy only `AMDFamily17.bin`
+   and `COPYING` into `%ProgramFiles%\bedside\PawnIO`. Keep the machine
+   installation, directories and files owned and writable only by trusted
+   administrators/SYSTEM, with no links or junctions. No driver binaries or modules
+   are supplied, downloaded, installed or updated by bedside. Limiting read
+   access to Administrators and SYSTEM also avoids other users holding the
+   module open exclusively.
+3. From the protected Program Files installation in elevated PowerShell:
+
+   ```powershell
+   bedside service enable --helper --pawnio
+   bedside service status --helper
+   ```
+
+   Alternatively `install.ps1 -Helper -PawnIO` opts the helper in at install
+   time. Give the service two readings and clients up to 30 seconds to
+   reconnect. If unavailable, the CPU series stay absent, not zero. A helper
+   reporting an unknown capability may need an upgrade. Check the driver,
+   module pins, permissions and Windows Code Integrity logs before restarting.
+   The worker retries sharing conflicts and a driver still starting for up
+   to about a minute. After resolving persistent failures, restart the helper.
+   If you configured a custom helper pipe with `--socket`, set
+   `BEDSIDE_WIN_HELPER_PIPE` in the daemon or standalone client environment
+   to that full pipe name. `service status --helper --socket PATH` checks it
+   directly. A daemon's own `--socket` is separate.
+4. An upgrade without `-Helper` preserves the registered helper arguments,
+   including any previous opt-in. `bedside service enable --helper` or
+   `install.ps1 -Helper` without the PawnIO flag **removes** the opt-in.
+   `bedside service disable --helper` stops both functions. Disable before driver or module upgrades;
+   only reviewed versions work. To remove, stop the reader, delete the module
+   files and use Windows Settings → Apps → Installed apps → PawnIO → Uninstall
+   **only if no other program needs it**. Never force removal.
 
 ## Linux privileged helpers (two-tier model)
 

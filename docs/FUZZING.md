@@ -31,7 +31,7 @@ nothing.
 | `records` | encrypted records after a real handshake, as the daemon and bedside-client read them: requests and answers sealed whole or cut, changed, replayed, dropped or in the clear |
 | `changes` | the change journal behind `y` (`<data>/changes`) as a daemon reads it at start, then follows a cursor across a restart; the same bytes as a `y` payload and a `Y` answer |
 | `tzif` | a zone file of the tz database (`--tz`), then offsets, dates and local times in that zone; the same bytes as a POSIX TZ rule |
-| `helper` | the macOS root helper's protocol: its answers as the daemon reads them, `wdutil info`, and the request lines the helper (root) reads |
+| `helper` | the macOS root helper's protocol: its answers as the daemon reads them, `wdutil info`, and the request lines the helper (root) reads; Windows helper CPU power capabilities and snapshots |
 | `scrub` | a message (which can come from a daemon) with the paths in home directories hidden, as the TUI shows it at privacy 1 |
 
 ## Running

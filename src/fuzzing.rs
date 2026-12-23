@@ -760,10 +760,19 @@ pub fn tzif(data: &[u8]) {
     crate::tz::fuzz_input(data);
 }
 
-/// The macOS root helper's protocol, both ways: `data` as the text of each
+/// Windows power replies and the macOS root helper protocol, both ways: `data` as the text of each
 /// answer the daemon reads, as `wdutil`'s output, and as the request lines
 /// the helper (root) reads from a client.
 pub fn helper(data: &[u8]) {
+    use crate::win_helper::power;
+    if let Some((state, mask)) = power::State::parse(data) {
+        assert_eq!(state.caps(mask), data);
+    }
+    if let Some(snapshot) = power::decode(data) {
+        let mut out = Vec::new();
+        power::encode(snapshot, &mut out);
+        assert_eq!(out, data);
+    }
     use crate::macos_helper as h;
     let parsed = |d: &[u8]| String::from_utf8_lossy(d).into_owned();
     written_twice("processes", data, |d| {
@@ -1015,6 +1024,9 @@ mod seeds {
         use crate::macos_helper as h;
         let mut env = String::new();
         h::format_env_row(&mut env, 42, &[("A".into(), "x y\tz".into()), ("B".into(), String::new())]);
+        use crate::win_helper::power;
+        let mut snapshot = Vec::new();
+        power::encode(Some(power::Power { ms: 123, package: Some(120), cores: Some(80) }), &mut snapshot);
         vec![
             b"42\t999\t12345\t65536\t100\t200\t777\n99\t1000\t0\t4096\t0\t0\t0\nunreadable\t3\n\n".to_vec(),
             b"42\t501\t1\tR\tbedside\tbedside daemon\n1\t0\t0\t-\tlaunchd\t\n\n".to_vec(),
@@ -1024,6 +1036,9 @@ mod seeds {
             b"tcp\t127.0.0.1\t7777\t42\t501\nudp\t::\t5353\t0\t-1\nunreadable\t0\n\n".to_vec(),
             b"V\nP\nM 1 42,7\nM 0 -1,x\nE 42,7 PATH HOME\nW\nS\n".to_vec(),
             b"err unknown\n\n".to_vec(),
+            snapshot,
+            vec![0, 1, 6, 24],
+            vec![1, 0, 0, 0, 0],
         ]
     }
 
