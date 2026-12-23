@@ -162,8 +162,8 @@ pub fn targets(cfg: &Config) -> Vec<Target> {
             via,
             m1_retention: over.and_then(|o| o.m1_retention).unwrap_or(c.m1_retention),
             m15_retention: over.and_then(|o| o.m15_retention).unwrap_or(c.m15_retention),
-            machine_group: entry.map(|h| h.machine.clone()).unwrap_or_default(),
-            disconnected: entry.is_some_and(|h| h.disconnected),
+            machine_group: entry.map(|h| h.machine.clone()).or_else(|| over.map(|o| o.host_machine.clone())).unwrap_or_default(),
+            disconnected: entry.map(|h| h.disconnected).or_else(|| over.map(|o| o.host_disconnected)).unwrap_or(false),
         });
     }
     out

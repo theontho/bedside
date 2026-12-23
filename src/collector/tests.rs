@@ -766,10 +766,16 @@ fn targets_carry_machine_group_and_disconnected_from_hosts() {
                 lin = { addr = \"unix:/tmp/lin.sock\", machine = \"minipc\" }\n\
                 old = { addr = \"unix:/tmp/old.sock\", machine = \"minipc\", disconnected = true }\n\
                 solo = { addr = \"unix:/tmp/solo.sock\", machine = \"only\" }\n\
+                tcp-win = { addr = \"10.0.0.10:7777\", machine = \"desk\" }\n\
+                tcp-lin = { addr = \"10.0.0.11:7777\", machine = \"desk\", disconnected = true }\n\
                 [collector]\n\
                 enabled = true\n\
                 [collector.host.lin]\n\
-                ssh = \"lin.lan\"\n";
+                ssh = \"lin.lan\"\n\
+                [collector.host.tcp-win]\n\
+                ssh = \"tcp-win.lan\"\n\
+                [collector.host.tcp-lin]\n\
+                ssh = \"tcp-lin.lan\"\n";
     crate::config::apply(&mut cfg, text).unwrap();
     crate::config::finish(&mut cfg);
     let ts = targets(&cfg);
@@ -779,6 +785,12 @@ fn targets_carry_machine_group_and_disconnected_from_hosts() {
     assert_eq!(by("lin").via, Via::Ssh { host: "lin.lan".into(), shell: None, bin: String::new() });
     assert_eq!((by("old").machine_group.as_str(), by("old").disconnected), ("minipc", true));
     assert_eq!((by("solo").machine_group.as_str(), by("solo").disconnected), ("only", false));
+    // TCP [hosts] entries with SSH overrides keep machine_group & disconnected
+    // even in `--no-default-features --features collector` builds (no `net`).
+    assert_eq!((by("tcp-win").machine_group.as_str(), by("tcp-win").disconnected), ("desk", false));
+    assert_eq!(by("tcp-win").via, Via::Ssh { host: "tcp-win.lan".into(), shell: None, bin: String::new() });
+    assert_eq!((by("tcp-lin").machine_group.as_str(), by("tcp-lin").disconnected), ("desk", true));
+    assert_eq!(by("tcp-lin").via, Via::Ssh { host: "tcp-lin.lan".into(), shell: None, bin: String::new() });
 }
 
 #[test]

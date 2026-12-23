@@ -183,6 +183,12 @@ pub struct CollectorHost {
     /// `retention_1m`, `retention_15m` for this host
     pub m1_retention: Option<i64>,
     pub m15_retention: Option<i64>,
+    /// Inherited from a matching `[hosts]` entry before feature filtering so
+    /// `--no-default-features --features collector` keeps multi-boot `machine`
+    /// and `disconnected` metadata for SSH/socket collector targets when TCP
+    /// `[hosts]` entries are dropped.
+    pub host_machine: String,
+    pub host_disconnected: bool,
 }
 
 #[derive(Clone, Debug)]
