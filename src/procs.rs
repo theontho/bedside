@@ -1565,43 +1565,54 @@ impl Scanner {
         });
     }
 
-    /// Populate per-process GPU % and committed GPU memory for non-NVIDIA
-    /// Windows GPUs (Qualcomm Adreno, AMD, Intel, or NVIDIA without NVML) via
-    /// WDDM `D3DKMTQueryStatistics`. Runs right after [`Self::scan_with_gpu`]
-    /// so `self.prev` holds the current scan's process start times and
-    /// `self.window_s` holds the elapsed scan window.
+    /// Populate per-process GPU % and committed GPU memory via WDDM
+    /// `D3DKMTQueryStatistics`: full utilization + memory for non-NVML GPUs
+    /// and NPUs, and committed memory only for NVML-covered WDDM adapters
+    /// (where NVML reports `N/A`), without overwriting any real NVML value.
+    /// Runs right after [`Self::scan_with_gpu`] so `self.prev` holds the
+    /// current scan's process start times and `self.window_s` holds the
+    /// elapsed scan window.
     #[cfg(windows)]
     pub(crate) fn fill_win_gpu(&mut self, gpu: Option<&crate::collect::wingpu::WinGpu>, npu: Option<&crate::collect::wingpu::WinNpu>) {
-        if gpu.is_none() && npu.is_none() {
+        let has_generic = gpu.is_some_and(|g| g.n() > 0) || npu.is_some();
+        let has_nvml_mem = gpu.is_some_and(crate::collect::wingpu::WinGpu::has_nvml_mem);
+        if !has_generic && !has_nvml_mem {
             return;
         }
         self.win_gpu_next.clear();
         for p in &mut self.list {
-            if p.gpu.is_some() || p.gpu_mem.is_some() || p.pid <= 0 {
+            if p.pid <= 0 {
+                continue;
+            }
+            let need_generic = has_generic && (p.gpu.is_none() || p.gpu_mem.is_none());
+            let need_nvml_mem = has_nvml_mem && p.gpu_mem.is_none();
+            if !need_generic && !need_nvml_mem {
                 continue;
             }
             let pid = p.pid as u32;
             let Some(proc_h) = crate::win::Handle::process(pid, crate::win::ffi::PROCESS_QUERY_INFORMATION) else {
                 continue;
             };
-            let gs = gpu.and_then(|g| g.query_proc_stats_handle(proc_h.0));
-            let ns = npu.and_then(|n| n.query_proc_stats_handle(proc_h.0));
-            let (cur_rt, cur_mem) = match (gs, ns) {
-                (Some((gr, gm)), Some((nr, nm))) => (gr.saturating_add(nr), gm.saturating_add(nm)),
-                (Some(x), None) | (None, Some(x)) => x,
-                (None, None) => continue,
-            };
-            let cur_start = self.prev.get(&p.pid).map_or(0, |v| v.start);
-            let prev = self.win_gpu_prev.get(&p.pid).copied();
-            let reused = prev.is_some_and(|(old_start, _)| cur_start == 0 || old_start == 0 || old_start != cur_start);
-            let pct = crate::collect::wingpu::proc_gpu_pct(prev.map(|(_, rt)| rt), cur_rt, reused, self.window_s);
-            self.win_gpu_next.insert(p.pid, (cur_start, cur_rt));
-            if cur_mem > 0 || cur_rt > 0 || pct.is_some_and(|v| v > 0.0) {
-                p.gpu = pct;
-                if cur_mem > 0 {
-                    p.gpu_mem = Some(cur_mem);
+            let (mut generic_pct, mut generic_rt, mut generic_mem) = (None, 0i64, 0u64);
+            if need_generic {
+                let gs = gpu.filter(|g| g.n() > 0).and_then(|g| g.query_proc_stats_handle(proc_h.0));
+                let ns = npu.and_then(|n| n.query_proc_stats_handle(proc_h.0));
+                if let Some((cur_rt, cur_mem)) = match (gs, ns) {
+                    (Some((gr, gm)), Some((nr, nm))) => Some((gr.saturating_add(nr), gm.saturating_add(nm))),
+                    (Some(x), None) | (None, Some(x)) => Some(x),
+                    (None, None) => None,
+                } {
+                    let cur_start = self.prev.get(&p.pid).map_or(0, |v| v.start);
+                    let prev = self.win_gpu_prev.get(&p.pid).copied();
+                    let reused = prev.is_some_and(|(old_start, _)| cur_start == 0 || old_start == 0 || old_start != cur_start);
+                    generic_pct = crate::collect::wingpu::proc_gpu_pct(prev.map(|(_, rt)| rt), cur_rt, reused, self.window_s);
+                    self.win_gpu_next.insert(p.pid, (cur_start, cur_rt));
+                    generic_rt = cur_rt;
+                    generic_mem = cur_mem;
                 }
             }
+            let nvml_wddm_mem = if need_nvml_mem { gpu.and_then(|g| g.query_proc_nvml_mem_handle(proc_h.0)) } else { None };
+            crate::collect::wingpu::merge_win_gpu_proc(&mut p.gpu, &mut p.gpu_mem, generic_pct, generic_rt, generic_mem, nvml_wddm_mem);
         }
         std::mem::swap(&mut self.win_gpu_prev, &mut self.win_gpu_next);
         self.win_gpu_next.clear();

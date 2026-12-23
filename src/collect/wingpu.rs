@@ -332,14 +332,10 @@ pub(crate) fn is_software_adapter(vendor_id: u32, device_id: u32, flags: u32, ad
     name.trim().to_ascii_lowercase().starts_with("microsoft basic render driver")
 }
 
-/// True when a DXGI adapter is already covered: either its LUID was already
-/// seen in this DXGI enumeration, or NVML is active and already reports it
-/// (by exact PCI `(bus, device)` when both sides provide PCI addresses, falling
-/// back to NVIDIA vendor ID `0x10DE` only when PCI addresses are unavailable).
-pub(crate) fn is_duplicate_adapter(vendor_id: u32, luid: u64, pci: Option<(u32, u32)>, seen_luids: &[u64], nvml_active: bool, nvml_pci: &[(u32, u32)]) -> bool {
-    if seen_luids.contains(&luid) {
-        return true;
-    }
+/// True when NVML is active and already covers this DXGI adapter (by exact
+/// PCI `(bus, device)` when both sides provide PCI addresses, falling back to
+/// NVIDIA vendor ID `0x10DE` only when PCI addresses are unavailable).
+pub(crate) fn is_nvml_covered_adapter(vendor_id: u32, pci: Option<(u32, u32)>, nvml_active: bool, nvml_pci: &[(u32, u32)]) -> bool {
     if !nvml_active {
         return false;
     }
@@ -350,6 +346,33 @@ pub(crate) fn is_duplicate_adapter(vendor_id: u32, luid: u64, pci: Option<(u32, 
         return nvml_pci.contains(&(bus, dev));
     }
     vendor_id == VENDOR_NVIDIA
+}
+
+/// True when a DXGI adapter is already covered: either its LUID was already
+/// seen in this DXGI enumeration, or NVML is active and already reports it.
+pub(crate) fn is_duplicate_adapter(vendor_id: u32, luid: u64, pci: Option<(u32, u32)>, seen_luids: &[u64], nvml_active: bool, nvml_pci: &[(u32, u32)]) -> bool {
+    seen_luids.contains(&luid) || is_nvml_covered_adapter(vendor_id, pci, nvml_active, nvml_pci)
+}
+
+/// Merge WDDM per-process GPU statistics into a process row that may already
+/// carry NVML data. Never overwrites a real NVML `gpu` % or `gpu_mem` value.
+pub(crate) fn merge_win_gpu_proc(
+    gpu: &mut Option<f64>,
+    gpu_mem: &mut Option<u64>,
+    generic_pct: Option<f64>,
+    generic_rt: i64,
+    generic_mem: u64,
+    nvml_wddm_mem: Option<u64>,
+) {
+    if gpu.is_none() && (generic_mem > 0 || generic_rt > 0 || generic_pct.is_some_and(|v| v > 0.0)) {
+        *gpu = generic_pct;
+    }
+    if gpu_mem.is_none() {
+        let total_mem = generic_mem.saturating_add(nvml_wddm_mem.unwrap_or(0));
+        if total_mem > 0 {
+            *gpu_mem = Some(total_mem);
+        }
+    }
 }
 
 /// Trim and bound a DXGI adapter description to 63 UTF-8 bytes.
@@ -930,8 +953,17 @@ mod imp {
         lost: bool,
     }
 
+    /// Minimal D3DKMT handle for an NVML-covered WDDM adapter, used only for
+    /// per-process committed GPU memory (NVML reports N/A under WDDM). Never
+    /// registers device series so nothing is counted twice.
+    struct MemOnlyAdapter {
+        luid: Luid,
+        segment_mask: u64,
+    }
+
     pub(crate) struct WinGpu {
         adapters: Vec<GenericAdapter>,
+        nvml_mem_adapters: Vec<MemOnlyAdapter>,
         d3dkmt: Option<D3dkmtFns>,
         gdi32_lib: Option<HMODULE>,
     }
@@ -939,6 +971,7 @@ mod imp {
     impl Drop for WinGpu {
         fn drop(&mut self) {
             self.adapters.clear();
+            self.nvml_mem_adapters.clear();
             // SAFETY: module handle came from LoadLibraryExW in WinGpu::load.
             unsafe {
                 if let Some(g) = self.gdi32_lib.take() {
@@ -950,10 +983,11 @@ mod imp {
 
     impl WinGpu {
         /// Enumerate non-software DXGI adapters that are not already covered by
-        /// NVML (up to `max_adapters`). Returns `None` if `dxgi.dll` is absent
-        /// or no eligible hardware/virtual GPU is present.
+        /// NVML (up to `max_adapters`), plus memory-only WDDM handles for
+        /// NVML-covered adapters so per-process `gpu_mem` works under WDDM.
+        /// Returns `None` if `dxgi.dll` is absent or no eligible adapter exists.
         pub(crate) fn load(nvml_active: bool, nvml_pci: &[(u32, u32)], max_adapters: usize) -> Option<WinGpu> {
-            if max_adapters == 0 {
+            if max_adapters == 0 && !nvml_active {
                 return None;
             }
             let dxgi_name = crate::win::wide("dxgi.dll");
@@ -973,7 +1007,7 @@ mod imp {
             let gdi32_lib = (!gdi_raw.is_null()).then_some(gdi_raw);
 
             // Construct the RAII shell early so any early return frees gdi32 cleanly.
-            let mut wg = WinGpu { adapters: Vec::new(), d3dkmt: None, gdi32_lib };
+            let mut wg = WinGpu { adapters: Vec::new(), nvml_mem_adapters: Vec::new(), d3dkmt: None, gdi32_lib };
 
             // SAFETY: dxgi_lib is live; CreateDXGIFactory1 matches dxgi.h.
             let create_factory: FnCreateDxgiFactory1 = unsafe { sym(dxgi_lib, c"CreateDXGIFactory1") }?;
@@ -999,8 +1033,9 @@ mod imp {
             let factory = DxgiFactory1(factory_raw);
 
             let mut seen_luids = Vec::new();
+            let max_nvml_mem = crate::collect::nvml::MAX_DEVS;
             for i in 0..MAX_ENUM_ADAPTERS {
-                if wg.adapters.len() == max_adapters {
+                if wg.adapters.len() == max_adapters && (!nvml_active || wg.nvml_mem_adapters.len() >= max_nvml_mem) {
                     break;
                 }
                 let Some(ad) = factory.enum_adapters1(i) else { break };
@@ -1011,14 +1046,31 @@ mod imp {
                     continue;
                 }
                 let luid_u64 = desc.adapter_luid.as_u64();
-                if is_duplicate_adapter(desc.vendor_id, luid_u64, pci, &seen_luids, nvml_active, nvml_pci) {
+                if seen_luids.contains(&luid_u64) {
+                    continue;
+                }
+                let dedicated_total = desc.dedicated_video_memory as u64;
+                let shared_total = desc.shared_system_memory as u64;
+                let is_integrated = is_integrated_adapter(dedicated_total, shared_total, adapter_type);
+                if is_nvml_covered_adapter(desc.vendor_id, pci, nvml_active, nvml_pci) {
+                    seen_luids.push(luid_u64);
+                    if wg.nvml_mem_adapters.len() < max_nvml_mem
+                        && let Some(d) = wg.d3dkmt
+                        && let Some((nb_segments, _)) = d.query_adapter_counts(desc.adapter_luid)
+                    {
+                        let (_, valid_mask, aperture_mask) = d.probe_segments(desc.adapter_luid, nb_segments);
+                        let segment_mask = select_segment_mask(dedicated_total, is_integrated, nb_segments, valid_mask, aperture_mask);
+                        if segment_mask != 0 {
+                            wg.nvml_mem_adapters.push(MemOnlyAdapter { luid: desc.adapter_luid, segment_mask });
+                        }
+                    }
+                    continue;
+                }
+                if wg.adapters.len() == max_adapters {
                     continue;
                 }
                 seen_luids.push(luid_u64);
 
-                let dedicated_total = desc.dedicated_video_memory as u64;
-                let shared_total = desc.shared_system_memory as u64;
-                let is_integrated = is_integrated_adapter(dedicated_total, shared_total, adapter_type);
                 let (nb_segments, node_count) = wg.d3dkmt.and_then(|d| d.query_adapter_counts(desc.adapter_luid)).unwrap_or((0, 0));
                 let valid_node_mask = wg.d3dkmt.map_or(0, |d| d.probe_nodes(desc.adapter_luid, node_count));
                 let (encode_mask, decode_mask) = wg.d3dkmt.map_or((0, 0), |d| d.query_node_engine_masks(desc.adapter_luid, node_count));
@@ -1046,11 +1098,15 @@ mod imp {
                 });
             }
 
-            if wg.adapters.is_empty() { None } else { Some(wg) }
+            if wg.adapters.is_empty() && wg.nvml_mem_adapters.is_empty() { None } else { Some(wg) }
         }
 
         pub(crate) fn n(&self) -> usize {
             self.adapters.len()
+        }
+
+        pub(crate) fn has_nvml_mem(&self) -> bool {
+            !self.nvml_mem_adapters.is_empty()
         }
 
         /// An adapter that answered before no longer does: a driver update or
@@ -1115,6 +1171,41 @@ mod imp {
             let d = self.d3dkmt?;
             query_adapters_proc_stats(d, proc_h, &self.adapters)
         }
+
+        /// Query WDDM per-process committed GPU memory on NVML-covered adapters
+        /// using an already-opened process handle (`PROCESS_QUERY_INFORMATION`).
+        pub(crate) fn query_proc_nvml_mem_handle(&self, proc_h: crate::win::ffi::HANDLE) -> Option<u64> {
+            let d = self.d3dkmt?;
+            query_mem_only_proc_bytes(d, proc_h, &self.nvml_mem_adapters)
+        }
+    }
+
+    fn query_mem_only_proc_bytes(d: D3dkmtFns, proc_h: crate::win::ffi::HANDLE, adapters: &[MemOnlyAdapter]) -> Option<u64> {
+        let mut total_mem = 0u64;
+        let mut any = false;
+        for ad in adapters {
+            let mut qp = D3dkmtQueryStatistics::new(D3DKMT_QUERYSTATISTICS_PROCESS, ad.luid, 0);
+            qp.h_process = proc_h;
+            // SAFETY: qp has exact SDK size 0x328 and valid process handle.
+            if unsafe { (d.query_statistics)(&mut qp) } != 0 {
+                continue;
+            }
+            let mut mask = ad.segment_mask;
+            let mut qs = D3dkmtQueryStatistics::new(D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT, ad.luid, 0);
+            qs.h_process = proc_h;
+            while mask != 0 {
+                let seg = mask.trailing_zeros();
+                mask &= mask - 1;
+                qs.query_id = seg;
+                qs.query_result[0] = 0;
+                // SAFETY: qs has exact SDK size 0x328 and valid process handle.
+                if unsafe { (d.query_statistics)(&mut qs) } == 0 {
+                    total_mem = total_mem.saturating_add(qs.query_result[0]);
+                    any = true;
+                }
+            }
+        }
+        any.then_some(total_mem)
     }
 
     fn query_adapters_proc_stats(d: D3dkmtFns, proc_h: crate::win::ffi::HANDLE, adapters: &[GenericAdapter]) -> Option<(i64, u64)> {
@@ -1695,5 +1786,44 @@ mod tests {
         assert_eq!(select_segment_mask(8 * gib, false, 0, 0, 0), 0);
         assert_eq!(select_segment_mask(0, true, 64, u64::MAX, u64::MAX), u64::MAX);
         assert_eq!(select_segment_mask(0, true, 128, u64::MAX, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn merges_wddm_gpu_mem_without_overwriting_nvml() {
+        let mib = 1024 * 1024u64;
+
+        // NVML WDDM: has per-process GPU %, lacks gpu_mem -> fills gpu_mem only, keeps NVML GPU %
+        let (mut gpu, mut mem) = (Some(12.5), None);
+        merge_win_gpu_proc(&mut gpu, &mut mem, None, 0, 0, Some(512 * mib));
+        assert_eq!((gpu, mem), (Some(12.5), Some(512 * mib)));
+
+        // NVML TCC / real value: already has gpu_mem -> never overwrites it
+        let (mut gpu, mut mem) = (Some(12.5), Some(1024 * mib));
+        merge_win_gpu_proc(&mut gpu, &mut mem, Some(99.0), 100, 64 * mib, Some(512 * mib));
+        assert_eq!((gpu, mem), (Some(12.5), Some(1024 * mib)));
+
+        // Idle NVIDIA WDDM process holding VRAM: fills gpu_mem, does not fabricate gpu %
+        let (mut gpu, mut mem) = (None, None);
+        merge_win_gpu_proc(&mut gpu, &mut mem, None, 0, 0, Some(256 * mib));
+        assert_eq!((gpu, mem), (None, Some(256 * mib)));
+
+        // Zero committed WDDM memory stays None
+        let (mut gpu, mut mem) = (Some(2.0), None);
+        merge_win_gpu_proc(&mut gpu, &mut mem, None, 0, 0, Some(0));
+        assert_eq!((gpu, mem), (Some(2.0), None));
+
+        // Non-NVML generic adapter only (unchanged behavior)
+        let (mut gpu, mut mem) = (None, None);
+        merge_win_gpu_proc(&mut gpu, &mut mem, Some(25.0), 100, 64 * mib, None);
+        assert_eq!((gpu, mem), (Some(25.0), Some(64 * mib)));
+
+        // Hybrid iGPU + NVML dGPU: sums committed memory when gpu_mem is None, preserves NVML gpu %
+        let (mut gpu, mut mem) = (Some(40.0), None);
+        merge_win_gpu_proc(&mut gpu, &mut mem, Some(5.0), 50, 32 * mib, Some(128 * mib));
+        assert_eq!((gpu, mem), (Some(40.0), Some(160 * mib)));
+
+        let (mut gpu, mut mem) = (None, None);
+        merge_win_gpu_proc(&mut gpu, &mut mem, Some(5.0), 50, 32 * mib, Some(128 * mib));
+        assert_eq!((gpu, mem), (Some(5.0), Some(160 * mib)));
     }
 }
