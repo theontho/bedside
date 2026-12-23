@@ -673,7 +673,7 @@ mod imp {
         STOP.store(true, Ordering::Relaxed);
     }
 
-    const RECONNECT_NS: u64 = 10_000_000_000;
+    const RECONNECT_NS: u64 = 4_000_000_000;
     /// The longest wait before a helper that does not answer is asked again.
     const HUNG_MAX_NS: u64 = 600_000_000_000;
 
@@ -1003,6 +1003,7 @@ mod imp {
         /// spawns/hour) and uses cheap `V\n` pings for connection health.
         need_wifi: AtomicBool,
         active: AtomicBool,
+        probed: AtomicBool,
         stale: AtomicBool,
         stop: AtomicBool,
     }
@@ -1010,6 +1011,9 @@ mod imp {
     /// How often the poller thread asks the helper (which caches `wdutil`
     /// for as long).
     const WIFI_EVERY: Duration = Duration::from_secs(10);
+    /// Shorter first retry when the helper socket wasn't bound yet at boot or
+    /// service restart (must exceed `RECONNECT_NS`, and is skipped on a hang).
+    const WIFI_STARTUP_RETRY: Duration = Duration::from_secs(5);
 
     impl WifiPoller {
         pub fn new(path: String) -> Self {
@@ -1069,6 +1073,7 @@ mod imp {
                             caps_checked_gen = 0;
                             t.stale.store(false, Ordering::Relaxed);
                         }
+                        t.probed.store(true, Ordering::Release);
                         let helper_has_cca = w.as_ref().is_some_and(|x| x.cca.is_some());
                         if let Ok(mut l) = t.last.lock() {
                             *l = w;
@@ -1103,8 +1108,9 @@ mod imp {
                                 *lt = tcp;
                             }
                         }
+                        let wait = if tick == 0 && !active && c.wait_ns == RECONNECT_NS { WIFI_STARTUP_RETRY } else { WIFI_EVERY };
                         tick = tick.wrapping_add(1);
-                        std::thread::park_timeout(WIFI_EVERY);
+                        std::thread::park_timeout(wait);
                     }
                 });
                 match spawned {
@@ -1201,6 +1207,11 @@ mod imp {
         /// The helper answered the thread's last request.
         pub fn is_active(&self) -> bool {
             self.shared.as_ref().is_some_and(|sh| sh.active.load(Ordering::Relaxed))
+        }
+
+        /// The background thread has completed at least one helper probe attempt.
+        pub fn has_probed(&self) -> bool {
+            self.shared.as_ref().is_some_and(|sh| sh.probed.load(Ordering::Acquire))
         }
 
         /// The active helper is missing capabilities added after its build.
@@ -2663,6 +2674,106 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         }
         assert!(w_calls.load(Ordering::Relaxed) >= 1);
         assert_eq!(p.latest().and_then(|w| w.rssi), Some(-58));
+
+        drop(p);
+        let _ = h.join();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wifi_poller_hung_helper_sets_probed_without_blocking() {
+        let dir = crate::store::TmpDir::new("hlph");
+        let sock = dir.0.join("s");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        // Accept connections and never answer the version handshake.
+        let h = std::thread::spawn(move || {
+            let _ = l.set_nonblocking(true);
+            let mut held = Vec::new();
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok((c, _)) = l.accept() {
+                    held.push(c);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            drop(held);
+        });
+
+        let mut p = WifiPoller::new(sock.to_string_lossy().into_owned());
+        p.set_need_wifi(false);
+        assert!(!p.has_probed());
+        let _ = p.latest();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !p.has_probed() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(p.has_probed(), "poller should finish its first probe attempt even when helper hangs");
+        assert!(!p.is_active());
+        assert!(!p.is_stale());
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..1000 {
+            assert!(p.has_probed());
+            assert!(!p.is_active());
+            assert!(!p.is_stale());
+        }
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50), "{:?}", t0.elapsed());
+
+        drop(p);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = h.join();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wifi_poller_detects_helper_starting_after_first_probe() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let dir = crate::store::TmpDir::new("hlpl");
+        let sock = dir.0.join("s");
+
+        let mut p = WifiPoller::new(sock.to_string_lossy().into_owned());
+        p.set_need_wifi(false);
+        let _ = p.latest();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !p.has_probed() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(p.has_probed());
+        assert!(!p.is_active());
+
+        // Helper binds its socket right after the daemon's initial probe.
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut r = BufReader::new(c.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                match line.trim() {
+                    "V" => {
+                        let _ = c.write_all(format!("ok {HELPER_VERSION}\n\n").as_bytes());
+                    }
+                    "C" => {
+                        let _ = c.write_all(format!("{HELPER_CAPS}\n\n").as_bytes());
+                    }
+                    "T" => {
+                        let _ = c.write_all(b"estab=1\nretrans=0\nactive=0\npassive=0\n\n");
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !p.is_active() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(p.is_active(), "poller should pick up late-starting helper via startup retry");
+        assert!(!p.is_stale());
 
         drop(p);
         let _ = h.join();
