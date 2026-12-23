@@ -55,6 +55,54 @@ pub(crate) struct RowInfo {
     pub warn: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cols {
+    show_addr: bool,
+    host_w: usize,
+    addr_w: usize,
+    status_w: usize,
+    act_w: usize,
+    x_host: usize,
+    x_addr: usize,
+    x_status: usize,
+    x_act: usize,
+}
+
+/// Compute non-overlapping column widths and x-offsets for the `H` Hosts modal.
+///
+/// Widens `status_w` up to 24 cols when space allows so dual-boot status labels
+/// like `"standby (win-minipc)"` and `"standby (lin-minipc)"` render unclipped
+/// without squeezing `Host` or `Address` below readable minimums.
+fn layout_cols(w: usize, privacy: u8) -> Cols {
+    let act_w = if w >= 35 { 12 } else { (w / 3).clamp(6, 12) };
+    // Require enough room for readable Host (>=15), Address (>=14), and full
+    // dual-boot standby status (>=22) plus 2-col marker, 3 gaps, and Action (12).
+    let show_addr = privacy == 0 && w >= 68;
+    let (host_w, addr_w, status_w) = if show_addr {
+        let avail = w.saturating_sub(5 + act_w);
+        let status_w = avail.saturating_sub(34).clamp(22, 24);
+        let rem = avail.saturating_sub(status_w);
+        let addr_w = (rem / 2).clamp(14, 24);
+        let host_w = rem.saturating_sub(addr_w);
+        (host_w, addr_w, status_w)
+    } else if w >= 35 {
+        let avail = w.saturating_sub(4 + act_w);
+        let status_w = avail.saturating_sub(14).clamp(11, 24);
+        let host_w = avail.saturating_sub(status_w);
+        (host_w, 0, status_w)
+    } else {
+        let avail = w.saturating_sub(4 + act_w);
+        let status_w = (avail / 2).min(11);
+        let host_w = avail.saturating_sub(status_w);
+        (host_w, 0, status_w)
+    };
+    let x_host = 2;
+    let x_addr = if show_addr { x_host + host_w + 1 } else { 0 };
+    let x_status = if show_addr { x_addr + addr_w + 1 } else { x_host + host_w + 1 };
+    let x_act = w.saturating_sub(act_w);
+    Cols { show_addr, host_w, addr_w, status_w, act_w, x_host, x_addr, x_status, x_act }
+}
+
 /// Draw the centered `H` Hosts settings modal over `s`, registering click/tap
 /// hit targets on every remote host row so desktop and phone/Rex users can
 /// disconnect or reconnect with one click/tap.
@@ -94,16 +142,8 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
     let w = in_.r.w;
 
     // Column layout: host, optional addr (only at privacy 0 when wide), status, action
-    let act_w = 12usize; // "[Disconnect]"
-    let show_addr = cx.privacy == 0 && w >= 62;
-    let status_w = if w >= 48 { 16 } else { 11 };
-    let addr_w = if show_addr { ((w.saturating_sub(act_w + status_w + 6)) / 2).clamp(14, 24) } else { 0 };
-    let host_w = w.saturating_sub(2 + act_w + status_w + addr_w + usize::from(show_addr) + 2).max(8);
-
-    let x_host = 2;
-    let x_addr = x_host + host_w + 1;
-    let x_status = if show_addr { x_addr + addr_w + 1 } else { x_host + host_w + 1 };
-    let x_act = w.saturating_sub(act_w);
+    let cols = layout_cols(w, cx.privacy);
+    let Cols { show_addr, host_w, addr_w, status_w, act_w, x_host, x_addr, x_status, x_act } = cols;
 
     if head {
         let hst = Style { bg, ..cx.gtext() };
@@ -112,7 +152,7 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
             in_.text(s, x_addr, 0, cut("Address", addr_w), hst);
         }
         in_.text(s, x_status, 0, cut("Status", status_w), hst);
-        in_.text_r(s, w, 0, "Action", hst);
+        in_.text_r(s, w, 0, cut("Action", act_w), hst);
     }
 
     let sel = if rows.is_empty() { 0 } else { v.sel.min(rows.len() - 1) };
@@ -208,5 +248,185 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
                 hits.add(in_.r.x + x0, in_.r.y + fy, (ulen(k) + ulen(lbl.trim_end())).max(2), 1, a);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn screen_lines(s: &Screen) -> Vec<String> {
+        (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>()).collect()
+    }
+
+    fn sample_rows() -> Vec<RowInfo> {
+        vec![
+            RowInfo {
+                idx: 0,
+                name: "local".into(),
+                addr: "/tmp/bedside.sock".into(),
+                machine: String::new(),
+                status: "local".into(),
+                disconnected: false,
+                is_local: true,
+                live: true,
+                warn: false,
+            },
+            RowInfo {
+                idx: 1,
+                name: "lin-minipc".into(),
+                addr: "100.86.204.19:7777".into(),
+                machine: "minipc".into(),
+                status: "standby (win-minipc)".into(),
+                disconnected: false,
+                is_local: false,
+                live: false,
+                warn: false,
+            },
+            RowInfo {
+                idx: 2,
+                name: "win-minipc".into(),
+                addr: "100.77.201.81:7777".into(),
+                machine: "minipc".into(),
+                status: "standby (lin-minipc)".into(),
+                disconnected: false,
+                is_local: false,
+                live: false,
+                warn: false,
+            },
+            RowInfo {
+                idx: 3,
+                name: "mac-mini-m6".into(),
+                addr: "100.101.111.42:7777".into(),
+                machine: String::new(),
+                status: "live".into(),
+                disconnected: false,
+                is_local: false,
+                live: true,
+                warn: false,
+            },
+            RowInfo {
+                idx: 4,
+                name: "rpi4-hermes".into(),
+                addr: "100.121.233.80:7777".into(),
+                machine: String::new(),
+                status: "disconnected".into(),
+                disconnected: true,
+                is_local: false,
+                live: false,
+                warn: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn layout_cols_no_overlap_across_all_widths() {
+        for privacy in [0u8, 1, 2] {
+            for w in 16..=120 {
+                let c = layout_cols(w, privacy);
+                assert_eq!(c.x_host, 2, "w={w} privacy={privacy}");
+                assert!(c.host_w > 0, "w={w} privacy={privacy}");
+                assert!(c.status_w > 0, "w={w} privacy={privacy}");
+                assert!(c.act_w >= 6, "w={w} privacy={privacy}");
+                assert_eq!(c.x_act + c.act_w, w, "w={w} privacy={privacy}");
+                if c.show_addr {
+                    assert_eq!(privacy, 0, "w={w}");
+                    assert!(c.host_w >= 14, "w={w}: host_w={}", c.host_w);
+                    assert!(c.addr_w >= 14, "w={w}: addr_w={}", c.addr_w);
+                    assert!(c.status_w >= 22, "w={w}: status_w={}", c.status_w);
+                    assert_eq!(c.x_addr, c.x_host + c.host_w + 1, "w={w}");
+                    assert_eq!(c.x_status, c.x_addr + c.addr_w + 1, "w={w}");
+                } else {
+                    assert_eq!(c.addr_w, 0, "w={w} privacy={privacy}");
+                    assert_eq!(c.x_status, c.x_host + c.host_w + 1, "w={w} privacy={privacy}");
+                }
+                assert!(c.x_status + c.status_w < c.x_act, "overlap at w={w} privacy={privacy}: {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn standby_status_renders_unclipped_on_wide_and_medium_widths() {
+        let v = View::default();
+        let rows = sample_rows();
+        let cx = Ctx::DEFAULT;
+
+        // Wide (100x24 and 120x24): full host (machine), full address, full standby status, full action.
+        for (sw, sh) in [(100, 24), (120, 24)] {
+            let mut s = Screen::default();
+            s.resize(sw, sh);
+            let mut hits = Hits::default();
+            draw(&v, &rows, &cx, &mut s, &mut hits);
+            assert_eq!(s.clipped, 0, "{sw}x{sh}");
+            let out = screen_lines(&s).join("\n");
+            assert!(out.contains("Address"), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("lin-minipc (minipc)"), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("100.86.204.19:7777"), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("standby (win-minipc) "), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("standby (lin-minipc) "), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("[Disconnect]"), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("[Reconnect]"), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("(local)"), "{sw}x{sh}:\n{out}");
+        }
+
+        // Standard 80-col terminal: address still visible and standby status unclipped with gap before Action.
+        {
+            let mut s = Screen::default();
+            s.resize(80, 24);
+            let mut hits = Hits::default();
+            draw(&v, &rows, &cx, &mut s, &mut hits);
+            assert_eq!(s.clipped, 0, "80x24");
+            let out = screen_lines(&s).join("\n");
+            assert!(out.contains("Address"), "80x24:\n{out}");
+            assert!(out.contains("standby (win-minipc) "), "80x24:\n{out}");
+            assert!(out.contains("standby (lin-minipc) "), "80x24:\n{out}");
+            assert!(out.contains("[Disconnect]"), "80x24:\n{out}");
+        }
+
+        // Medium (60x24 and 64x24): Address hidden so standby status renders completely unclipped.
+        for (sw, sh) in [(60, 24), (64, 24)] {
+            let mut s = Screen::default();
+            s.resize(sw, sh);
+            let mut hits = Hits::default();
+            draw(&v, &rows, &cx, &mut s, &mut hits);
+            assert_eq!(s.clipped, 0, "{sw}x{sh}");
+            let out = screen_lines(&s).join("\n");
+            assert!(!out.contains("Address"), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("standby (win-minipc) "), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("standby (lin-minipc) "), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("[Disconnect]"), "{sw}x{sh}:\n{out}");
+        }
+    }
+
+    #[test]
+    fn narrow_and_privacy_layouts_do_not_overlap() {
+        let v = View::default();
+        let rows = sample_rows();
+
+        // Narrow/mobile widths stay clean, clipped == 0, and preserve column separation.
+        for (sw, sh) in [(44, 16), (36, 16), (24, 12)] {
+            let mut s = Screen::default();
+            s.resize(sw, sh);
+            let mut hits = Hits::default();
+            draw(&v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
+            assert_eq!(s.clipped, 0, "{sw}x{sh}");
+            let out = screen_lines(&s).join("\n");
+            assert!(out.contains("Host"), "{sw}x{sh}:\n{out}");
+            assert!(!out.contains("Address"), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("lin-"), "{sw}x{sh}:\n{out}");
+        }
+
+        // Privacy >= 1 hides Address and machine suffix while keeping standby status unclipped.
+        let mut s = Screen::default();
+        s.resize(100, 24);
+        let mut hits = Hits::default();
+        let priv_cx = Ctx { privacy: 1, ..Ctx::DEFAULT };
+        draw(&v, &rows, &priv_cx, &mut s, &mut hits);
+        assert_eq!(s.clipped, 0);
+        let out = screen_lines(&s).join("\n");
+        assert!(!out.contains("Address"), "{out}");
+        assert!(!out.contains("(minipc)"), "{out}");
+        assert!(out.contains("standby (win-minipc) "), "{out}");
+        assert!(out.contains("[Disconnect]"), "{out}");
     }
 }
