@@ -1148,6 +1148,112 @@ pub fn save_host_disconnected(path: &std::path::Path, host: &str, disconnected: 
     Ok(found)
 }
 
+/// Maximum length (in Unicode scalar values) of a `[hosts]` `machine` group
+/// name edited via the TUI or persisted via [`save_host_machine`].
+pub const MACHINE_MAX_LEN: usize = 48;
+
+/// Validate and trim a `[hosts]` `machine` group name before persisting it to
+/// `config.toml`. An empty (or whitespace-only) value is valid and clears the
+/// host's `machine` grouping. Quotes, backslashes, TOML delimiters, `#`, `=`,
+/// `,`, and control characters are rejected to prevent TOML injection.
+pub fn validate_machine(machine: &str) -> Result<String, String> {
+    let clean = machine.trim();
+    if clean.is_empty() {
+        return Ok(String::new());
+    }
+    if clean.chars().count() > MACHINE_MAX_LEN {
+        return Err(format!("machine group name too long (max {MACHINE_MAX_LEN} chars)"));
+    }
+    if clean.chars().any(|c| c.is_control() || matches!(c, '"' | '\'' | '\\' | '{' | '}' | '[' | ']' | '#' | '=' | ',')) {
+        return Err("machine group cannot contain quotes, \\, braces, brackets, #, =, commas, or control chars".into());
+    }
+    Ok(clean.to_string())
+}
+
+/// Rewrite one `[hosts]` entry in `raw` to set or clear `machine = "..."`,
+/// keeping every other key, token, comment and section as written. Converts a
+/// bare string entry (`foo = "1.2.3.4:7777"`) to an inline table when setting
+/// a non-empty `machine`, and cleanly removes `machine = "..."` when cleared
+/// to empty. Returns `Ok((new_text, found))`, or `Err` if `machine` is invalid.
+pub fn set_host_machine_text(raw: &str, host_name: &str, machine: &str) -> Result<(String, bool), String> {
+    let clean = validate_machine(machine)?;
+    let mut out: Vec<String> = Vec::new();
+    let mut found = false;
+    let body = raw.strip_suffix('\n').unwrap_or(raw);
+    for l in toml::lines(body).filter(|_| !raw.is_empty()) {
+        if l.section == "hosts"
+            && let toml::Kind::Pair(k, v) = l.kind
+            && k == host_name
+        {
+            found = true;
+            let comment = &l.text[l.code.len()..];
+            let eq = l.code.find('=').unwrap_or(l.code.len());
+            let lhs = l.code[..eq].trim_end();
+            let new_val = if let Some(Ok(items)) = toml::inline_table(v) {
+                let mut pairs: Vec<String> = Vec::new();
+                let mut had_machine = false;
+                let mut disc_pos: Option<usize> = None;
+                for (ik, iv) in items {
+                    if ik == "machine" {
+                        had_machine = true;
+                        if !clean.is_empty() {
+                            pairs.push(format!("machine = \"{clean}\""));
+                        }
+                    } else {
+                        if ik == "disconnected" && disc_pos.is_none() {
+                            disc_pos = Some(pairs.len());
+                        }
+                        pairs.push(format!("{ik} = {iv}"));
+                    }
+                }
+                if !clean.is_empty() && !had_machine {
+                    let entry = format!("machine = \"{clean}\"");
+                    match disc_pos {
+                        Some(pos) => pairs.insert(pos, entry),
+                        None => pairs.push(entry),
+                    }
+                }
+                format!("{{ {} }}", pairs.join(", "))
+            } else if !clean.is_empty() {
+                format!("{{ addr = {}, machine = \"{clean}\" }}", v.trim())
+            } else {
+                v.trim().to_string()
+            };
+            let mut new_line = format!("{lhs} = {new_val}");
+            if !comment.is_empty() {
+                let pad = l.code.len().max(new_line.len() + 1);
+                while new_line.len() < pad {
+                    new_line.push(' ');
+                }
+                new_line.push_str(comment);
+            }
+            out.push(new_line);
+            continue;
+        }
+        out.push(l.text.to_string());
+    }
+    let mut result = out.join("\n");
+    if !result.is_empty() {
+        result.push('\n');
+    }
+    Ok((result, found))
+}
+
+/// Persist `machine` for `[hosts]` entry `host_name` in `path`, keeping
+/// comments, tokens, formatting and all other host keys intact. Returns
+/// `Ok(true)` if a matching `[hosts]` entry was found in `path`, or
+/// `Ok(false)` when the host is ad-hoc (session-only).
+pub fn save_host_machine(path: &std::path::Path, host_name: &str, machine: &str) -> io::Result<bool> {
+    let clean = validate_machine(machine).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut found = false;
+    edit_file(path, |text| {
+        let (new, hit) = set_host_machine_text(text, host_name, &clean).expect("validated machine");
+        found = hit;
+        new
+    })?;
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     /// bedside-client finds the local daemon where `connect --stdio` and
@@ -1679,5 +1785,94 @@ nas = "100.64.0.2:7777"  # simple
         let loaded2 = load(Some(path.to_str().unwrap())).unwrap();
         assert!(!loaded2.hosts.iter().find(|h| h.name == "nas").unwrap().disconnected);
         assert!(!save_host_disconnected(&path, "ad-hoc:7777", true).unwrap());
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn host_machine_text_round_trips_sanitizes_and_persists() {
+        let raw = r#"# fleet config
+[hosts]
+minipc = { addr = "100.77.201.81:7777", token = "file:~/.config/bedside/keys/fleet", machine = "gpu-box" }  # win
+lin-big = { addr = "100.86.204.19:7777", token = "file:~/.config/bedside/keys/fleet", disconnected = true }  # lin
+nas = "100.64.0.2:7777"  # simple
+"odd-host" = "100.64.0.9:7777"
+"#;
+
+        // 1. Bare string -> inline table when setting non-empty machine (comments + quoted keys preserved).
+        let (t1, found1) = set_host_machine_text(raw, "nas", "  homelab-1  ").unwrap();
+        assert!(found1 && t1.contains("nas = { addr = \"100.64.0.2:7777\", machine = \"homelab-1\" }") && t1.contains("# simple"), "{t1}");
+        let (t1b, found1b) = set_host_machine_text(&t1, "odd-host", "rack_a").unwrap();
+        assert!(found1b && t1b.contains("\"odd-host\" = { addr = \"100.64.0.9:7777\", machine = \"rack_a\" }"), "{t1b}");
+
+        // 2. Bare string stays unchanged when cleared to empty.
+        let (t_noop, found_noop) = set_host_machine_text(raw, "nas", "   ").unwrap();
+        assert!(found_noop && t_noop.contains("nas = \"100.64.0.2:7777\"  # simple"), "{t_noop}");
+
+        // 3. Inline table without machine inserts machine before disconnected, keeping token + comment.
+        let (t2, found2) = set_host_machine_text(&t1b, "lin-big", "gpu-box").unwrap();
+        assert!(
+            found2
+                && t2.contains(
+                    "lin-big = { addr = \"100.86.204.19:7777\", token = \"file:~/.config/bedside/keys/fleet\", machine = \"gpu-box\", disconnected = true }"
+                )
+                && t2.contains("# lin"),
+            "{t2}"
+        );
+
+        // 4. Inline table with existing machine updates in place, then removes machine cleanly when cleared.
+        let (t3, found3) = set_host_machine_text(&t2, "minipc", "workstation.2").unwrap();
+        assert!(
+            found3
+                && t3.contains("minipc = { addr = \"100.77.201.81:7777\", token = \"file:~/.config/bedside/keys/fleet\", machine = \"workstation.2\" }")
+                && t3.contains("# win"),
+            "{t3}"
+        );
+        let (t4, found4) = set_host_machine_text(&t3, "minipc", "").unwrap();
+        assert!(
+            found4
+                && t4.contains("minipc = { addr = \"100.77.201.81:7777\", token = \"file:~/.config/bedside/keys/fleet\" }")
+                && !t4.contains("workstation.2")
+                && t4.contains("# win"),
+            "{t4}"
+        );
+
+        // 5. Missing/ad-hoc host returns found = false without mutating text.
+        let (t5, found5) = set_host_machine_text(&t4, "adhoc:7777", "box").unwrap();
+        assert!(!found5 && t5 == t4);
+
+        // 6. Sanitization rejects quotes, newlines, braces, brackets, TOML delimiters, and overlong names.
+        for bad in [
+            "bad\"quote",
+            "bad'single",
+            "bad\\slash",
+            "bad\nnewline",
+            "bad\rreturn",
+            "bad\ttab",
+            "bad{brace}",
+            "bad[bracket]",
+            "bad#comment",
+            "bad=assign",
+            "bad,comma",
+            &"x".repeat(MACHINE_MAX_LEN + 1),
+        ] {
+            assert!(set_host_machine_text(raw, "nas", bad).is_err(), "expected rejection for {bad:?}");
+        }
+
+        // 7. save_host_machine persists atomically and re-parses cleanly across set, update, clear, ad-hoc, and invalid.
+        let td = crate::store::TmpDir::new("host-machine");
+        let path = td.0.join("config.toml");
+        std::fs::write(&path, raw).unwrap();
+        assert!(save_host_machine(&path, "nas", "storage-box").unwrap());
+        let c1 = load(Some(path.to_str().unwrap())).unwrap();
+        assert_eq!(c1.hosts.iter().find(|h| h.name == "nas").unwrap().machine, "storage-box");
+        assert_eq!(c1.hosts.iter().find(|h| h.name == "minipc").unwrap().machine, "gpu-box");
+
+        assert!(save_host_machine(&path, "minipc", "").unwrap());
+        let c2 = load(Some(path.to_str().unwrap())).unwrap();
+        assert_eq!(c2.hosts.iter().find(|h| h.name == "minipc").unwrap().machine, "");
+        assert_eq!(c2.hosts.iter().find(|h| h.name == "minipc").unwrap().token, token("file:~/.config/bedside/keys/fleet"));
+
+        assert!(!save_host_machine(&path, "adhoc:7777", "box").unwrap());
+        assert_eq!(save_host_machine(&path, "nas", "bad\"toml").unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 }

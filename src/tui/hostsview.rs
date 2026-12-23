@@ -17,9 +17,21 @@ pub(crate) struct View {
     pub sel_host: Option<usize>,
     pub scroll: ListScroll,
     pub msg: String,
+    /// Active inline `machine` group editor: `(host_idx, draft_text)`.
+    pub edit_machine: Option<(usize, String)>,
+    /// UTF-8 byte collector while typing into `edit_machine`.
+    pub typed: super::fmt::Typed,
 }
 
 impl View {
+    pub(crate) fn is_editing(&self) -> bool {
+        self.edit_machine.is_some()
+    }
+
+    pub(crate) fn cancel_edit(&mut self) {
+        self.edit_machine = None;
+        self.typed = Default::default();
+    }
     /// Reconcile visual index `sel` to match `sel_host` against `rows` (if set
     /// and present), clamping `sel` and refreshing `sel_host`.
     pub(crate) fn sync_sel(&mut self, rows: &[RowInfo]) {
@@ -230,7 +242,8 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
     let th = cx.th;
     let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(104);
     let has_msg = !v.msg.is_empty();
-    let want_h = rows.len().max(1) + 5 + usize::from(has_msg);
+    let has_edit = v.edit_machine.is_some();
+    let want_h = rows.len().max(1) + 5 + usize::from(has_msg) + usize::from(has_edit);
     let mh = s.h.saturating_sub(2).min(want_h).max(7);
     let r = Rect { x: (s.w - mw) / 2, y: (s.h - mh) / 2, w: mw, h: mh };
     let bg = cx.bg_ink();
@@ -240,7 +253,7 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
     let close_segs: &[Seg] = if r.w >= 28 { &[("×", cx.hi_st()), (" close", cx.gtext())] } else { &[("×", cx.hi_st())] };
     let cw = tag_r(cx, s, r, r.w - 1, 0, th.net_box, close_segs, false);
     if cw > 0 {
-        hits.add(r.x + r.w - 1 - cw, r.y, cw, 1, Act::Key(b'H'));
+        hits.add(r.x + r.w - 1 - cw, r.y, cw, 1, Act::Key(if has_edit { 0x1b } else { b'H' }));
     }
     let full_title: [Seg; 2] = [("H", cx.hi_st()), (" hosts · disconnect / reconnect", cx.title_st())];
     let short_title: [Seg; 2] = [("H", cx.hi_st()), (" hosts", cx.title_st())];
@@ -251,7 +264,7 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
     if in_.r.w < 16 || in_.r.h < 4 {
         return;
     }
-    let footer_rows = 2 + usize::from(has_msg);
+    let footer_rows = 2 + usize::from(has_msg) + usize::from(has_edit);
     let head = in_.r.h >= footer_rows + 2;
     let y0 = usize::from(head);
     let list_h = in_.r.h.saturating_sub(y0 + footer_rows);
@@ -294,10 +307,10 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
         } else {
             Style { fg: th.title, bg, bold: false, dim: false }
         };
-        let stat_st = if row.live {
-            Style { bg, ..cx.pct_style(Some(0.0)) }
-        } else if row.warn {
+        let stat_st = if row.warn {
             Style { bg, ..cx.warn_st() }
+        } else if row.live {
+            Style { bg, ..cx.pct_style(Some(0.0)) }
         } else {
             Style { fg: th.graph_text, bg, bold: false, dim: row.disconnected }
         };
@@ -366,12 +379,47 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
         if x_act < w {
             in_.text_r(s, w, y, cut(act_txt, w.saturating_sub(x_act)), act_st);
         }
-        if !row.is_local {
+        if !row.is_local && !has_edit {
             hits.add(in_.r.x, in_.r.y + y, w, 1, Act::HostToggle(row.idx));
         }
     }
 
     let mut fy = y0 + list_h;
+    if let Some((eidx, ref draft)) = v.edit_machine
+        && fy < in_.r.h
+    {
+        let host_lbl = rows.iter().find(|r| r.idx == eidx).map(|r| r.name.as_str()).unwrap_or("host");
+        if cx.privacy >= 1 {
+            in_.text(s, 0, fy, cut("machine group: [hidden in privacy mode]", w), Style { bg, ..cx.hi_st() });
+        } else {
+            let prefix = sf!(64, "group ({host_lbl}): ");
+            let mut x = in_.text(s, 0, fy, cut(&prefix, w), Style { bg, ..cx.gtext() });
+            if x < w {
+                let room = w.saturating_sub(x).saturating_sub(1);
+                let tail: String = if ulen(draft) > room {
+                    let chars: Vec<char> = draft.chars().collect();
+                    let mut start = chars.len();
+                    let mut acc = 0;
+                    while start > 0 {
+                        let cw = unicode_char_width(chars[start - 1]);
+                        if acc + cw > room {
+                            break;
+                        }
+                        acc += cw;
+                        start -= 1;
+                    }
+                    chars[start..].iter().collect()
+                } else {
+                    draft.clone()
+                };
+                x += in_.text(s, x, fy, cut(&tail, room), Style { bg, ..cx.hi_st() });
+                if x < w {
+                    in_.text(s, x, fy, "▏", Style { bg, ..cx.hi_st() });
+                }
+            }
+        }
+        fy += 1;
+    }
     if has_msg && fy < in_.r.h {
         in_.text(s, 0, fy, cut(&cx.scrub(&v.msg), w), Style { bg, ..cx.hi_st() });
         fy += 1;
@@ -384,15 +432,42 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
     }
     if fy < in_.r.h {
         let mut x = 0;
-        let items: [(&str, &str, Option<Act>); 4] = if w >= 56 {
+        let items: [(&str, &str, Option<Act>); 5] = if has_edit {
+            if w >= 52 {
+                [
+                    ("Enter", " save (empty clears)  ", Some(Act::Key(b'\r'))),
+                    ("Ctrl+U", " clear  ", Some(Act::Key(21))),
+                    ("Esc", " cancel", Some(Act::Key(0x1b))),
+                    ("", "", None),
+                    ("", "", None),
+                ]
+            } else {
+                [("Enter", " save  ", Some(Act::Key(b'\r'))), ("Esc", " cancel", Some(Act::Key(0x1b))), ("", "", None), ("", "", None), ("", "", None)]
+            }
+        } else if w >= 68 {
             [
                 ("Enter", " disconnect/reconnect  ", Some(Act::Key(b'\r'))),
+                ("m", " group  ", Some(Act::Key(b'm'))),
                 ("r", " retry offline  ", Some(Act::Key(b'r'))),
                 ("↑↓", " select  ", None),
                 ("Esc", " close", Some(Act::Key(b'H'))),
             ]
+        } else if w >= 42 {
+            [
+                ("Enter", " toggle ", Some(Act::Key(b'\r'))),
+                ("m", " group ", Some(Act::Key(b'm'))),
+                ("r", " retry ", Some(Act::Key(b'r'))),
+                ("", "", None),
+                ("Esc", " back", Some(Act::Key(b'H'))),
+            ]
         } else {
-            [("Enter", " toggle ", Some(Act::Key(b'\r'))), ("r", " retry ", Some(Act::Key(b'r'))), ("", "", None), ("Esc", " back", Some(Act::Key(b'H')))]
+            [
+                ("Enter", " toggle ", Some(Act::Key(b'\r'))),
+                ("r", " retry ", Some(Act::Key(b'r'))),
+                ("", "", None),
+                ("", "", None),
+                ("Esc", " back", Some(Act::Key(b'H'))),
+            ]
         };
         for &(k, lbl, act) in &items {
             let tw = ulen(k) + ulen(lbl);
@@ -407,6 +482,11 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
             }
         }
     }
+}
+
+fn unicode_char_width(c: char) -> usize {
+    let mut buf = [0u8; 4];
+    ulen(c.encode_utf8(&mut buf)).max(1)
 }
 
 #[cfg(test)]
@@ -663,5 +743,61 @@ mod tests {
         assert!(out.contains("multi-boot · 2 OS"), "{out}");
         assert!(out.contains("standby (win-minipc) "), "{out}");
         assert!(out.contains("[Disconnect]"), "{out}");
+    }
+
+    #[test]
+    fn footer_m_group_edit_prompt_privacy_and_live_health_warnings() {
+        let mut rows = sample_rows();
+        // Give live mac-mini-m6 a degraded helper warning while keeping live = true.
+        if let Some(mac) = rows.iter_mut().find(|r| r.name == "mac-mini-m6") {
+            mac.status = "live (!HELPER)".into();
+            mac.warn = true;
+        }
+        let v = View::default();
+
+        // Wide & medium widths show `m group` footer hint and render `live (!HELPER)` unclipped.
+        for (sw, sh) in [(100, 24), (56, 20)] {
+            let mut s = Screen::default();
+            s.resize(sw, sh);
+            let mut hits = Hits::default();
+            draw(&v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
+            assert_eq!(s.clipped, 0, "{sw}x{sh}");
+            let out = screen_lines(&s).join("\n");
+            assert!(out.contains("m group"), "missing m group footer at {sw}x{sh}:\n{out}");
+            assert!(hits.has(Act::Key(b'm')), "m group should be clickable at {sw}x{sh}");
+            assert!(out.contains("live (!HELPER)"), "missing health warning at {sw}x{sh}:\n{out}");
+            assert!(out.contains("standby (win-minipc)"), "standby intact at {sw}x{sh}:\n{out}");
+        }
+
+        // Very narrow width gracefully omits `m group` without clipping.
+        {
+            let mut s = Screen::default();
+            s.resize(36, 16);
+            let mut hits = Hits::default();
+            draw(&v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
+            assert_eq!(s.clipped, 0);
+            let out = screen_lines(&s).join("\n");
+            assert!(!out.contains("m group"), "very narrow footer omits m group:\n{out}");
+        }
+
+        // Edit mode draws inline prompt + edit footer, disables row toggle hits, and hides raw draft at privacy >= 1.
+        let v_edit = View { sel: 1, sel_host: Some(1), edit_machine: Some((1, "secret-box".into())), ..View::default() };
+        let mut s = Screen::default();
+        s.resize(84, 20);
+        let mut hits = Hits::default();
+        draw(&v_edit, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
+        assert_eq!(s.clipped, 0);
+        let edit_out = screen_lines(&s).join("\n");
+        assert!(edit_out.contains("group (lin-minipc): secret-box▏"), "{edit_out}");
+        assert!(edit_out.contains("Enter save (empty clears)") && edit_out.contains("Esc cancel"), "{edit_out}");
+        assert!(!hits.has(Act::HostToggle(1)), "row toggle hits disabled while editing");
+
+        s.clear();
+        hits.clear();
+        draw(&v_edit, &rows, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, &mut hits);
+        assert_eq!(s.clipped, 0);
+        let priv_edit = screen_lines(&s).join("\n");
+        assert!(!priv_edit.contains("secret-box"), "privacy >= 1 must never render raw draft:\n{priv_edit}");
+        assert!(priv_edit.contains("hidden in privacy mode"), "{priv_edit}");
     }
 }

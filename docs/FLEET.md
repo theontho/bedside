@@ -32,10 +32,14 @@ machines ([CONFIG.md](CONFIG.md#hosts)):
 - `machine = "NAME"` groups multi-boot OS profiles of the same physical
   computer (2, 3, or more OSes sharing hardware). Siblings are clustered
   together with a visual bracket/badge in both `H` hosts settings and the
-  fleet view. While one sibling is live in the fleet view, any offline
+  fleet view, and get a physical-machine energy/cost subtotal row in the
+  period view (`e`). While one sibling is live in the fleet view, any offline
   siblings stay in quiet paused standby (zero background probes) rather
   than showing as broken; when the active OS drops or reboots, all
   non-disconnected siblings wake immediately to detect the newly booted OS.
+  You can also edit or clear `machine` directly in the `H` hosts overlay
+  with `m` (auto-saved to `config.toml` without disturbing comments or
+  other keys).
 - `disconnected = true` stops the TUI from connecting or auto-reconnecting
   to a host until you reconnect it manually (via `H` hosts settings, `D`
   on a picked host in fleet view, or `r` while viewing that host). Toggling
@@ -56,8 +60,10 @@ host is told to upgrade itself.
 
 `f` (or `--fleet`) shows every host in `[hosts]` at once, one box each:
 CPU, GPU and RAM meters with short histories, a CPU graph with the GPU
-mirrored below when there is room, power, battery, any active hardware or
-storage health alert (`!ZFS`, `!RAID`, `!SMART`, `!UV`, `!THRM`) and the live
+mirrored below when there is room, power, battery, any active hardware,
+storage, thermal or privileged-helper health alert (`!ZFS`, `!RAID`,
+`!SMART`, `!UV`, `!THRM`, `!HELPER`, degrading or dropping cleanly on
+narrow cards so power and utilization are never crowded out) and the live
 graph timespan (`live 2m36s`, computed from the rendered graph width and that
 host's own sample interval, degrading cleanly on narrow cards) in the
 top border, the CPU and GPU models in the bottom one (`Ryzen 5 5600X
@@ -90,14 +96,18 @@ click the strip) to expand or fold them inline (keeping multi-boot siblings
 clustered side-by-side with a visual connector and badge), and `r` to retry
 every non-disconnected, non-standby offline host immediately (manually
 disconnected hosts and paused standby siblings of a live host stay quiet). Press `H` (also available from `?` help and the mobile touch
-menu) to open the Hosts settings overlay, inspect every host's status, and
+menu) to open the Hosts settings overlay, inspect every host's status
+(including live health warnings such as `live (!SMART)`, `live (!THRM)` or
+`live (!HELPER)` in warning colour), edit a remote host's multi-boot
+`machine` group inline (`m`, `Enter` saves & re-clusters immediately,
+empty clears, `Esc` cancels; disabled at privacy `>= 1`), and
 disconnect or reconnect remote hosts (`Enter`/`Space` toggles, `d`
 disconnects, `c` reconnects, `r` retries offline, or click/tap a row);
 `D` toggles disconnect/reconnect directly for the picked host (`▶`).
 
 When the cards do not fit, the view shows a table instead, one line per
 host: a state dot, its number (`1`-`9` open it), state (showing `!ZFS`,
-`!RAID`, `!SMRT`, `!UV` or `!THRM` in warning colour when a live host reports
+`!RAID`, `!SMRT`, `!UV`, `!THRM` or `!HLPR` in warning colour when a live host reports
 an alert, `other` for a multi-boot standby sibling, `disc` for a manually
 disconnected host, and sorting alerting hosts above healthy ones under state sort `s`),
 CPU, memory, power (showing `GPU 29W` in the table and `↯GPU 29W` on cards
@@ -117,7 +127,13 @@ nothing the cards do not.
 days, `n` `w` `c` sort by name, kWh and cost): per host the energy at the wall (kWh, average watts and the hours
 with samples, by the same rules as `summary`) and its cost at that host's
 `price_per_kwh`, over today or the last 7 or 30 days (calendar days,
-today included), with the fleet's totals below. Hosts with GPU-only power
+today included), with the fleet's totals below. When a multi-boot
+`machine` group has 2 or more visible hosts in the period view, a
+physical-machine subtotal row (`└ Σ <machine> (N OS)`, masked to
+`└ Σ machine N (N OS)` at privacy `>= 1`) appears directly below the
+cluster with summed kWh, summed cost, summed active hours, and the
+time-weighted average watts across the group's OSes; the fleet `Σ` grand
+total row never double-counts these subtotals. Hosts with GPU-only power
 show true GPU board energy (`GPU 0.05` kWh, `GPU 50W`, `-` cost) without
 desktop baseline inflation and are excluded from the fleet's whole-host
 `Σ` totals (`Σ N/M hosts`). It is built from the power

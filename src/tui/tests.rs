@@ -3101,6 +3101,98 @@ ubu = { addr = \"100.64.0.12:7777\", machine = \"ws\" }\n",
     assert_eq!(st.hosts_view.sel, 3, "redraw keeps visual selection reconciled on ubu");
 }
 
+#[cfg(feature = "net")]
+#[test]
+fn hosts_overlay_m_group_edit_save_cancel_recluster_privacy_and_health() {
+    let td = crate::store::TmpDir::new("tui-hosts-machine-edit");
+    let cfg_path = td.0.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        "[hosts]\n\
+alpha = { addr = \"100.64.0.10:7777\", token = \"file:/keys/a\", machine = \"desk\" }  # primary\n\
+nas = \"100.64.0.20:7777\"  # storage\n\
+beta = \"100.64.0.11:7777\"\n",
+    )
+    .unwrap();
+    let cfg = crate::config::load(Some(cfg_path.to_str().unwrap())).unwrap();
+    let mut st = State::new(&cfg);
+    st.persist_cfg = Some(cfg_path.clone());
+    st.hosts = vec![Host::new("local", "/nonexistent")];
+    st.hosts.extend(cfg.hosts.iter().cloned());
+    st.have_data = true;
+    // Give local host a stale helper note -> `H` Hosts surfaces `live (!HELPER)` on row 0.
+    st.info.set(b"host=local\nnote.helper=stale (update /Library/PrivilegedHelperTools/bedside)\n");
+
+    let mut f = fleet::Fleet::new(&st.hosts);
+    f.open();
+    st.fleet = Some(Box::new(f));
+
+    st.open_hosts();
+    let rows = st.hosts_rows(0);
+    assert_eq!(rows[0].status, "live (!HELPER)");
+    assert!(rows[0].live && rows[0].warn);
+
+    // 1. Pressing `m` on local host (idx 0) is rejected cleanly.
+    st.hosts_select_host(0);
+    assert!(st.on_keys(b"m"));
+    assert!(!st.hosts_view.is_editing());
+    assert!(st.hosts_view.msg.contains("remote hosts"), "{}", st.hosts_view.msg);
+
+    // 2. Pressing `m` at privacy >= 1 is blocked without entering edit mode or leaking raw machine names.
+    st.hosts_select_host(1);
+    st.privacy = 1;
+    assert!(st.on_keys(b"m"));
+    assert!(!st.hosts_view.is_editing());
+    assert!(st.hosts_view.msg.contains("privacy"), "{}", st.hosts_view.msg);
+    st.privacy = 0;
+
+    // 3. Edit `alpha` (idx 1): pre-filled with "desk", type extra chars, then Esc cancels without saving or closing Hosts.
+    assert!(st.on_keys(b"m"));
+    assert_eq!(st.hosts_view.edit_machine, Some((1, "desk".into())));
+    assert!(st.on_keys(b"-new"));
+    assert_eq!(st.hosts_view.edit_machine, Some((1, "desk-new".into())));
+    assert!(st.on_esc());
+    assert!(!st.hosts_view.is_editing());
+    assert_eq!(st.overlay, Overlay::Hosts, "Esc cancels edit without closing Hosts modal");
+    assert_eq!(st.hosts[1].machine, "desk");
+
+    // 4. Select `beta` (idx 3, visual row 3), press `m`, reject invalid TOML chars, then fix and save "desk":
+    //    beta immediately re-clusters right under alpha (visual row 2) AND `sel_host` stays pinned on idx 3!
+    st.hosts_select_host(3);
+    assert_eq!(st.hosts_view.sel, 3);
+    assert!(st.on_keys(b"m"));
+    assert_eq!(st.hosts_view.edit_machine, Some((3, String::new())));
+    // Invalid quote keeps edit open with validation error and writes nothing.
+    assert!(st.on_keys(b"bad\"name\r"));
+    assert!(st.hosts_view.is_editing(), "invalid machine keeps edit open");
+    assert!(st.hosts_view.msg.contains("cannot contain"), "{}", st.hosts_view.msg);
+    assert_eq!(st.hosts[3].machine, "");
+
+    // Ctrl+U clears draft, then type "desk" + Enter -> persists to config.toml, re-clusters, pins sel_host = Some(3).
+    assert!(st.on_keys(b"\x15desk\r"));
+    assert!(!st.hosts_view.is_editing());
+    assert_eq!(st.hosts[3].machine, "desk");
+    assert_eq!(st.hosts_selected_idx(), Some(3), "sel_host stayed pinned on beta (idx 3)");
+    assert_eq!(st.hosts_view.sel, 2, "beta jumped into clustered visual row 2 beside alpha");
+    let rows_after = st.hosts_rows(0);
+    let order: Vec<usize> = rows_after.iter().map(|r| r.idx).collect();
+    assert_eq!(order, vec![0, 1, 3, 2], "alpha(1) and beta(3) clustered before nas(2)");
+    assert_eq!(rows_after[1].cluster, hostsview::ClusterPos::First);
+    assert_eq!(rows_after[2].cluster, hostsview::ClusterPos::Last);
+
+    let saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved.contains("beta = { addr = \"100.64.0.11:7777\", machine = \"desk\" }"), "{saved}");
+    assert!(saved.contains("# primary") && saved.contains("# storage"), "comments preserved:\n{saved}");
+
+    // 5. Clear `beta`'s machine group via `m` -> Ctrl+U -> Enter: removes machine, unclusters, keeps pin on idx 3!
+    assert!(st.on_keys(b"m\x15\r"));
+    assert_eq!(st.hosts[3].machine, "");
+    assert_eq!(st.hosts_selected_idx(), Some(3));
+    assert_eq!(st.hosts_view.sel, 3, "beta returned to row 3 after ungrouping");
+    let saved2 = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(!saved2.contains("beta = { addr = \"100.64.0.11:7777\", machine"), "{saved2}");
+}
+
 #[test]
 fn solo_panel_zoom_works_for_every_panel_and_preserves_panel_toggles() {
     let cfg = Config::default();
