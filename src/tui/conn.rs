@@ -200,7 +200,7 @@ impl<'c> State<'c> {
     }
 
     /// A connection attempt failed.
-    pub(super) fn connect_failed(&mut self) {
+    pub(super) fn connect_failed(&mut self, full: bool) {
         let wait = self.schedule_reconnect();
         let urgent = self.backoff_ms == 1000;
         let addr = self.hosts[self.host_i].addr.clone();
@@ -208,13 +208,19 @@ impl<'c> State<'c> {
             self.start_local();
             self.set_conn_status(urgent, |p| {
                 let addr = if p >= 1 { "this host" } else { &addr };
-                format!("no daemon on {addr}: sampling locally, retrying in {wait}s")
+                if full {
+                    format!("daemon is full; sampling locally, retrying in {wait}s")
+                } else {
+                    format!("no daemon on {addr}: sampling locally, retrying in {wait}s")
+                }
             });
             return;
         }
         let (name, masked) = (self.hosts[self.host_i].name.clone(), self.host_name_at(1).into_owned());
         self.set_conn_status(urgent, |p| {
-            if p >= 1 {
+            if full {
+                format!("daemon is full on {}; retrying in {wait}s (r now)", if p >= 1 { &masked } else { &name })
+            } else if p >= 1 {
                 format!("cannot connect to {masked}; retrying in {wait}s (r now)")
             } else {
                 format!("cannot connect to {name} ({addr}); retrying in {wait}s (r now)")
@@ -376,7 +382,7 @@ impl<'c> State<'c> {
                     }
                 });
             }
-            Err(_) => self.connect_failed(),
+            Err(e) => self.connect_failed(matches!(e, ConnError::Server(bedside_client::ServerError::Full))),
         }
         true
     }

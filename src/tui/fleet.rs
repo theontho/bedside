@@ -333,6 +333,10 @@ impl FHost {
                 self.reconnect_at_ns = 0;
                 self.state = HostState::Version(daemon);
             }
+            Some(Err(ConnError::Server(bedside_client::ServerError::Full))) => {
+                self.schedule();
+                self.why = "daemon is full".into();
+            }
             Some(Err(_)) => self.schedule(),
         }
         true

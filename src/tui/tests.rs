@@ -840,8 +840,9 @@ fn privacy_masks_the_host_in_the_status_line_at_once() {
     st.host_i = 1;
     st.have_data = true;
     type Case = (&'static str, fn(&mut State));
-    let cases: [Case; 4] = [
-        ("cannot connect to", |st| st.connect_failed()),
+    let cases: [Case; 5] = [
+        ("daemon is full", |st| st.connect_failed(true)),
+        ("cannot connect to", |st| st.connect_failed(false)),
         ("auth failed for", |st| st.auth_failed(&bedside_client::AuthError::Rejected)),
         ("refused the connection", |st| st.auth_failed(&bedside_client::AuthError::RateLimited)),
         ("protocol 3", |st| st.wrong_version(&ConnError::Version { daemon: 3 })),
@@ -1723,7 +1724,7 @@ fn persistent_connection_errors_survive_esc_and_expiry() {
     st.loaded = Some(0);
     st.backoff_ms = 1000;
     st.switch_state();
-    st.connect_failed();
+    st.connect_failed(false);
     assert!(st.status.starts_with("process CPU%:"), "{}", st.status);
     assert!(st.on_esc());
     assert!(st.status.contains("retrying in"), "{}", st.status);
@@ -2139,7 +2140,7 @@ fn host_cache_scales_past_max_cached_and_clears_stale_reconnect_and_zoom_on_swit
     // Switch to host 1, simulate a failed connect + populated zoom state.
     st.host_i = 1;
     st.switch_state();
-    st.connect_failed();
+    st.connect_failed(false);
     st.z.n = 25;
     assert!(st.reconnect_at_ns != 0 && st.backoff_ms != 0);
 

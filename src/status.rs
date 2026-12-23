@@ -44,7 +44,8 @@ fn ask(cfg: &Config) -> Status {
         Err(e) => Status {
             socket,
             denied: cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied,
-            running: crate::proto::is_version_error(&e),
+            running: crate::proto::is_version_error(&e)
+                || matches!(e.get_ref().and_then(|e| e.downcast_ref::<proto::ConnError>()), Some(proto::ConnError::Server(bedside_client::ServerError::Full))),
             error: Some(e.to_string()),
             info: None,
         },
