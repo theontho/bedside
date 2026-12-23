@@ -1205,13 +1205,12 @@ enum SmcScan {
 
 /// Every SMC temperature, power, voltage and current key worth showing.
 /// Takes about 0.4 s (some two thousand keys at 0.2 ms).
-fn list_smc(sm: &d::Smc, m1: bool) -> Vec<SmcKey> {
-    let mut raw = Vec::new();
-    let mut desc = Vec::new();
+fn list_smc(sm: &d::Smc, chip: crate::sensors::SmcChip) -> Vec<SmcKey> {
+    let mut found = Vec::new();
     for i in 0..sm.key_count().min(8192) {
         let Some(key) = sm.key_at(i) else { continue };
         let kb = key.to_be_bytes();
-        let Some((group, what)) = crate::sensors::smc_describe_on(&kb, m1) else { continue };
+        let Some((group, what)) = crate::sensors::smc_describe_for(&kb, chip) else { continue };
         let Some(inf) = sm.key_info(key) else { continue };
         if !d::Smc::numeric_type(inf) {
             continue;
@@ -1226,13 +1225,20 @@ fn list_smc(sm: &d::Smc, m1: bool) -> Vec<SmcKey> {
             b'V' => "V",
             _ => "A",
         };
-        raw.push((key, inf, group, unit, kb[0], v));
-        desc.push((group, what, kb));
+        found.push((key, kb, inf, group, what, unit, kb[0], v));
     }
+    // On M1-family SoCs, drop `+0` raw and `+2` unfiltered-peak shadow keys
+    // whenever their `+1` calibrated diode sibling is present.
+    if chip == crate::sensors::SmcChip::M1 {
+        let present: std::collections::HashSet<[u8; 4]> = found.iter().map(|e| e.1).collect();
+        found.retain(|e| crate::sensors::m1_triplet_calibrated_sibling(&e.1).is_none_or(|cal| !present.contains(&cal)));
+    }
+    let desc: Vec<_> = found.iter().map(|e| (e.3, e.4, e.1)).collect();
     let labels = crate::sensors::format_smc_labels(&desc);
-    raw.into_iter()
+    found
+        .into_iter()
         .zip(labels)
-        .map(|((key, info, group, unit, kind, v), label)| SmcKey { key, info, group, label, unit, kind, value: Some(v), rail: kind != b'T' })
+        .map(|((key, _, info, group, _, unit, kind, v), label)| SmcKey { key, info, group, label, unit, kind, value: Some(v), rail: kind != b'T' })
         .collect()
 }
 
@@ -2878,9 +2884,9 @@ impl Mac {
     fn enumerate_smc(&mut self) {
         match &self.smc_scan {
             SmcScan::NotAsked if self.smc.is_some() => {
-                let m1 = crate::sensors::is_m1_family(&self.cpu_name);
+                let chip = crate::sensors::SmcChip::from_cpu(&self.cpu_name);
                 let (tx, rx) = std::sync::mpsc::channel();
-                let run = move || drop(tx.send(d::Smc::open().map(|sm| list_smc(&sm, m1)).unwrap_or_default()));
+                let run = move || drop(tx.send(d::Smc::open().map(|sm| list_smc(&sm, chip)).unwrap_or_default()));
                 if std::thread::Builder::new().name("smc-keys".into()).spawn(run).is_ok() {
                     self.smc_scan = SmcScan::Running(rx);
                 }
