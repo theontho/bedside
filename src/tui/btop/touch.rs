@@ -74,7 +74,8 @@ pub(crate) fn draw_touch_dock(st: &State, cx: &Ctx, s: &mut Screen, y: usize, w:
     let lr = Rect { x: 0, y, w: lw, h: 3 };
     let cr = Rect { x: lw, y, w: cw, h: 3 };
     let rr = Rect { x: lw + cw, y, w: rw, h: 3 };
-    if st.focus_panel.is_some() {
+    let solo_active = st.active_focus_panel(st.has_power()).is_some();
+    if solo_active {
         touch_tile(cx, s, hits, lr, "×", "BACK", None, th.hi_fg, cx.title_st(), Some(Act::UnfocusPanel));
     } else if st.hosts.len() > 1 {
         touch_tile(cx, s, hits, lr, "f", "FLEET", None, th.net_box, cx.title_st(), Some(Act::Key(b'f')));
@@ -99,7 +100,7 @@ pub(crate) fn draw_touch_dock(st: &State, cx: &Ctx, s: &mut Screen, y: usize, w:
         sf!(48, "≡  MENU")
     };
     touch_tile(cx, s, hits, cr, "", &menu_lbl, None, th.cpu_box, cx.hi_st(), Some(Act::TouchMenu));
-    if st.focus_panel.is_some() {
+    if solo_active {
         touch_tile(cx, s, hits, rr, "]", "PANEL", None, th.net_box, cx.title_st(), Some(Act::Key(b']')));
     } else if st.hosts.len() > 1 {
         touch_tile(cx, s, hits, rr, "Tab", "NEXT", None, th.net_box, cx.title_st(), Some(Act::Key(b'\t')));

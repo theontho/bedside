@@ -68,13 +68,15 @@ impl<'c> State<'c> {
             }
             return true;
         }
-        if self.view == View::Host && self.focus_panel == Some(btop::BOX_SENSORS) && self.pv.on_sensor_esc() {
+        let active_focus = self.active_focus_panel(self.has_power());
+        if self.view == View::Host && active_focus == Some(btop::BOX_SENSORS) && self.pv.on_sensor_esc() {
             return true;
         }
         if self.clear_hover() {
             return true;
         }
-        if self.view == View::Host && self.focus_panel.take().is_some() {
+        if self.view == View::Host && active_focus.is_some() {
+            self.focus_panel = None;
             self.vscroll = 0;
             return true;
         }
@@ -259,7 +261,12 @@ impl<'c> State<'c> {
                 continue;
             }
             // full-screen solo `⁷sensors`: `/` filter, `s` sort, `j`/`k` scroll
-            if self.view == View::Host && self.focus_panel == Some(btop::BOX_SENSORS) && self.pv.on_sensor_key(k) {
+            // (only when no overlay/menu lies over it, and only when sensors are active on this host)
+            if self.overlay == Overlay::None
+                && self.view == View::Host
+                && self.active_focus_panel(self.has_power()) == Some(btop::BOX_SENSORS)
+                && self.pv.on_sensor_key(k)
+            {
                 self.hover = None;
                 changed = true;
                 continue;
@@ -466,7 +473,7 @@ impl<'c> State<'c> {
                         } else {
                             continue;
                         }
-                    } else if self.focus_panel.is_some() {
+                    } else if self.active_focus_panel(self.has_power()).is_some() {
                         if !self.focus_or_unfocus_panel(idx) {
                             continue;
                         }
@@ -612,7 +619,7 @@ impl<'c> State<'c> {
         if self.view == View::Ports {
             return self.ports.filter_edit && self.ports.on_key(b);
         }
-        if self.view == View::Host && self.focus_panel == Some(btop::BOX_SENSORS) && self.pv.sensor_filter_edit {
+        if self.view == View::Host && self.active_focus_panel(self.has_power()) == Some(btop::BOX_SENSORS) && self.pv.sensor_filter_edit {
             return self.pv.on_sensor_filter_key(b);
         }
         self.pv.want_procs && self.pv.on_filter_key(b)
@@ -754,7 +761,7 @@ impl<'c> State<'c> {
             }
             return false;
         }
-        if self.view == View::Host && self.focus_panel == Some(btop::BOX_SENSORS) {
+        if self.view == View::Host && self.active_focus_panel(self.has_power()) == Some(btop::BOX_SENSORS) {
             return self.pv.sensor_nav(n);
         }
         if !page && self.pv.want_procs && self.procs_on_screen && n != Nav::Home && n != Nav::End {

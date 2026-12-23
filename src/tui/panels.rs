@@ -3453,9 +3453,16 @@ fn sensors_box_solo(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
         }
     }
 
-    // Top-right border tags: sort (clickable), filter badge, count
+    // Top-right border tags: filter badge first (so active filters stay visible
+    // even on narrow phones), then sort (clickable), then count.
     let mut end = r.w.saturating_sub(1);
     let min_x = 14usize;
+    if !needle.is_empty() {
+        let fl = sf!(40, "/{}", cut(&st.pv.sensor_filter, 18));
+        if end > min_x + ulen(&fl) + 3 {
+            end = end.saturating_sub(btop::tag_r(cx, s, r, end, 0, col, &[(&fl, cx.hi_st())], false));
+        }
+    }
     let sort_lbl = sf!(24, "sort:{}", sort.as_str());
     let sort_segs: [Seg; 2] = [("s", cx.hi_st()), (&sf!(24, " {sort_lbl}"), cx.gtext())];
     let sort_w = btop::tag_width(&sort_segs);
@@ -3468,13 +3475,7 @@ fn sensors_box_solo(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
     }
     let cnt_lbl = if !needle.is_empty() { sf!(32, "{total_matched}/{total_all}") } else { sf!(32, "{total_all} sensors") };
     if end > min_x + ulen(&cnt_lbl) + 3 {
-        end = end.saturating_sub(btop::tag_r(cx, s, r, end, 0, col, &[(&cnt_lbl, cx.gtext())], false));
-    }
-    if !needle.is_empty() {
-        let fl = sf!(40, "/{}", cut(&st.pv.sensor_filter, 24));
-        if end > min_x + ulen(&fl) + 3 {
-            btop::tag_r(cx, s, r, end, 0, col, &[(&fl, cx.hi_st())], false);
-        }
+        btop::tag_r(cx, s, r, end, 0, col, &[(&cnt_lbl, cx.gtext())], false);
     }
 
     let head = in_.r.h >= 3;

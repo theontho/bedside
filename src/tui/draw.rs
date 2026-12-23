@@ -261,6 +261,15 @@ impl State<'_> {
         if y >= s.h {
             return;
         }
+        let active_focus = self.active_focus_panel(self.has_power());
+        // Keep the live solo-sensors filter prompt visible even on narrow phone
+        // screens where the 3-row touch dock normally replaces the footer.
+        if active_focus == Some(btop::BOX_SENSORS) && self.pv.sensor_filter_edit {
+            let fl = sf!(96, "/{}▏ Enter keeps · Esc clears", self.pv.sensor_filter);
+            let segs = [Hint::new(&fl).styled(cx.hi_st())];
+            input::hint_line(s, y, w, &segs, 0, Some(&mut self.hits));
+            return;
+        }
         // Narrow mobile screens with a 3-row dock reserved get giant thumb buttons
         if w < btop::BARE_BELOW && s.h.saturating_sub(y) >= 3 {
             let mut hits = std::mem::take(&mut self.hits);
@@ -283,13 +292,7 @@ impl State<'_> {
             return;
         }
         // Full-screen solo panel footer (`M`, `[`/`]`, or clicking a box title)
-        if let Some(focus) = self.active_focus_panel(self.has_power()) {
-            if focus == btop::BOX_SENSORS && self.pv.sensor_filter_edit {
-                let fl = sf!(96, "/{}▏ Enter keeps · Esc clears", self.pv.sensor_filter);
-                let segs = [Hint::new(&fl).styled(cx.hi_st())];
-                input::hint_line(s, y, w, &segs, 0, Some(&mut self.hits));
-                return;
-            }
+        if let Some(focus) = active_focus {
             let pname = btop::BOX_NAMES[focus];
             let badge = sf!(24, "solo: {pname}");
             let extra1 = match focus {

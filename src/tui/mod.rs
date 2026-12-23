@@ -678,7 +678,7 @@ impl<'c> State<'c> {
         if self.view != View::Host {
             return false;
         }
-        if self.focus_panel.is_some() {
+        if self.active_focus_panel(self.has_power()).is_some() {
             self.focus_panel = None;
             self.hover = None;
             self.vscroll = 0;
@@ -707,7 +707,8 @@ impl<'c> State<'c> {
         if list.is_empty() {
             return false;
         }
-        let next = match self.focus_panel.and_then(|c| list.iter().position(|&i| i == c)) {
+        let cur = self.active_focus_panel(self.has_power());
+        let next = match cur.and_then(|c| list.iter().position(|&i| i == c)) {
             Some(pos) => list[(pos as isize + dir).rem_euclid(list.len() as isize) as usize],
             None if dir < 0 => *list.last().unwrap(),
             None => list[0],

@@ -3131,3 +3131,61 @@ fn solo_sensors_scrolls_filters_sorts_and_respects_privacy() {
     // Second Esc exits solo sensors back to dashboard
     assert!(st.on_esc() && st.focus_panel.is_none());
 }
+
+#[test]
+fn solo_panel_review_edge_cases_mobile_filter_menu_and_unavailable_host() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, true);
+    fake_panels(&mut st);
+    st.pv.on_sensors(b"t=1\n\ncpu\tCPU Die\tC\t52.0\t-\nfans\tSystem Fan\trpm\t1800\t5000\n");
+
+    let draw_txt = |st: &mut State, w: usize, h: usize| {
+        let mut s = Screen::default();
+        s.resize(w, h);
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
+        (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
+    };
+
+    // 1) Narrow 44x36 phone: live `/fan▏` prompt stays visible over the touch dock while typing,
+    // and `/fan` stays visible in the top border after pressing Enter.
+    assert!(st.on_keys(b"M") && st.on_keys(b"7"));
+    assert_eq!(st.focus_panel, Some(btop::BOX_SENSORS));
+    assert!(st.on_keys(b"/fan"));
+    assert!(st.pv.sensor_filter_edit);
+    let typing = draw_txt(&mut st, 44, 36);
+    assert!(typing.contains("/fan▏"), "mobile filter prompt hidden:\n{typing}");
+    assert!(st.on_keys(b"\r") && !st.pv.sensor_filter_edit);
+    let kept = draw_txt(&mut st, 44, 36);
+    assert!(kept.contains("/fan") && kept.contains("BACK") && kept.contains("PANEL"), "narrow header/dock wrong:\n{kept}");
+
+    // 2) Touch Menu (`Overlay::Menu`) `Act::Key(b's')` toggles net_sync instead of solo sensor_sort.
+    st.overlay = Overlay::Menu;
+    let sort_before = st.pv.sensor_sort;
+    let sync_before = st.net_sync;
+    assert!(st.act(Act::Key(b's')));
+    assert_eq!(st.pv.sensor_sort, sort_before, "menu `s` must not change solo sensor_sort");
+    assert_ne!(st.net_sync, sync_before, "menu `s` must toggle net_sync");
+    st.overlay = Overlay::None;
+
+    // 3) Host without sensors while `focus_panel == Some(BOX_SENSORS)` behaves as dashboard:
+    //    `s`/`/`/arrows do not hit solo sensors, `1` toggles panel_show[BOX_CPU], touch dock
+    //    exits solo labels (`BACK`/`PANEL` absent), and `M` enters solo on an available panel.
+    let no_sens = st.info.as_str().replace("sensors=1\n", "");
+    st.info.set(no_sens.as_bytes());
+    assert_eq!(st.active_focus_panel(st.has_power()), None);
+    let sort_before = st.pv.sensor_sort;
+    let sync_before = st.net_sync;
+    assert!(st.on_keys(b"s"));
+    assert_eq!(st.pv.sensor_sort, sort_before);
+    assert_ne!(st.net_sync, sync_before);
+    let cpu_before = st.panel_show[btop::BOX_CPU];
+    assert!(st.on_keys(b"1"));
+    assert_ne!(st.panel_show[btop::BOX_CPU], cpu_before, "1 should toggle CPU panel when focused panel is unavailable");
+    assert!(st.on_keys(b"1"));
+    let phone_dash = draw_txt(&mut st, 44, 36);
+    assert!(!phone_dash.contains("BACK") && !phone_dash.contains("PANEL"), "touch dock stayed in solo mode:\n{phone_dash}");
+    assert!(st.on_keys(b"M"));
+    assert!(st.active_focus_panel(st.has_power()).is_some(), "M should focus an available panel");
+}
