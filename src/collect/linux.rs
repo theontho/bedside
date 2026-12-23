@@ -1960,8 +1960,7 @@ impl Linux {
             }
         }
         if let Some(nv) = &self.nv {
-            for i in 0..nv.n() {
-                let ids = self.nv_ids[i];
+            for (i, &ids) in self.nv_ids.iter().enumerate().take(nv.n()) {
                 let name = nv.dev_name(i);
                 sensors::write_row(out, "gpu", &format!("{name} temperature"), "C", sval(ids[6]), None);
                 sensors::write_row(out, "gpu", &format!("{name} fan"), "%", sval(ids[10]), Some(100.0));
