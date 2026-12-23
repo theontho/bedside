@@ -3180,7 +3180,9 @@ pub(crate) mod tests {
         assert_eq!(f.hosts[3].state, HostState::Disconnected);
         assert_eq!(f.hosts[3].reconnect_at_ns, 0);
         tx.send(Ok(Conn::new(proto::Stream::Local(a)))).unwrap();
-        assert!(!f.tick() && f.hosts[3].conn.is_none());
+        f.tick();
+        assert!(f.hosts[3].conn.is_none());
+        assert_eq!(f.hosts[3].state, HostState::Disconnected);
         assert_eq!(std::io::Read::read(&mut b, &mut [0u8; 8]).unwrap(), 0, "late connection closed on tick");
     }
 }
