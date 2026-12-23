@@ -29,6 +29,7 @@ mod draw;
 #[cfg(test)]
 mod fixtures;
 mod fmt;
+mod hostsview;
 mod keys;
 mod model;
 mod opener;
@@ -148,6 +149,8 @@ pub(crate) enum Overlay {
     Help,
     /// the storage page (`S` in the help)
     Storage,
+    /// the hosts settings page (`H` in the help or fleet view): disconnect/reconnect
+    Hosts,
     /// the full-screen big-button touch menu (`≡ MENU` on a phone)
     Menu,
     /// `O`: threads, files and environment of a process (`State::proc_page`)
@@ -229,6 +232,7 @@ pub(crate) struct State<'c> {
     /// keys where they scroll
     help_rows: usize,
     storage: storageview::View,
+    hosts_view: hostsview::View,
     /// while `Overlay::Proc` shows it, and not after
     proc_page: Option<procpage::View>,
     menu_scroll: usize,
@@ -419,6 +423,7 @@ impl<'c> State<'c> {
             help_sel: 0,
             help_rows: btop::HELP_OPT_COUNT,
             storage: storageview::View::default(),
+            hosts_view: hostsview::View::default(),
             proc_page: None,
             menu_scroll: 0,
             menu_vmax: 0,

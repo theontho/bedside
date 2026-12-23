@@ -53,7 +53,9 @@ pub fn use_table(l: Layout, w: usize, h: usize, n: usize) -> bool {
     }
 }
 
-/// The energy at the wall over a period.
+/// The energy at the wall over a period (or GPU board energy alone when
+/// `gpu_only` is true, so the period view never presents GPU-only kWh as
+/// whole-host energy).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Energy {
     /// the period's start (the tag of the query)
@@ -63,6 +65,8 @@ pub struct Energy {
     pub covered_s: f64,
     /// true when any bucket used a software or battery-calibrated power model
     pub estimated: bool,
+    /// true when only discrete GPU board power was measured (no host/CPU rail)
+    pub gpu_only: bool,
 }
 
 // ------------------------------------------------------------- periods
@@ -124,18 +128,33 @@ pub(super) fn energy_of(info: &super::Info, interval_s: u32, r: &proto::RFrame, 
     };
     let names: Vec<String> = r.series.iter().map(|s| s.name.clone()).collect();
     let plan = crate::energy::WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), params);
-    let (mut j, mut cov, mut estimated) = (0.0, 0.0, false);
+    let (mut host_j, mut host_cov, mut estimated) = (0.0, 0.0, false);
+    let (mut gpu_j, mut gpu_cov) = (0.0, 0.0);
     for i in 0..r.nb as usize {
-        let Some(wl) = plan.eval(|k| r.series[k].avg(i)) else { continue };
         let c = crate::energy::answer_secs(r, i, interval_s);
-        if c <= 0.0 || !wl.w.is_finite() {
+        if c <= 0.0 {
             continue;
         }
-        j += wl.w * c;
-        cov += c;
-        estimated |= wl.method.is_model();
+        if plan.has_non_gpu_power(|k| r.series[k].avg(i)) {
+            let Some(wl) = plan.eval(|k| r.series[k].avg(i)) else { continue };
+            if !wl.w.is_finite() {
+                continue;
+            }
+            host_j += wl.w * c;
+            host_cov += c;
+            estimated |= wl.method.is_model();
+        } else if let Some(gw) = plan.gpu_sum(|k| r.series[k].avg(i)).filter(|w| w.is_finite()) {
+            gpu_j += gw * c;
+            gpu_cov += c;
+        }
     }
-    Energy { start, wh: j / 3600.0, covered_s: cov, estimated }
+    if host_cov > 0.0 {
+        Energy { start, wh: host_j / 3600.0, covered_s: host_cov, estimated, gpu_only: false }
+    } else if gpu_cov > 0.0 {
+        Energy { start, wh: gpu_j / 3600.0, covered_s: gpu_cov, estimated: false, gpu_only: true }
+    } else {
+        Energy { start, wh: 0.0, covered_s: 0.0, estimated: false, gpu_only: false }
+    }
 }
 
 /// The period view's request to one host (live, handshake done): every
@@ -216,13 +235,15 @@ fn matches(h: &FHost, needle: &str, privacy: u8) -> bool {
     privacy == 0 && h.name.to_lowercase().contains(needle)
 }
 
-/// The hosts to show: not hidden as duplicates, matching the filter, in
-/// the order picked (the hosts table's without one).
+/// The hosts to show: not hidden as duplicates, not folded into the compact
+/// offline strip, matching the filter, in the order picked (the hosts table's
+/// without one).
 pub(crate) fn order(f: &Fleet, privacy: u8) -> Vec<usize> {
     let needle = f.filter.to_lowercase();
-    let mut v: Vec<usize> = (0..f.hosts.len()).filter(|&i| !f.hosts[i].dup && matches(&f.hosts[i], &needle, privacy)).collect();
+    let folded = f.folded_hosts();
+    let mut v: Vec<usize> = (0..f.hosts.len()).filter(|&i| !f.hosts[i].dup && !folded.contains(&i) && matches(&f.hosts[i], &needle, privacy)).collect();
     if let Some(c) = f.sort {
-        let rows: Vec<Option<RowV>> = f.hosts.iter().map(|h| (!h.dup).then(|| row_v(h))).collect();
+        let rows: Vec<Option<RowV>> = f.hosts.iter().enumerate().map(|(i, h)| (!h.dup).then(|| row_v_in(f, i, h))).collect();
         sort_by_key(
             &mut v,
             |i| {
@@ -320,7 +341,7 @@ impl Col {
             Col::Host => 0,
             Col::State => 6,
             Col::Cpu | Col::Mem | Col::Gpu => 5,
-            Col::Power => 7,
+            Col::Power => 8,
             Col::Load | Col::Up => 6,
         }
     }
@@ -363,7 +384,8 @@ impl PCol {
         match self {
             PCol::Host => 0,
             PCol::Kwh => 8,
-            PCol::Watts | PCol::Hours => 7,
+            PCol::Watts => 8,
+            PCol::Hours => 7,
             PCol::Cost => 9,
         }
     }
@@ -372,18 +394,22 @@ impl PCol {
 /// One host's values in the table.
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) struct RowV {
-    /// 0 live, 1 connecting or loading, 2 quiet, 3 down, 4 auth failed
+    /// 0 live, 1 connecting/standby/disconnected, 2 quiet, 3 down, 4 auth failed
     pub state: u8,
     pub cpu: Option<f64>,
     pub mem: Option<f64>,
     pub watts: Option<f64>,
     pub watts_est: bool,
+    pub watts_gpu_only: bool,
     pub gpu: Option<f64>,
     pub load: Option<f64>,
     pub up: Option<f64>,
 }
 
-fn state_rank(h: &FHost) -> u8 {
+fn state_rank(h: &FHost, sibling_live: bool) -> u8 {
+    if h.is_disconnected() || (!h.is_live() && sibling_live) {
+        return 1;
+    }
     match h.state {
         HostState::AuthFailed | HostState::Version(_) => 4,
         HostState::Down => 3,
@@ -396,8 +422,9 @@ fn state_rank(h: &FHost) -> u8 {
     }
 }
 
-pub(super) fn row_v(h: &FHost) -> RowV {
-    let mut r = RowV { state: state_rank(h), ..RowV::default() };
+pub(super) fn row_v_in(f: &Fleet, hi: usize, h: &FHost) -> RowV {
+    let sibling_live = !h.is_live() && f.sibling_online(hi).is_some();
+    let mut r = RowV { state: state_rank(h, sibling_live), ..RowV::default() };
     // a host shown from the collector's copy has no current values
     if !h.have || h.copy_shown() {
         return r;
@@ -408,6 +435,7 @@ pub(super) fn row_v(h: &FHost) -> RowV {
     let pw = power_of(&h.info, &|n| d.get(n));
     r.watts = pw.total;
     r.watts_est = pw.estimated;
+    r.watts_gpu_only = pw.is_gpu_only();
     r.gpu = gpus_of(&h.info).filter_map(|g| d.get(&sf!(32, "{}.u", g.prefix))).reduce(f64::max);
     r.load = d.get("load1");
     if let Some(boot) = h.info.num("boot") {
@@ -433,7 +461,13 @@ fn up_str(s: f64) -> SBuf<16> {
 }
 
 /// The state column: (text, warn).
-fn state_short(h: &FHost) -> (SBuf<16>, bool) {
+fn state_short(h: &FHost, sibling_live: bool) -> (SBuf<16>, bool) {
+    if h.is_disconnected() {
+        return (sf!(16, "disc"), false);
+    }
+    if !h.is_live() && sibling_live {
+        return (sf!(16, "other"), false);
+    }
     match h.state {
         HostState::Live if h.have && h.live_seen => {
             let age = sys::mono_ns().saturating_sub(h.last_frame_ns) / 1_000_000_000;
@@ -449,6 +483,7 @@ fn state_short(h: &FHost) -> (SBuf<16>, bool) {
         HostState::AuthFailed => (sf!(16, "auth"), true),
         HostState::Version(_) => (sf!(16, "vers"), true),
         HostState::Down => (sf!(16, "down"), true),
+        HostState::Disconnected => (sf!(16, "disc"), false),
         HostState::Idle => (sf!(16, "idle"), false),
     }
 }
@@ -507,8 +542,8 @@ fn value_cell(s: &mut Screen, x: usize, y: usize, cw: usize, txt: &str, st: Styl
 
 /// A host's name cell: a state dot (an arrow on the host picked with the
 /// arrow keys), its number (1-9) and its name.
-fn host_cell(cx: &Ctx, s: &mut Screen, y: usize, cw: usize, h: &FHost, picked: bool) {
-    let (_, warn) = state_short(h);
+fn host_cell(cx: &Ctx, s: &mut Screen, y: usize, cw: usize, h: &FHost, sibling_live: bool, picked: bool) {
+    let (_, warn) = state_short(h, sibling_live);
     let live = h.state == HostState::Live && h.have && h.live_seen && !warn;
     let dot = if live {
         cx.pct_style(Some(0.0))
@@ -553,7 +588,7 @@ fn table_spark_span_ms(f: &Fleet, order: &[usize], sw: usize, symbol_cols: usize
     same
 }
 
-/// The table: a heading, one line per host, the footer.
+/// The table: a heading, one line per host, optional offline strip, the footer.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_table(
     f: &mut Fleet,
@@ -564,6 +599,7 @@ pub(super) fn draw_table(
     hover: Option<GraphHover>,
     mut graphs: Option<&mut GraphZones>,
     order: &[usize],
+    folded: &[usize],
 ) {
     let (w, hh) = (s.w, view_h(s));
     if w < 8 || hh == 0 {
@@ -571,8 +607,9 @@ pub(super) fn draw_table(
     }
     let footer = hh >= 3;
     let head = hh >= 2;
+    let has_strip = !folded.is_empty() && hh >= 5;
     let y0 = usize::from(head);
-    let room = hh - y0 - usize::from(footer);
+    let room = hh - y0 - usize::from(footer) - usize::from(has_strip);
     let mark_w = |h: &FHost| if h.copy_shown() { 7 } else { 0 };
     let host_want = order.iter().map(|&i| ulen(&f.hosts[i].label(cx.privacy)) + mark_w(&f.hosts[i])).max().unwrap_or(4).clamp(4, 28) + 3;
     let (cols, spare) = fit(w, host_want, &Col::PRIORITY, &Col::ALL, Col::width, Col::Host);
@@ -604,23 +641,26 @@ pub(super) fn draw_table(
     for (k, &hi) in order[first..first + shown].iter().enumerate() {
         let y = y0 + k;
         let h = &f.hosts[hi];
-        let r = row_v(h);
+        let sibling_live = !h.is_live() && f.sibling_online(hi).is_some();
+        let r = row_v_in(f, hi, h);
         for &(c, x, cw) in &cols {
             let (txt, st): (SBuf<24>, Style) = match c {
                 Col::Host => {
-                    host_cell(cx, s, y, cw, h, f.cursor == Some(h.idx));
+                    host_cell(cx, s, y, cw, h, sibling_live, f.cursor == Some(h.idx));
                     continue;
                 }
                 Col::State => {
-                    let (t, warn) = state_short(h);
+                    let (t, warn) = state_short(h, sibling_live);
                     (sf!(24, "{t}"), if warn { cx.warn_st() } else { cx.gtext() })
                 }
                 Col::Cpu => (pct(r.cpu), cx.pct_style(r.cpu)),
                 Col::Mem => (pct(r.mem), cx.pct_style(r.mem)),
                 Col::Gpu => (pct(r.gpu), cx.pct_style(r.gpu)),
-                Col::Power => {
-                    (r.watts.map_or(sf!(24, "-"), |v| sf!(24, "{}", watts_est_str(v, r.watts_est))), if r.watts.is_some() { Style::PLAIN } else { Style::DIM })
-                }
+                Col::Power => match r.watts {
+                    Some(v) if r.watts_gpu_only => (sf!(24, "GPU {}", super::super::watts_str(v)), cx.gtext()),
+                    Some(v) => (sf!(24, "{}", watts_est_str(v, r.watts_est)), Style::PLAIN),
+                    None => (sf!(24, "-"), Style::DIM),
+                },
                 Col::Load => (r.load.map_or(sf!(24, "-"), |l| if l >= 100.0 { sf!(24, "{l:.0}") } else { sf!(24, "{l:.1}") }), Style::PLAIN),
                 Col::Up => (r.up.map_or(sf!(24, "-"), |u| sf!(24, "{}", up_str(u))), cx.gtext()),
             };
@@ -657,6 +697,10 @@ pub(super) fn draw_table(
             ht.add(0, y, w, 1, Act::Host(h.idx));
         }
     }
+    if has_strip {
+        let sy = if footer { hh - 2 } else { hh - 1 };
+        super::draw_offline_strip(f, folded, cx, s, sy, hits.as_deref_mut());
+    }
     if footer {
         let fy = hh - 1;
         let (ab, bb) = more_counts(first, shown, order.len());
@@ -674,12 +718,22 @@ pub(super) fn draw_table(
             let mb = if f.extra > 0 { sf!(32, "+{} not shown", f.extra) } else { sf!(32, "") };
             let lb = if f.layout == Layout::Auto { "v cards" } else { "v auto" };
             let cb = if f.cursor.is_some() { "Enter opens" } else { "↑↓ pick a host" };
+            let off_n = f.offline_count();
+            let ob = if !folded.is_empty() {
+                sf!(24, "o offline ({})", folded.len())
+            } else if f.show_offline && off_n > 0 {
+                sf!(24, "o hide offline")
+            } else {
+                sf!(24, "")
+            };
             let segs = [
                 Hint::new("q quits"),
                 Hint::new(if f.filter.is_empty() { "" } else { &hb }).styled(cx.hi_st()),
                 Hint::act("f host view", Act::Key(b'f')),
                 Hint::act("e periods", Act::Key(b'e')),
                 Hint::act(lb, Act::Key(b'v')),
+                Hint::act(&ob, Act::Key(b'o')),
+                Hint::act("H hosts", Act::Key(b'H')),
                 Hint::act("/ filter", Act::Key(b'/')),
                 Hint::new(cb),
                 Hint::new(if f.filter.is_empty() { &hb } else { "" }),
@@ -737,6 +791,7 @@ pub(super) struct PRow {
     pub kwh: Option<f64>,
     pub watts: Option<f64>,
     pub watts_est: bool,
+    pub gpu_only: bool,
     pub cost: Option<f64>,
     pub cur: String,
     pub hours: Option<f64>,
@@ -745,13 +800,29 @@ pub(super) struct PRow {
 fn prow(h: &FHost, start: i64) -> PRow {
     let mut r = PRow { cur: h.info.get("currency").unwrap_or("$").to_string(), watts_est: h.info.get("power_method") == Some("model"), ..PRow::default() };
     if let Some(e) = h.energy.filter(|e| e.start == start) {
-        r.kwh = Some(e.wh / 1000.0);
-        r.hours = Some(e.covered_s / 3600.0);
+        r.kwh = (e.covered_s > 0.0).then_some(e.wh / 1000.0);
+        r.hours = (e.covered_s > 0.0).then_some(e.covered_s / 3600.0);
         r.watts = (e.covered_s > 0.0).then(|| e.wh * 3600.0 / e.covered_s);
-        r.watts_est |= e.estimated;
-        r.cost = h.info.num("price_per_kwh").map(|p| e.wh / 1000.0 * p);
+        r.gpu_only = e.gpu_only;
+        if e.gpu_only {
+            r.watts_est = false;
+            r.cost = None;
+        } else {
+            r.watts_est |= e.estimated;
+            r.cost = r.kwh.and_then(|k| h.info.num("price_per_kwh").map(|p| k * p));
+        }
     }
     r
+}
+
+fn gpu_kwh_str(k: f64) -> SBuf<24> {
+    if k < 10.0 {
+        sf!(24, "GPU {k:.2}")
+    } else if k < 100.0 {
+        sf!(24, "GPU {k:.1}")
+    } else {
+        sf!(24, "GPU {k:.0}")
+    }
 }
 
 fn kwh_str(k: f64) -> SBuf<24> {
@@ -808,8 +879,17 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
         let wait = |bit: u8| if pend & bit != 0 { sf!(24, "…") } else { sf!(24, "-") };
         let (txt, st): (SBuf<24>, Style) = match c {
             PCol::Host => return,
-            PCol::Kwh => (r.kwh.map_or(wait(PEND_ENERGY), |k| if r.watts_est { sf!(24, "≈{}", kwh_str(k)) } else { kwh_str(k) }), cx.warn_st()),
-            PCol::Watts => (r.watts.map_or(wait(PEND_ENERGY), |v| sf!(24, "{}", watts_est_str(v, r.watts_est))), Style::PLAIN),
+            PCol::Kwh => match r.kwh {
+                Some(k) if r.gpu_only => (gpu_kwh_str(k), cx.gtext()),
+                Some(k) if r.watts_est => (sf!(24, "≈{}", kwh_str(k)), cx.warn_st()),
+                Some(k) => (kwh_str(k), cx.warn_st()),
+                None => (wait(PEND_ENERGY), cx.warn_st()),
+            },
+            PCol::Watts => match r.watts {
+                Some(v) if r.gpu_only => (sf!(24, "GPU {}", super::super::watts_str(v)), cx.gtext()),
+                Some(v) => (sf!(24, "{}", watts_est_str(v, r.watts_est)), Style::PLAIN),
+                None => (wait(PEND_ENERGY), Style::PLAIN),
+            },
             PCol::Hours => (r.hours.map_or(wait(PEND_ENERGY), |v| if v < 10.0 { sf!(24, "{v:.1}h") } else { sf!(24, "{v:.0}h") }), cx.gtext()),
             PCol::Cost => (
                 r.cost.map_or(if r.kwh.is_some() { sf!(24, "-") } else { wait(PEND_ENERGY) }, |v| {
@@ -824,9 +904,10 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
     for (k, (hi, r)) in rows[first..first + shown].iter().enumerate() {
         let y = y0 + k;
         let h = &f.hosts[*hi];
+        let sibling_live = !h.is_live() && f.sibling_online(*hi).is_some();
         for &(c, x, cw) in &cols {
             if c == PCol::Host {
-                host_cell(cx, s, y, cw, h, f.cursor == Some(h.idx));
+                host_cell(cx, s, y, cw, h, sibling_live, f.cursor == Some(h.idx));
             } else {
                 cell(s, c, x, y, cw, r, h.pending);
             }
@@ -837,21 +918,25 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
     }
     if total {
         let y = hh - 1 - usize::from(footer);
-        let sum = |g: &dyn Fn(&PRow) -> Option<f64>| rows.iter().filter_map(|(_, r)| g(r)).reduce(|a, b| a + b);
-        let curs: Vec<&str> = rows.iter().filter(|(_, r)| r.cost.is_some()).map(|(_, r)| r.cur.as_str()).collect();
+        // Never mix GPU-only board energy into whole-host fleet totals.
+        let full_rows: Vec<&PRow> = rows.iter().filter(|(_, r)| !r.gpu_only).map(|(_, r)| r).collect();
+        let sum = |g: &dyn Fn(&PRow) -> Option<f64>| full_rows.iter().filter_map(|r| g(r)).reduce(|a, b| a + b);
+        let curs: Vec<&str> = full_rows.iter().filter(|r| r.cost.is_some()).map(|r| r.cur.as_str()).collect();
         let one_cur = curs.windows(2).all(|p| p[0] == p[1]);
         let t = PRow {
             kwh: sum(&|r| r.kwh),
             watts: sum(&|r| r.watts),
             watts_est: false,
+            gpu_only: false,
             cost: if one_cur { sum(&|r| r.cost) } else { None },
             cur: curs.first().copied().unwrap_or("$").to_string(),
             hours: None,
         };
+        let n_host = full_rows.len();
         for &(c, x, cw) in &cols {
             if c == PCol::Host {
-                let l = sf!(32, "Σ {} hosts", rows.len());
-                let l = if ulen(&l) <= cw { l } else { sf!(32, "Σ {}", rows.len()) };
+                let l = if n_host < rows.len() { sf!(32, "Σ {n_host}/{} hosts", rows.len()) } else { sf!(32, "Σ {} hosts", rows.len()) };
+                let l = if ulen(&l) <= cw { l } else { sf!(32, "Σ {n_host}") };
                 s.text(0, y, &l, Style::BOLD, cw);
             } else if c == PCol::Cost && !one_cur {
                 s.text(x + cw.saturating_sub(5), y, "mixed", Style::DIM, cw.min(5));
@@ -940,6 +1025,12 @@ impl Fleet {
                     Layout::Auto => Layout::Table,
                     _ => Layout::Auto,
                 };
+                true
+            }
+            b'o' if !self.period_on => {
+                self.show_offline = !self.show_offline;
+                self.scroll = 0;
+                self.tscroll = Default::default();
                 true
             }
             b'<' | b'>' => {
@@ -1110,7 +1201,7 @@ mod tests {
     use super::*;
 
     fn fleet(n: usize) -> Fleet {
-        let list: Vec<CfgHost> = (0..n).map(|i| CfgHost { name: format!("h{i:02}"), addr: "/nonexistent".into(), token: String::new() }).collect();
+        let list: Vec<CfgHost> = (0..n).map(|i| CfgHost { name: format!("h{i:02}"), addr: "/nonexistent".into(), ..Default::default() }).collect();
         Fleet::new(&list)
     }
 
@@ -1392,7 +1483,7 @@ mod tests {
             live(&mut f, i, &format!("host-{i:02}"), 5.0, 30.0, Some(50.0));
             let h = &mut f.hosts[i];
             h.info.set(format!("host=host-{i:02}\nprice_per_kwh=0.25\ncurrency=$\n").as_bytes());
-            h.energy = Some(Energy { start, wh: 1000.0 * (i + 1) as f64, covered_s: 36000.0, estimated: false });
+            h.energy = Some(Energy { start, wh: 1000.0 * (i + 1) as f64, covered_s: 36000.0, estimated: false, gpu_only: false });
         }
         assert!(f.on_key(b'e'));
         assert!(f.period_on);
@@ -1497,7 +1588,7 @@ mod tests {
         assert!(t.contains("30%"), "{t}");
         f.period_on = true;
         f.hosts[0].info.set(b"host=box\nprice_per_kwh=9e9\ncurrency=CHF\n");
-        f.hosts[0].energy = Some(Energy { start: period_start(1, sys::now()), wh: 5000.0, covered_s: 3600.0, estimated: false });
+        f.hosts[0].energy = Some(Energy { start: period_start(1, sys::now()), wh: 5000.0, covered_s: 3600.0, estimated: false, gpu_only: false });
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         let t = line(&s, 2);
@@ -1611,5 +1702,80 @@ mod tests {
         assert_eq!(s.clipped, 0);
         let hover_hdr = line(&s, 0);
         assert!(hover_hdr.contains("┆ ") && hover_hdr.contains("linux-1") && !hover_hdr.contains("cpu history"), "table hover:\n{hover_hdr}");
+    }
+
+    /// Issue #311: GPU-only power is qualified in fleet cards, table and period
+    /// view, and excluded from whole-host fleet Σ energy totals.
+    #[test]
+    fn gpu_only_power_is_qualified_and_excluded_from_host_totals() {
+        let mut f = fleet(2);
+        // Host 0: whole-host power (p.sys = 100 W)
+        let h0 = &mut f.hosts[0];
+        h0.dir.set_all([("cpu", 1), ("mem.total", 1), ("mem.used", 1), ("p.sys", 1)].into_iter());
+        h0.dir.vals = vec![25, 16000, 8000, 100];
+        h0.info.set(b"host=mac-mini\nprice_per_kwh=0.50\ncurrency=$\n");
+        h0.have = true;
+        h0.live_seen = true;
+        h0.state = HostState::Live;
+        h0.last_frame_ns = sys::mono_ns();
+
+        // Host 1: GPU-only power (g0.pw = 133 W, no CPU/system rail)
+        let h1 = &mut f.hosts[1];
+        h1.dir.set_all([("cpu", 1), ("mem.total", 1), ("mem.used", 1), ("g0.u", 1), ("g0.pw", 1)].into_iter());
+        h1.dir.vals = vec![40, 64000, 20000, 60, 133];
+        h1.info.set(b"host=minipc\nos=windows\ngpu.g0=RTX 3090\nprice_per_kwh=0.50\ncurrency=$\n");
+        h1.have = true;
+        h1.live_seen = true;
+        h1.state = HostState::Live;
+        h1.last_frame_ns = sys::mono_ns();
+
+        // 1. Cards: ↯GPU 133W (not bare ↯133W)
+        f.layout = Layout::Cards;
+        let mut s = Screen::default();
+        s.resize(120, 24);
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        let cards = all(&s);
+        assert!(cards.contains("↯100W") && cards.contains("↯GPU 133W"), "cards:\n{cards}");
+
+        // 2. Table: GPU 133W (not bare 133W)
+        f.layout = Layout::Table;
+        s.resize(120, 10);
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        let tbl = all(&s);
+        assert!(tbl.contains("GPU 133W") && tbl.contains("100W"), "table:\n{tbl}");
+
+        // 3. Period energy_of: GPU-only buckets compute true GPU board Wh (no baseline inflation) and set gpu_only
+        let start = period_start(1, sys::now());
+        let mk_rf = |name: &str, watts: f64| {
+            let mut r = energy_answer(start, 900, 4, watts, 900);
+            r.series[0].name = name.into();
+            r
+        };
+        let e_full = energy_of(&f.hosts[0].info, 1, &mk_rf("p.sys", 100.0), start);
+        let e_gpu = energy_of(&f.hosts[1].info, 1, &mk_rf("g0.pw", 50.0), start);
+        assert!(!e_full.gpu_only && (e_full.wh - 100.0).abs() < 1e-6, "{e_full:?}");
+        assert!(e_gpu.gpu_only && (e_gpu.wh - 50.0).abs() < 1e-6, "GPU-only Wh should not add baseline/PSU: {e_gpu:?}");
+
+        // GPU board power + battery discharge (no CPU/system rail): WallPlan::eval
+        // picks GPU before battery fallback, so period energy must still be gpu_only.
+        let mut r_gpu_batt = mk_rf("g0.pw", 50.0);
+        let mut batt_s = mk_rf("batt.w", -30.0).series.remove(0);
+        batt_s.name = "batt.w".into();
+        r_gpu_batt.series.push(batt_s);
+        let e_gpu_batt = energy_of(&f.hosts[1].info, 1, &r_gpu_batt, start);
+        assert!(e_gpu_batt.gpu_only && (e_gpu_batt.wh - 50.0).abs() < 1e-6, "{e_gpu_batt:?}");
+
+        f.hosts[0].energy = Some(e_full);
+        f.hosts[1].energy = Some(e_gpu);
+        f.period_on = true;
+        s.resize(100, 10);
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        let per = all(&s);
+        // GPU-only row is qualified with GPU 0.05 / GPU 50W and no host cost; Σ sums only the 1 full host (0.100 kWh, 100W, $0.05)
+        assert!(per.contains("GPU 0.05") && per.contains("GPU 50W"), "period GPU row:\n{per}");
+        assert!(per.contains("Σ 1/2 hosts") && per.contains("0.100") && per.contains("$0.05"), "period Σ total:\n{per}");
     }
 }

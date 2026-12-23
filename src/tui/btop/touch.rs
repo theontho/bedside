@@ -464,6 +464,22 @@ pub(crate) fn draw_touch_menu(st: &mut State, cx: &Ctx, s: &mut Screen) {
             cx.title_st(),
             Some(Act::HelpOpt(10)),
         );
+        if cfg!(feature = "net") && st.hosts.len() > 1 {
+            let disc_n = st.hosts.iter().skip(1).filter(|h| h.disconnected).count();
+            let h_sub = if disc_n > 0 { sf!(24, "{disc_n} disconnected") } else { sf!(24, "{} configured", st.hosts.len() - 1) };
+            touch_tile(
+                cx,
+                &mut v,
+                &mut hits,
+                Rect { x: half, y, w: r_w, h: row_h },
+                "H",
+                "HOSTS",
+                Some(&h_sub),
+                if disc_n > 0 { th.hi_fg } else { th.net_box },
+                cx.title_st(),
+                Some(Act::MenuDo(b'H')),
+            );
+        }
         y += row_h;
     }
     {

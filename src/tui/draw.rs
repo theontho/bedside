@@ -153,8 +153,8 @@ impl State<'_> {
         // `?` over whichever view is shown (not over the touch menu, nor a
         // window too small for any view)
         let full = self.draw_view(cx, s);
-        // the storage page captures keys, so it shows even over "too small"
-        if (full && self.overlay == Overlay::Help) || matches!(self.overlay, Overlay::Storage | Overlay::Proc) {
+        // the storage, hosts and proc overlays capture keys, so show even over "too small"
+        if (full && self.overlay == Overlay::Help) || matches!(self.overlay, Overlay::Storage | Overlay::Hosts | Overlay::Proc) {
             self.draw_overlays(cx, s);
         }
         if let Some(text) = self.goto.as_deref() {
@@ -246,6 +246,9 @@ impl State<'_> {
             }
             let figs = storageview::from_info(|k| self.info.get(k).map(str::to_string));
             storageview::draw(&self.storage, cx, s, &mut hits, &self.host_name(), figs, sys::now());
+        } else if self.overlay == Overlay::Hosts {
+            let rows = self.hosts_rows(cx.privacy);
+            hostsview::draw(&self.hosts_view, &rows, cx, s, &mut hits);
         } else if self.overlay == Overlay::Help {
             self.help_rows = btop::draw_help_overlay(self, cx, s, &mut hits);
         } else if let Some(p) = self.proc_page.as_ref().filter(|_| cx.privacy == 0) {

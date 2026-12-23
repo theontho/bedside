@@ -36,8 +36,8 @@ that row back to the view.
 | Key | Action |
 |---|---|
 | `q` | quit |
-| `?` | help and options over any view: the keys of the view shown and the options (saved on change); in it `0` `1` `2` pick a panel preset (defaults, CPU and processes, everything but processes and sensors) and `S` opens the storage page |
-| `tab` / `shift-tab` | switch host (or press `f` for fleet view, where `1`–`9`, a click, or the arrows and `Enter` open a host) |
+| `?` | help and options over any view: the keys of the view shown and the options (saved on change); in it `0` `1` `2` pick a panel preset (defaults, CPU and processes, everything but processes and sensors), `H` manages hosts (disconnect/reconnect), and `S` opens the storage page |
+| `tab` / `shift-tab` | switch host, skipping manually disconnected hosts (or press `f` for fleet view, where `1`–`9`, a click, or the arrows and `Enter` open a host) |
 | `+` / `z` | zoom in; with the pointer on a zoomed graph, on the time under it (so do a click there and `Enter`) |
 | `-` / `Z` | zoom out (live → 1h → 1d → 1w → 1mo → 3mo → 1y; a level reads the coarsest tier with a value per graph dot: on windows up to 336 columns the 1-minute tier for 1d and the 15-minute one from 1w on). Not past the level that already shows all of the host's history: the status line says when it starts, and a window that starts before the data says `since 11-04` in its label |
 | `←` / `→`, or `h` / `l` | scroll back and forth |
@@ -47,12 +47,15 @@ that row back to the view.
 | `b` | ports view: every listening TCP and UDP socket with its pid, program and command line (in it, `o` `n` sort by port or program, the same key again reverses; `/` filters as you type, on what is shown; `Esc` clears the filter, then goes back) |
 | `f` | fleet view |
 | `v` | fleet view: cards or a table with one line per host; by default the table when the cards do not fit (`v` picks the other one, `v` again goes back to choosing by size) |
+| `o` | fleet view: toggle showing long-offline, manually disconnected, and dual-boot standby hosts inline vs folded into the compact offline strip |
+| `H` | hosts settings (from fleet view or `?` help): inspect every host's state and disconnect or manually reconnect remote hosts (auto-saved as `disconnected = true` in `config.toml`) |
+| `D` | fleet view: disconnect or manually reconnect the picked host (`▶`) |
 | `n` `s` `c` `m` `w` `g` `l` `u` | fleet view: sort the hosts (cards and table) by name, state, CPU, memory, power, GPU, load or uptime; `<` / `>` step through every column, a click on a table heading sorts by it; the same key again reverses the order |
 | `/` | fleet view: show only hosts whose name holds the text typed (`Enter` keeps it, `Esc` clears it) |
 | `e` | fleet view: energy and cost per host over a period (in it, `d` switches between today and the last 7 or 30 days, `n` `w` `c` sort by name, kWh, cost) |
 | `↑` `↓` `←` `→`, `Enter` | fleet view: pick a host (`▶`), open it; `Esc` drops the pick |
 | `p` | privacy level for screenshots |
-| `r` | reconnect now |
+| `r` | reconnect now (in fleet view: immediately retry all non-disconnected offline hosts; on a disconnected single host: reconnect it) |
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy; `T` by cumulative CPU time, TIME+ (only the keys the host offers); the active key again (or a tap on its tag) reverses the order |
 | `Enter` | detail card of the selected process (or selected group in Group mode): totals (TIME+, disk and network bytes), per-process GPU % and VRAM (`gpu_mem`), Linux cgroup/systemd unit (`cgroup`) or Windows service host (`service <name>`), the ports it listens on (`listens tcp :80 · udp 127.0.0.1:53`, in boxes 16 rows or taller) and, on the local host, nice, open files and sockets (or Windows handles, working set, private working set, swap/commit and context switches), memory split (Linux private/file/shared/swap; macOS resident/footprint, threads and context switches), architecture (Apple/Rosetta 2 on macOS; ARM64/Prism/x64/x86 on Windows) and idle wakeups (macOS); in Group mode shows summed metrics and top member PIDs |
 | `K` / `X` | local host only, after a `y`: SIGTERM the selected process / signal menu (`1`–`6` TERM KILL HUP INT STOP CONT, `0` any other signal, typed by name or number and `Enter`, `+`/`-` renice by 5; on Windows end, suspend, resume and priority) |
