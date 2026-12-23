@@ -3132,6 +3132,16 @@ beta = \"100.64.0.11:7777\"\n",
     assert_eq!(rows[0].status, "live (!HELPER)");
     assert!(rows[0].live && rows[0].warn);
 
+    // Near-full filesystem (>= 95%) overrides advisory `!HELPER` and surfaces `live (!DISK)` with live=true, warn=true;
+    // dropping below 95% restores `!HELPER` cleanly.
+    st.dir.set_all([("fs.root.size", 1), ("fs.root.used", 1)].into_iter());
+    st.dir.vals = vec![1000, 960];
+    let rows_disk = st.hosts_rows(0);
+    assert_eq!(rows_disk[0].status, "live (!DISK)");
+    assert!(rows_disk[0].live && rows_disk[0].warn);
+    st.dir.vals = vec![1000, 940];
+    assert_eq!(st.hosts_rows(0)[0].status, "live (!HELPER)");
+
     // 1. Pressing `m` on local host (idx 0) is rejected cleanly.
     st.hosts_select_host(0);
     assert!(st.on_keys(b"m"));

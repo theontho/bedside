@@ -365,7 +365,7 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
         if show_addr {
             in_.text(s, x_addr, y, cut(&row.addr, addr_w), Style { fg: th.graph_text, bg, bold: false, dim: row.disconnected });
         }
-        in_.text(s, x_status, y, cut(&row.status, status_w), stat_st);
+        in_.text(s, x_status, y, fit_status(&row.status, status_w), stat_st);
 
         let (act_txt, act_st) = if row.is_local {
             ("(local)", Style { fg: th.graph_text, bg, bold: false, dim: true })
@@ -493,6 +493,29 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
             }
         }
     }
+}
+
+/// Fit a status string into `room` columns, preserving any `(!BADGE)` health
+/// alert suffix (e.g. `live (!DISK)` / `local (!DISK)` -> `!DISK`) when narrow
+/// modals would otherwise truncate the status before the warning badge.
+fn fit_status(status: &str, room: usize) -> &str {
+    if ulen(status) <= room {
+        return status;
+    }
+    if let Some(badge) = status.split_once(" (!").and_then(|(_, rest)| rest.strip_suffix(')')) {
+        let tag = &status[status.len() - badge.len() - 2..status.len() - 1];
+        if ulen(tag) <= room {
+            return tag;
+        }
+        let compact = match tag {
+            "!SMART" => "!SMRT",
+            "!DISK" => "!DSK",
+            "!HELPER" => "!HLPR",
+            _ => tag,
+        };
+        return cut(compact, room);
+    }
+    cut(status, room)
 }
 
 fn unicode_char_width(c: char) -> usize {
@@ -825,6 +848,56 @@ mod tests {
             assert_eq!(ns.clipped, 0, "{sw}x{sh}");
             let nout = screen_lines(&ns).join("\n");
             assert!(nout.contains("gpu-box▏"), "draft + cursor must stay visible with long hostname at {sw}x{sh}:\n{nout}");
+        }
+    }
+
+    #[test]
+    fn live_disk_warning_renders_in_warn_style_and_preserves_cluster_live_sort() {
+        let mut local_disk = row(0, "local", "/tmp/bedside.sock", "", "local (!DISK)", false, true, true);
+        local_disk.warn = true;
+        let mut live_disk = row(2, "win-minipc", "100.77.201.81:7777", "minipc", "live (!DISK)", false, false, true);
+        live_disk.warn = true;
+        let rows = cluster_rows(vec![
+            local_disk,
+            row(1, "lin-minipc", "100.86.204.19:7777", "minipc", "standby (win-minipc)", false, false, false),
+            live_disk,
+            row(3, "lin-nas", "100.109.19.22:7777", "", "live", false, false, true),
+        ]);
+        // live (!DISK) keeps live=true so it sorts first in its multi-boot cluster ahead of standby.
+        assert_eq!(rows[1].name, "win-minipc");
+        assert_eq!(rows[1].cluster, ClusterPos::First);
+        assert_eq!(rows[2].name, "lin-minipc");
+        assert_eq!(rows[2].cluster, ClusterPos::Last);
+
+        let cx = Ctx::DEFAULT;
+        let v = View::default();
+        for (sw, sh, expect) in [(100, 24, "live (!DISK)"), (56, 20, "live (!DISK)"), (32, 16, "!DISK"), (24, 12, "!DISK")] {
+            let mut s = Screen::default();
+            s.resize(sw, sh);
+            let mut hits = Hits::default();
+            draw(&v, &rows, &cx, &mut s, &mut hits);
+            assert_eq!(s.clipped, 0, "{sw}x{sh}");
+            let out = screen_lines(&s).join("\n");
+            assert!(out.contains(expect), "missing {expect} at {sw}x{sh}:\n{out}");
+            if sw >= 56 {
+                assert!(out.contains("local (!DISK)"), "missing local (!DISK) at {sw}x{sh}:\n{out}");
+            }
+            // Verify the status badge is painted in warn_st (fg == th.available.e).
+            let needle: Vec<char> = expect.chars().collect();
+            let mut count_warn = 0;
+            for y in 0..s.h {
+                let line = &s.back[y * s.w..(y + 1) * s.w];
+                for x in 0..=s.w.saturating_sub(needle.len()) {
+                    if line[x..x + needle.len()].iter().map(|c| c.ch).eq(needle.iter().copied()) {
+                        assert_eq!(line[x].st.fg, cx.warn_st().fg, "{expect} must use warn style at {sw}x{sh}");
+                        count_warn += 1;
+                    }
+                }
+            }
+            assert!(count_warn >= 1, "failed to locate {expect} cells at {sw}x{sh}");
+            if sw <= 32 {
+                assert!(count_warn >= 2, "both local (!DISK) and live (!DISK) should stay readable at {sw}x{sh}:\n{out}");
+            }
         }
     }
 }

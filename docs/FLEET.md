@@ -62,15 +62,17 @@ host is told to upgrade itself.
 CPU, GPU and RAM meters with short histories, a CPU graph with the GPU
 mirrored below when there is room, power, battery, any active hardware,
 storage, thermal or privileged-helper health alert (`!ZFS`, `!RAID`,
-`!SMART`, `!UV`, `!THRM`, `!HELPER`, degrading or dropping cleanly on
-narrow cards so power and utilization are never crowded out) and the live
+`!SMART`, `!UV`, `!THRM`, `!DISK` for filesystems `>= 95%` full, `!HELPER`,
+degrading or dropping cleanly on narrow cards so power and utilization are
+never crowded out) and the live
 graph timespan (`live 2m36s`, computed from the rendered graph width and that
 host's own sample interval, degrading cleanly on narrow cards) in the
 top border, the CPU and GPU models in the bottom one (`Ryzen 5 5600X
 6-Core · RTX 3090`; the CPU's alone when both do not fit; offline
 collector-copy and paused/stale cards show their graph's timespan on the
 right of the bottom border, replaced while hovering), and a
-line with network, busiest disk, hottest sensor, load and the busiest
+line with network, near-full filesystem usage (`>= 95%`), busiest disk,
+hottest sensor, load and the busiest
 process. The arrow keys pick a host (`▶`, in the cards, the table and the
 period view) and `Enter` opens it; `Enter` also opens the only host a
 filter leaves. The view keeps its own connections with backoff from 2 s doubling up to
@@ -97,8 +99,8 @@ clustered side-by-side with a visual connector and badge), and `r` to retry
 every non-disconnected, non-standby offline host immediately (manually
 disconnected hosts and paused standby siblings of a live host stay quiet). Press `H` (also available from `?` help and the mobile touch
 menu) to open the Hosts settings overlay, inspect every host's status
-(including live health warnings such as `live (!SMART)`, `live (!THRM)` or
-`live (!HELPER)` in warning colour), edit a remote host's multi-boot
+(including live health warnings such as `live (!SMART)`, `live (!THRM)`,
+`live (!DISK)` or `live (!HELPER)` in warning colour), edit a remote host's multi-boot
 `machine` group inline (`m`, `Enter` saves & re-clusters immediately,
 empty clears, `Esc` cancels; disabled at privacy `>= 1`), and
 disconnect or reconnect remote hosts (`Enter`/`Space` toggles, `d`
@@ -107,7 +109,7 @@ disconnects, `c` reconnects, `r` retries offline, or click/tap a row);
 
 When the cards do not fit, the view shows a table instead, one line per
 host: a state dot, its number (`1`-`9` open it), state (showing `!ZFS`,
-`!RAID`, `!SMRT`, `!UV`, `!THRM` or `!HLPR` in warning colour when a live host reports
+`!RAID`, `!SMRT`, `!UV`, `!THRM`, `!DSK` or `!HLPR` in warning colour when a live host reports
 an alert, `other` for a multi-boot standby sibling, `disc` for a manually
 disconnected host, and sorting alerting hosts above healthy ones under state sort `s`),
 CPU, memory, power (showing `GPU 29W` in the table and `↯GPU 29W` on cards

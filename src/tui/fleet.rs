@@ -1679,6 +1679,34 @@ pub(crate) fn helper_degraded(info: &Info) -> bool {
     })
 }
 
+/// Filesystem capacity usage threshold (%) that triggers the `!DISK` / `!DSK`
+/// health alert across Fleet cards, Fleet table, and `H` Hosts modal.
+pub(crate) const DISK_WARN_PCT: f64 = 95.0;
+
+/// Highest reported filesystem capacity usage percentage (`fs.<label>.used` /
+/// `fs.<label>.size`), or `None` when no valid filesystem series exist.
+pub(crate) fn max_fs_usage_pct(dir: &Dir) -> Option<f64> {
+    let mut max_pct: Option<f64> = None;
+    for name in &dir.names {
+        let Some(label) = name.strip_prefix("fs.").and_then(|x| x.strip_suffix(".size")) else {
+            continue;
+        };
+        if label.is_empty() {
+            continue;
+        }
+        let Some(size) = dir.get(name).filter(|&v| v.is_finite() && v > 0.0) else {
+            continue;
+        };
+        let used = if label.len() <= 120 { dir.get(&sf!(128, "fs.{label}.used")) } else { dir.get(&format!("fs.{label}.used")) };
+        let Some(used) = used.filter(|&v| v.is_finite() && v >= 0.0) else {
+            continue;
+        };
+        let pct = (100.0 * used / size).clamp(0.0, 100.0);
+        max_pct = Some(max_pct.map_or(pct, |cur| cur.max(pct)));
+    }
+    max_pct
+}
+
 /// Compact hardware/storage/power/helper health anomaly badge from a live
 /// host's `info` and `dir`: `(card_badge, table_state_badge)`. Returns `None`
 /// when healthy.
@@ -1706,6 +1734,9 @@ pub(crate) fn health_alert_of(info: &Info, dir: &Dir) -> Option<(&'static str, &
     if dir.get("thermal").is_some_and(|v| v >= 2.0) {
         return Some(("!THRM", "!THRM"));
     }
+    if max_fs_usage_pct(dir).is_some_and(|p| p >= DISK_WARN_PCT) {
+        return Some(("!DISK", "!DSK"));
+    }
     if helper_degraded(info) {
         return Some(("!HELPER", "!HLPR"));
     }
@@ -1716,7 +1747,7 @@ pub(crate) fn health_alert_of(info: &Info, dir: &Dir) -> Option<(&'static str, &
 /// host: `(card_badge, table_state_badge)`. Returns `None` when healthy or
 /// offline.
 pub(super) fn health_alert(h: &FHost) -> Option<(&'static str, &'static str)> {
-    if !h.have || h.copy_shown() {
+    if !h.is_live() {
         return None;
     }
     health_alert_of(&h.info, &h.dir)
@@ -2202,11 +2233,13 @@ fn ram_row(s: &mut Screen, g: Reg, d: &Dir) {
 }
 
 /// "▼ 38K/s ▲ 14K/s · disk 12% · max 76°C · load 11.8", parts that do not
-/// fit are left out.
+/// fit are left out. Near-full filesystems (`>= 95%`) surface `fs 96%` and
+/// saturated disk I/O (`>= 95%`) highlights `disk 96%` with `pct_style`,
+/// prioritized ahead of routine stats on narrow cards.
 fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
     let cx = g.cx;
     let d = &h.dir;
-    let mut parts: Vec<super::SBuf<48>> = Vec::new();
+    let mut parts: Vec<(super::SBuf<48>, Style, bool)> = Vec::with_capacity(6);
     let mut disk: Option<f64> = None;
     let mut tmax: Option<f64> = None;
     for name in &d.names {
@@ -2223,37 +2256,61 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
     }
     // network: physical interfaces only (as the main view's totals)
     if let Some((rx, tx)) = super::phys_net(&h.info, &d.names, &|n| d.get(n)) {
-        parts.push(sf!(48, "▼{} ▲{}", cx.human(rx, "/s"), cx.human(tx, "/s")));
+        parts.push((sf!(48, "▼{} ▲{}", cx.human(rx, "/s"), cx.human(tx, "/s")), Style::PLAIN, false));
+    }
+    if let Some(fp) = max_fs_usage_pct(d).filter(|&p| p >= DISK_WARN_PCT) {
+        parts.push((sf!(48, "fs {fp:.0}%"), cx.pct_style(Some(fp)), true));
     }
     if let Some(u) = disk {
-        parts.push(sf!(48, "disk {u:.0}%"));
+        let high = u >= DISK_WARN_PCT;
+        let st = if high { cx.pct_style(Some(u)) } else { Style::PLAIN };
+        parts.push((sf!(48, "disk {u:.0}%"), st, high));
     }
     if let Some(c) = tmax {
-        parts.push(sf!(48, "max {c:.0}°C"));
+        parts.push((sf!(48, "max {c:.0}°C"), Style::PLAIN, false));
     }
     if let Some(l) = d.get("load1") {
-        parts.push(sf!(48, "load {l:.1}"));
+        parts.push((sf!(48, "load {l:.1}"), Style::PLAIN, false));
     }
     // the busiest process (its name hidden at privacy 2)
     if !h.top_name.is_empty()
         && let Some(cpu) = h.top_cpu
     {
-        parts.push(if cx.privacy >= 2 {
-            sf!(48, "top {:.0}%", cpu)
-        } else {
-            sf!(48, "top {} {:.0}%", cx.program(&h.top_name, if h.top_home { "~/" } else { "" }), cpu)
-        });
+        parts.push((
+            if cx.privacy >= 2 {
+                sf!(48, "top {:.0}%", cpu)
+            } else {
+                sf!(48, "top {} {:.0}%", cx.program(&h.top_name, if h.top_home { "~/" } else { "" }), cpu)
+            },
+            Style::PLAIN,
+            false,
+        ));
+    }
+    // Keep natural order when everything fits; on narrow cards, reserve room
+    // for high-disk warnings before routine network/sensor/load stats.
+    let mut keep = [false; 6];
+    let mut used = 0;
+    for pass in [true, false] {
+        for (i, (p, _, is_warn)) in parts.iter().enumerate() {
+            if *is_warn != pass {
+                continue;
+            }
+            let need = ulen(p) + if used > 0 { 3 } else { 0 };
+            if used + need <= g.r.w {
+                keep[i] = true;
+                used += need;
+            }
+        }
     }
     let mut x = 0;
-    for (i, p) in parts.iter().enumerate() {
-        let sep = if i > 0 { 3 } else { 0 };
-        if x + sep + ulen(p) > g.r.w {
+    for (i, (p, st, _)) in parts.iter().enumerate() {
+        if !keep[i] {
             continue;
         }
-        if i > 0 && x > 0 {
+        if x > 0 {
             x += g.text(s, x, 0, " · ", cx.gtext());
         }
-        x += g.text(s, x, 0, p, Style::PLAIN);
+        x += g.text(s, x, 0, p, *st);
     }
 }
 
@@ -3819,5 +3876,185 @@ pub(crate) mod tests {
         assert_eq!(s.clipped, 0);
         let tbl: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
         assert!(tbl.contains("!HLPR") && tbl.contains("!THRM") && !tbl.contains("stale-mac") && !tbl.contains("hot-box"), "{tbl}");
+    }
+
+    #[test]
+    fn fleet_high_disk_warning_threshold_priority_cards_table_and_hosts_modal() {
+        let make_dir = |fs: &[(&str, i64, i64)], thermal: i64, disk_busy: i64| {
+            let mut entries: Vec<(String, u32)> = vec![("cpu".into(), 1), ("thermal".into(), 1), ("d.nvme0n1.u".into(), 1)];
+            let mut vals: Vec<i64> = vec![20, thermal, disk_busy];
+            for &(lbl, used, size) in fs {
+                entries.push((format!("fs.{lbl}.size"), 1));
+                vals.push(size);
+                entries.push((format!("fs.{lbl}.used"), 1));
+                vals.push(used);
+            }
+            let mut d = Dir::default();
+            d.set_all(entries.iter().map(|(n, sc)| (n.as_str(), *sc)));
+            d.vals = vals;
+            d
+        };
+
+        let mut clean_info = Info::default();
+        clean_info.set(b"host=nas\nsmart.nvme0=ok\nzfs.tank=ONLINE\n");
+
+        // 1. Threshold boundary: < 95% (94%, 94.9%) stays quiet even if disk I/O busy is 96%;
+        //    >= 95% (95%, 96%, 100%) triggers ("!DISK", "!DSK"); malformed/zero-size ignored.
+        let d94 = make_dir(&[("root", 940, 1000)], 0, 96);
+        assert_eq!(max_fs_usage_pct(&d94), Some(94.0));
+        assert_eq!(health_alert_of(&clean_info, &d94), None);
+
+        let d949 = make_dir(&[("root", 949, 1000)], 0, 0);
+        assert_eq!(health_alert_of(&clean_info, &d949), None);
+
+        for (used, size, want) in [(950, 1000, 95.0), (960, 1000, 96.0), (1000, 1000, 100.0)] {
+            let d = make_dir(&[("root", 400, 1000), ("data", used, size)], 0, 0);
+            assert_eq!(max_fs_usage_pct(&d), Some(want));
+            assert_eq!(health_alert_of(&clean_info, &d), Some(("!DISK", "!DSK")), "used={used}/{size}");
+        }
+
+        // Zero-size and empty-label entries never panic or produce false positives.
+        let d_bad = make_dir(&[("", 999, 1000), ("zero", 100, 0)], 0, 0);
+        assert_eq!(max_fs_usage_pct(&d_bad), None);
+        assert_eq!(health_alert_of(&clean_info, &d_bad), None);
+
+        // 2. Priority ordering: !SMART > !THRM > !DISK > !HELPER.
+        let d96 = make_dir(&[("root", 960, 1000)], 0, 10);
+        let mut helper_info = Info::default();
+        helper_info.set(b"host=nas\nnote.helper=stale\n");
+        assert_eq!(health_alert_of(&helper_info, &d96), Some(("!DISK", "!DSK")), "!DISK beats !HELPER");
+
+        let d96_thrm = make_dir(&[("root", 960, 1000)], 2, 10);
+        assert_eq!(health_alert_of(&helper_info, &d96_thrm), Some(("!THRM", "!THRM")), "!THRM beats !DISK");
+
+        let mut smart_info = Info::default();
+        smart_info.set(b"host=nas\nsmart.nvme0=warn(0x04)\nnote.helper=stale\n");
+        assert_eq!(health_alert_of(&smart_info, &d96_thrm), Some(("!SMART", "!SMRT")), "!SMART beats !THRM and !DISK");
+
+        // 3. Fleet cards (wide & narrow), footer highlight, table, state sort, privacy, and H Hosts summary.
+        let mut f = Fleet::new(&hosts(&[("healthy-nas", "127.0.0.1:1"), ("full-nas", "127.0.0.1:2"), ("busy-nas", "127.0.0.1:3")]));
+        for i in 0..3 {
+            seed_hover_host(&mut f, i, b'g', 1, sys::now(), 25.0, 5.0);
+        }
+        let add_series = |h: &mut FHost, name: &str, val: i64| {
+            if let Some(&idx) = h.dir.map.get(name) {
+                h.dir.vals[idx] = val;
+            } else {
+                let idx = h.dir.names.len();
+                h.dir.names.push(name.into());
+                h.dir.scales.push(1);
+                h.dir.vals.push(val);
+                h.dir.map.insert(name.into(), idx);
+            }
+        };
+        f.hosts[0].info.set(b"host=healthy-nas\nif.eno1=ether\ninterval=1\n");
+        add_series(&mut f.hosts[0], "fs.root.size", 1000);
+        add_series(&mut f.hosts[0], "fs.root.used", 940);
+        add_series(&mut f.hosts[0], "d.nvme0n1.u", 12);
+
+        f.hosts[1].info.set(b"host=full-nas\nif.eno1=ether\ninterval=1\n");
+        add_series(&mut f.hosts[1], "fs.root.size", 1000);
+        add_series(&mut f.hosts[1], "fs.root.used", 960);
+        add_series(&mut f.hosts[1], "d.nvme0n1.u", 5);
+
+        f.hosts[2].info.set(b"host=busy-nas\nif.eno1=ether\ninterval=1\n");
+        add_series(&mut f.hosts[2], "fs.root.size", 1000);
+        add_series(&mut f.hosts[2], "fs.root.used", 880);
+        add_series(&mut f.hosts[2], "d.nvme0n1.u", 96);
+
+        // H Hosts modal summaries: healthy stays plain `live`, full-nas is `live (!DISK)` with live=true, warn=true;
+        // busy I/O alone does not trigger !DISK.
+        assert_eq!(f.host_status_summary(0, 0), ("live".into(), true, false));
+        assert_eq!(f.host_status_summary(1, 0), ("live (!DISK)".into(), true, true));
+        assert_eq!(f.host_status_summary(2, 0), ("live".into(), true, false));
+
+        // Wide cards: full-nas shows ┐!DISK┌ + highlighted `fs 96%`; busy-nas highlights `disk 96%` without !DISK;
+        // healthy-nas stays 100% clutter-free (no `!DISK`, no `fs 94%`).
+        f.layout = table::Layout::Cards;
+        let cx = Ctx::DEFAULT;
+        let mut s = Screen::default();
+        s.resize(180, 14);
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &cx, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        let wide: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        assert!(wide.contains("┐!DISK┌"), "missing !DISK card badge:\n{wide}");
+        assert!(wide.contains("fs 96%"), "missing high fs% footer highlight:\n{wide}");
+        assert!(!wide.contains("fs 94%") && !wide.contains("fs 88%"), "healthy fs% must not clutter footer:\n{wide}");
+        // Verify `fs 96%` and `disk 96%` cells are painted with pct_style (not PLAIN).
+        let find_style = |needle: &str| -> Option<Style> {
+            let nchars: Vec<char> = needle.chars().collect();
+            for y in 0..s.h {
+                let row = &s.back[y * s.w..(y + 1) * s.w];
+                for x in 0..=s.w.saturating_sub(nchars.len()) {
+                    if row[x..x + nchars.len()].iter().map(|c| c.ch).eq(nchars.iter().copied()) {
+                        return Some(row[x].st);
+                    }
+                }
+            }
+            None
+        };
+        assert_eq!(find_style("fs 96%"), Some(cx.pct_style(Some(96.0))), "fs 96% should use pct_style");
+        assert_eq!(find_style("disk 96%"), Some(cx.pct_style(Some(96.0))), "disk 96% should use pct_style");
+        assert_eq!(find_style("disk 12%"), Some(Style::PLAIN), "normal disk 12% stays plain");
+
+        // Narrow cards: compact `!DSK` fallback at intermediate width and graceful drop on 24-col card preserving power,
+        // while the footer prioritizes `fs 96%` and `disk 96%` ahead of routine network stats so warnings remain visible!
+        let mut f1 = Fleet::new(&hosts(&[("full-nas", "127.0.0.1:2")]));
+        seed_hover_host(&mut f1, 0, b'g', 1, sys::now(), 25.0, 5.0);
+        f1.hosts[0].info.set(b"host=full-nas\nif.eno1=ether\ninterval=1\n");
+        add_series(&mut f1.hosts[0], "fs.root.size", 1000);
+        add_series(&mut f1.hosts[0], "fs.root.used", 960);
+        add_series(&mut f1.hosts[0], "d.nvme0n1.u", 96);
+        add_series(&mut f1.hosts[0], "n.eno1.rx", 1_200_000);
+        add_series(&mut f1.hosts[0], "n.eno1.tx", 1_200_000);
+        f1.layout = table::Layout::Cards;
+        // Width where ┐!DISK┌ (7 cols) is 1 col too tight after ┐↯57W┌, so it degrades cleanly to ┐!DSK┌.
+        s.resize(28, 10);
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f1, &cx, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        let top28 = screen_line(&s, 0);
+        assert!(top28.contains("↯57W") && top28.contains("!DSK"), "narrow card degrades to !DSK:\n{top28}");
+
+        s.resize(24, 10);
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f1, &cx, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        let top24 = screen_line(&s, 0);
+        let card24: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        assert!(top24.contains("↯57W") && !top24.contains("!D"), "narrow 24-col card preserves power and drops health badge:\n{top24}");
+        assert!(card24.contains("fs 96% · disk 96%"), "narrow 24-col footer prioritizes disk warnings over network stats:\n{card24}");
+
+        // Offline / disconnected / reconnecting hosts with stale `have=true` must NOT show stale `!DISK` card alerts.
+        f1.hosts[0].state = HostState::Down;
+        assert_eq!(health_alert(&f1.hosts[0]), None);
+        f1.hosts[0].state = HostState::Live;
+        f1.hosts[0].live_seen = false;
+        assert_eq!(health_alert(&f1.hosts[0]), None);
+        s.resize(60, 10);
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f1, &cx, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        assert!(!screen_line(&s, 0).contains("!DISK"), "reconnecting card hides stale !DISK:\n{}", screen_line(&s, 0));
+        f1.hosts[0].state = HostState::Disconnected;
+        assert_eq!(health_alert(&f1.hosts[0]), None);
+
+        // Fleet table + state sort + privacy 1: `!DSK` appears in warn style, sorts ahead of healthy, masks hostnames.
+        f.layout = table::Layout::Table;
+        f.sort = Some(table::Col::State);
+        f.sort_rev = false;
+        s.resize(100, 12);
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx { privacy: 1, ..cx }, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        let tbl: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        assert!(tbl.contains("!DSK") && !tbl.contains("full-nas") && !tbl.contains("healthy-nas"), "{tbl}");
+        assert!(tbl.find("host 2").unwrap() < tbl.find("host 1").unwrap(), "!DSK host sorts ahead of healthy:\n{tbl}");
     }
 }

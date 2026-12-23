@@ -48,7 +48,7 @@ that row back to the view.
 | `f` | fleet view |
 | `v` | fleet view: cards or a table with one line per host; by default the table when the cards do not fit (`v` picks the other one, `v` again goes back to choosing by size) |
 | `o` | fleet view: toggle showing long-offline, manually disconnected, and multi-boot standby hosts inline vs folded into the compact offline strip |
-| `H` | hosts settings (from fleet view, `?` help, or the touch menu): inspect every host's state and live health warnings, edit multi-boot `machine` groups inline (`m` on a remote host, `Enter` saves, empty clears, `Esc` cancels; disabled at privacy `>= 1`), and disconnect or manually reconnect remote hosts (`Enter`/`Space` toggles, `d` disconnects, `c` reconnects, `r` retries offline, or click/tap a row; auto-saved in `config.toml`) |
+| `H` | hosts settings (from fleet view, `?` help, or the touch menu): inspect every host's state and live health warnings (`live (!SMART)`, `live (!THRM)`, `live (!DISK)`, `live (!HELPER)`), edit multi-boot `machine` groups inline (`m` on a remote host, `Enter` saves, empty clears, `Esc` cancels; disabled at privacy `>= 1`), and disconnect or manually reconnect remote hosts (`Enter`/`Space` toggles, `d` disconnects, `c` reconnects, `r` retries offline, or click/tap a row; auto-saved in `config.toml`) |
 | `D` | fleet view: disconnect or manually reconnect the picked host (`▶`) |
 | `n` `s` `c` `m` `w` `g` `l` `u` | fleet view: sort the hosts (cards and table) by name, state, CPU, memory, power, GPU, load or uptime; `<` / `>` step through every column, a click on a table heading sorts by it; the same key again reverses the order |
 | `/` | fleet view: show only hosts whose name holds the text typed (`Enter` keeps it, `Esc` clears it) |
