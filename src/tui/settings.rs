@@ -332,30 +332,35 @@ impl<'c> State<'c> {
         self.hover = None;
         self.hosts_view.msg.clear();
         let rows = self.hosts_rows(self.privacy);
-        if self.hosts_view.sel >= rows.len() {
-            self.hosts_view.sel = rows.len().saturating_sub(1);
-        }
+        self.hosts_view.sync_sel(&rows);
         // Default selection to the first remote host when opening on a local row.
         if rows.get(self.hosts_view.sel).is_some_and(|r| r.is_local)
             && let Some(pos) = rows.iter().position(|r| !r.is_local)
         {
             self.hosts_view.sel = pos;
+            self.hosts_view.sel_host = Some(rows[pos].idx);
         }
     }
 
-    /// Resolve the currently selected visual row in `Overlay::Hosts` to its
-    /// underlying `self.hosts` index.
+    /// Resolve the currently selected host in `Overlay::Hosts` to its
+    /// underlying `self.hosts` index. Prefers the pinned `sel_host` so a
+    /// background liveness change before redraw cannot redirect actions to
+    /// another host that shifted into the old row index.
     pub(super) fn hosts_selected_idx(&self) -> Option<usize> {
+        if let Some(hid) = self.hosts_view.sel_host
+            && hid < self.hosts.len()
+        {
+            return Some(hid);
+        }
         let rows = self.hosts_rows(self.privacy);
         rows.get(self.hosts_view.sel).map(|r| r.idx)
     }
 
-    /// Move `hosts_view.sel` to the visual row representing `host_idx`, if present.
+    /// Pin `hosts_view` selection to `host_idx` and reconcile its visual row.
     pub(super) fn hosts_select_host(&mut self, host_idx: usize) {
+        self.hosts_view.sel_host = Some(host_idx);
         let rows = self.hosts_rows(self.privacy);
-        if let Some(pos) = rows.iter().position(|r| r.idx == host_idx) {
-            self.hosts_view.sel = pos;
-        }
+        self.hosts_view.sync_sel(&rows);
     }
 
     /// Build the rows shown by `Overlay::Hosts`, clustering multi-boot siblings

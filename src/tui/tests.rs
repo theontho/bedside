@@ -3078,6 +3078,27 @@ ubu = { addr = \"100.64.0.12:7777\", machine = \"ws\" }\n",
     assert!(st.hosts[2].disconnected, "click toggled nas (idx 2)");
     assert!(!st.hosts[1].disconnected && !st.hosts[4].disconnected && !st.hosts[5].disconnected);
     assert_eq!(st.hosts_selected_idx(), Some(2), "click moved visual selection to nas's row, not raw idx 2");
+
+    // Reconnect ubu as live and select it at visual row 1, then drop its liveness BEFORE redrawing:
+    // arch (idx 1) now sorts ahead of ubu (idx 5) in fresh hosts_rows(), yet pressing `d` must STILL
+    // act on the highlighted host ubu (idx 5), NOT arch (idx 1), and redraw keeps `▸` on ubu!
+    let (a2, _b2) = crate::sys::LocalStream::pair().unwrap();
+    st.host_i = 5;
+    st.conn = Some(crate::proto::Conn::new(crate::proto::Stream::Local(a2)));
+    st.hosts_select_host(5);
+    assert_eq!(st.hosts_view.sel, 1);
+    st.draw(&mut s);
+    // Drop liveness in background without redrawing first.
+    st.conn = None;
+    let reordered = st.hosts_rows(0);
+    assert_eq!(reordered[1].idx, 1, "arch moved into row 1 after ubu dropped");
+    assert_eq!(reordered[2].idx, 5, "ubu moved to row 2");
+    assert!(st.on_keys(b"d"));
+    assert!(st.hosts[5].disconnected, "pinned selection still disconnected ubu (idx 5)");
+    assert!(!st.hosts[1].disconnected, "arch (idx 1) was NOT accidentally disconnected");
+    assert_eq!(st.hosts_selected_idx(), Some(5));
+    st.draw(&mut s);
+    assert_eq!(st.hosts_view.sel, 3, "redraw keeps visual selection reconciled on ubu");
 }
 
 #[test]

@@ -11,24 +11,52 @@ use super::{cut, sf, ulen};
 #[derive(Default)]
 pub(crate) struct View {
     pub sel: usize,
+    /// Underlying `State::hosts` index of the selected row, so background
+    /// liveness changes that reorder a multi-boot cluster never silently shift
+    /// selection or actions onto a different host before redraw.
+    pub sel_host: Option<usize>,
     pub scroll: ListScroll,
     pub msg: String,
 }
 
 impl View {
-    pub(crate) fn select(&mut self, delta: isize, len: usize) {
-        if len == 0 {
+    /// Reconcile visual index `sel` to match `sel_host` against `rows` (if set
+    /// and present), clamping `sel` and refreshing `sel_host`.
+    pub(crate) fn sync_sel(&mut self, rows: &[RowInfo]) {
+        if rows.is_empty() {
             self.sel = 0;
+            self.sel_host = None;
             return;
         }
-        let cur = self.sel.min(len - 1) as isize;
-        self.sel = (cur + delta).rem_euclid(len as isize) as usize;
+        if let Some(hid) = self.sel_host
+            && let Some(pos) = rows.iter().position(|r| r.idx == hid)
+        {
+            self.sel = pos;
+            return;
+        }
+        self.sel = self.sel.min(rows.len() - 1);
+        self.sel_host = Some(rows[self.sel].idx);
     }
 
-    pub(crate) fn nav(&mut self, n: Nav, len: usize) -> bool {
-        if len == 0 {
+    pub(crate) fn select(&mut self, delta: isize, rows: &[RowInfo]) {
+        if rows.is_empty() {
+            self.sel = 0;
+            self.sel_host = None;
+            return;
+        }
+        self.sync_sel(rows);
+        let len = rows.len();
+        let cur = self.sel.min(len - 1) as isize;
+        self.sel = (cur + delta).rem_euclid(len as isize) as usize;
+        self.sel_host = Some(rows[self.sel].idx);
+    }
+
+    pub(crate) fn nav(&mut self, n: Nav, rows: &[RowInfo]) -> bool {
+        if rows.is_empty() {
             return false;
         }
+        self.sync_sel(rows);
+        let len = rows.len();
         let old = self.sel.min(len - 1);
         let page = self.scroll.room().max(1);
         self.sel = match n {
@@ -39,6 +67,7 @@ impl View {
             Nav::Home => 0,
             Nav::End => len - 1,
         };
+        self.sel_host = Some(rows[self.sel].idx);
         self.sel != old
     }
 }

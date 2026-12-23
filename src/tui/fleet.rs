@@ -574,7 +574,6 @@ impl Fleet {
                 o.backoff_ms = 0;
                 o.reconnect_at_ns = 0;
                 o.why.clear();
-                o.opener = Opener::default();
                 o.start_connect(wake.as_ref());
                 woke = true;
             }
@@ -644,7 +643,6 @@ impl Fleet {
             h.why.clear();
             h.state = HostState::Idle;
             if self.open && !h.dup {
-                h.opener = Opener::default();
                 h.start_connect(self.wake.as_ref());
             }
         }
@@ -671,7 +669,6 @@ impl Fleet {
                 h.backoff_ms = 0;
                 h.reconnect_at_ns = 0;
                 h.why.clear();
-                h.opener = Opener::default();
                 h.start_connect(self.wake.as_ref());
                 n += 1;
             }
@@ -3502,22 +3499,47 @@ pub(crate) mod tests {
         let cards_priv: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
         assert!(!cards_priv.contains("ws ") && !cards_priv.contains("ubu") && cards_priv.contains("multi-boot 1/4"), "{cards_priv}");
 
+        let woke = |h: &FHost| h.state == HostState::Connecting || (h.state == HostState::Down && h.reconnect_at_ns != 0);
+
         // 4. Active sibling (ubu) drops via EOF -> arch & fed wake immediately, win stays Disconnected!
+        //    Also verify a timed-out opener with a still-running lookup thread on arch is reused
+        //    rather than replaced (NET-11: no duplicate lookup threads across failovers).
+        let (hang_tx, hang_rx) = std::sync::mpsc::channel();
+        f.hosts[1].opener = Opener::fake(hang_rx);
+        f.hosts[1].opener.expire();
+        assert!(f.hosts[1].finish_connect(true));
+        assert_eq!(f.hosts[1].state, HostState::Down);
+        assert!(!f.hosts[1].opener.busy());
+
         drop(peer);
         assert!(f.read_host(3, 100));
         assert_eq!(f.hosts[3].state, HostState::Down);
         assert_eq!(f.hosts[1].state, HostState::Connecting, "arch woke immediately on failover");
-        assert_eq!(f.hosts[4].state, HostState::Connecting, "fed woke immediately on failover");
+        assert!(woke(&f.hosts[4]), "fed woke immediately on failover (state={:?}, retry={})", f.hosts[4].state, f.hosts[4].reconnect_at_ns);
         assert_eq!(f.hosts[2].state, HostState::Disconnected, "disconnected win stayed untouched");
         assert!(!f.hosts[2].opener.busy());
+        // Original hung opener channel on arch is still attached and receives the connection.
+        let (arch_a, _arch_peer) = LocalStream::pair().unwrap();
+        hang_tx.send(Ok(Conn::new(proto::Stream::Local(arch_a)))).expect("existing opener channel reused");
+        assert!(f.tick());
+        assert_eq!(f.hosts[1].state, HostState::Live);
+        f.hosts[1].conn = None;
 
-        // 5. Quiet timeout failover path works identically too.
+        // 5. Quiet timeout failover path works identically (deterministic even if localhost refuses immediately).
         f.hosts[1].opener.stop();
         f.hosts[1].state = HostState::Down;
         f.hosts[1].reconnect_at_ns = 0;
         f.hosts[4].opener.stop();
         f.hosts[4].state = HostState::Down;
         f.hosts[4].reconnect_at_ns = 0;
+        let (_qt_tx1, qt_rx1) = std::sync::mpsc::channel();
+        f.hosts[1].opener = Opener::fake(qt_rx1);
+        f.hosts[1].opener.expire();
+        assert!(f.hosts[1].finish_connect(true));
+        let (_qt_tx4, qt_rx4) = std::sync::mpsc::channel();
+        f.hosts[4].opener = Opener::fake(qt_rx4);
+        f.hosts[4].opener.expire();
+        assert!(f.hosts[4].finish_connect(true));
         let (a2, _peer2) = LocalStream::pair().unwrap();
         f.hosts[3].conn = Some(Conn::new(proto::Stream::Local(a2)));
         f.hosts[3].state = HostState::Live;
@@ -3526,8 +3548,8 @@ pub(crate) mod tests {
         f.hosts[3].last_frame_ns = 1; // way past quiet timeout
         assert!(f.tick());
         assert_eq!(f.hosts[3].state, HostState::Down);
-        assert_eq!(f.hosts[1].state, HostState::Connecting, "arch woke on quiet timeout failover");
-        assert_eq!(f.hosts[4].state, HostState::Connecting, "fed woke on quiet timeout failover");
+        assert!(woke(&f.hosts[1]), "arch woke on quiet timeout failover");
+        assert!(woke(&f.hosts[4]), "fed woke on quiet timeout failover");
         assert_eq!(f.hosts[2].state, HostState::Disconnected, "disconnected win stayed untouched");
     }
 }

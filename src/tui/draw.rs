@@ -248,6 +248,7 @@ impl State<'_> {
             storageview::draw(&self.storage, cx, s, &mut hits, &self.host_name(), figs, sys::now());
         } else if self.overlay == Overlay::Hosts {
             let rows = self.hosts_rows(cx.privacy);
+            self.hosts_view.sync_sel(&rows);
             hostsview::draw(&self.hosts_view, &rows, cx, s, &mut hits);
         } else if self.overlay == Overlay::Help {
             self.help_rows = btop::draw_help_overlay(self, cx, s, &mut hits);
