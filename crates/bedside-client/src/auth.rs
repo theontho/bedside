@@ -562,7 +562,28 @@ pub fn handshake_with_key(cn: Conn, key: Option<Key>, timeout: Option<Duration>)
 /// Run `hs` to the end on `cn` (any stream: also a child process that
 /// reaches a TCP listener), within `timeout` (None: no limit); the
 /// connection, ready for requests.
-pub fn run(mut cn: Conn, mut hs: Handshake, timeout: Option<Duration>) -> Result<Conn, ConnError> {
+pub fn run(cn: Conn, hs: Handshake, timeout: Option<Duration>) -> Result<Conn, ConnError> {
+    #[cfg(windows)]
+    if matches!(cn.stream(), crate::transport::Stream::Local(pipe) if pipe.is_user_pipe()) && hs.key.is_none() {
+        // Only the default user endpoint, and only before any application
+        // request. Never replay a request or retry authentication over TCP.
+        let start = Instant::now();
+        let first = run_once(cn, hs, timeout);
+        if !matches!(first, Err(ConnError::Closed | ConnError::Io(_) | ConnError::Version { .. } | ConnError::Corrupt { .. })) {
+            return first;
+        }
+        let pipe = match crate::transport::LocalStream::connect_system() {
+            Ok(pipe) => pipe,
+            Err(e) if crate::win::pipe::fallback_unavailable(&e) => return first,
+            Err(e) => return Err(e.into()),
+        };
+        let cn = Conn::new(crate::transport::Stream::Local(pipe));
+        return run_once(cn, Handshake::with_key(None), timeout.map(|t| t.saturating_sub(start.elapsed())));
+    }
+    run_once(cn, hs, timeout)
+}
+
+fn run_once(mut cn: Conn, mut hs: Handshake, timeout: Option<Duration>) -> Result<Conn, ConnError> {
     use crate::conn::Fill;
     let mut b = Vec::new();
     hs.first_frame(&mut b);

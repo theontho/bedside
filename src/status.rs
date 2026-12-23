@@ -16,6 +16,8 @@ use std::io;
 
 /// What `status` finds, before it is formatted.
 struct Status {
+    socket: String,
+    denied: bool,
     /// a daemon answered the connection (perhaps in another version)
     running: bool,
     /// why its info could not be read
@@ -24,16 +26,28 @@ struct Status {
 }
 
 fn ask(cfg: &Config) -> Status {
-    match crate::proto::open(&cfg.socket) {
+    let socket = cfg.socket.clone();
+    match crate::proto::open(&socket) {
         Ok(mut cn) => {
+            #[cfg(windows)]
+            let socket = match cn.stream() {
+                proto::Stream::Local(pipe) => pipe.system_pipe().map(String::from).unwrap_or(socket),
+                _ => socket,
+            };
             let mut b = Vec::new();
             proto::empty_frame(&mut b, proto::req::INFO);
             match cn.request(&b, resp::INFO, crate::proto::ms(3000)) {
-                Ok(i) => Status { running: true, error: None, info: Some(String::from_utf8_lossy(&i).into_owned()) },
-                Err(e) => Status { running: true, error: Some(crate::proto::conn_why(&e)), info: None },
+                Ok(i) => Status { socket, denied: false, running: true, error: None, info: Some(String::from_utf8_lossy(&i).into_owned()) },
+                Err(e) => Status { socket, denied: false, running: true, error: Some(crate::proto::conn_why(&e)), info: None },
             }
         }
-        Err(e) => Status { running: crate::proto::is_version_error(&e), error: Some(e.to_string()), info: None },
+        Err(e) => Status {
+            socket,
+            denied: cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied,
+            running: crate::proto::is_version_error(&e),
+            error: Some(e.to_string()),
+            info: None,
+        },
     }
 }
 
@@ -50,9 +64,10 @@ pub fn status(cfg: &Config, as_json: bool) -> io::Result<bool> {
 fn status_text(cfg: &Config, st: &Status, now: i64) -> String {
     let mut o = String::new();
     let _ = match &st.error {
-        None => writeln!(o, "daemon     running ({})", cfg.socket),
-        Some(e) if st.running => writeln!(o, "daemon     running ({}), but {e}", cfg.socket),
-        Some(_) => writeln!(o, "daemon     not running (no answer on {})", cfg.socket),
+        None => writeln!(o, "daemon     running ({})", st.socket),
+        Some(e) if st.running => writeln!(o, "daemon     running ({}), but {e}", st.socket),
+        Some(e) if st.denied => writeln!(o, "daemon     {e}"),
+        Some(_) => writeln!(o, "daemon     not running (no answer on {})", st.socket),
     };
     // store.* is the table below; storage_cfg is for clients
     for line in st.info.iter().flat_map(|i| i.split('\n')).filter(|l| !l.is_empty() && !l.starts_with("store.") && !l.starts_with("storage_cfg=")) {
@@ -83,7 +98,7 @@ fn status_json(cfg: &Config, st: &Status, now: i64) -> String {
         "{{\"running\":{},\"answered\":{},\"socket\":{},\"error\":{},\"info\":",
         st.running,
         st.info.is_some(),
-        json::quote(&cfg.socket),
+        json::quote(&st.socket),
         opt(st.error.as_deref().map(json::quote))
     );
     match &st.info {
@@ -258,7 +273,7 @@ fn storage_note(daemon_info: Option<&str>) -> Option<String> {
 /// `bedside reload`: the local daemon re-reads `[retention]` and `[budget]`
 /// (as SIGHUP does; the request is refused over TCP).
 pub fn reload(cfg: &Config) -> io::Result<()> {
-    let mut cn = crate::proto::open(&cfg.socket).map_err(|e| {
+    let mut cn = crate::proto::open_exact(&cfg.socket).map_err(|e| {
         if crate::proto::is_version_error(&e) {
             io::Error::new(e.kind(), format!("{}: {e}", cfg.socket))
         } else {
@@ -289,11 +304,15 @@ pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Res
     // the daemon's own figures and config file, when it serves them
     let mut daemon: Option<(crate::proto::Conn, bool)> = None;
     let mut input = None;
-    let opened = crate::proto::open(&cfg.socket);
+    let opened = crate::proto::open_exact(&cfg.socket);
+    #[cfg(windows)]
+    let explicit_system = proto::system_pipe(&cfg.socket);
+    #[cfg(unix)]
+    let explicit_system = false;
     // a daemon of another version runs there: neither ask it nor write
     // its config file behind its back
     if let Err(e) = &opened
-        && crate::proto::is_version_error(e)
+        && (crate::proto::is_version_error(e) || explicit_system)
     {
         return Err(io::Error::new(e.kind(), format!("{}: {e}", cfg.socket)));
     }
@@ -302,6 +321,9 @@ pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Res
         proto::empty_frame(&mut b, proto::req::INFO);
         let info = cn.request(&b, resp::INFO, crate::proto::ms(3000)).unwrap_or_default();
         let serves = proto::info::Info::parse(&info).serves_storage_cfg();
+        if explicit_system && !serves {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "storage: AdminRequired"));
+        }
         if serves {
             let mut b = Vec::new();
             proto::empty_frame(&mut b, proto::req::STORAGE);
@@ -842,19 +864,40 @@ mod tests {
         assert!(line.contains("deletes"), "{t}");
     }
 
+    #[cfg(all(windows, feature = "storage"))]
+    #[test]
+    fn missing_pipe_keeps_storage_local_and_refuses_reload_and_mark() {
+        let dir = store::TmpDir::new("storage-local");
+        let cfg = Config {
+            data_dir: dir.0.join("data"),
+            config_path: dir.0.join("config.toml"),
+            socket: format!(r"\\.\pipe\bedside-missing-{}", std::process::id()),
+            ..Config::default()
+        };
+        assert!(reload(&cfg).is_err());
+        let err = crate::report::add_mark(&cfg, Some("test")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "NoDaemon");
+        storage_cmd(&cfg, Some("1G"), false).unwrap();
+        assert_eq!(crate::config::load_storage(&cfg.config_path).unwrap().0.budgets.total, Some(1 << 30));
+    }
+
     /// The JSON form with no daemon: nulls where there is nothing, and the
     /// store's tiers.
     #[test]
     fn status_as_json() {
         let data = store::TmpDir::new("status-json");
         let cfg = Config { data_dir: data.0.clone(), socket: "no \"daemon\"".into(), ..Config::default() };
-        let gone = Status { running: false, error: Some("no".into()), info: None };
+        let gone = Status { socket: cfg.socket.clone(), denied: false, running: false, error: Some("no".into()), info: None };
         let v = json::parse(&status_json(&cfg, &gone, 1_796_601_600)).unwrap();
         assert_eq!(v.get("info"), Some(&json::Value::Null));
         assert_eq!(v.get("socket").and_then(json::Value::as_str), Some("no \"daemon\""));
         assert_eq!(v.get("storage") == Some(&json::Value::Null), !cfg!(feature = "storage"));
-        let live = Status { running: true, error: None, info: Some("host=h\nstorage=memory\nhost=again\nnote=a=b\n".into()) };
+        let live =
+            Status { socket: "actual".into(), denied: false, running: true, error: None, info: Some("host=h\nstorage=memory\nhost=again\nnote=a=b\n".into()) };
         let v = json::parse(&status_json(&cfg, &live, 1_796_601_600)).unwrap();
+        assert_eq!(v.get("socket").and_then(json::Value::as_str), Some("actual"));
+        assert!(status_text(&cfg, &live, 1_796_601_600).contains("running (actual)"));
         let info = |k: &str| v.get("info").and_then(|i| i.get(k)).and_then(json::Value::as_str);
         assert_eq!((info("host"), info("note")), (Some("h"), Some("a=b")));
         assert_eq!(v.get("storage"), Some(&json::Value::Null), "a daemon that keeps nothing on disk");

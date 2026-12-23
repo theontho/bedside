@@ -22,6 +22,7 @@ pub(super) struct Session {
     /// TCP, authenticated with a token, over the encrypted session the
     /// token sets up (false: `auth = "off"`)
     pub(super) authenticated: bool,
+    pub(super) read_only_pipe: bool,
 }
 
 /// Whether a disclosure setting gives the session `s` its details:
@@ -32,7 +33,10 @@ pub(super) struct Session {
 /// than command lines do. An unknown value (the config refuses them) is
 /// "auto".
 pub(super) fn disclose(setting: &str, s: Session, env: bool) -> bool {
-    let Session { local, authenticated } = s;
+    let Session { local, authenticated, read_only_pipe } = s;
+    if read_only_pipe {
+        return false; // even `proc_args = "all"` cannot opt other users in
+    }
     match setting {
         "all" => local || authenticated || !env,
         "none" => false,
@@ -49,6 +53,16 @@ pub(super) fn disclose(setting: &str, s: Session, env: bool) -> bool {
 /// who can reach the port could read it.
 fn send_machine_id(s: Session) -> bool {
     s.local || s.authenticated
+}
+
+/// Positive list for the shared Windows service. A future request starts
+/// privileged. Only the canonical zero-name LISTENING form is a plain read.
+fn reader_request(ty: u8, payload: &[u8]) -> bool {
+    match ty {
+        req::INFO | req::SUBSCRIBE | req::QUERY | req::PROCS | req::SENSORS | req::CHANGES | req::NAMES | req::MARKS | req::TOP_PROCS => true,
+        req::LISTENING => payload == [0, 0],
+        _ => false,
+    }
 }
 
 /// A request that takes no payload: one with a payload is malformed.
@@ -382,11 +396,22 @@ impl Daemon<'_> {
         if self.gate(ci, ty, payload, out)? {
             return Ok(());
         }
+        if self.clients[ci].read_only_pipe && !reader_request(ty, payload) {
+            return Err("AdminRequired");
+        }
         match ty {
             req::INFO => {
                 no_payload(payload)?;
                 let at = proto::begin(out, resp::INFO);
-                out.extend_from_slice(&self.info);
+                if self.clients[ci].read_only_pipe {
+                    for line in self.info.split_inclusive(|&b| b == b'\n') {
+                        if !line.starts_with(b"storage_cfg=") {
+                            out.extend_from_slice(line);
+                        }
+                    }
+                } else {
+                    out.extend_from_slice(&self.info);
+                }
                 if let Some(id) = &self.machine_id
                     && send_machine_id(self.clients[ci].session())
                 {
@@ -533,6 +558,52 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[test]
+    fn system_pipe_reader_allowlist_and_disclosure() {
+        let (_root, mut cfg) = test_cfg("pipe_reader");
+        cfg.proc_args = "all".into();
+        cfg.proc_env = "all".into();
+        let mut d = test_daemon(&cfg);
+        let _c = attach(&mut d);
+        d.clients[0].read_only_pipe = true;
+        let session = d.clients[0].session();
+        assert!(!send_machine_id(session));
+        assert!(!disclose("all", session, false));
+        assert!(!disclose("all", session, true));
+        for ty in 0..=u8::MAX {
+            let allowed = matches!(
+                ty,
+                req::INFO | req::SUBSCRIBE | req::QUERY | req::PROCS | req::SENSORS | req::LISTENING | req::CHANGES | req::MARKS | req::TOP_PROCS | req::NAMES
+            );
+            assert_eq!(reader_request(ty, &[0, 0]), allowed, "request {ty}");
+        }
+        let mut out = Vec::new();
+        for ty in [req::RELOAD, req::SET_STORAGE, req::STORAGE, req::ADD_MARK, 255] {
+            assert_eq!(d.handle(0, ty, &[], &mut out), Err("AdminRequired"));
+        }
+        let mut env = Vec::new();
+        proto::listening::request_frame(&mut env, &["PATH"]);
+        assert_eq!(d.handle(0, req::LISTENING, &env[5..], &mut out), Err("AdminRequired"));
+        d.machine_id = Some("not-for-readers".into());
+        d.info = b"storage_cfg=1\nproto=4\n".to_vec();
+        d.handle(0, req::INFO, &[], &mut out).unwrap();
+        assert_eq!(&out[5..], b"proto=4\n");
+        out.clear();
+        d.handle(0, req::SUBSCRIBE, &[proto::SUBSCRIBE_EVENTS], &mut out).unwrap();
+        assert!(!d.clients[0].events.as_ref().unwrap().view.args);
+
+        // Even a privileged client's cached command line must stay hidden.
+        let _admin = attach(&mut d);
+        let mut pids = Vec::new();
+        proto::procs::request_pids_frame(&mut pids, proto::procs::SortKey::Cpu, 1, &[std::process::id()]).unwrap();
+        for ci in [1, 0] {
+            out.clear();
+            d.handle(ci, req::PROCS, &pids[5..], &mut out).unwrap();
+            let rows = proto::procs::parse(&out[5..]).unwrap();
+            assert_eq!(rows.processes[0].args.is_some(), ci == 1);
+        }
+    }
+
     /// A note comes from the local socket only, anyone reads the marks of a
     /// range, and subscribers with events hear of new ones.
     #[test]
@@ -582,7 +653,7 @@ mod tests {
     /// to a client that has not authenticated.
     #[test]
     fn disclosure_by_setting_and_session() {
-        let ses = |local, authenticated| Session { local, authenticated };
+        let ses = |local, authenticated| Session { local, authenticated, read_only_pipe: false };
         // local; TCP auth off; TCP with a token
         let sessions = [ses(true, false), ses(false, false), ses(false, true)];
         for (setting, details, env) in [
@@ -606,7 +677,7 @@ mod tests {
     /// exchange is tested end to end, tests/disclosure_api.rs).
     #[test]
     fn session_follows_the_handshake() {
-        let ses = |local, authenticated| Session { local, authenticated };
+        let ses = |local, authenticated| Session { local, authenticated, read_only_pipe: false };
         let (_root, cfg) = test_cfg("dpeer");
         let mut d = test_daemon(&cfg);
         let _c = attach(&mut d);

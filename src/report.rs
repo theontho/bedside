@@ -1808,11 +1808,19 @@ pub fn add_mark(cfg: &Config, text: Option<&str>) -> io::Result<()> {
     if text.is_empty() {
         return Err(bad_args("mark: say what to note (bedside mark \"new kernel\")".into()));
     }
-    let mut src = Source::open_unlisted(cfg, None)?;
-    let Some(cn) = &mut src.conn else {
+    let no_daemon = || {
         elog!("no daemon at {}: it keeps the marks", cfg.socket);
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"));
+        io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon")
     };
+    #[cfg(windows)]
+    let mut src = match proto::open_exact(&cfg.socket) {
+        Ok(cn) => Source::from_daemon(cfg, (&cfg.socket, ""), cn)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(no_daemon()),
+        Err(e) => return Err(io::Error::new(e.kind(), format!("cannot add mark on {}: {e}", cfg.socket))),
+    };
+    #[cfg(unix)]
+    let mut src = Source::open_unlisted(cfg, None)?;
+    let cn = src.conn.as_mut().ok_or_else(no_daemon)?;
     knows_marks(&src.info)?;
     let mut b = Vec::new();
     proto::marks::add_frame(&mut b, &text);

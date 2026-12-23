@@ -226,7 +226,12 @@ It works on the machine it runs on: over ssh, `ssh HOST bedside storage
 --target 1G`. With no daemon running it writes the config file for the
 daemon's next start; with a daemon that does not serve storage settings
 (no `storage_cfg=1` in its info), it writes the file and runs `bedside
-reload`.
+reload`. On Windows, storage planning, the TUI storage page, `reload` and
+`mark` use only the configured pipe, never the monitoring fallback. Without a
+per-user daemon, `storage --target` still writes your own config for next
+start. To administer the system service, use an elevated shell and specify
+`--socket \\.\pipe\bedside-system`; a reader gets `AdminRequired` instead of
+a local file edit.
 
 ## Scripting and diagnostics
 
@@ -289,6 +294,7 @@ number that is not known is `null`. Times are Unix seconds.
 
 | Field | |
 |---|---|
+| `socket` | local address; on Windows, the pipe actually used on a successful connection, including fallback to the system service |
 | `running` | a daemon accepted the connection on `socket` |
 | `answered` | it gave its info; false also for a daemon of another protocol version |
 | `error` | why not |

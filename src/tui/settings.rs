@@ -153,12 +153,23 @@ impl<'c> State<'c> {
             Some(h) if sys::is_socket_path(&h.addr) => Some(h.addr.clone()),
             _ => None,
         };
+        #[cfg(windows)]
+        if self.hosts.get(self.host_i).is_some_and(|h| proto::system_pipe(&h.addr)) && (sock.is_none() || self.info.get("storage_cfg") != Some("1")) {
+            v.msg = "system storage: AdminRequired".into();
+            return;
+        }
+        #[cfg(windows)]
+        let sock = sock.filter(|addr| {
+            // The monitoring connection may have fallen back to SYSTEM.
+            // Its planner is not the user's planner, even when elevated.
+            proto::system_pipe(addr) || !matches!(self.conn.as_ref().map(|c| c.stream()), Some(proto::Stream::Local(p)) if p.system_pipe().is_some())
+        });
         if let Some(addr) = sock
             && self.info.get("storage_cfg") == Some("1")
         {
             let mut b = Vec::new();
             proto::empty_frame(&mut b, proto::req::STORAGE);
-            let r = proto::open(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::STORAGE, proto::ms(3000)));
+            let r = proto::open_exact(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::STORAGE, proto::ms(3000)));
             match r {
                 Ok(t) => {
                     v.input = Some(crate::storageplan::Input::from_facts(&proto::storage::parse(&t)));
@@ -253,7 +264,7 @@ impl<'c> State<'c> {
             Src::Daemon(addr) => {
                 let mut b = Vec::new();
                 proto::storage::set_frame(&mut b, &crate::storageplan::settings(&st, auto));
-                match proto::open(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, proto::ms(5000))) {
+                match proto::open_exact(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, proto::ms(5000))) {
                     Ok(_) => "applied: the daemon wrote its config file and reloaded".to_string(),
                     Err(e) => {
                         self.storage.msg = format!("not applied: {}", proto::conn_why(&e));
@@ -272,7 +283,7 @@ impl<'c> State<'c> {
                 };
                 let mut b = Vec::new();
                 proto::empty_frame(&mut b, proto::req::RELOAD);
-                match proto::open(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, proto::ms(3000))) {
+                match proto::open_exact(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, proto::ms(3000))) {
                     Ok(_) => format!("saved to {}; the daemon reloaded it", path.display()),
                     Err(e) => format!("saved to {}; daemon not reached ({}): applies when it starts", path.display(), proto::conn_why(&e)),
                 }

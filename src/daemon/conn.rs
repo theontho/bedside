@@ -28,9 +28,9 @@ pub(super) const MAX_PER_TOKEN: usize = 16;
 /// How long one client's requests are answered before the others (and the
 /// sampling tick) get their turn; at least one request is.
 const TURN_NS: u64 = 50_000_000;
-/// A client whose unread output passes this is dropped (cannot happen to a
-/// client that sends requests: see `MAX_OUT`; a stalled subscriber is
-/// dropped at `MAX_OUT`).
+/// Request intake pauses earlier for unprivileged system pipe readers.
+const READER_MAX_OUT: usize = 1 << 20;
+/// Last-resort bound beyond the request and subscription limits.
 const MAX_OUT_HARD: usize = MAX_OUT + proto::MAX_FRAME as usize + (1 << 20);
 /// A client that has not subscribed and has neither sent a request nor
 /// taken output for this long is closed.
@@ -131,6 +131,7 @@ pub(super) struct Client {
     pub(super) events: Option<Box<super::events::Queue>>,
     pub(super) dir_gen: u32,
     pub(super) tcp: bool,
+    pub(super) read_only_pipe: bool,
     pub(super) dead: bool,
     /// last accept, complete request or successful write (monotonic ns)
     pub(super) active_ns: u64,
@@ -168,7 +169,12 @@ pub(super) struct Client {
 
 impl Client {
     pub(super) fn new(stream: proto::Stream, tcp: bool, now: u64) -> Client {
+        #[cfg(windows)]
+        let read_only_pipe = matches!(&stream, proto::Stream::Local(s) if s.read_only());
+        #[cfg(unix)]
+        let read_only_pipe = false;
         Client {
+            read_only_pipe,
             stream,
             inbuf: Vec::new(),
             in_pos: 0,
@@ -204,7 +210,7 @@ impl Client {
         // a token name is set only by a successful handshake (`X`), which
         // sets up the encrypted session
         let authenticated = self.tcp && !self.user.is_empty() && self.gate == Gate::Open;
-        Session { local: !self.tcp, authenticated }
+        Session { local: !self.tcp && !self.read_only_pipe, authenticated, read_only_pipe: self.read_only_pipe }
     }
 
     /// The handshake is done: serve requests of every size.
@@ -233,6 +239,18 @@ impl Client {
             return self.out.len() - self.out_pos + s.wire.len() - s.wire_pos;
         }
         self.out.len() - self.out_pos
+    }
+
+    /// Backpressure, not an answer-size limit. One complete response can
+    /// cross the threshold; no new request is served until it drains.
+    pub(super) fn output_blocked(&self) -> bool {
+        self.pending() > if self.read_only_pipe { READER_MAX_OUT } else { MAX_OUT }
+    }
+
+    /// A history answer can still be draining at the next sampling tick.
+    /// Allow one full frame beyond the reader's smaller intake threshold.
+    pub(super) fn subscriber_stalled(&self) -> bool {
+        self.pending() > if self.read_only_pipe { READER_MAX_OUT + proto::MAX_FRAME as usize } else { MAX_OUT }
     }
 
     /// Whether the connection is encrypted.
@@ -396,7 +414,7 @@ impl Client {
         if self.sec.is_some() {
             return self.read_sealed(buf);
         }
-        while !self.eof && self.pending() <= MAX_OUT && self.inbuf.len() < 4 + self.limit {
+        while !self.eof && !self.output_blocked() && self.inbuf.len() < 4 + self.limit {
             let room = buf.len().min(4 + self.limit - self.inbuf.len());
             match self.stream.read(&mut buf[..room]) {
                 Ok(0) => {
@@ -431,7 +449,7 @@ impl Client {
             if !self.unseal() {
                 return;
             }
-            if self.eof || self.pending() > MAX_OUT || self.inbuf.len() >= 4 + self.limit {
+            if self.eof || self.output_blocked() || self.inbuf.len() >= 4 + self.limit {
                 return;
             }
             match proto::frame_size(self.unanswered(), self.limit) {
@@ -475,7 +493,7 @@ impl Client {
     /// Size of the next complete request, if the client may be answered
     /// now (its unread output is at most `MAX_OUT`).
     pub(super) fn next_frame(&mut self) -> Option<usize> {
-        if self.dead || self.closing || self.pending() > MAX_OUT {
+        if self.dead || self.closing || self.output_blocked() {
             return None;
         }
         // requests whose records came in with earlier ones
@@ -518,6 +536,19 @@ fn tcp_count(clients: &[Client]) -> usize {
 /// (dropped).
 pub(super) fn add_client(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, new: Option<IpAddr>, now: u64) -> Result<(), &'static str> {
     clients.retain(|c| !c.dead);
+    // Unprivileged local users cannot evict a fleet or admin connection.
+    #[cfg(windows)]
+    if clients.len() >= MAX_CLIENTS - 4 && matches!(&s, proto::Stream::Local(pipe) if pipe.read_only()) {
+        log_pipe_drop("daemon full");
+        let mut s = s;
+        let mut error = Vec::new();
+        proto::frame(&mut error, resp::ERR, b"Full");
+        if s.set_nonblocking(true).is_ok() {
+            let _ = s.write_all(&error);
+            let _ = s.shutdown_write();
+        }
+        return Err("Full");
+    }
     if clients.len() >= MAX_CLIENTS || tcp && tcp_count(clients) >= TCP_SLOTS {
         let v = victim(clients, tcp, new).ok_or("Full")?;
         clients.swap_remove(v);
@@ -610,6 +641,18 @@ pub(super) fn sweep_idle(clients: &mut [Client], now: u64) {
     }
 }
 
+#[cfg(windows)]
+fn log_pipe_drop(reason: &str) {
+    use std::time::{Duration, Instant};
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+        *last = Some(Instant::now());
+        drop(last);
+        elog!("system pipe: dropped connection ({reason}); suppressing further drops for one minute");
+    }
+}
+
 /// The local socket (Unix) or named pipe (Windows) for the CLI and the TUI.
 pub(super) fn listen_local(path: &str) -> io::Result<LocalListener> {
     // a stale socket from a crashed daemon (nobody answered); a pipe goes
@@ -632,7 +675,11 @@ pub(super) fn listen_local(path: &str) -> io::Result<LocalListener> {
             sys::mkdirp(parent)?;
         }
     }
-    let l = LocalListener::bind(path).map_err(|e| if e.kind() == ErrorKind::AddrInUse { io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning") } else { e })?;
+    #[cfg(windows)]
+    let listener = LocalListener::bind_daemon(path, log_pipe_drop);
+    #[cfg(unix)]
+    let listener = LocalListener::bind(path);
+    let l = listener.map_err(|e| if e.kind() == ErrorKind::AddrInUse { io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning") } else { e })?;
     #[cfg(unix)]
     {
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
@@ -700,9 +747,11 @@ pub(super) fn local_uid_allowed(uid: Option<u32>) -> bool {
 
 impl Daemon<'_> {
     pub(super) fn accept(&mut self, li: usize) {
-        loop {
+        let tcp = matches!(self.listeners[li], Listener::Tcp(_));
+        // A continuous stream of pipe opens must not starve the sampling loop.
+        let limit = if cfg!(windows) && !tcp { MAX_CLIENTS } else { usize::MAX };
+        for _ in 0..limit {
             let Ok((s, peer)) = self.listeners[li].accept() else { return };
-            let tcp = matches!(self.listeners[li], Listener::Tcp(_));
             #[cfg(unix)]
             if !tcp {
                 let uid = peer_uid(s.as_raw_fd());
@@ -782,7 +831,7 @@ impl Daemon<'_> {
                 }
             }
             // the peer is gone while output is held back: nothing to read
-            if re & (POLLHUP | POLLERR) != 0 && self.clients[i].pending() > MAX_OUT {
+            if re & (POLLHUP | POLLERR) != 0 && self.clients[i].output_blocked() {
                 self.clients[i].dead = true;
             }
         }
@@ -809,7 +858,7 @@ impl Daemon<'_> {
             self.answer(i);
             // stop when its turn is over, the socket had nothing new or
             // output is over the cap
-            if self.clients[i].held_ns != 0 || self.clients[i].unanswered().len() == before || self.clients[i].pending() > MAX_OUT {
+            if self.clients[i].held_ns != 0 || self.clients[i].unanswered().len() == before || self.clients[i].output_blocked() {
                 break;
             }
         }
@@ -953,6 +1002,8 @@ mod tests {
         d.accept(0);
         assert_eq!(d.clients.len(), 1);
         assert!(!d.refused_local);
+        assert!(!d.clients[0].read_only_pipe);
+        assert!(d.clients[0].session().local);
     }
 
     /// Many small requests sent back to back, cut across reads at odd
@@ -1070,6 +1121,24 @@ mod tests {
         writer.join().unwrap();
         reader.join().unwrap();
         assert!(turns > 10 && longest.as_millis() < 200, "{turns} turns, the longest {longest:?}");
+    }
+
+    #[test]
+    fn reader_backpressure_pauses_requests_but_keeps_a_large_answer() {
+        let (_peer, stream) = pair_stream();
+        let mut c = Client::new(stream, false, 0);
+        c.open();
+        proto::empty_frame(&mut c.inbuf, proto::req::INFO);
+        c.out.resize(2 << 20, 0);
+        assert_eq!(c.next_frame(), Some(5));
+        c.read_only_pipe = true;
+        assert_eq!(c.next_frame(), None);
+        c.out.resize(proto::MAX_FRAME as usize + 4, 0);
+        c.after_flush();
+        assert!(!c.dead);
+        assert_eq!(c.next_frame(), None);
+        c.out_pos = c.out.len() - (1 << 20);
+        assert_eq!(c.next_frame(), Some(5));
     }
 
     /// Regression: a client pipelining large
