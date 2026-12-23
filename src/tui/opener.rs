@@ -37,15 +37,11 @@ pub(super) fn lost_wait_ms(last: u64) -> u64 {
 }
 
 /// The wait after a fleet host connection is lost or unreachable, in ms:
-/// 2 s doubling up to 5 minutes so powered-off or dual-booted hosts do not
-/// hammer reconnects forever.
+/// 2 s doubling up to 5 minutes so powered-off hosts do not hammer reconnects
+/// forever.
 pub(super) fn fleet_lost_wait_ms(last: u64) -> u64 {
     last.saturating_mul(2).clamp(2000, 300_000)
 }
-
-/// Calm retry interval (5 minutes) for an offline dual-boot sibling while
-/// another OS profile of the same `machine` is live.
-pub(super) const FLEET_SIBLING_WAIT_MS: u64 = 300_000;
 
 /// Once a fleet host's backoff reaches this threshold (16 s: after ~3 failed
 /// attempts), it settles into the compact offline strip unless expanded (`o`).

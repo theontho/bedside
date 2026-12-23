@@ -43,6 +43,17 @@ impl View {
     }
 }
 
+/// Position of a row within a contiguous multi-boot cluster of 2+ hosts
+/// sharing the same non-empty `machine` group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum ClusterPos {
+    #[default]
+    None,
+    First,
+    Mid,
+    Last,
+}
+
 pub(crate) struct RowInfo {
     pub idx: usize,
     pub name: String,
@@ -53,6 +64,82 @@ pub(crate) struct RowInfo {
     pub is_local: bool,
     pub live: bool,
     pub warn: bool,
+    pub cluster: ClusterPos,
+    pub cluster_len: usize,
+}
+
+/// Group rows that share a non-empty `machine` name (when 2 or more rows share
+/// it) directly beside each other, anchored at the group's first occurrence.
+/// Within each cluster, local stays first, then live host(s), then standby /
+/// other, then disconnected (preserving config order as tie-breaker).
+/// Singletons (empty `machine` or only 1 host with that `machine`) stay in
+/// place with `ClusterPos::None` and `cluster_len = 0` so no dangling bracket
+/// is ever drawn.
+pub(crate) fn cluster_rows(rows: Vec<RowInfo>) -> Vec<RowInfo> {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for r in &rows {
+        if !r.machine.is_empty() {
+            *counts.entry(r.machine.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut slots: Vec<Option<RowInfo>> = rows.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(slots.len());
+    for i in 0..slots.len() {
+        let Some(first) = slots[i].take() else { continue };
+        let group_n = if first.machine.is_empty() { 0 } else { counts.get(&first.machine).copied().unwrap_or(0) };
+        if group_n < 2 {
+            out.push(RowInfo { cluster: ClusterPos::None, cluster_len: 0, ..first });
+            continue;
+        }
+        let machine = first.machine.clone();
+        let mut group = vec![first];
+        for slot in &mut slots[i + 1..] {
+            if slot.as_ref().is_some_and(|r| r.machine == machine)
+                && let Some(r) = slot.take()
+            {
+                group.push(r);
+            }
+        }
+        group.sort_by_key(|r| {
+            let prio: u8 = if r.is_local {
+                0
+            } else if r.live {
+                1
+            } else if !r.disconnected {
+                2
+            } else {
+                3
+            };
+            (prio, r.idx)
+        });
+        let len = group.len();
+        for (pos, mut r) in group.into_iter().enumerate() {
+            r.cluster_len = len;
+            r.cluster = if pos == 0 {
+                ClusterPos::First
+            } else if pos + 1 == len {
+                ClusterPos::Last
+            } else {
+                ClusterPos::Mid
+            };
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// Format a compact multi-boot group badge that fits within `room` columns,
+/// never leaking raw `machine` names at `privacy >= 1`.
+pub(crate) fn cluster_badge(privacy: u8, machine: &str, len: usize, room: usize) -> Option<String> {
+    if len < 2 || room < 5 {
+        return None;
+    }
+    let candidates: [Option<String>; 3] = if privacy == 0 && !machine.is_empty() {
+        [Some(format!(" [{machine} · {len} OS]")), Some(format!(" [{machine}]")), Some(format!(" [{len} OS]"))]
+    } else {
+        [Some(format!(" [multi-boot · {len} OS]")), Some(format!(" [{len} OS]")), None]
+    };
+    candidates.into_iter().flatten().find(|c| ulen(c) <= room)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,19 +157,19 @@ struct Cols {
 
 /// Compute non-overlapping column widths and x-offsets for the `H` Hosts modal.
 ///
-/// Widens `status_w` up to 24 cols when space allows so dual-boot status labels
+/// Widens `status_w` up to 24 cols when space allows so multi-boot status labels
 /// like `"standby (win-minipc)"` and `"standby (lin-minipc)"` render unclipped
 /// without squeezing `Host` or `Address` below readable minimums.
 fn layout_cols(w: usize, privacy: u8) -> Cols {
     let act_w = if w >= 35 { 12 } else { (w / 3).clamp(6, 12) };
     // Require enough room for readable Host (>=15), Address (>=14), and full
-    // dual-boot standby status (>=22) plus 2-col marker, 3 gaps, and Action (12).
+    // multi-boot standby status (>=22) plus 2-col marker, 3 gaps, and Action (12).
     let show_addr = privacy == 0 && w >= 68;
     let (host_w, addr_w, status_w) = if show_addr {
         let avail = w.saturating_sub(5 + act_w);
         let status_w = avail.saturating_sub(34).clamp(22, 24);
         let rem = avail.saturating_sub(status_w);
-        let addr_w = (rem / 2).clamp(14, 24);
+        let addr_w = (rem / 2).clamp(14, 22);
         let host_w = rem.saturating_sub(addr_w);
         (host_w, addr_w, status_w)
     } else if w >= 35 {
@@ -112,7 +199,7 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
         return;
     }
     let th = cx.th;
-    let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(96);
+    let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(104);
     let has_msg = !v.msg.is_empty();
     let want_h = rows.len().max(1) + 5 + usize::from(has_msg);
     let mh = s.h.saturating_sub(2).min(want_h).max(7);
@@ -166,6 +253,7 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
     if rows.is_empty() && list_h > 0 {
         in_.text(s, 2, y0, "no remote hosts configured in [hosts]", Style { bg, ..cx.gtext() });
     }
+    let tree_st = Style { fg: th.net_box, bg, bold: false, dim: false };
     for (k, row) in rows.iter().enumerate().skip(first).take(list_h) {
         let y = y0 + k - first;
         let picked = k == sel;
@@ -185,12 +273,53 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
             Style { fg: th.graph_text, bg, bold: false, dim: row.disconnected }
         };
         in_.text(s, 0, y, if picked { "▸ " } else { "  " }, mark_st);
-        let disp_name = if cx.privacy == 0 && !row.machine.is_empty() && ulen(&row.name) + ulen(&row.machine) + 3 <= host_w {
-            sf!(64, "{} ({})", row.name, row.machine)
-        } else {
-            sf!(64, "{}", row.name)
+        let (glyph, prefix_w) = match row.cluster {
+            ClusterPos::None => ("", 0),
+            ClusterPos::First => {
+                if host_w >= 12 {
+                    ("┌ ", 2)
+                } else {
+                    ("┌", 1)
+                }
+            }
+            ClusterPos::Mid => {
+                if host_w >= 12 {
+                    ("├ ", 2)
+                } else {
+                    ("├", 1)
+                }
+            }
+            ClusterPos::Last => {
+                if host_w >= 12 {
+                    ("└ ", 2)
+                } else {
+                    ("└", 1)
+                }
+            }
         };
-        in_.text(s, x_host, y, cut(&disp_name, host_w), name_st);
+        if prefix_w > 0 {
+            in_.text(s, x_host, y, glyph, tree_st);
+        }
+        let name_x = x_host + prefix_w;
+        let name_room = host_w.saturating_sub(prefix_w);
+        if row.cluster != ClusterPos::None {
+            let show_badge = row.cluster == ClusterPos::First || k == first;
+            let nw = in_.text(s, name_x, y, cut(&row.name, name_room), name_st);
+            if show_badge {
+                let rem = name_room.saturating_sub(nw);
+                if let Some(badge) = cluster_badge(cx.privacy, &row.machine, row.cluster_len, rem) {
+                    let badge_st = Style { fg: th.graph_text, bg, bold: false, dim: row.disconnected };
+                    in_.text(s, name_x + nw, y, cut(&badge, rem), badge_st);
+                }
+            }
+        } else {
+            let disp_name = if cx.privacy == 0 && !row.machine.is_empty() && ulen(&row.name) + ulen(&row.machine) + 3 <= name_room {
+                sf!(64, "{} ({})", row.name, row.machine)
+            } else {
+                sf!(64, "{}", row.name)
+            };
+            in_.text(s, name_x, y, cut(&disp_name, name_room), name_st);
+        }
         if show_addr {
             in_.text(s, x_addr, y, cut(&row.addr, addr_w), Style { fg: th.graph_text, bg, bold: false, dim: row.disconnected });
         }
@@ -259,64 +388,31 @@ mod tests {
         (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>()).collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn row(idx: usize, name: &str, addr: &str, machine: &str, status: &str, disconnected: bool, is_local: bool, live: bool) -> RowInfo {
+        RowInfo {
+            idx,
+            name: name.into(),
+            addr: addr.into(),
+            machine: machine.into(),
+            status: status.into(),
+            disconnected,
+            is_local,
+            live,
+            warn: false,
+            cluster: ClusterPos::None,
+            cluster_len: 0,
+        }
+    }
+
     fn sample_rows() -> Vec<RowInfo> {
-        vec![
-            RowInfo {
-                idx: 0,
-                name: "local".into(),
-                addr: "/tmp/bedside.sock".into(),
-                machine: String::new(),
-                status: "local".into(),
-                disconnected: false,
-                is_local: true,
-                live: true,
-                warn: false,
-            },
-            RowInfo {
-                idx: 1,
-                name: "lin-minipc".into(),
-                addr: "100.86.204.19:7777".into(),
-                machine: "minipc".into(),
-                status: "standby (win-minipc)".into(),
-                disconnected: false,
-                is_local: false,
-                live: false,
-                warn: false,
-            },
-            RowInfo {
-                idx: 2,
-                name: "win-minipc".into(),
-                addr: "100.77.201.81:7777".into(),
-                machine: "minipc".into(),
-                status: "standby (lin-minipc)".into(),
-                disconnected: false,
-                is_local: false,
-                live: false,
-                warn: false,
-            },
-            RowInfo {
-                idx: 3,
-                name: "mac-mini-m6".into(),
-                addr: "100.101.111.42:7777".into(),
-                machine: String::new(),
-                status: "live".into(),
-                disconnected: false,
-                is_local: false,
-                live: true,
-                warn: false,
-            },
-            RowInfo {
-                idx: 4,
-                name: "rpi4-hermes".into(),
-                addr: "100.121.233.80:7777".into(),
-                machine: String::new(),
-                status: "disconnected".into(),
-                disconnected: true,
-                is_local: false,
-                live: false,
-                warn: false,
-            },
-        ]
+        cluster_rows(vec![
+            row(0, "local", "/tmp/bedside.sock", "", "local", false, true, true),
+            row(1, "lin-minipc", "100.86.204.19:7777", "minipc", "standby (win-minipc)", false, false, false),
+            row(2, "win-minipc", "100.77.201.81:7777", "minipc", "standby (lin-minipc)", false, false, false),
+            row(3, "mac-mini-m6", "100.101.111.42:7777", "", "live", false, false, true),
+            row(4, "rpi4-hermes", "100.121.233.80:7777", "", "disconnected", true, false, false),
+        ])
     }
 
     #[test]
@@ -346,12 +442,55 @@ mod tests {
     }
 
     #[test]
+    fn cluster_rows_groups_2_and_3_boot_live_first_and_leaves_singletons_unbracketed() {
+        // Separated 2-boot ("minipc") and 3-boot ("workstation") plus single-host machine ("solo")
+        let raw = vec![
+            row(0, "local", "/tmp/s", "", "local", false, true, true),
+            row(1, "lin-minipc", "100.86.204.19:7777", "minipc", "standby (win-minipc)", false, false, false),
+            row(2, "lin-nas", "100.109.19.22:7777", "", "live", false, false, true),
+            row(3, "arch-ws", "100.64.0.10:7777", "workstation", "standby (ubu-ws)", false, false, false),
+            row(4, "solo-box", "100.64.0.50:7777", "solo", "live", false, false, true),
+            row(5, "win-ws", "100.64.0.11:7777", "workstation", "disconnected", true, false, false),
+            row(6, "win-minipc", "100.77.201.81:7777", "minipc", "live", false, false, true),
+            row(7, "ubu-ws", "100.64.0.12:7777", "workstation", "live", false, false, true),
+        ];
+        let out = cluster_rows(raw);
+        let summary: Vec<(&str, usize, ClusterPos, usize)> = out.iter().map(|r| (r.name.as_str(), r.idx, r.cluster, r.cluster_len)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("local", 0, ClusterPos::None, 0),
+                ("win-minipc", 6, ClusterPos::First, 2),
+                ("lin-minipc", 1, ClusterPos::Last, 2),
+                ("lin-nas", 2, ClusterPos::None, 0),
+                ("ubu-ws", 7, ClusterPos::First, 3),
+                ("arch-ws", 3, ClusterPos::Mid, 3),
+                ("win-ws", 5, ClusterPos::Last, 3),
+                ("solo-box", 4, ClusterPos::None, 0),
+            ]
+        );
+
+        // If local itself shares a machine group, local stays at row 0 and pulls its sibling right under it.
+        let local_shared = cluster_rows(vec![
+            row(0, "local", "/tmp/s", "mybox", "local", false, true, true),
+            row(1, "nas", "100.64.0.2:7777", "", "live", false, false, true),
+            row(2, "win-mybox", "100.64.0.3:7777", "mybox", "standby (local)", false, false, false),
+        ]);
+        assert_eq!(local_shared[0].idx, 0);
+        assert_eq!(local_shared[0].cluster, ClusterPos::First);
+        assert_eq!(local_shared[1].idx, 2);
+        assert_eq!(local_shared[1].cluster, ClusterPos::Last);
+        assert_eq!(local_shared[2].idx, 1);
+        assert_eq!(local_shared[2].cluster, ClusterPos::None);
+    }
+
+    #[test]
     fn standby_status_renders_unclipped_on_wide_and_medium_widths() {
         let v = View::default();
         let rows = sample_rows();
         let cx = Ctx::DEFAULT;
 
-        // Wide (100x24 and 120x24): full host (machine), full address, full standby status, full action.
+        // Wide (100x24 and 120x24): clustered brackets, group badge, full address, full standby status, full action.
         for (sw, sh) in [(100, 24), (120, 24)] {
             let mut s = Screen::default();
             s.resize(sw, sh);
@@ -360,7 +499,8 @@ mod tests {
             assert_eq!(s.clipped, 0, "{sw}x{sh}");
             let out = screen_lines(&s).join("\n");
             assert!(out.contains("Address"), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("lin-minipc (minipc)"), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("┌ lin-minipc [minipc · 2 OS]"), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("└ win-minipc"), "{sw}x{sh}:\n{out}");
             assert!(out.contains("100.86.204.19:7777"), "{sw}x{sh}:\n{out}");
             assert!(out.contains("standby (win-minipc) "), "{sw}x{sh}:\n{out}");
             assert!(out.contains("standby (lin-minipc) "), "{sw}x{sh}:\n{out}");
@@ -369,7 +509,7 @@ mod tests {
             assert!(out.contains("(local)"), "{sw}x{sh}:\n{out}");
         }
 
-        // Standard 80-col terminal: address still visible and standby status unclipped with gap before Action.
+        // Standard 80-col terminal: address still visible, brackets intact, standby status unclipped.
         {
             let mut s = Screen::default();
             s.resize(80, 24);
@@ -378,12 +518,14 @@ mod tests {
             assert_eq!(s.clipped, 0, "80x24");
             let out = screen_lines(&s).join("\n");
             assert!(out.contains("Address"), "80x24:\n{out}");
+            assert!(out.contains("┌ lin-minipc"), "80x24:\n{out}");
+            assert!(out.contains("└ win-minipc"), "80x24:\n{out}");
             assert!(out.contains("standby (win-minipc) "), "80x24:\n{out}");
             assert!(out.contains("standby (lin-minipc) "), "80x24:\n{out}");
             assert!(out.contains("[Disconnect]"), "80x24:\n{out}");
         }
 
-        // Medium (60x24 and 64x24): Address hidden so standby status renders completely unclipped.
+        // Medium (60x24 and 64x24): Address hidden so brackets, badge, and standby status render completely unclipped.
         for (sw, sh) in [(60, 24), (64, 24)] {
             let mut s = Screen::default();
             s.resize(sw, sh);
@@ -392,9 +534,71 @@ mod tests {
             assert_eq!(s.clipped, 0, "{sw}x{sh}");
             let out = screen_lines(&s).join("\n");
             assert!(!out.contains("Address"), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("┌ lin-minipc"), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("└ win-minipc"), "{sw}x{sh}:\n{out}");
             assert!(out.contains("standby (win-minipc) "), "{sw}x{sh}:\n{out}");
             assert!(out.contains("standby (lin-minipc) "), "{sw}x{sh}:\n{out}");
             assert!(out.contains("[Disconnect]"), "{sw}x{sh}:\n{out}");
+        }
+    }
+
+    #[test]
+    fn three_boot_brackets_scroll_boundary_single_machine_and_privacy() {
+        let rows = cluster_rows(vec![
+            row(0, "local", "/tmp/bedside.sock", "", "local", false, true, true),
+            row(1, "arch-box", "100.64.0.10:7777", "ws", "standby (ubu-box)", false, false, false),
+            row(2, "nas", "100.64.0.20:7777", "", "live", false, false, true),
+            row(3, "win-box", "100.64.0.11:7777", "ws", "disconnected", true, false, false),
+            row(4, "ubu-box", "100.64.0.12:7777", "ws", "live", false, false, true),
+            row(5, "solo", "100.64.0.30:7777", "lone-hw", "live", false, false, true),
+        ]);
+
+        // Full 3-boot rendering at wide width shows ┌ / ├ / └ and [ws · 3 OS], while solo has no bracket.
+        let mut s = Screen::default();
+        s.resize(104, 24);
+        let mut hits = Hits::default();
+        draw(&View { sel: 1, ..View::default() }, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
+        assert_eq!(s.clipped, 0);
+        let out = screen_lines(&s).join("\n");
+        assert!(out.contains("┌ ubu-box [ws · 3 OS]"), "{out}");
+        assert!(out.contains("├ arch-box"), "{out}");
+        assert!(out.contains("└ win-box"), "{out}");
+        assert!(out.contains("solo (lone-hw)"), "{out}");
+        assert!(!out.contains("┌ solo") && !out.contains("└ solo"), "{out}");
+
+        // Scrolled mid-cluster (short modal height showing only 2 list rows, scrolled to arch-box & win-box):
+        // top visible row of a split cluster still displays the group badge!
+        let mut v_scroll = View { sel: 3, ..View::default() };
+        v_scroll.scroll.first = 2;
+        s.resize(100, 9);
+        s.clear();
+        draw(&v_scroll, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
+        assert_eq!(s.clipped, 0);
+        let scrolled = screen_lines(&s).join("\n");
+        assert!(scrolled.contains("├ arch-box [ws · 3 OS]"), "scrolled split cluster keeps badge:\n{scrolled}");
+        assert!(scrolled.contains("└ win-box"), "{scrolled}");
+
+        // Privacy >= 1 hides raw machine name ("ws", "lone-hw") while keeping brackets & generic multi-boot indicator.
+        let priv_rows = cluster_rows(vec![
+            row(0, "host 1", "", "", "local", false, true, true),
+            row(1, "host 2", "", "ws", "standby (host 5)", false, false, false),
+            row(2, "host 3", "", "", "live", false, false, true),
+            row(3, "host 4", "", "ws", "disconnected", true, false, false),
+            row(4, "host 5", "", "ws", "live", false, false, true),
+            row(5, "host 6", "", "lone-hw", "live", false, false, true),
+        ]);
+        for privacy in [1u8, 2] {
+            s.resize(100, 24);
+            s.clear();
+            let priv_cx = Ctx { privacy, ..Ctx::DEFAULT };
+            draw(&View::default(), &priv_rows, &priv_cx, &mut s, &mut hits);
+            assert_eq!(s.clipped, 0);
+            let pout = screen_lines(&s).join("\n");
+            assert!(!pout.contains("ws") && !pout.contains("lone-hw") && !pout.contains("Address"), "privacy {privacy} leaked:\n{pout}");
+            assert!(pout.contains("┌ host 5 [multi-boot · 3 OS]"), "privacy {privacy}:\n{pout}");
+            assert!(pout.contains("├ host 2"), "privacy {privacy}:\n{pout}");
+            assert!(pout.contains("└ host 4"), "privacy {privacy}:\n{pout}");
+            assert!(pout.contains("standby (host 5)"), "privacy {privacy}:\n{pout}");
         }
     }
 
@@ -413,10 +617,11 @@ mod tests {
             let out = screen_lines(&s).join("\n");
             assert!(out.contains("Host"), "{sw}x{sh}:\n{out}");
             assert!(!out.contains("Address"), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("lin-"), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("┌"), "{sw}x{sh}:\n{out}");
+            assert!(out.contains("└"), "{sw}x{sh}:\n{out}");
         }
 
-        // Privacy >= 1 hides Address and machine suffix while keeping standby status unclipped.
+        // Privacy >= 1 hides Address and raw machine name while keeping bracket and generic badge.
         let mut s = Screen::default();
         s.resize(100, 24);
         let mut hits = Hits::default();
@@ -425,7 +630,8 @@ mod tests {
         assert_eq!(s.clipped, 0);
         let out = screen_lines(&s).join("\n");
         assert!(!out.contains("Address"), "{out}");
-        assert!(!out.contains("(minipc)"), "{out}");
+        assert!(!out.contains("[minipc"), "{out}");
+        assert!(out.contains("multi-boot · 2 OS"), "{out}");
         assert!(out.contains("standby (win-minipc) "), "{out}");
         assert!(out.contains("[Disconnect]"), "{out}");
     }

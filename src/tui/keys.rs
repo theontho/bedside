@@ -548,16 +548,22 @@ impl<'c> State<'c> {
             b'j' => self.hosts_view.select(1, len),
             b'k' => self.hosts_view.select(-1, len),
             b'\r' | b'\n' | b' ' => {
-                let idx = self.hosts_view.sel;
-                self.toggle_host_disconnected(idx);
+                if let Some(idx) = self.hosts_selected_idx() {
+                    self.toggle_host_disconnected(idx);
+                    self.hosts_select_host(idx);
+                }
             }
             b'd' | b'D' => {
-                let idx = self.hosts_view.sel;
-                self.set_host_disconnected(idx, true);
+                if let Some(idx) = self.hosts_selected_idx() {
+                    self.set_host_disconnected(idx, true);
+                    self.hosts_select_host(idx);
+                }
             }
             b'c' | b'C' => {
-                let idx = self.hosts_view.sel;
-                self.set_host_disconnected(idx, false);
+                if let Some(idx) = self.hosts_selected_idx() {
+                    self.set_host_disconnected(idx, false);
+                    self.hosts_select_host(idx);
+                }
             }
             b'r' | b'R' => {
                 if self.view == View::Fleet
@@ -940,8 +946,8 @@ impl<'c> State<'c> {
             }
             Act::HostToggle(idx) => {
                 if self.overlay == Overlay::Hosts && idx < self.hosts.len() {
-                    self.hosts_view.sel = idx;
                     self.toggle_host_disconnected(idx);
+                    self.hosts_select_host(idx);
                     true
                 } else {
                     false
