@@ -267,6 +267,28 @@ mod tests {
     }
 
     #[test]
+    fn ryzen_5600x_package_and_six_physical_cores() {
+        // Consecutive Windows captures with 12 logical CPUs. Only uptime
+        // is rebased. The package is a separate domain, not a seventh core.
+        let prev = Energy {
+            ms: 0,
+            exponent: 16,
+            package: Some(2_028_730_135),
+            cores: vec![1_277_513_185, 281_563_372, 3_600_495_192, 2_824_149_777, 1_966_108_594, 49_686_819],
+        };
+        let next = Energy {
+            ms: 1000,
+            exponent: 16,
+            package: Some(2_033_755_257),
+            cores: vec![1_277_992_327, 282_215_277, 3_601_128_157, 2_824_765_171, 1_966_642_229, 50_334_711],
+        };
+        let masks = [3, 12, 48, 192, 768, 3072];
+        let topology = masks.into_iter().map(|m| (0, m)).chain([(3, 4095)]);
+        assert_eq!(core_masks(topology, 12).unwrap(), masks);
+        assert_eq!(next.delta(&prev), Power::new(1000, Some(767), Some(543)));
+    }
+
+    #[test]
     fn energy_domains_fail_independently() {
         let prev = Energy { ms: 200, exponent: 16, package: Some(123), cores: vec![10, 20] };
         let mut next = Energy { ms: 1700, exponent: 16, package: Some(123 + 18 * 65536), cores: vec![10 + 3 * 65536, 20 + 6 * 65536] };

@@ -1,6 +1,6 @@
 # Windows x64 CPU and board telemetry — design for #309
 
-**Implementation scope: CPU power only.** See [installation and rollback](../INSTALL.md#windows-x64-optional-cpu-power). Based on [#309](https://github.com/theontho/bedside/issues/309), the [#308 survey](https://github.com/theontho/bedside/blob/bc7685c/docs/PLATFORM-SUPPORT.md) and upstream artifacts inspected 2026-12-23. No Windows driver has been installed or tested for this design.
+**Implementation scope: CPU power only.** See [installation and rollback](../INSTALL.md#windows-x64-optional-cpu-power). Based on [#309](https://github.com/theontho/bedside/issues/309), the [#308 survey](https://github.com/theontho/bedside/blob/bc7685c/docs/PLATFORM-SUPPORT.md) and upstream artifacts inspected 2026-12-23. The MSR-only worker has been tested on one Windows 11 x64 Ryzen desktop; that result does not establish compatibility on other systems.
 
 **Decision: opt-in RAPL only.** Use the existing opt-in LocalSystem `win-helper` with a second explicit admin opt-in for official PawnIO. No driver deployment by bedside, even on upgrade. Read only energy and unit MSRs. No temperature, PCI, SMN or LPC calls are compiled into the reader. AMD temperature needs a guarded **indirect read**, not just an MSR read; require separate approval of the safety conditions below. Do not enable stock LPC access: it cannot enforce the requested discovery allowlist. Seek a [narrower upstream signed module for fans](https://github.com/theontho/bedside/issues/316). If these boundaries cannot be met, omit affected readings (Bucket D), not the rest of the helper.
 
@@ -74,6 +74,46 @@ Keep `V\n` → `[0,3]`, `R/Z/S` unchanged. Add exact two-byte requests, no param
 One worker samples every second independently of clients, computes rates there, publishes immutable snapshots, never holds the PerfLib lock during I/O. Pipe serves only cached data (expire after 2 s, invalidate immediately on detected failure); slow/hung kernel calls cannot be made safe by a pipe timeout. No unbounded replacement workers. Client background polling, bounded exchanges, reset held values on disconnect, no hot-loop spawn. Preserve independent ACPI `thermal`, genuine ACPI temperature fallback and real Energy Meter readings; don't publish a duplicate CPU energy domain or infer `p.sys`.
 
 Protocol 4 framing unchanged: `p.pkg` CPU Package and `p.core` CPU Cores (`power`), no synthetic `p.cpu`. Future sensors only: `t.cpu` CPU Die (Tctl) / CPU Package, additive `t.ccd.N` CPU CCD 1… (zero-based index), Intel `t.c.N` CPU Core 1… mapped to logical siblings, `fan.N` + INFO labels CPU Fan / System Fan 1… (`fans`), board-only sensor rows System Board / CPU Voltage Regulators (`board`), CPU Core Voltage / 12 V Rail (`power`) only when proven. Verify Host and standalone Sensors, Fleet cards/table/period, show/tail/summary/export, collector and process W est, including no double counting. Update service status, installation/packaging and security, metrics, protocol and platform docs with actual scope.
+
+## Live verification on Ryzen 5 5600X
+
+With explicit owner approval, we tested official PawnIO 2.2.0 and the
+0.2.12 AMD module on Windows 11 x64 with Memory Integrity and the vulnerable
+driver blocklist enabled throughout. Windows validated both installer and
+Microsoft driver signatures. The driver and module matched the pins above;
+the PnP device reported no problem or reboot requirement. No Code Integrity
+rejection for PawnIO appeared. The device granted access only to SYSTEM
+and Administrators. A Medium process got access denied opening it directly,
+but could read package and core watts through the helper.
+
+An isolated diagnostic build recorded one energy counter per disjoint
+physical-core mask, six in total for twelve logical processors. The energy
+unit was 2⁻¹⁶ J. A pair of captures with rebased uptime is a regression test
+in `src/win_helper/power.rs`. A separate marker immediately before LOAD
+confirmed that altering one byte of the module prevented the call. Neither
+file logging nor a raw-counter endpoint is part of the shipped reader.
+
+Medians from complete intervals within each phase (CPU utilization from
+the daemon, watts from energy deltas, no GPU load added):
+
+| Phase | CPU | Package | All cores | Individual physical cores (W) |
+| --- | ---: | ---: | ---: | --- |
+| Background, 60 s | 21.9% | 47.4 W | 19.0 W | 1.6, 3.9, 5.2, 2.4, 2.2, 4.0 |
+| CPU arithmetic, 25 s | 100% | 75.7 W | 63.1 W | 10.3, 10.4, 10.6, 10.6, 10.6, 10.6 |
+| Cooldown, 60 s | 23.8% | 49.4 W | 22.1 W | 1.9, 4.3, 5.7, 2.9, 2.3, 4.6 |
+
+The loaded package approached the expected 76 W limit. The aggregate is
+the median of sums, not a sum of medians. Background work continued, so
+these are **not** true idle readings. No same-machine Linux energy trace
+was available, and Intel hardware remains unverified.
+
+With no driver, a missing module, or an old helper, the new client produced
+no RAPL series. A forced seven-second sampling pause in the diagnostic build
+made the helper report no fresh reading, then recover. Stopping the helper
+left a gap in `show --json`; the same daemon resumed publishing after a
+compatible helper returned. `export --prom` still uses the [documented
+newest-value lookback](CLI.md) for each series. A recent historical value
+there does not prove the reader is active; use `service status --helper`.
 
 ## Probe and rollback plan (requires separate owner approval)
 
