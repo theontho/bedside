@@ -37,7 +37,14 @@ impl<'c> State<'c> {
                 self.storage.confirm = false;
                 return true;
             }
+            // Esc cancels inline machine group editing before closing Hosts
+            Overlay::Hosts if self.hosts_view.is_editing() => {
+                self.hosts_view.cancel_edit();
+                self.hosts_view.msg.clear();
+                return true;
+            }
             Overlay::Storage | Overlay::Hosts | Overlay::Help | Overlay::Menu | Overlay::Proc => {
+                self.hosts_view.cancel_edit();
                 self.overlay = Overlay::None;
                 self.proc_page = None;
                 return true;
@@ -541,8 +548,53 @@ impl<'c> State<'c> {
 
     /// A key in the `H` Hosts settings overlay.
     fn hosts_key(&mut self, k: u8) -> bool {
+        if self.hosts_view.is_editing() {
+            match k {
+                3 => self.quit = true,
+                0x1b => {
+                    self.hosts_view.cancel_edit();
+                    self.hosts_view.msg.clear();
+                }
+                b'\r' | b'\n' => {
+                    if let Some((idx, draft)) = self.hosts_view.edit_machine.take() {
+                        self.hosts_view.typed = Default::default();
+                        if !self.set_host_machine(idx, &draft) {
+                            // Keep edit open so the user can correct invalid characters.
+                            self.hosts_view.edit_machine = Some((idx, draft));
+                        }
+                    }
+                }
+                8 | 127 => {
+                    if let Some((_, ref mut draft)) = self.hosts_view.edit_machine {
+                        draft.pop();
+                    }
+                    self.hosts_view.msg.clear();
+                }
+                21 => {
+                    // Ctrl+U clears the draft to quickly ungroup a host.
+                    if let Some((_, ref mut draft)) = self.hosts_view.edit_machine {
+                        draft.clear();
+                    }
+                    self.hosts_view.msg.clear();
+                }
+                _ => {
+                    if let Some(c) = self.hosts_view.typed.push(k)
+                        && !c.is_control()
+                        && let Some((_, ref mut draft)) = self.hosts_view.edit_machine
+                        && draft.chars().count() < crate::config::MACHINE_MAX_LEN
+                    {
+                        draft.push(c);
+                        self.hosts_view.msg.clear();
+                    }
+                }
+            }
+            return true;
+        }
         match k {
-            b'q' | b'Q' | b'H' => self.overlay = Overlay::None,
+            b'q' | b'Q' | b'H' => {
+                self.hosts_view.cancel_edit();
+                self.overlay = Overlay::None;
+            }
             3 => self.quit = true,
             b'j' => {
                 let rows = self.hosts_rows(self.privacy);
@@ -551,6 +603,11 @@ impl<'c> State<'c> {
             b'k' => {
                 let rows = self.hosts_rows(self.privacy);
                 self.hosts_view.select(-1, &rows);
+            }
+            b'm' | b'M' => {
+                if let Some(idx) = self.hosts_selected_idx() {
+                    self.start_edit_host_machine(idx);
+                }
             }
             b'\r' | b'\n' | b' ' => {
                 if let Some(idx) = self.hosts_selected_idx() {
@@ -617,7 +674,13 @@ impl<'c> State<'c> {
         if matches!(b, b'\r' | b'\n') {
             self.paste = Paste::Rest;
         }
-        if self.paste == Paste::Rest || b < 0x20 || b == 0x7f || self.overlay != Overlay::None {
+        if self.paste == Paste::Rest || b < 0x20 || b == 0x7f {
+            return false;
+        }
+        if self.overlay == Overlay::Hosts && self.hosts_view.is_editing() {
+            return self.hosts_key(b);
+        }
+        if self.overlay != Overlay::None {
             return false;
         }
         if self.goto.is_some() {
@@ -666,6 +729,9 @@ impl<'c> State<'c> {
                 return true;
             }
             if self.overlay == Overlay::Hosts {
+                if self.hosts_view.is_editing() {
+                    return false;
+                }
                 let rows = self.hosts_rows(self.privacy);
                 match a {
                     b'A' => self.hosts_view.select(-1, &rows),
@@ -756,6 +822,9 @@ impl<'c> State<'c> {
             return self.menu_scroll != old;
         }
         if self.overlay == Overlay::Hosts {
+            if self.hosts_view.is_editing() {
+                return false;
+            }
             let rows = self.hosts_rows(self.privacy);
             return self.hosts_view.nav(n, &rows);
         }
@@ -820,6 +889,9 @@ impl<'c> State<'c> {
                     return true;
                 }
                 if self.overlay == Overlay::Hosts {
+                    if self.hosts_view.is_editing() {
+                        return false;
+                    }
                     let rows = self.hosts_rows(self.privacy);
                     self.hosts_view.select(if up { -1 } else { 1 }, &rows);
                     return true;
@@ -928,6 +1000,7 @@ impl<'c> State<'c> {
     /// A click on a target: the key it stands for, the host, or scrolling.
     pub(super) fn act(&mut self, a: Act) -> bool {
         match a {
+            Act::Key(0x1b) => self.on_esc(),
             Act::Key(k) => self.on_keys(&[k]),
             Act::Host(idx) => {
                 if idx >= self.hosts.len() {
@@ -952,7 +1025,7 @@ impl<'c> State<'c> {
                 }
             }
             Act::HostToggle(idx) => {
-                if self.overlay == Overlay::Hosts && idx < self.hosts.len() {
+                if self.overlay == Overlay::Hosts && !self.hosts_view.is_editing() && idx < self.hosts.len() {
                     self.toggle_host_disconnected(idx);
                     self.hosts_select_host(idx);
                     true

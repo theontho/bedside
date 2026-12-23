@@ -471,6 +471,9 @@ pub struct Fleet {
     cursor: Option<usize>,
     /// the hosts of the last frame, in its order (the cursor moves on them)
     shown: Vec<usize>,
+    /// in the period view (`e`), the display row index of each host in `shown`
+    /// (accounts for interspersed physical-machine rollup rows)
+    p_host_row: Vec<usize>,
     /// `o`: show long-offline, disconnected, and multi-boot standby hosts inline
     /// instead of folding them into the compact offline strip
     pub show_offline: bool,
@@ -504,6 +507,7 @@ impl Fleet {
             pscroll: Default::default(),
             cursor: None,
             shown: Vec::new(),
+            p_host_row: Vec::new(),
             show_offline: false,
             copies: None,
         }
@@ -553,21 +557,21 @@ impl Fleet {
         }
     }
 
-    /// When a live host in a multi-boot `machine` group drops and no other
-    /// sibling in that group is live, immediately wake all non-`disconnected`
-    /// offline siblings so bedside detects a rebooted OS right away.
-    fn wake_standby_siblings(&mut self, dropped_hi: usize) -> bool {
-        let m = self.hosts.get(dropped_hi).map(|h| h.machine.clone()).unwrap_or_default();
-        if m.is_empty() || !self.open {
+    /// When a live host in a multi-boot `machine` group drops (or leaves the
+    /// group) and no other sibling in `machine` is live, immediately wake all
+    /// non-`disconnected` offline siblings so bedside detects a rebooted OS
+    /// right away.
+    fn wake_standby_group(&mut self, machine: &str, exclude: Option<usize>) -> bool {
+        if machine.is_empty() || !self.open {
             return false;
         }
-        if self.hosts.iter().enumerate().any(|(oi, o)| oi != dropped_hi && !o.dup && o.machine == m && o.is_live()) {
+        if self.hosts.iter().enumerate().any(|(oi, o)| Some(oi) != exclude && !o.dup && o.machine == machine && o.is_live()) {
             return false;
         }
         let mut woke = false;
         let wake = self.wake.as_ref().and_then(|w| w.try_clone().ok());
         for (oi, o) in self.hosts.iter_mut().enumerate() {
-            if oi == dropped_hi || o.dup || o.is_disconnected() || o.machine != m {
+            if Some(oi) == exclude || o.dup || o.is_disconnected() || o.machine != machine {
                 continue;
             }
             if o.conn.is_none() && !o.opener.busy() && matches!(o.state, HostState::Down | HostState::Idle) {
@@ -579,6 +583,55 @@ impl Fleet {
             }
         }
         woke
+    }
+
+    /// When a live host in a multi-boot `machine` group drops and no other
+    /// sibling in that group is live, immediately wake all non-`disconnected`
+    /// offline siblings so bedside detects a rebooted OS right away.
+    fn wake_standby_siblings(&mut self, dropped_hi: usize) -> bool {
+        let m = self.hosts.get(dropped_hi).map(|h| h.machine.clone()).unwrap_or_default();
+        self.wake_standby_group(&m, Some(dropped_hi))
+    }
+
+    /// Update host `idx`'s `machine` multi-boot group live, immediately pausing
+    /// or waking standby siblings in both the old and new groups as appropriate.
+    pub fn set_machine(&mut self, idx: usize, machine: &str) {
+        if idx >= self.hosts.len() {
+            return;
+        }
+        let old_machine = std::mem::replace(&mut self.hosts[idx].machine, machine.to_string());
+        if old_machine == machine {
+            return;
+        }
+        let is_live = self.hosts[idx].is_live();
+        if !old_machine.is_empty() && is_live {
+            self.wake_standby_group(&old_machine, Some(idx));
+        }
+        if is_live {
+            self.pause_standby_siblings(idx);
+            return;
+        }
+        if self.hosts[idx].dup || self.hosts[idx].is_disconnected() {
+            return;
+        }
+        let new_sibling_live = self.sibling_online(idx).is_some();
+        let wake = self.wake.as_ref().and_then(|w| w.try_clone().ok());
+        let h = &mut self.hosts[idx];
+        if new_sibling_live {
+            // Joining a group that already has a live sibling: settle into
+            // quiet paused standby (0 background dials).
+            if h.conn.is_none() && !h.opener.busy() && matches!(h.state, HostState::Down | HostState::Idle) {
+                h.reconnect_at_ns = 0;
+                h.backoff_ms = 0;
+                h.state = HostState::Down;
+            }
+        } else if self.open && h.conn.is_none() && !h.opener.busy() && matches!(h.state, HostState::Down | HostState::Idle) && h.reconnect_at_ns == 0 {
+            // Left a paused standby group and has no live sibling in the new
+            // group: wake immediately to probe it.
+            h.backoff_ms = 0;
+            h.why.clear();
+            h.start_connect(wake.as_ref());
+        }
     }
 
     /// True when host `hi` belongs in the compact offline strip instead of the
@@ -676,6 +729,13 @@ impl Fleet {
         n
     }
 
+    /// Active health alert `(card_badge, table_state_badge)` for live host `idx`,
+    /// or `None` when healthy or offline.
+    pub(crate) fn host_health_alert(&self, idx: usize) -> Option<(&'static str, &'static str)> {
+        let h = self.hosts.get(idx)?;
+        if h.is_live() { health_alert(h) } else { None }
+    }
+
     /// Status summary `(text, is_live, is_warn)` for the Hosts settings overlay.
     pub(crate) fn host_status_summary(&self, idx: usize, privacy: u8) -> (String, bool, bool) {
         let Some(h) = self.hosts.get(idx) else {
@@ -689,7 +749,13 @@ impl Fleet {
             return (format!("standby ({sib})"), false, false);
         }
         match h.state {
-            HostState::Live if h.have && h.live_seen => ("live".into(), true, false),
+            HostState::Live if h.have && h.live_seen => {
+                if let Some((badge, _)) = health_alert(h) {
+                    (format!("live ({badge})"), true, true)
+                } else {
+                    ("live".into(), true, false)
+                }
+            }
             HostState::Live | HostState::Connecting => ("connecting…".into(), false, false),
             HostState::Down => ("offline".into(), false, true),
             HostState::AuthFailed => ("auth failed".into(), false, true),
@@ -1589,32 +1655,71 @@ pub(super) fn draw_offline_strip(f: &Fleet, folded: &[usize], cx: &Ctx, s: &mut 
     }
 }
 
-/// Compact hardware/storage/power health anomaly badge for a live Fleet host:
-/// `(card_badge, table_state_badge)`. Returns `None` when healthy or offline.
+/// True when `info` reports a missing, stale, denied, or stopped privileged
+/// telemetry helper (macOS `note.helper`, Windows `note.power` PerfLib denied,
+/// Linux `note.rapl`/`note.vcio`/`note.qcom`/`note.smart`). Ignores normal
+/// hardware-absence or informational notes (`note.cgroup`, `no RAPL ...`,
+/// `IOReport unavailable`).
+pub(crate) fn helper_degraded(info: &Info) -> bool {
+    info.iter().any(|(k, v)| {
+        let v = v.trim();
+        if v.is_empty() {
+            return false;
+        }
+        match k {
+            "note.helper" => true,
+            "note.rapl" => !v.to_ascii_lowercase().starts_with("no rapl"),
+            "note.vcio" | "note.qcom" | "note.smart" => true,
+            "note.power" => {
+                let low = v.to_ascii_lowercase();
+                low.contains("helper") || low.contains("denied") || low.contains("stale") || low.contains("stopped")
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Compact hardware/storage/power/helper health anomaly badge from a live
+/// host's `info` and `dir`: `(card_badge, table_state_badge)`. Returns `None`
+/// when healthy.
+pub(crate) fn health_alert_of(info: &Info, dir: &Dir) -> Option<(&'static str, &'static str)> {
+    if info.iter().any(|(k, v)| k.starts_with("zfs.") && !v.eq_ignore_ascii_case("ONLINE")) {
+        return Some(("!ZFS", "!ZFS"));
+    }
+    if info.iter().any(|(k, v)| k.starts_with("md.") && (v.contains("degraded") || v.contains("inactive") || v.contains("FAILED")))
+        || dir.names.iter().any(|n| n.starts_with("md.") && n.ends_with(".degraded") && dir.get(n).is_some_and(|v| v > 0.0))
+    {
+        return Some(("!RAID", "!RAID"));
+    }
+    if info.iter().any(|(k, v)| {
+        k.starts_with("smart.") && {
+            let v = v.trim();
+            !v.is_empty() && !v.eq_ignore_ascii_case("ok")
+        }
+    }) || dir.names.iter().any(|n| n.starts_with("d.") && n.ends_with(".health") && dir.get(n).is_some_and(|v| v > 0.0))
+    {
+        return Some(("!SMART", "!SMRT"));
+    }
+    if dir.get("pi.uv").is_some_and(|v| v > 0.0) {
+        return Some(("!UV", "!UV"));
+    }
+    if dir.get("thermal").is_some_and(|v| v >= 2.0) {
+        return Some(("!THRM", "!THRM"));
+    }
+    if helper_degraded(info) {
+        return Some(("!HELPER", "!HLPR"));
+    }
+    None
+}
+
+/// Compact hardware/storage/power/helper health anomaly badge for a live Fleet
+/// host: `(card_badge, table_state_badge)`. Returns `None` when healthy or
+/// offline.
 pub(super) fn health_alert(h: &FHost) -> Option<(&'static str, &'static str)> {
     if !h.have || h.copy_shown() {
         return None;
     }
-    if h.info.iter().any(|(k, v)| k.starts_with("zfs.") && !v.eq_ignore_ascii_case("ONLINE")) {
-        return Some(("!ZFS", "!ZFS"));
-    }
-    if h.info.iter().any(|(k, v)| k.starts_with("md.") && (v.contains("degraded") || v.contains("inactive") || v.contains("FAILED")))
-        || h.dir.names.iter().any(|n| n.starts_with("md.") && n.ends_with(".degraded") && h.dir.get(n).is_some_and(|v| v > 0.0))
-    {
-        return Some(("!RAID", "!RAID"));
-    }
-    if h.info.iter().any(|(k, v)| k.starts_with("smart.") && v.starts_with("warn"))
-        || h.dir.names.iter().any(|n| n.starts_with("d.") && n.ends_with(".health") && h.dir.get(n).is_some_and(|v| v > 0.0))
-    {
-        return Some(("!SMART", "!SMRT"));
-    }
-    if h.dir.get("pi.uv").is_some_and(|v| v > 0.0) {
-        return Some(("!UV", "!UV"));
-    }
-    if h.dir.get("thermal").is_some_and(|v| v >= 2.0) {
-        return Some(("!THRM", "!THRM"));
-    }
-    None
+    health_alert_of(&h.info, &h.dir)
 }
 
 fn fmt_retry_wait(secs: u64) -> super::SBuf<16> {
@@ -1731,15 +1836,24 @@ fn host_box(
     let live = h.have && !h.copy_shown();
     let pw = if live { crate::tui::power_badge(&power_of(&h.info, &|n| h.dir.get(n))) } else { None };
     let mut end = r.w - 1;
-    if let Some((badge, _)) = health_alert(h)
-        && end > x + ulen(badge) + 3
-    {
-        end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(badge, cx.warn_st())], false));
-    }
+    // Place power first so narrow cards never crowd out power for a health tag;
+    // the health tag falls back to its compact form and omits cleanly if tight.
     if let Some(txt) = pw
         && end > x + ulen(&txt) + 4
     {
         end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&txt, cx.warn_st())], false));
+    }
+    if let Some((badge, short)) = health_alert(h) {
+        let pick = if end > x + ulen(badge) + 3 {
+            Some(badge)
+        } else if end > x + ulen(short) + 3 {
+            Some(short)
+        } else {
+            None
+        };
+        if let Some(tag_txt) = pick {
+            end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(tag_txt, cx.warn_st())], false));
+        }
     }
     // battery, as the host view shows it: BAT▼ 82% with a short meter
     if live && let Some(bp) = h.dir.get("batt") {
@@ -3551,5 +3665,159 @@ pub(crate) mod tests {
         assert!(woke(&f.hosts[1]), "arch woke on quiet timeout failover");
         assert!(woke(&f.hosts[4]), "fed woke on quiet timeout failover");
         assert_eq!(f.hosts[2].state, HostState::Disconnected, "disconnected win stayed untouched");
+    }
+
+    #[test]
+    fn fleet_set_machine_pauses_and_wakes_standby_siblings_dynamically() {
+        let hs = vec![
+            CfgHost { name: "local".into(), addr: "/nonexistent".into(), ..Default::default() },
+            CfgHost { name: "win-box".into(), addr: "127.0.0.1:1".into(), ..Default::default() },
+            CfgHost { name: "lin-box".into(), addr: "127.0.0.1:2".into(), ..Default::default() },
+            CfgHost { name: "disc-box".into(), addr: "127.0.0.1:3".into(), disconnected: true, ..Default::default() },
+        ];
+        let mut f = Fleet::new(&hs);
+        f.open = true;
+        fake_host(&mut f, 0, b'n');
+        fake_host(&mut f, 1, b'g');
+        // lin-box is currently offline with an active retry timer.
+        f.hosts[2].state = HostState::Down;
+        f.hosts[2].backoff_ms = 8_000;
+        f.hosts[2].reconnect_at_ns = sys::mono_ns() + 8_000_000_000;
+
+        // 1. Group lin-box and win-box under "box": win-box is live -> lin-box pauses immediately (0 timer).
+        f.set_machine(1, "box");
+        f.set_machine(2, "box");
+        assert_eq!(f.hosts[2].state, HostState::Down);
+        assert_eq!(f.hosts[2].reconnect_at_ns, 0, "offline host joining live group pauses immediately");
+        assert_eq!(f.hosts[2].backoff_ms, 0);
+        assert_eq!(f.sibling_online(2), Some(1));
+
+        // 2. Adding a disconnected host to the same group keeps it Disconnected.
+        f.set_machine(3, "box");
+        assert_eq!(f.hosts[3].state, HostState::Disconnected);
+        assert!(!f.hosts[3].opener.busy());
+
+        // 3. Ungrouping lin-box from "box" wakes it immediately (no live sibling anymore).
+        let (_tx, rx) = std::sync::mpsc::channel();
+        f.hosts[2].opener = Opener::fake(rx);
+        f.hosts[2].opener.expire();
+        assert!(f.hosts[2].finish_connect(true));
+        assert_eq!(f.hosts[2].reconnect_at_ns, 0);
+        f.set_machine(2, "");
+        assert_eq!(f.hosts[2].state, HostState::Connecting, "ungrouped standby host wakes immediately");
+
+        // 4. Re-grouping lin-box into "box" while live win-box leaves "box" wakes lin-box too!
+        f.hosts[2].opener.stop();
+        f.hosts[2].state = HostState::Down;
+        f.hosts[2].reconnect_at_ns = 0;
+        f.set_machine(2, "box");
+        let (_tx2, rx2) = std::sync::mpsc::channel();
+        f.hosts[2].opener = Opener::fake(rx2);
+        f.hosts[2].opener.expire();
+        assert!(f.hosts[2].finish_connect(true));
+        f.set_machine(1, "");
+        assert_eq!(f.hosts[2].state, HostState::Connecting, "live sibling leaving group wakes standby");
+        assert_eq!(f.hosts[3].state, HostState::Disconnected, "disconnected sibling stays off");
+    }
+
+    #[test]
+    fn fleet_health_alerts_cover_smart_fail_thermal_helpers_narrow_widths_and_privacy() {
+        // 1. Healthy hosts (including informational/non-helper notes) produce NO alert.
+        let mut healthy_info = Info::default();
+        healthy_info.set(
+            b"host=clean\nzfs.tank=ONLINE\nsmart.nvme0=ok\nsmart.sda=OK\n\
+              note.cgroup=cgroup v1: limits not read\n\
+              note.rapl=no RAPL powercap zone\n\
+              note.power=IOReport unavailable\n",
+        );
+        let mut dir = Dir::default();
+        dir.set_all([("cpu", 1), ("thermal", 1)].into_iter());
+        dir.vals = vec![20, 1]; // thermal=1 (fair) is not serious/critical throttling
+        assert!(!helper_degraded(&healthy_info));
+        assert_eq!(health_alert_of(&healthy_info, &dir), None);
+
+        // 2. Thermal >= 2 triggers !THRM.
+        dir.vals[1] = 2;
+        assert_eq!(health_alert_of(&healthy_info, &dir), Some(("!THRM", "!THRM")));
+        dir.vals[1] = 3;
+        assert_eq!(health_alert_of(&healthy_info, &dir), Some(("!THRM", "!THRM")));
+        dir.vals[1] = 0;
+
+        // 3. SMART non-ok values (warn, fail, degraded) trigger !SMART / !SMRT.
+        for val in ["warn(0x04)", "fail", "FAILED", "degraded"] {
+            let mut info = Info::default();
+            info.set(format!("host=x\nsmart.sda={val}\n").as_bytes());
+            assert_eq!(health_alert_of(&info, &dir), Some(("!SMART", "!SMRT")), "smart={val}");
+        }
+
+        // 4. Helper degradation across macOS / Linux / Windows triggers !HELPER / !HLPR.
+        for note in [
+            "note.helper=stale (update /Library/PrivilegedHelperTools/bedside)",
+            "note.rapl=RAPL is root-only; install bedside-read with cap_dac_read_search (see INSTALL.md)",
+            "note.rapl=bedside-read helper stopped answering",
+            "note.vcio=vcio restricted; add user to video group or install bedside-vcio",
+            "note.qcom=Qualcomm debugfs is root-only; install bedside-read",
+            "note.smart=SMART is root-only; install bedside-smart",
+            "note.power=PerfLib V2 denied; install helper ('bedside service enable --helper' as Administrator)",
+        ] {
+            let mut info = Info::default();
+            info.set(format!("host=x\n{note}\n").as_bytes());
+            assert!(helper_degraded(&info), "{note}");
+            assert_eq!(health_alert_of(&info, &dir), Some(("!HELPER", "!HLPR")), "{note}");
+        }
+
+        // 5. Cards, narrow widths, table, H Hosts summary, and privacy:
+        //    power is never crowded out at narrow widths, healthy stays clutter-free, privacy keeps badges without leaking names.
+        let mut f = Fleet::new(&hosts(&[("clean-box", "127.0.0.1:1"), ("stale-mac", "127.0.0.1:2"), ("hot-box", "127.0.0.1:3")]));
+        for i in 0..3 {
+            seed_hover_host(&mut f, i, b'g', 1, sys::now(), 30.0, 10.0);
+        }
+        f.hosts[0].info.set(b"host=clean-box\nsmart.nvme0=ok\ninterval=1\n");
+        f.hosts[1].info.set(b"host=stale-mac\nnote.helper=stale (update /Library/PrivilegedHelperTools/bedside)\ninterval=2\n");
+        f.hosts[2].info.set(b"host=hot-box\ninterval=1\n");
+        let ti = f.hosts[2].dir.names.len();
+        f.hosts[2].dir.names.push("thermal".into());
+        f.hosts[2].dir.scales.push(1);
+        f.hosts[2].dir.vals.push(2);
+        f.hosts[2].dir.map.insert("thermal".into(), ti);
+
+        assert_eq!(f.host_status_summary(0, 0), ("live".into(), true, false));
+        assert_eq!(f.host_status_summary(1, 0), ("live (!HELPER)".into(), true, true));
+        assert_eq!(f.host_status_summary(2, 0), ("live (!THRM)".into(), true, true));
+
+        // Wide cards show !HELPER and !THRM alongside power, while clean-box has zero alert tags.
+        f.layout = table::Layout::Cards;
+        let mut s = Screen::default();
+        s.resize(120, 28);
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        let wide: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        assert!(wide.contains("┐!HELPER┌") && wide.contains("┐!THRM┌") && wide.contains("┐↯57W┌"), "{wide}");
+        assert!(!wide.lines().next().unwrap().contains('!'), "healthy top row stays clutter-free:\n{wide}");
+
+        // Narrow card (w=24): power survives, health badge drops cleanly rather than crowding out power or clipping!
+        let mut f1 = Fleet::new(&hosts(&[("stale-mac", "127.0.0.1:2")]));
+        seed_hover_host(&mut f1, 0, b'g', 1, sys::now(), 30.0, 10.0);
+        f1.hosts[0].info.set(b"host=stale-mac\nnote.helper=stale\ninterval=1\n");
+        f1.layout = table::Layout::Cards;
+        s.resize(24, 12);
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f1, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        let top24 = screen_line(&s, 0);
+        assert!(top24.contains("↯57W"), "power must survive on narrow card:\n{top24}");
+
+        // Table + privacy 1: shows !HLPR and !THRM without leaking hostnames.
+        f.layout = table::Layout::Table;
+        s.resize(100, 12);
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        let tbl: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        assert!(tbl.contains("!HLPR") && tbl.contains("!THRM") && !tbl.contains("stale-mac") && !tbl.contains("hot-box"), "{tbl}");
     }
 }

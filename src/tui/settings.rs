@@ -331,6 +331,7 @@ impl<'c> State<'c> {
         self.overlay = Overlay::Hosts;
         self.hover = None;
         self.hosts_view.msg.clear();
+        self.hosts_view.cancel_edit();
         let rows = self.hosts_rows(self.privacy);
         self.hosts_view.sync_sel(&rows);
         // Default selection to the first remote host when opening on a local row.
@@ -375,7 +376,21 @@ impl<'c> State<'c> {
                 let name = masked(privacy, 1, "host ", idx + 1, &h.name).into_owned();
                 let addr = if privacy >= 1 { String::new() } else { h.addr.clone() };
                 let (status, live, warn) = if is_local {
-                    if self.local.is_some() { ("local".into(), true, false) } else { ("live".into(), true, false) }
+                    let base = if self.local.is_some() { "local" } else { "live" };
+                    let alert = if self.view == View::Fleet
+                        && let Some(f) = self.fleet.as_ref()
+                        && f.hosts_len() > 0
+                    {
+                        f.host_health_alert(0)
+                    } else if self.host_i == 0 && self.have_data {
+                        fleet::health_alert_of(&self.info, &self.dir)
+                    } else {
+                        None
+                    };
+                    match alert {
+                        Some((badge, _)) => (format!("{base} ({badge})"), true, true),
+                        None => (base.into(), true, false),
+                    }
                 } else if h.disconnected {
                     ("disconnected".into(), false, false)
                 } else if self.view == View::Fleet
@@ -385,7 +400,10 @@ impl<'c> State<'c> {
                     f.host_status_summary(idx, privacy)
                 } else if idx == self.host_i {
                     if self.conn.is_some() && self.have_data {
-                        ("live".into(), true, false)
+                        match fleet::health_alert_of(&self.info, &self.dir) {
+                            Some((badge, _)) => (format!("live ({badge})"), true, true),
+                            None => ("live".into(), true, false),
+                        }
                     } else if self.connecting {
                         ("connecting…".into(), false, false)
                     } else if self.auth_err.is_some() {
@@ -478,5 +496,82 @@ impl<'c> State<'c> {
         let msg = if disc { format!("disconnected {disp_name}{save_note}") } else { format!("reconnecting {disp_name}{save_note}") };
         self.hosts_view.msg = msg.clone();
         self.set_status(format_args!("{msg}"));
+    }
+
+    /// Enter inline `machine` group edit mode for remote host `idx` in `H` Hosts.
+    pub(super) fn start_edit_host_machine(&mut self, idx: usize) {
+        if idx == 0 || idx >= self.hosts.len() {
+            self.hosts_view.msg = "machine group applies to remote hosts".into();
+            return;
+        }
+        if self.privacy >= 1 {
+            self.hosts_view.msg = "machine group editing is disabled in privacy mode".into();
+            return;
+        }
+        let cur = self.hosts[idx].machine.clone();
+        self.hosts_view.edit_machine = Some((idx, cur));
+        self.hosts_view.typed = Default::default();
+        self.hosts_view.msg.clear();
+        self.hosts_select_host(idx);
+    }
+
+    /// Update host `idx`'s `machine` multi-boot group, immediately re-clustering
+    /// `H` Hosts (with `sel_host` pinned on `idx`), updating live `Fleet`
+    /// standby pausing/waking, and persisting to `config.toml`. Returns `true`
+    /// when applied (or `false` if validation rejected `raw_machine`).
+    pub(super) fn set_host_machine(&mut self, idx: usize, raw_machine: &str) -> bool {
+        if idx == 0 || idx >= self.hosts.len() {
+            self.hosts_view.msg = "machine group applies to remote hosts".into();
+            return false;
+        }
+        let clean = match crate::config::validate_machine(raw_machine) {
+            Ok(c) => c,
+            Err(e) => {
+                self.hosts_view.msg = e;
+                return false;
+            }
+        };
+        let raw_name = self.hosts[idx].name.clone();
+        let disp_name = masked(self.privacy, 1, "host ", idx + 1, &raw_name).into_owned();
+        if self.hosts[idx].machine == clean {
+            self.hosts_view.msg = if clean.is_empty() {
+                format!("{disp_name} has no machine group")
+            } else if self.privacy == 0 {
+                format!("{disp_name} is already in {clean}")
+            } else {
+                format!("{disp_name} group unchanged")
+            };
+            self.hosts_select_host(idx);
+            return true;
+        }
+        self.hosts[idx].machine = clean.clone();
+        if let Some(f) = self.fleet.as_mut() {
+            f.set_machine(idx, &clean);
+        }
+        // Re-cluster rows while keeping selection pinned on the edited host.
+        self.hosts_select_host(idx);
+        let save_note = match self.persist_cfg.as_ref() {
+            Some(path) => match crate::config::save_host_machine(path, &raw_name, &clean) {
+                Ok(true) => " (saved)",
+                Ok(false) => " (session only)",
+                Err(e) => {
+                    let msg = format!("updated {disp_name} group; save failed: {e}");
+                    self.hosts_view.msg = msg.clone();
+                    self.set_status(format_args!("{msg}"));
+                    return true;
+                }
+            },
+            None => "",
+        };
+        let msg = if clean.is_empty() {
+            format!("cleared machine group for {disp_name}{save_note}")
+        } else if self.privacy == 0 {
+            format!("grouped {disp_name} in {clean}{save_note}")
+        } else {
+            format!("updated machine group for {disp_name}{save_note}")
+        };
+        self.hosts_view.msg = msg.clone();
+        self.set_status(format_args!("{msg}"));
+        true
     }
 }

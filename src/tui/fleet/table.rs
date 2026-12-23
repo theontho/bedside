@@ -975,8 +975,169 @@ fn cur_str(cur: &str, v: f64) -> SBuf<24> {
     if v >= 100.0 { sf!(24, "{cur}{v:.0}") } else { sf!(24, "{cur}{v:.2}") }
 }
 
-/// The period view: a title with the period, a heading, a line per host,
-/// the fleet's totals and the footer.
+/// One displayed row in the Fleet period view (`e`): either a configured host
+/// or a physical-machine subtotal row immediately following a multi-boot group
+/// with `>= 2` visible hosts.
+pub(super) enum PeriodItem {
+    Host { hi: usize, row: PRow, meta: GroupMeta },
+    Rollup { machine: String, group_ord: usize, member_count: usize, row: PRow, mixed_cur: bool, pending: u8 },
+}
+
+/// Compute the physical-machine energy/cost rollup across the visible OS
+/// profiles of one multi-boot `machine` group.
+///
+/// - Whole-host energy (`kwh`), cost (`cost`), and covered time (`hours`) are
+///   summed across non-`gpu_only` members (never mixing GPU-only board energy
+///   into whole-host totals).
+/// - Average watts (`watts`) is the time-weighted physical average
+///   `total_kwh * 1000.0 / total_hours`, matching a single physical box running
+///   mutually exclusive OSes over the period rather than summing each OS's
+///   individual average draw.
+/// - When every member with data is `gpu_only`, produces a GPU-only rollup
+///   with `cost = None`.
+/// - Returns `(rollup_row, mixed_currency)`.
+pub(super) fn period_rollup(members: &[&PRow]) -> (PRow, bool) {
+    let full: Vec<&PRow> = members.iter().copied().filter(|r| !r.gpu_only && r.kwh.is_some()).collect();
+    if !full.is_empty() {
+        let kwh: f64 = full.iter().filter_map(|r| r.kwh).sum();
+        let hours: f64 = full.iter().filter_map(|r| r.hours).sum();
+        let watts = (hours > 0.0).then(|| kwh * 1000.0 / hours);
+        let watts_est = full.iter().any(|r| r.watts_est);
+        let curs: Vec<&str> = full.iter().filter(|r| r.cost.is_some()).map(|r| r.cur.as_str()).collect();
+        let one_cur = curs.windows(2).all(|p| p[0] == p[1]);
+        let cost = if one_cur { full.iter().filter_map(|r| r.cost).reduce(|a, b| a + b) } else { None };
+        let cur = curs.first().copied().unwrap_or("$").to_string();
+        return (PRow { kwh: Some(kwh), watts, watts_est, gpu_only: false, cost, cur, hours: (hours > 0.0).then_some(hours) }, !one_cur);
+    }
+    let gpu: Vec<&PRow> = members.iter().copied().filter(|r| r.gpu_only && r.kwh.is_some()).collect();
+    if !gpu.is_empty() {
+        let kwh: f64 = gpu.iter().filter_map(|r| r.kwh).sum();
+        let hours: f64 = gpu.iter().filter_map(|r| r.hours).sum();
+        let watts = (hours > 0.0).then(|| kwh * 1000.0 / hours);
+        return (PRow { kwh: Some(kwh), watts, watts_est: false, gpu_only: true, cost: None, cur: "$".into(), hours: (hours > 0.0).then_some(hours) }, false);
+    }
+    (PRow::default(), false)
+}
+
+/// Build the display rows for the Fleet period view (`e`), inserting a
+/// physical-machine subtotal row right after each contiguous multi-boot group
+/// with `>= 2` visible hosts.
+pub(super) fn period_items(f: &Fleet, rows: &[(usize, PRow)]) -> Vec<PeriodItem> {
+    use super::super::hostsview::ClusterPos;
+    let porder_idx: Vec<usize> = rows.iter().map(|&(i, _)| i).collect();
+    let metas = super::group_meta(f, &porder_idx);
+    let mut items = Vec::with_capacity(rows.len());
+    let mut group_ord = 0usize;
+    let mut i = 0;
+    while i < rows.len() {
+        let run = metas[i].vis_len;
+        if run >= 2 {
+            group_ord += 1;
+            let machine = f.hosts[rows[i].0].machine.clone();
+            let mut member_rows: Vec<&PRow> = Vec::with_capacity(run);
+            let mut pending = 0u8;
+            for p in 0..run {
+                let (hi, ref r) = rows[i + p];
+                let mut meta = metas[i + p];
+                // Keep the tree connector open (`├`) on the last OS row so the
+                // subtotal row closes the cluster with `└`.
+                meta.vis_pos = if p == 0 { ClusterPos::First } else { ClusterPos::Mid };
+                member_rows.push(r);
+                pending |= f.hosts[hi].pending;
+                items.push(PeriodItem::Host { hi, row: r.clone(), meta });
+            }
+            let (rollup_row, mixed_cur) = period_rollup(&member_rows);
+            items.push(PeriodItem::Rollup { machine, group_ord, member_count: run, row: rollup_row, mixed_cur, pending });
+            i += run;
+        } else {
+            let (hi, ref r) = rows[i];
+            items.push(PeriodItem::Host { hi, row: r.clone(), meta: metas[i] });
+            i += 1;
+        }
+    }
+    items
+}
+
+/// Compute the Fleet grand total row strictly from the actual host `rows`
+/// (NEVER over `PeriodItem::Rollup` rows, guaranteeing zero double-counting).
+///
+/// Whole-host `kWh` and `cost` sum over all non-`gpu_only` host rows.
+/// Fleet `avg W` sums standalone hosts' average watts plus each multi-boot
+/// physical machine's time-weighted average watts (so two mutually-exclusive
+/// OSes on one computer contribute one physical machine's power draw rather
+/// than double-counting simultaneous watts).
+///
+/// Returns `(total_row, full_host_count, one_currency)`.
+pub(super) fn fleet_period_total(f: &Fleet, rows: &[(usize, PRow)]) -> (PRow, usize, bool) {
+    let full_entries: Vec<(usize, &PRow)> = rows.iter().filter(|(_, r)| !r.gpu_only).map(|(i, r)| (*i, r)).collect();
+    let n_host = full_entries.len();
+    let kwh = full_entries.iter().filter_map(|(_, r)| r.kwh).reduce(|a, b| a + b);
+    let curs: Vec<&str> = full_entries.iter().filter(|(_, r)| r.cost.is_some()).map(|(_, r)| r.cur.as_str()).collect();
+    let one_cur = curs.windows(2).all(|p| p[0] == p[1]);
+    let cost = if one_cur { full_entries.iter().filter_map(|(_, r)| r.cost).reduce(|a, b| a + b) } else { None };
+    let cur = curs.first().copied().unwrap_or("$").to_string();
+
+    // Physical-machine average watts: group non-empty `machine` siblings so a
+    // single multi-boot computer contributes its time-weighted average watts
+    // (`sum_kwh * 1000 / sum_hours`) instead of summing OS averages.
+    let mut watts_sum: Option<f64> = None;
+    let mut add_w = |w: f64| {
+        watts_sum = Some(watts_sum.unwrap_or(0.0) + w);
+    };
+    let mut by_machine: std::collections::HashMap<&str, Vec<&PRow>> = std::collections::HashMap::new();
+    for &(hi, r) in &full_entries {
+        let m = f.hosts[hi].machine.as_str();
+        if m.is_empty() {
+            if let Some(w) = r.watts {
+                add_w(w);
+            }
+        } else {
+            by_machine.entry(m).or_default().push(r);
+        }
+    }
+    for members in by_machine.values() {
+        if members.len() >= 2 {
+            let (rollup, _) = period_rollup(members);
+            if let Some(w) = rollup.watts {
+                add_w(w);
+            }
+        } else if let Some(w) = members[0].watts {
+            add_w(w);
+        }
+    }
+
+    (PRow { kwh, watts: watts_sum, watts_est: false, gpu_only: false, cost, cur, hours: None }, n_host, one_cur)
+}
+
+/// Desired width of a multi-boot rollup row's label in the host column.
+fn rollup_cell_want(machine: &str, group_ord: usize, member_count: usize, privacy: u8) -> usize {
+    let label =
+        if privacy == 0 && !machine.is_empty() { format!("Σ {machine} ({member_count} OS)") } else { format!("Σ machine {group_ord} ({member_count} OS)") };
+    4 + ulen(&label)
+}
+
+/// Format a physical-machine rollup label that fits in `room`, never leaking
+/// raw `machine` names when `privacy >= 1`.
+fn rollup_label(privacy: u8, machine: &str, group_ord: usize, member_count: usize, room: usize) -> Option<String> {
+    if room == 0 {
+        return None;
+    }
+    let candidates: [Option<String>; 4] = if privacy == 0 && !machine.is_empty() {
+        [Some(format!("Σ {machine} ({member_count} OS)")), Some(format!("Σ {machine}")), Some(format!("Σ {member_count} OS")), Some("Σ".into())]
+    } else {
+        [
+            Some(format!("Σ machine {group_ord} ({member_count} OS)")),
+            Some(format!("Σ machine {group_ord}")),
+            Some(format!("Σ {member_count} OS")),
+            Some("Σ".into()),
+        ]
+    };
+    candidates.into_iter().flatten().find(|c| ulen(c) <= room)
+}
+
+/// The period view: a title with the period, a heading, a line per host (with
+/// physical-machine rollup rows for multi-boot groups), the fleet's totals and
+/// the footer.
 pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, mut hits: Option<&mut Hits>) {
     let (w, hh) = (s.w, view_h(s));
     if w < 8 || hh == 0 {
@@ -986,6 +1147,7 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
     let now = sys::now();
     f.refresh_copies(Some(days));
     let rows = porder(f, cx.privacy, days, now);
+    let items = period_items(f, &rows);
     let tx = super::super::view_title(s, "fleet", " · energy, cost · ", 0);
     s.text(tx, 0, &period_label(days), cx.hi_st(), w.saturating_sub(tx));
     let footer = hh >= 4;
@@ -993,12 +1155,18 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
     let total = hh >= 6 && rows.len() > 1;
     let y0 = 1 + usize::from(head);
     let room = hh.saturating_sub(y0 + usize::from(footer) + usize::from(total));
-    let porder_idx: Vec<usize> = rows.iter().map(|&(i, _)| i).collect();
-    let metas = super::group_meta(f, &porder_idx);
-    let has_group = metas.iter().any(|m| m.group_len >= 2);
+    let has_group = items.iter().any(|it| matches!(it, PeriodItem::Rollup { .. }) || matches!(it, PeriodItem::Host { meta, .. } if meta.group_len >= 2));
     let host_cap = if has_group { 34 } else { 28 };
-    let host_want =
-        rows.iter().enumerate().map(|(slot, (i, _))| host_cell_want(&f.hosts[*i], metas[slot], cx.privacy)).max().unwrap_or(4).clamp(4, host_cap) + 3;
+    let host_want = items
+        .iter()
+        .map(|it| match it {
+            PeriodItem::Host { hi, meta, .. } => host_cell_want(&f.hosts[*hi], *meta, cx.privacy),
+            PeriodItem::Rollup { machine, group_ord, member_count, .. } => rollup_cell_want(machine, *group_ord, *member_count, cx.privacy),
+        })
+        .max()
+        .unwrap_or(4)
+        .clamp(4, host_cap)
+        + 3;
     let (cols, _) = fit(w, host_want, &PCol::PRIORITY, &PCol::ALL, PCol::width, PCol::Host);
     if head {
         for &(c, x, cw) in &cols {
@@ -1006,9 +1174,16 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
             heading(cx, s, 1, x, cw, c.title(), (f.psort == Some(c)).then_some(f.psort_rev), c == PCol::Host, i, &mut hits);
         }
     }
-    f.shown = rows.iter().map(|&(i, _)| i).collect();
-    let first = f.pscroll.layout(rows.len(), room);
-    let shown = room.min(rows.len() - first);
+    f.shown.clear();
+    f.p_host_row.clear();
+    for (row_idx, it) in items.iter().enumerate() {
+        if let PeriodItem::Host { hi, .. } = it {
+            f.shown.push(*hi);
+            f.p_host_row.push(row_idx);
+        }
+    }
+    let first = f.pscroll.layout(items.len(), room);
+    let shown = room.min(items.len() - first);
     if rows.is_empty() && room > 0 {
         let m = if f.filter.is_empty() { sf!(64, "no hosts") } else { sf!(64, "no host matches \"{}\"", f.filter) };
         s.text(0, y0, &m, Style::DIM, w);
@@ -1039,39 +1214,47 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
         let st = if &*txt == "-" || &*txt == "…" { Style::DIM } else { st };
         value_cell(s, x, y, cw, &txt, st);
     };
-    for (k, (hi, r)) in rows[first..first + shown].iter().enumerate() {
+    for (k, item) in items[first..first + shown].iter().enumerate() {
         let y = y0 + k;
-        let h = &f.hosts[*hi];
-        let meta = metas[first + k];
-        let sibling_live = !h.is_live() && f.sibling_online(*hi).is_some();
-        for &(c, x, cw) in &cols {
-            if c == PCol::Host {
-                host_cell(cx, s, y, cw, h, sibling_live, f.cursor == Some(h.idx), meta, k == 0);
-            } else {
-                cell(s, c, x, y, cw, r, h.pending);
+        match item {
+            PeriodItem::Host { hi, row: r, meta } => {
+                let h = &f.hosts[*hi];
+                let sibling_live = !h.is_live() && f.sibling_online(*hi).is_some();
+                for &(c, x, cw) in &cols {
+                    if c == PCol::Host {
+                        host_cell(cx, s, y, cw, h, sibling_live, f.cursor == Some(h.idx), *meta, k == 0);
+                    } else {
+                        cell(s, c, x, y, cw, r, h.pending);
+                    }
+                }
+                if let Some(ht) = hits.as_deref_mut() {
+                    ht.add(0, y, w, 1, Act::Host(h.idx));
+                }
             }
-        }
-        if let Some(ht) = hits.as_deref_mut() {
-            ht.add(0, y, w, 1, Act::Host(h.idx));
+            PeriodItem::Rollup { machine, group_ord, member_count, row: r, mixed_cur, pending } => {
+                for &(c, x, cw) in &cols {
+                    if c == PCol::Host {
+                        let (glyph, prefix_w) = if cw >= 12 { ("└ ", 2) } else { ("└", 1) };
+                        if cw > 2 {
+                            s.text(2, y, glyph, st_(cx.th.net_box), cw.saturating_sub(2));
+                        }
+                        let lbl_x = 2 + prefix_w;
+                        let lbl_room = cw.saturating_sub(lbl_x);
+                        if let Some(lbl) = rollup_label(cx.privacy, machine, *group_ord, *member_count, lbl_room) {
+                            s.text(lbl_x, y, &lbl, Style { bold: true, ..cx.gtext() }, lbl_room);
+                        }
+                    } else if c == PCol::Cost && *mixed_cur {
+                        s.text(x + cw.saturating_sub(5), y, "mixed", Style::DIM, cw.min(5));
+                    } else {
+                        cell(s, c, x, y, cw, r, *pending);
+                    }
+                }
+            }
         }
     }
     if total {
         let y = hh - 1 - usize::from(footer);
-        // Never mix GPU-only board energy into whole-host fleet totals.
-        let full_rows: Vec<&PRow> = rows.iter().filter(|(_, r)| !r.gpu_only).map(|(_, r)| r).collect();
-        let sum = |g: &dyn Fn(&PRow) -> Option<f64>| full_rows.iter().filter_map(|r| g(r)).reduce(|a, b| a + b);
-        let curs: Vec<&str> = full_rows.iter().filter(|r| r.cost.is_some()).map(|r| r.cur.as_str()).collect();
-        let one_cur = curs.windows(2).all(|p| p[0] == p[1]);
-        let t = PRow {
-            kwh: sum(&|r| r.kwh),
-            watts: sum(&|r| r.watts),
-            watts_est: false,
-            gpu_only: false,
-            cost: if one_cur { sum(&|r| r.cost) } else { None },
-            cur: curs.first().copied().unwrap_or("$").to_string(),
-            hours: None,
-        };
-        let n_host = full_rows.len();
+        let (t, n_host, one_cur) = fleet_period_total(f, &rows);
         for &(c, x, cw) in &cols {
             if c == PCol::Host {
                 let l = if n_host < rows.len() { sf!(32, "Σ {n_host}/{} hosts", rows.len()) } else { sf!(32, "Σ {} hosts", rows.len()) };
@@ -1086,7 +1269,7 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
     }
     if footer {
         let fy = hh - 1;
-        let (ab, bb) = more_counts(first, shown, rows.len());
+        let (ab, bb) = more_counts(first, shown, items.len());
         let more = [Hint::act(&ab, Act::Nav(Nav::PageUp)), Hint::act(&bb, Act::Nav(Nav::PageDown))];
         if let Some(fl) = filter_hint(f) {
             let segs = [Hint::new(&fl).styled(cx.hi_st()), more[0], more[1]];
@@ -1219,10 +1402,17 @@ impl Fleet {
         if list && dx != 0 {
             return false;
         }
-        let in_view = |p: usize| (first..first + rows_on.max(1)).contains(&(p / cols));
+        let row_of = |p: usize| -> usize { if self.period_on { self.p_host_row.get(p).copied().unwrap_or(p) } else { p / cols } };
+        let in_view = |p: usize| (first..first + rows_on.max(1)).contains(&row_of(p));
         let at = self.cursor.and_then(|c| self.shown.iter().position(|&i| i == c));
         let to = match at.filter(|&p| in_view(p)) {
-            None => (first * cols).min(n - 1),
+            None => {
+                if self.period_on {
+                    (0..n).find(|&p| row_of(p) >= first).unwrap_or(n - 1)
+                } else {
+                    (first * cols).min(n - 1)
+                }
+            }
             Some(p) => {
                 let d = dx + dy * cols as isize;
                 match p.checked_add_signed(d) {
@@ -1234,7 +1424,7 @@ impl Fleet {
             }
         };
         self.cursor = Some(self.shown[to]);
-        let row = to / cols;
+        let row = row_of(to);
         let top = if row < first {
             row
         } else if row >= first + rows_on.max(1) {
@@ -1995,5 +2185,117 @@ mod tests {
         assert!(!tbl_priv.contains("ws") && !tbl_priv.contains("ubu"), "{tbl_priv}");
         assert!(tbl_priv.contains("┌ host 6 [multi-boot · 3 OS]"), "{tbl_priv}");
         assert!(tbl_priv.contains("├ host 2") && tbl_priv.contains("└ host 4"), "{tbl_priv}");
+    }
+
+    #[test]
+    fn period_multiboot_rollups_math_no_double_counting_privacy_and_cursor() {
+        let hs = vec![
+            CfgHost { name: "local".into(), addr: "/nonexistent".into(), ..Default::default() },
+            CfgHost { name: "win-minipc".into(), addr: "127.0.0.1:1".into(), machine: "minipc".into(), ..Default::default() },
+            CfgHost { name: "nas".into(), addr: "127.0.0.1:2".into(), ..Default::default() },
+            CfgHost { name: "lin-minipc".into(), addr: "127.0.0.1:3".into(), machine: "minipc".into(), ..Default::default() },
+        ];
+        let mut f = Fleet::new(&hs);
+        let start = period_start(1, sys::now());
+        live(&mut f, 0, "local", 10.0, 20.0, Some(10.0));
+        live(&mut f, 1, "win-minipc", 30.0, 40.0, Some(100.0));
+        live(&mut f, 2, "nas", 15.0, 30.0, Some(20.0));
+        live(&mut f, 3, "lin-minipc", 20.0, 25.0, Some(50.0));
+        for (i, nm) in [(0, "local"), (1, "win-minipc"), (2, "nas"), (3, "lin-minipc")] {
+            f.hosts[i].info.set(format!("host={nm}\nprice_per_kwh=0.50\ncurrency=$\n").as_bytes());
+        }
+        // local: 10h @ 10W = 100 Wh (0.100 kWh, $0.05)
+        f.hosts[0].energy = Some(Energy { start, wh: 100.0, covered_s: 10.0 * 3600.0, estimated: false, gpu_only: false });
+        // win-minipc: 6h @ 100W = 600 Wh (0.600 kWh, $0.30)
+        f.hosts[1].energy = Some(Energy { start, wh: 600.0, covered_s: 6.0 * 3600.0, estimated: false, gpu_only: false });
+        // nas: 10h @ 20W = 200 Wh (0.200 kWh, $0.10)
+        f.hosts[2].energy = Some(Energy { start, wh: 200.0, covered_s: 10.0 * 3600.0, estimated: false, gpu_only: false });
+        // lin-minipc: 4h @ 50W = 200 Wh (0.200 kWh, $0.10)
+        f.hosts[3].energy = Some(Energy { start, wh: 200.0, covered_s: 4.0 * 3600.0, estimated: false, gpu_only: false });
+
+        // 1. Direct math check:
+        //    minipc rollup: 0.600 + 0.200 = 0.800 kWh, $0.30 + $0.10 = $0.40, 6 + 4 = 10h, weighted avg W = 800 / 10 = 80W (NOT 150W!).
+        //    Fleet grand total: 0.100 + 0.600 + 0.200 + 0.200 = 1.100 kWh (ZERO double-counting!),
+        //    cost = $0.55 (NOT $0.95!), avg W = 10 + 80 + 20 = 110W (NOT 180W!).
+        let rows = porder(&f, 0, 1, sys::now());
+        let items = period_items(&f, &rows);
+        assert_eq!(items.len(), 5, "4 hosts + 1 rollup row");
+        match &items[3] {
+            PeriodItem::Rollup { machine, member_count, row, mixed_cur, .. } => {
+                assert_eq!(machine, "minipc");
+                assert_eq!(*member_count, 2);
+                assert!(!mixed_cur);
+                assert!((row.kwh.unwrap() - 0.8).abs() < 1e-9, "{row:?}");
+                assert!((row.watts.unwrap() - 80.0).abs() < 1e-6, "time-weighted avg W = 80W: {row:?}");
+                assert!((row.cost.unwrap() - 0.4).abs() < 1e-9, "{row:?}");
+                assert!((row.hours.unwrap() - 10.0).abs() < 1e-9, "{row:?}");
+            }
+            _ => panic!("expected Rollup row at index 3"),
+        }
+        let (tot, n_host, one_cur) = fleet_period_total(&f, &rows);
+        assert_eq!(n_host, 4);
+        assert!(one_cur);
+        assert!((tot.kwh.unwrap() - 1.1).abs() < 1e-9, "grand total must not double-count: {tot:?}");
+        assert!((tot.cost.unwrap() - 0.55).abs() < 1e-9, "grand total cost must not double-count: {tot:?}");
+        assert!((tot.watts.unwrap() - 110.0).abs() < 1e-6, "grand total physical watts = 10 + 80 + 20: {tot:?}");
+
+        // 2. Rendered Period view at wide, medium, narrow widths (clipped == 0).
+        f.period_on = true;
+        let mut s = Screen::default();
+        for (w, h) in [(100, 14), (72, 14), (44, 12)] {
+            s.resize(w, h);
+            s.clear();
+            s.clipped = 0;
+            let mut hits = Hits::default();
+            draw(&mut f, &Ctx::DEFAULT, &mut s, "", Some(&mut hits), None, None);
+            assert_eq!(s.clipped, 0, "period rollup clipped at {w}x{h}");
+        }
+        s.resize(100, 14);
+        s.clear();
+        let mut hits = Hits::default();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", Some(&mut hits), None, None);
+        let txt = all(&s);
+        assert!(txt.contains("┌ win-minipc [minipc · 2 OS]"), "{txt}");
+        assert!(txt.contains("├ lin-minipc"), "{txt}");
+        assert!(txt.contains("└ Σ minipc (2 OS)") && txt.contains("0.800") && txt.contains("80W") && txt.contains("$0.40"), "{txt}");
+        assert!(txt.contains("Σ 4 hosts") && txt.contains("1.10") && txt.contains("110W") && txt.contains("$0.55"), "{txt}");
+        // Rollup row at screen row y = 2 + 3 = 5 is NOT clickable as a single host.
+        assert_eq!(hits.at(5, 5), None, "rollup row must not register a host click target");
+        assert_eq!(hits.at(5, 6), Some(Act::Host(2)), "nas row below rollup clicks host 2");
+
+        // 3. Cursor skips rollup row cleanly and reaches every real host in Period view.
+        assert!(f.move_cursor((0, 1)) && f.picked() == Some(0));
+        assert!(f.move_cursor((0, 1)) && f.picked() == Some(1));
+        assert!(f.move_cursor((0, 1)) && f.picked() == Some(3));
+        assert!(f.move_cursor((0, 1)) && f.picked() == Some(2));
+        assert!(!f.move_cursor((0, 1)));
+
+        // 4. Privacy >= 1 hides raw machine name ("minipc") in rollup row, using generic "Σ machine 1 (2 OS)".
+        s.clear();
+        draw(&mut f, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "", None, None, None);
+        let ptxt = all(&s);
+        assert!(!ptxt.contains("minipc") && !ptxt.contains("win-") && !ptxt.contains("lin-"), "privacy 1 leaked:\n{ptxt}");
+        assert!(ptxt.contains("Σ machine 1 (2 OS)"), "privacy 1 rollup label:\n{ptxt}");
+
+        // 5. Filtering down to 1 host of a multi-boot group omits the rollup row (< 2 visible hosts).
+        f.filter = "win-minipc".into();
+        let filtered_rows = porder(&f, 0, 1, sys::now());
+        let filtered_items = period_items(&f, &filtered_rows);
+        assert_eq!(filtered_items.len(), 1, "single visible sibling gets no rollup row");
+        f.filter.clear();
+
+        // 6. Edge cases: mixed currency in a group, mixed gpu_only + full, all-gpu_only, and estimated watts.
+        let r_usd = PRow { kwh: Some(0.5), watts: Some(100.0), watts_est: true, gpu_only: false, cost: Some(0.25), cur: "$".into(), hours: Some(5.0) };
+        let r_eur = PRow { kwh: Some(0.5), watts: Some(50.0), watts_est: false, gpu_only: false, cost: Some(0.15), cur: "€".into(), hours: Some(10.0) };
+        let (mix_r, mixed_cur) = period_rollup(&[&r_usd, &r_eur]);
+        assert!(mixed_cur && mix_r.cost.is_none() && mix_r.watts_est);
+        assert!((mix_r.kwh.unwrap() - 1.0).abs() < 1e-9);
+        assert!((mix_r.watts.unwrap() - (1000.0 / 15.0)).abs() < 1e-6);
+
+        let r_gpu = PRow { kwh: Some(0.4), watts: Some(100.0), watts_est: false, gpu_only: true, cost: None, cur: "$".into(), hours: Some(4.0) };
+        let (no_mix, _) = period_rollup(&[&r_usd, &r_gpu]);
+        assert!(!no_mix.gpu_only && (no_mix.kwh.unwrap() - 0.5).abs() < 1e-9, "never mix GPU-only into whole-host rollup");
+        let (all_gpu, _) = period_rollup(&[&r_gpu, &r_gpu]);
+        assert!(all_gpu.gpu_only && all_gpu.cost.is_none() && (all_gpu.kwh.unwrap() - 0.8).abs() < 1e-9);
     }
 }
