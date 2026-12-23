@@ -483,6 +483,12 @@ impl StorageHealth {
         self.zfs.iter().any(|e| e.seen) || self.md.iter().any(|e| e.seen) || self.smart.iter().any(|e| e.seen)
     }
 
+    /// Cached SMART temperature (°C) for `dev`, when present and currently seen.
+    #[cfg(any(windows, test))]
+    pub fn smart_temp(&self, dev: &str) -> Option<i32> {
+        self.smart.iter().find(|e| e.seen && e.data.dev == dev).and_then(|e| e.data.temp_c)
+    }
+
     /// Emit `zfs.<pool>`, `md.<name>`, `smart.<dev>`, and `note.smart` lines.
     pub fn info(&self, out: &mut String) {
         for e in self.zfs.iter().filter(|e| e.seen) {
@@ -768,6 +774,8 @@ unused devices: <none>
         assert_eq!(get("d.nvme0.wear"), Some(12));
         assert_eq!(get("d.nvme0.spare"), Some(95));
         assert_eq!(get("d.nvme0.err"), Some(2));
+        assert_eq!(sh.smart_temp("nvme0"), Some(41));
+        assert_eq!(sh.smart_temp("disk1"), None);
 
         let mut info = String::new();
         sh.info(&mut info);

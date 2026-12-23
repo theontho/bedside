@@ -41,22 +41,60 @@ pub fn parse_nvme_smart_log(dev: &str, buf: &[u8; 512]) -> SmartHealth {
     SmartHealth { dev: dev.to_string(), healthy: critical_warning == 0, critical_warning, temp_c, wear_pct, avail_spare, power_on_hours, media_errors }
 }
 
-/// Decode a 512-byte ATA SMART READ DATA (`0xB0`/`0xD0`) page plus the drive's
-/// SMART RETURN STATUS result (`smart_ok`).
-pub fn parse_ata_smart_data(dev: &str, smart_ok: bool, page: &[u8; 512]) -> SmartHealth {
+/// Return `true` when a 512-byte ATA SMART page satisfies the ATA two's-complement
+/// checksum (`sum(page[0..512]) mod 256 == 0`).
+pub fn ata_smart_checksum_valid(page: &[u8; 512]) -> bool {
+    page.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)) == 0
+}
+
+/// Parse a 512-byte ATA SMART READ THRESHOLDS (`0xB0`/`0xD1`) page into a
+/// lookup table indexed by attribute ID (`0` = no threshold / always passing).
+pub fn parse_ata_smart_thresholds(page: &[u8; 512]) -> [u8; 256] {
+    let mut out = [0u8; 256];
+    let mut seen = [false; 256];
+    for i in 0..30 {
+        let off = 2 + i * 12;
+        let id = page[off];
+        if id == 0 || id == 0xFF || seen[id as usize] {
+            continue;
+        }
+        seen[id as usize] = true;
+        let thresh = page[off + 1];
+        // 0 = always passing; 254/255 are reserved/invalid per ATA/ACS.
+        if (1..=253).contains(&thresh) {
+            out[id as usize] = thresh;
+        }
+    }
+    out
+}
+
+fn parse_ata_smart_inner(dev: &str, smart_ok: bool, page: &[u8; 512], thresholds: Option<&[u8; 256]>) -> SmartHealth {
     let mut temp_c = None;
+    let mut has_temp_194 = false;
     let mut wear_pct = None;
+    let mut has_primary_wear = false;
     let mut power_on_hours = None;
     let mut err_sum: u64 = 0;
     let mut has_err_attr = false;
+    let mut prefail_tripped = false;
+    let mut seen = [false; 256];
     // 30 vendor-attribute entries starting at byte 2, 12 bytes each.
     for i in 0..30 {
         let off = 2 + i * 12;
         let id = page[off];
-        if id == 0 {
+        if id == 0 || id == 0xFF || seen[id as usize] {
             continue;
         }
+        seen[id as usize] = true;
+        let flags = u16::from_le_bytes([page[off + 1], page[off + 2]]);
         let current = page[off + 3];
+        if let Some(th) = thresholds {
+            let thresh = th[id as usize];
+            // Pre-fail warranty bit (bit 0 of status flags): current <= threshold means failing.
+            if (flags & 0x0001) != 0 && thresh > 0 && (1..=253).contains(&current) && current <= thresh {
+                prefail_tripped = true;
+            }
+        }
         let mut raw = [0u8; 8];
         raw[..6].copy_from_slice(&page[off + 5..off + 11]);
         let raw_u48 = u64::from_le_bytes(raw);
@@ -70,36 +108,67 @@ pub fn parse_ata_smart_data(dev: &str, smart_ok: bool, page: &[u8; 512]) -> Smar
             9 => {
                 power_on_hours = Some(raw_u48 & 0xFFFF_FFFF);
             }
-            // Airflow Temperature / Drive Temperature (low byte is °C)
+            // Airflow Temperature (190) / Drive Temperature (194).
+            // Bytes 0..2 of raw hold signed °C (upper bytes often pack min/max);
+            // reject 0 (commonly left zeroed when unpopulated) and implausible values.
             190 | 194 => {
-                let t = i32::from(page[off + 5] as i8);
-                if (-40..=150).contains(&t) && (temp_c.is_none() || id == 194) {
-                    temp_c = Some(t);
+                let t = i32::from(i16::from_le_bytes([page[off + 5], page[off + 6]]));
+                if t != 0 && (-40..=150).contains(&t) {
+                    if id == 194 {
+                        temp_c = Some(t);
+                        has_temp_194 = true;
+                    } else if !has_temp_194 && temp_c.is_none() {
+                        temp_c = Some(t);
+                    }
                 }
             }
             // SSD Life Left / Media Wearout Indicator: normalized `current` counts down from 100 -> 0
             231 | 233 => {
-                if (1..=100).contains(&current) {
+                if !has_primary_wear && (1..=100).contains(&current) {
                     wear_pct = Some(100u8.saturating_sub(current));
+                    has_primary_wear = true;
                 }
             }
             // Wear Leveling Count fallback when 231/233 absent
-            177 if wear_pct.is_none() && (1..=100).contains(&current) => {
+            177 if !has_primary_wear && wear_pct.is_none() && (1..=100).contains(&current) => {
                 wear_pct = Some(100u8.saturating_sub(current));
             }
             _ => {}
         }
     }
+    let healthy = smart_ok && !prefail_tripped;
     SmartHealth {
         dev: dev.to_string(),
-        healthy: smart_ok,
-        critical_warning: u8::from(!smart_ok),
+        healthy,
+        critical_warning: u8::from(!healthy),
         temp_c,
         wear_pct,
         avail_spare: None,
         power_on_hours,
         media_errors: has_err_attr.then_some(err_sum),
     }
+}
+
+/// Decode a 512-byte ATA SMART READ DATA (`0xB0`/`0xD0`) page plus the drive's
+/// SMART RETURN STATUS result (`smart_ok`).
+pub fn parse_ata_smart_data(dev: &str, smart_ok: bool, page: &[u8; 512]) -> SmartHealth {
+    parse_ata_smart_inner(dev, smart_ok, page, None)
+}
+
+/// Decode a raw ATA SMART READ DATA (`0xD0`) buffer and optional READ THRESHOLDS
+/// (`0xD1`) buffer. Returns `None` if `attr_page` is truncated (`< 512` bytes) or
+/// contains no non-zero/non-`0xFF` attribute IDs.
+pub fn parse_ata_smart_page(dev: &str, smart_ok: bool, attr_page: &[u8], thresh_page: Option<&[u8]>) -> Option<SmartHealth> {
+    let page: &[u8; 512] = attr_page.get(..512)?.try_into().ok()?;
+    let has_any_attr = (0..30).any(|i| {
+        let id = page[2 + i * 12];
+        id != 0 && id != 0xFF
+    });
+    if !has_any_attr {
+        return None;
+    }
+    let thresholds = thresh_page.and_then(|tp| tp.get(..512)).and_then(|s| s.try_into().ok()).map(parse_ata_smart_thresholds);
+    Some(parse_ata_smart_inner(dev, smart_ok, page, thresholds.as_ref()))
 }
 
 /// Format a single `v1` response line for `bedside-smart` (`v1 -` when empty).
@@ -552,5 +621,123 @@ mod tests {
         format_smart_helper_line(&[], &mut line);
         assert_eq!(line, "v1 -");
         assert_eq!(parse_smart_helper_line(&line), Some(Vec::new()));
+    }
+
+    fn set_ata_attr(page: &mut [u8; 512], slot: usize, id: u8, flags: u16, cur: u8, worst: u8, raw: [u8; 6]) {
+        let off = 2 + slot * 12;
+        page[off] = id;
+        page[off + 1..off + 3].copy_from_slice(&flags.to_le_bytes());
+        page[off + 3] = cur;
+        page[off + 4] = worst;
+        page[off + 5..off + 11].copy_from_slice(&raw);
+    }
+
+    fn set_ata_thresh(page: &mut [u8; 512], slot: usize, id: u8, thresh: u8) {
+        let off = 2 + slot * 12;
+        page[off] = id;
+        page[off + 1] = thresh;
+    }
+
+    fn seal_ata_checksum(page: &mut [u8; 512]) {
+        let sum = page[..511].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        page[511] = sum.wrapping_neg();
+    }
+
+    #[test]
+    fn ata_smart_page_temp_precedence_and_filtering() {
+        // 190 before 194 -> 194 wins
+        let mut page = [0u8; 512];
+        set_ata_attr(&mut page, 0, 190, 0x0022, 62, 50, [38, 0, 20, 0, 50, 0]);
+        set_ata_attr(&mut page, 1, 194, 0x0022, 66, 55, [34, 0, 18, 0, 48, 0]);
+        seal_ata_checksum(&mut page);
+        assert!(ata_smart_checksum_valid(&page));
+        let s = parse_ata_smart_page("disk1", true, &page, None).unwrap();
+        assert_eq!(s.temp_c, Some(34));
+
+        // 194 before 190 -> 194 still wins
+        let mut page2 = [0u8; 512];
+        set_ata_attr(&mut page2, 0, 194, 0x0022, 66, 55, [33, 0, 0, 0, 0, 0]);
+        set_ata_attr(&mut page2, 1, 190, 0x0022, 62, 50, [40, 0, 0, 0, 0, 0]);
+        assert_eq!(parse_ata_smart_page("disk1", true, &page2, None).unwrap().temp_c, Some(33));
+
+        // 194 absent -> falls back to 190
+        let mut page3 = [0u8; 512];
+        set_ata_attr(&mut page3, 0, 190, 0x0022, 62, 50, [39, 0, 0, 0, 0, 0]);
+        assert_eq!(parse_ata_smart_page("disk1", true, &page3, None).unwrap().temp_c, Some(39));
+
+        // 194 implausible (0, 200, -50, 310 K) -> falls back to valid 190
+        for bad_raw in [[0, 0, 0, 0, 0, 0], [200, 0, 0, 0, 0, 0], [0xCE, 0xFF, 0, 0, 0, 0], [0x36, 0x01, 0, 0, 0, 0]] {
+            let mut p = [0u8; 512];
+            set_ata_attr(&mut p, 0, 194, 0x0022, 100, 100, bad_raw);
+            set_ata_attr(&mut p, 1, 190, 0x0022, 60, 50, [41, 0, 0, 0, 0, 0]);
+            assert_eq!(parse_ata_smart_page("disk1", true, &p, None).unwrap().temp_c, Some(41), "bad raw {bad_raw:?}");
+        }
+
+        // Negative valid temp (-5 C) accepted; 0x8000 rejected
+        let mut p_neg = [0u8; 512];
+        set_ata_attr(&mut p_neg, 0, 194, 0x0022, 100, 100, [0xFB, 0xFF, 0, 0, 0, 0]);
+        assert_eq!(parse_ata_smart_page("disk1", true, &p_neg, None).unwrap().temp_c, Some(-5));
+        let mut p_sentinel = [0u8; 512];
+        set_ata_attr(&mut p_sentinel, 0, 194, 0x0022, 100, 100, [0x00, 0x80, 0, 0, 0, 0]);
+        assert_eq!(parse_ata_smart_page("disk1", true, &p_sentinel, None).unwrap().temp_c, None);
+    }
+
+    #[test]
+    fn ata_smart_page_errors_thresholds_wear_and_edge_cases() {
+        // Truncated, empty (all zeros), and all-0xFF buffers rejected
+        assert_eq!(parse_ata_smart_page("disk1", true, &[0u8; 511], None), None);
+        assert_eq!(parse_ata_smart_page("disk1", true, &[0u8; 512], None), None);
+        assert_eq!(parse_ata_smart_page("disk1", true, &[0xFFu8; 512], None), None);
+
+        // Sum of 5 + 197 + 198, ignoring duplicate IDs and zero-ID slots
+        let mut page = [0u8; 512];
+        set_ata_attr(&mut page, 0, 0, 0, 0, 0, [99, 0, 0, 0, 0, 0]); // zero ID ignored
+        set_ata_attr(&mut page, 1, 5, 0x0033, 98, 98, [2, 0, 0, 0, 0, 0]); // reallocated = 2 (pre-fail bit 0 set)
+        set_ata_attr(&mut page, 2, 5, 0x0033, 50, 50, [99, 0, 0, 0, 0, 0]); // duplicate ID 5 ignored!
+        set_ata_attr(&mut page, 3, 197, 0x0012, 100, 100, [3, 0, 0, 0, 0, 0]); // pending = 3
+        set_ata_attr(&mut page, 4, 198, 0x0010, 100, 100, [4, 0, 0, 0, 0, 0]); // offline uncorrectable = 4
+        set_ata_attr(&mut page, 5, 177, 0x0013, 85, 85, [0; 6]); // wear leveling 15%
+        set_ata_attr(&mut page, 6, 233, 0x0033, 91, 91, [0; 6]); // media wearout 9% overrides 177
+        seal_ata_checksum(&mut page);
+        assert!(ata_smart_checksum_valid(&page));
+
+        // Healthy thresholds (current 98 > thresh 10)
+        let mut thresh = [0u8; 512];
+        set_ata_thresh(&mut thresh, 0, 5, 10);
+        set_ata_thresh(&mut thresh, 1, 197, 0); // 0 = always passing
+        seal_ata_checksum(&mut thresh);
+        assert!(ata_smart_checksum_valid(&thresh));
+
+        let ok = parse_ata_smart_page("disk1", true, &page, Some(&thresh)).unwrap();
+        assert!(ok.healthy);
+        assert_eq!(ok.critical_warning, 0);
+        assert_eq!(ok.media_errors, Some(9)); // 2 + 3 + 4 (duplicate 99 ignored)
+        assert_eq!(ok.wear_pct, Some(9)); // 233 wins over 177
+
+        // Advisory (old-age, bit 0 = 0) attribute below threshold does NOT trip failure
+        set_ata_thresh(&mut thresh, 2, 197, 100); // cur 100 <= thresh 100, but flags=0x0012 (bit 0 = 0)
+        let adv = parse_ata_smart_page("disk1", true, &page, Some(&thresh)).unwrap();
+        assert!(adv.healthy);
+
+        // Pre-fail (bit 0 = 1) attribute at/below threshold DOES trip failure
+        set_ata_thresh(&mut thresh, 0, 5, 98); // cur 98 <= thresh 98, flags=0x0033 (bit 0 = 1)
+        let fail = parse_ata_smart_page("disk1", true, &page, Some(&thresh)).unwrap();
+        assert!(!fail.healthy);
+        assert_eq!(fail.critical_warning, 1);
+
+        // Corrupted checksum detected by ata_smart_checksum_valid, still parses attributes
+        page[511] ^= 0x55;
+        assert!(!ata_smart_checksum_valid(&page));
+        let still_parsed = parse_ata_smart_page("disk1", true, &page, None).unwrap();
+        assert_eq!(still_parsed.media_errors, Some(9));
+
+        // Truncated threshold page is gracefully ignored
+        let trunc_th = parse_ata_smart_page("disk1", true, &page, Some(&[0u8; 100])).unwrap();
+        assert!(trunc_th.healthy);
+
+        // smart_ok = false marks unhealthy even with passing thresholds
+        let fail_status = parse_ata_smart_page("disk1", false, &page, None).unwrap();
+        assert!(!fail_status.healthy);
+        assert_eq!(fail_status.critical_warning, 1);
     }
 }

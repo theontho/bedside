@@ -1293,13 +1293,19 @@ Whole-machine power for cost figures is `p.sys` if present,
 else `(measured parts + baseline_watts) / psu_efficiency`, where parts are
 `p.module`, or `p.apu`, or `p.cpu + p.gpu + p.ane + p.npu + p.dram`, or `p.pkg + Σ gN.pw + Σ aN.pw + Σ iN.pw`.
 
-## Windows helper power protocol
+## Windows helper protocol
 
 The local `win-helper` pipe is separate from daemon protocol 4. `V\n`
 still returns `[0,3]`; `R`, `Z` and `S` are unchanged. On a dedicated
 connection `C\n` asks for CPU power capabilities, `H\n` for a cached
-snapshot. Old helpers close this connection on `C`; there is no fallback
-to raw hardware reads. [Wire layout and state codes](WINDOWS-RING0.md#transport-and-surfaces).
+snapshot; old helpers close this connection on `C` with no fallback
+to raw hardware reads ([wire layout and state codes](WINDOWS-RING0.md#transport-and-surfaces)).
+On a separate dedicated connection `d\n` asks for cached read-only SATA SMART
+health and temperatures for fixed non-rotational ATA/SATA drives (60 s cache),
+and `D\n` also includes rotational SATA HDDs (30 min cache); each reply is
+`status (u8)`, `len (u32 LE)`, and UTF-8 tab-separated lines
+(`dev\thealthy\tcrit_hex\ttemp_c\twear\tspare\thours\terrors\trotational\n`).
+Old helpers close this connection on `d`/`D` without affecting `R`/`Z`/`S`.
 
 ## bedside-read helper protocol
 

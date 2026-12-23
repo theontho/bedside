@@ -271,10 +271,16 @@ Server 2016 and newer, which is what Rust supports):
   plus 30 s system-wide TCP stats (`tcp.estab`, `tcp.retrans`, `tcp.active`,
   `tcp.passive`) via `GetTcpStatisticsEx` (IPv4 + IPv6).
   An external disk on USB, FireWire or an SD slot is opened for each reading,
-  so that it can be removed safely; fixed NVMe drives also report SMART health,
+  so that it can be removed safely; fixed NVMe drives report SMART health,
   wear, spare, power-on hours and media errors every 5 minutes via
   `IOCTL_STORAGE_QUERY_PROPERTY` protocol-specific log queries without
-  administrator rights.
+  administrator rights, and fixed SATA/ATA drives report SMART health,
+  temperature (`t.diskN` fallback when `StorageDeviceTemperatureProperty` is
+  absent), wear, power-on hours, and reallocated/pending/offline sector errors
+  (`d.<d>.err`) every 5 minutes (SSDs) or 30 minutes (rotational HDDs) via
+  strictly read-only IOCTLs (`SMART_RCV_DRIVE_DATA`, `SMART_SEND_DRIVE_COMMAND`,
+  `IOCTL_STORAGE_PREDICT_FAILURE`), directly when elevated or via the optional
+  `bedside-helper` service.
 - Wi-Fi signal strength (`wifi.rssi`) and link rate (`wifi.rate`) every 10 s
   via dynamically loaded `wlanapi.dll` (using the location-free
   `wlan_intf_opcode_realtime_connection_quality` path on Windows 11 24H2+,
