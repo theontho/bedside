@@ -905,7 +905,8 @@ impl<'a> Daemon<'a> {
             self.last_listen_try_ns = sys::mono_ns();
             self.retry_listeners();
         }
-        if sys::mono_ns() - self.last_info_ns > 60_000_000_000 || self.info_gen != self.reg.generation || self.col.info_dirty() {
+        let info_dirty = self.col.info_dirty();
+        if sys::mono_ns() - self.last_info_ns > 60_000_000_000 || self.info_gen != self.reg.generation || info_dirty {
             self.build_info();
             self.last_info_ns = sys::mono_ns();
         }

@@ -188,9 +188,11 @@ fn client_on_the_local_socket() {
 fn status_names_holders_without_displacing_any_of_64_subscriptions() {
     let s = scratch("full");
     let _d = start_daemon(&s.0);
-    // The daemon sees the readiness probe or last diagnostic client leave a
-    // moment after it closed (through the pipe's bridge on Windows): until
-    // then Full is the right answer, which status and the TUI retry (#323).
+    let open = || Client::open(&sock(&s.0), None).unwrap();
+    let mut held: Vec<_> = (0..64).map(|_| open().subscribe().unwrap()).collect();
+    // The daemon sees the last diagnostic client leave a moment after it did
+    // (through the pipe's bridge on Windows): until then Full is the right
+    // answer, which status and the TUI retry.
     let open_diagnostic = || {
         let until = Instant::now() + Duration::from_secs(3);
         loop {
@@ -200,19 +202,6 @@ fn status_names_holders_without_displacing_any_of_64_subscriptions() {
             }
         }
     };
-    let mut held: Vec<_> = (0..64)
-        .map(|_| {
-            let until = Instant::now() + Duration::from_secs(3);
-            loop {
-                match open_diagnostic().subscribe() {
-                    Err(e) if matches!(e.error(), ConnError::Server(ServerError::Full)) && Instant::now() < until => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    r => return r.unwrap(),
-                }
-            }
-        })
-        .collect();
     let command = |args: &[&str]| {
         let mut cmd = Command::new(bin());
         cmd.args(args);

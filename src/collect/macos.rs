@@ -1400,11 +1400,10 @@ pub struct Mac {
     bk: BattKeys,
     /// Wi-Fi readings from the helper, asked for on a thread (`wdutil` is slow)
     wifi: crate::macos_helper::WifiPoller,
-    /// Last helper availability reported in `info()` and last fallback probe time.
+    /// Last `(probed, active, stale)` macOS helper state observed by `info_dirty()`.
     /// Lets the daemon refresh cached `INFO` promptly when `bedside-helper`
-    /// starts slightly after `bedside` at boot or service restart.
-    last_helper_active: bool,
-    last_helper_probe_ns: u64,
+    /// connects, disconnects, or changes staleness without blocking ticks.
+    last_helper_info: (bool, bool, bool),
     /// Unprivileged CoreWLAN fallback (loaded lazily when the helper is absent)
     cw_tried: bool,
     cw: Option<d::CoreWlan>,
@@ -1678,8 +1677,7 @@ impl Mac {
                 temp: d::cfstr("Temperature"),
             },
             wifi: crate::macos_helper::WifiPoller::default_path(),
-            last_helper_active: crate::macos_helper::probe_default(),
-            last_helper_probe_ns: mono_ns(),
+            last_helper_info: (false, false, false),
             cw_tried: false,
             cw: None,
             wifi_ids: None,
@@ -3318,7 +3316,7 @@ impl Mac {
         if self.smc.is_some() || self.has_batt || !self.bt_batts.is_empty() || self.storage_health.has_sensors() {
             out.push_str("sensors=1\n");
         }
-        if self.last_helper_active || self.wifi.is_active() || self.helper_power.is_active() || crate::macos_helper::probe_default() {
+        if self.wifi.is_active() || self.helper_power.is_active() || (!self.wifi.has_probed() && crate::macos_helper::probe_default()) {
             out.push_str("helper=1\n");
         }
         if self.wifi.is_stale() {
@@ -3326,22 +3324,15 @@ impl Mac {
         }
     }
 
-    /// True when helper availability changed since the last check (for example,
-    /// `com.theontho.bedside-helper` bound its socket right after the user
-    /// daemon started), so the daemon should rebuild its cached `INFO`.
+    /// True when cached macOS helper state changed since the last check (for
+    /// example, `com.theontho.bedside-helper` bound its socket right after the
+    /// user daemon started, stopped, or was updated), so the daemon should
+    /// rebuild its cached `INFO`. Reads only background poller state and never
+    /// blocks the daemon's event loop.
     pub fn info_dirty(&mut self) -> bool {
-        let now = mono_ns();
-        let active = if self.wifi.is_active() || self.helper_power.is_active() {
-            true
-        } else if now.saturating_sub(self.last_helper_probe_ns) >= 5 * SEC {
-            self.last_helper_probe_ns = now;
-            let sock = crate::macos_helper::socket_path();
-            std::path::Path::new(&sock).exists() && crate::macos_helper::probe_path(&sock)
-        } else {
-            self.last_helper_active
-        };
-        if active != self.last_helper_active {
-            self.last_helper_active = active;
+        let state = (self.wifi.has_probed(), self.wifi.is_active() || self.helper_power.is_active(), self.wifi.is_stale());
+        if state != self.last_helper_info {
+            self.last_helper_info = state;
             true
         } else {
             false
@@ -4768,5 +4759,98 @@ mod tests {
                 std::hint::black_box(d::to_str(name, &mut buf).len());
             })
         );
+    }
+
+    #[test]
+    fn info_dirty_tracks_poller_state_without_blocking_on_hung_helper() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let mut reg = Registry::new();
+        let mut m = Mac::new(&mut reg).expect("collector");
+
+        // Case 1: Hung helper socket — once the background poller finishes its
+        // first attempt, info_dirty() and info() must never block.
+        let hung_dir = crate::store::TmpDir::new("mih");
+        let hung_sock = hung_dir.0.join("s");
+        let hung_l = std::os::unix::net::UnixListener::bind(&hung_sock).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let hung_t = std::thread::spawn(move || {
+            let _ = hung_l.set_nonblocking(true);
+            let mut held = Vec::new();
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok((c, _)) = hung_l.accept() {
+                    held.push(c);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            drop(held);
+        });
+
+        m.wifi = crate::macos_helper::WifiPoller::new(hung_sock.to_string_lossy().into_owned());
+        m.wifi.set_need_wifi(false);
+        m.last_helper_info = (false, false, false);
+        assert!(!m.info_dirty());
+        let _ = m.wifi.latest();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !m.wifi.has_probed() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(m.wifi.has_probed());
+        assert!(m.info_dirty(), "first completed probe should mark INFO dirty once");
+        let t0 = std::time::Instant::now();
+        for _ in 0..50 {
+            assert!(!m.info_dirty());
+        }
+        let mut out = String::new();
+        m.info(&mut out);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(100), "info_dirty/info blocked: {:?}", t0.elapsed());
+        assert!(!out.contains("helper=1\n"), "{out}");
+
+        // Case 2: Live helper connects — info_dirty() flips true and info() emits helper=1.
+        let live_dir = crate::store::TmpDir::new("mil");
+        let live_sock = live_dir.0.join("s");
+        let live_l = std::os::unix::net::UnixListener::bind(&live_sock).unwrap();
+        let live_t = std::thread::spawn(move || {
+            let (mut c, _) = live_l.accept().unwrap();
+            let mut r = BufReader::new(c.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                match line.trim() {
+                    "V" => {
+                        let _ = c.write_all(format!("ok {}\n\n", crate::macos_helper::HELPER_VERSION).as_bytes());
+                    }
+                    "C" => {
+                        let _ = c.write_all(b"err unknown\n\n");
+                    }
+                    "T" => {
+                        let _ = c.write_all(b"estab=1\nretrans=0\nactive=0\npassive=0\n\n");
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        m.wifi = crate::macos_helper::WifiPoller::new(live_sock.to_string_lossy().into_owned());
+        m.wifi.set_need_wifi(false);
+        let _ = m.wifi.latest();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !(m.wifi.is_active() && m.wifi.is_stale()) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(m.info_dirty(), "active + stale transition should mark INFO dirty");
+        assert!(!m.info_dirty());
+        out.clear();
+        m.info(&mut out);
+        assert!(out.contains("helper=1\n"), "{out}");
+        assert!(out.contains("note.helper=stale"), "{out}");
+
+        drop(m);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = hung_t.join();
+        let _ = live_t.join();
     }
 }
