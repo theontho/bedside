@@ -3327,6 +3327,54 @@ mod tests {
         }
     }
 
+    /// Qualcomm SoundWire `wsa884x` speaker-amp hwmon entries are skipped
+    /// before opening/reading any attribute files while normal hwmon chips
+    /// (`coretemp`, `k10temp`, `amdgpu`, `nvme`, `qcom_*`, `ath12k_hwmon`) are kept.
+    #[test]
+    fn linux_hwmon_skips_wsa884x_and_keeps_normal_chips() {
+        let tmp = crate::store::TmpDir::new("linux-wsa884x");
+        put(&tmp.0, "hwmon0/name", "coretemp\n");
+        put(&tmp.0, "hwmon0/temp1_input", "50000\n");
+        put(&tmp.0, "hwmon1/name", "k10temp\n");
+        put(&tmp.0, "hwmon1/temp1_input", "55000\n");
+        put(&tmp.0, "hwmon2/name", "amdgpu\n");
+        put(&tmp.0, "hwmon2/temp1_input", "48000\n");
+        put(&tmp.0, "hwmon3/name", "nvme\n");
+        put(&tmp.0, "hwmon3/temp1_input", "37000\n");
+        put(&tmp.0, "hwmon4/name", "qcom_tsens\n");
+        put(&tmp.0, "hwmon4/temp1_input", "41000\n");
+        put(&tmp.0, "hwmon5/name", "ath12k_hwmon\n");
+        put(&tmp.0, "hwmon5/temp1_input", "36000\n");
+        put(&tmp.0, "hwmon6/name", "wsa884x\n");
+        put(&tmp.0, "hwmon6/temp1_input", "99000\n");
+        put(&tmp.0, "hwmon7/name", "wsa8845\n");
+        put(&tmp.0, "hwmon7/temp1_input", "98000\n");
+
+        let root = tmp.0.to_string_lossy().into_owned();
+        let sources = sensors::temp_sources(&root);
+        assert!(sources.temps.iter().any(|(_, p)| p.ends_with("hwmon0/temp1_input")));
+        assert!(sources.temps.iter().any(|(_, p)| p.ends_with("hwmon1/temp1_input")));
+        assert!(sources.temps.iter().any(|(_, p)| p.ends_with("hwmon3/temp1_input")));
+        assert!(!sources.temps.iter().any(|(_, p)| p.contains("hwmon6") || p.contains("hwmon7")));
+
+        let mut hw = Hwmon::default();
+        hw.root = root;
+        hw.scan();
+        hw.refresh_stored();
+        hw.refresh_all(10_000_000_000);
+        let mut rows = String::new();
+        hw.write(&mut rows);
+        assert!(rows.contains("coretemp"), "{rows}");
+        assert!(rows.contains("k10temp"), "{rows}");
+        assert!(rows.contains("amdgpu"), "{rows}");
+        assert!(rows.contains("nvme"), "{rows}");
+        assert!(rows.contains("qcom_tsens"), "{rows}");
+        assert!(rows.contains("Wi-Fi"), "{rows}");
+        assert!(!rows.contains("wsa884") && !rows.contains("Speaker Amp"), "{rows}");
+        // Only ath12k_hwmon (36 C) contributes to board_max, never wsa884x (99 C).
+        assert_eq!(hw.board_max(), Some(36.0));
+    }
+
     /// A failed read publishes nothing; a device that goes away is dropped
     /// at the rescan and picked up again under its new hwmonN.
     #[test]

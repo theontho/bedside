@@ -576,13 +576,33 @@ pub fn hwmon_sig(root: &str) -> Vec<(String, u64)> {
     v
 }
 
+/// Whether an hwmon chip must be skipped before opening or reading any
+/// `temp*`/`in*`/`curr*`/`power*`/`fan*` sysfs attribute files.
+///
+/// - `qcom_battmgr_*` / `qcom-battmgr-*`: mirrors `/sys/class/power_supply/qcom-battmgr-bat`
+///   (already read in full by `Battery::write()`).
+/// - `ucsi_source_psy_*`: exposes USB-C Rp/PDO port current limits (e.g. 3.00 A
+///   even while offline at 0 V) rather than live draw.
+/// - `wsa884*` (e.g. `wsa884x`): Qualcomm SoundWire speaker amplifier
+///   (`snd_soc_wsa884x` / `wsa884x-codec`). Reading `temp1_input` triggers
+///   `wsa884x_hwmon_read` -> `swrm_runtime_resume` (`soundwire_qcom`) ->
+///   `rpm_resume`, which can wedge the caller permanently in uninterruptible
+///   kernel `D` state across `SIGKILL`.
+pub fn is_skipped_hwmon_chip(name: &str) -> bool {
+    name.starts_with("qcom_battmgr_") || name.starts_with("qcom-battmgr-") || name.starts_with("ucsi_source_psy_") || name.starts_with("wsa884")
+}
+
 /// The temperature sources an hwmon tree (/sys/class/hwmon) offers now.
 /// A device that went away is not listed; one that came back under a new
 /// hwmonN is listed with its new path.
 pub fn temp_sources(root: &str) -> TempSources {
     let mut out = TempSources::default();
     let mut nvme_n = 0;
-    let chips: Vec<(String, String)> = hwmon_dirs(root).into_iter().filter_map(|hw| Some((read_trim(&format!("{root}/{hw}/name"))?, hw))).collect();
+    let chips: Vec<(String, String)> = hwmon_dirs(root)
+        .into_iter()
+        .filter_map(|hw| Some((read_trim(&format!("{root}/{hw}/name"))?, hw)))
+        .filter(|(name, _)| !is_skipped_hwmon_chip(name))
+        .collect();
     let packages = cpu_packages(root, &chips);
     for (name, hw) in chips {
         let base = format!("{root}/{hw}");
@@ -676,11 +696,7 @@ impl Hwmon {
     fn scan_chip(&mut self, hw: &str) {
         let root = self.root.clone();
         let Some(chip_raw) = read_trim(&format!("{root}/{hw}/name")) else { return };
-        // `qcom_battmgr_*` mirrors `/sys/class/power_supply/qcom-battmgr-bat`
-        // (already read in full by `Battery::write()`); `ucsi_source_psy_*`
-        // exposes USB-C Rp/PDO port current limits (e.g. 3.00A even while
-        // offline at 0 V) rather than live draw.
-        if chip_raw.starts_with("qcom_battmgr_") || chip_raw.starts_with("qcom-battmgr-") || chip_raw.starts_with("ucsi_source_psy_") {
+        if is_skipped_hwmon_chip(&chip_raw) {
             return;
         }
         let mut chip = crate::sys::str_prefix(&chip_raw, 64).to_string();
@@ -1479,6 +1495,12 @@ mod tests {
         put("hwmon104/temp1_input", "29000\n");
         put("hwmon108/name", "ucsi_source_psy_pmic_glink.ucsi.01\n");
         put("hwmon108/curr1_input", "3000\n");
+        put("hwmon110/name", "wsa884x\n");
+        put("hwmon110/temp1_input", "42000\n");
+        put("hwmon111/name", "wsa884x\n");
+        put("hwmon111/temp1_input", "43000\n");
+        put("hwmon112/name", "ath12k_hwmon\n");
+        put("hwmon112/temp1_input", "35000\n");
         put("dev/nvme0/x", "");
         std::os::unix::fs::symlink(root.0.join("dev/nvme0"), root.0.join("hwmon103/device")).unwrap();
 
@@ -1493,7 +1515,64 @@ mod tests {
         let mut hw = Hwmon { root: r, ..Default::default() };
         hw.scan();
         assert!(hw.items.iter().any(|i| i.group == "npu"));
-        assert!(!hw.items.iter().any(|i| i.label.contains("qcom_battmgr_bat") || i.label.contains("ucsi_source_psy")));
+        assert!(hw.items.iter().any(|i| i.label == "Wi-Fi"));
+        assert!(
+            !hw.items
+                .iter()
+                .any(|i| i.label.contains("qcom_battmgr_bat") || i.label.contains("ucsi_source_psy") || i.label.contains("wsa884") || i.label == "Speaker Amp")
+        );
+    }
+
+    #[test]
+    fn skipped_hwmon_chips_exclude_wsa884_and_keep_normal_devices() {
+        for skipped in ["wsa884x", "wsa8840", "wsa8845", "wsa884x_0", "qcom_battmgr_bat", "qcom-battmgr-bat", "ucsi_source_psy_pmic_glink.ucsi.01"] {
+            assert!(is_skipped_hwmon_chip(skipped), "should skip {skipped}");
+        }
+        for kept in [
+            "coretemp", "k10temp", "zenpower", "amdgpu", "nvme", "drivetemp", "ath12k_hwmon", "cpu_0_0_0_thermal", "gpu_0_0_thermal", "nsphvx_0_thermal",
+            "qcom_tsens", "qcom_spmi_temp_alarm", "nct6798",
+        ] {
+            assert!(!is_skipped_hwmon_chip(kept), "should keep {kept}");
+        }
+
+        let root = crate::store::TmpDir::new("wsa884x-skip");
+        let put = |p: &str, body: &str| {
+            let path = root.0.join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        put("hwmon0/name", "coretemp\n");
+        put("hwmon0/temp1_input", "51000\n");
+        put("hwmon1/name", "k10temp\n");
+        put("hwmon1/temp1_input", "52000\n");
+        put("hwmon2/name", "amdgpu\n");
+        put("hwmon2/temp1_input", "47000\n");
+        put("hwmon3/name", "nvme\n");
+        put("hwmon3/temp1_input", "38000\n");
+        put("hwmon4/name", "qcom_tsens\n");
+        put("hwmon4/temp1_input", "40000\n");
+        put("hwmon5/name", "wsa884x\n");
+        put("hwmon5/temp1_input", "88000\n");
+        put("hwmon5/in0_input", "5000\n");
+        put("hwmon5/curr1_input", "500\n");
+        put("hwmon5/power1_input", "2500000\n");
+        put("hwmon5/fan1_input", "1200\n");
+        put("hwmon6/name", "wsa8845\n");
+        put("hwmon6/temp1_input", "89000\n");
+
+        let r = root.0.to_string_lossy().into_owned();
+        let mut hw = Hwmon { root: r, ..Default::default() };
+        hw.scan();
+        hw.refresh_all(10_000_000_000);
+        let labels: Vec<&str> = hw.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels.len(), 5, "{labels:?}");
+        assert!(labels.iter().any(|l| l.starts_with("coretemp")));
+        assert!(labels.iter().any(|l| l.starts_with("k10temp")));
+        assert!(labels.iter().any(|l| l.starts_with("amdgpu")));
+        assert!(labels.iter().any(|l| l.starts_with("nvme")));
+        assert!(labels.iter().any(|l| l.starts_with("qcom_tsens")));
+        assert!(!labels.iter().any(|l| l.contains("wsa884") || *l == "Speaker Amp"), "{labels:?}");
+        assert_eq!(hw.board_max(), None);
     }
 
     #[test]
