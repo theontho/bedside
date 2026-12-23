@@ -1135,13 +1135,21 @@ fn smc_plausible(kind: u8, v: f64) -> bool {
     }
 }
 
+/// Whether an SMC key in the `"gpu"` group measures a GPU die/core diode
+/// (`Tg*`, `TVDG`, or Intel `TG*`) rather than a VRM/board sensor (`TC2*`).
+/// Used both to retain idle power-gated GPU die diodes at init and to decide
+/// whether `sensor_list` needs the IOHID `GPU Die` fallback.
+fn smc_is_gpu_die_key(group: &str, kb: &[u8; 4]) -> bool {
+    group == "gpu" && kb[0] == b'T' && (matches!(kb[1], b'g' | b'G') || kb == b"TVDG")
+}
+
 /// Whether an SMC key discovered during `enumerate_smc` should be kept in
-/// `smc_list`. Power-gated GPU die sensors (`Tg0*`) can read `0.0` or their
-/// ~9.2 C unpowered floor when the daemon starts with an idle GPU; keep them
-/// so `sensor_list` (which still filters via `smc_plausible`) shows them once
-/// the GPU wakes up.
-fn keep_smc_key_at_init(group: &str, kind: u8, v: f64) -> bool {
-    smc_plausible(kind, v) || (group == "gpu" && kind == b'T' && (0.0..150.0).contains(&v))
+/// `smc_list`. Power-gated GPU die sensors (`Tg0*`, `TVDG`) can read `0.0` or
+/// their ~9.2 C unpowered floor when the daemon starts with an idle GPU; keep
+/// them so `sensor_list` (which still filters via `smc_plausible`) shows them
+/// once the GPU wakes up.
+fn keep_smc_key_at_init(group: &str, kb: &[u8; 4], v: f64) -> bool {
+    smc_plausible(kb[0], v) || (smc_is_gpu_die_key(group, kb) && (0.0..150.0).contains(&v))
 }
 
 /// Mean of plausible SMC temperature readings (`smc_plausible(b'T', v)`).
@@ -1216,7 +1224,7 @@ fn list_smc(sm: &d::Smc, chip: crate::sensors::SmcChip) -> Vec<SmcKey> {
             continue;
         }
         let Some(v) = sm.read_value(key, inf) else { continue };
-        if !keep_smc_key_at_init(group, kb[0], v) {
+        if !keep_smc_key_at_init(group, &kb, v) {
             continue;
         }
         let unit = match kb[0] {
@@ -2922,18 +2930,18 @@ impl Mac {
         }
         // no max: the SMC publishes no temperature limit (no Tjmax key on
         // Apple Silicon; an Intel Mac's is in an MSR that needs root)
-        let mut have_smc_gpu = false;
+        let mut have_smc_gpu_die = false;
         for k in &self.smc_list {
             let v = k.value.filter(|x| smc_plausible(k.kind, *x));
-            if k.group == "gpu" && v.is_some() {
-                have_smc_gpu = true;
+            if smc_is_gpu_die_key(k.group, &k.key.to_be_bytes()) && v.is_some() {
+                have_smc_gpu_die = true;
             }
             write_row(out, k.group, &k.label, k.unit, v, None);
         }
-        // When Apple Silicon GPU SMC diodes (`Tg0*`) are power-gated at idle
-        // (~0–9.2 C), surface the IOHID GPU fallback temperature so the `gpu`
-        // group stays populated in `⁷sensors`.
-        if !have_smc_gpu && let Some(t) = self.temp_last[1] {
+        // When Apple Silicon GPU SMC diodes (`Tg0*`, `TVDG`) are power-gated at
+        // idle (~0–9.2 C), surface the IOHID GPU fallback temperature even if
+        // GPU VRM sensors (`TC2*`) are reading normally.
+        if !have_smc_gpu_die && let Some(t) = self.temp_last[1] {
             write_row(out, "gpu", "GPU Die", "C", Some(t), None);
         }
         if !self.has_batt
@@ -3818,15 +3826,23 @@ mod tests {
         // Active die sensors ignore zero/power-gated slots
         assert_eq!(smc_temp_mean([0.0, 48.0, 9.2, 52.0]), Some(50.0));
 
-        // enumerate_smc retains power-gated GPU temp keys for later wake-up,
-        // but still rejects dead/unplugged non-GPU temperature keys
-        assert!(keep_smc_key_at_init("gpu", b'T', 0.0));
-        assert!(keep_smc_key_at_init("gpu", b'T', 9.2));
-        assert!(!keep_smc_key_at_init("gpu", b'T', -5.0));
-        assert!(!keep_smc_key_at_init("gpu", b'T', 150.0));
-        assert!(!keep_smc_key_at_init("other", b'T', 0.0));
-        assert!(!keep_smc_key_at_init("other", b'T', 9.2));
-        assert!(keep_smc_key_at_init("other", b'T', 25.0));
+        // enumerate_smc retains power-gated GPU die temp keys for later wake-up,
+        // but rejects dead/unplugged VRM or non-GPU temperature keys (and GPU
+        // VRM `TC2*` never counts as a GPU die diode for the IOHID fallback).
+        assert!(smc_is_gpu_die_key("gpu", b"Tg05"));
+        assert!(smc_is_gpu_die_key("gpu", b"TVDG"));
+        assert!(!smc_is_gpu_die_key("gpu", b"TC20"));
+        assert!(!smc_is_gpu_die_key("battery", b"TG0B"));
+        assert!(keep_smc_key_at_init("gpu", b"Tg05", 0.0));
+        assert!(keep_smc_key_at_init("gpu", b"Tg05", 9.2));
+        assert!(!keep_smc_key_at_init("gpu", b"Tg05", -5.0));
+        assert!(!keep_smc_key_at_init("gpu", b"Tg05", 150.0));
+        assert!(!keep_smc_key_at_init("gpu", b"TC20", 0.0));
+        assert!(!keep_smc_key_at_init("gpu", b"TC20", 9.2));
+        assert!(keep_smc_key_at_init("gpu", b"TC20", 46.0));
+        assert!(!keep_smc_key_at_init("other", b"TaLP", 0.0));
+        assert!(!keep_smc_key_at_init("other", b"TaLP", 9.2));
+        assert!(keep_smc_key_at_init("other", b"TaLP", 25.0));
     }
 
     #[test]
