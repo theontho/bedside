@@ -3357,7 +3357,8 @@ mod tests {
         assert!(sources.temps.iter().any(|(_, p)| p.ends_with("hwmon3/temp1_input")));
         assert!(!sources.temps.iter().any(|(_, p)| p.contains("hwmon6") || p.contains("hwmon7")));
 
-        let mut hw = Hwmon { root, ..Hwmon::default() };
+        let mut hw = Hwmon::default();
+        hw.root = root;
         hw.scan();
         hw.refresh_stored();
         hw.refresh_all(10_000_000_000);
