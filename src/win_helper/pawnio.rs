@@ -23,11 +23,25 @@ unsafe extern "system" {
     fn GetLogicalProcessorInformation(buf: *mut ProcessorInfo, len: *mut u32) -> BOOL;
     fn SetThreadAffinityMask(thread: HANDLE, mask: usize) -> usize;
     fn GetCurrentProcessorNumber() -> u32;
+    fn GetSystemFirmwareTable(provider: u32, id: u32, buf: *mut u8, size: u32) -> u32;
+}
+
+fn smbios_is_vm() -> bool {
+    const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
+    // SAFETY: zero-length query returns required buffer size.
+    let needed = unsafe { GetSystemFirmwareTable(RSMB, 0, null_mut(), 0) };
+    if needed == 0 || needed > 1 << 20 {
+        return false;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    // SAFETY: buf holds `needed` writable bytes.
+    let written = unsafe { GetSystemFirmwareTable(RSMB, 0, buf.as_mut_ptr(), needed) };
+    written > 0 && power::smbios_is_vm(&buf[..(written as usize).min(buf.len())])
 }
 
 #[allow(unused_unsafe)] // __cpuid is unsafe on the MSRV
 fn cpu() -> Result<Cpu, State> {
-    if win::procs::arch_of(std::process::id()) != Some("x64") {
+    if win::procs::arch_of(std::process::id()) != Some("x64") || smbios_is_vm() {
         return Err(State::Unsupported);
     }
     // SAFETY: CPUID is available on x64. Hyper-V root partitions (including
@@ -178,19 +192,19 @@ fn worker(cache: &Mutex<Cache>, stop: &Handle) -> Result<(), State> {
     }
     let cpu = cpu()?;
     let cores = topology().ok_or(State::Unsupported)?;
-    let mut delays = [1, 2, 4, 8, 16, 30].into_iter();
+    let mut attempt = 0usize;
     let device = loop {
         match trust::verified_module(Device::open) {
             Ok(device) => break device,
-            Err(state @ (State::Busy | State::Driver)) => {
-                let Some(delay) = delays.next() else { return Err(state) };
+            Err(state) => {
+                let Some(delay) = power::startup_retry_secs(state, attempt) else { return Err(state) };
+                attempt = attempt.saturating_add(1);
                 cache.lock().unwrap_or_else(|e| e.into_inner()).state = state;
-                // SAFETY: interrupt the bounded startup backoff on service stop.
+                // SAFETY: interrupt startup backoff on service stop.
                 if unsafe { WaitForSingleObject(stop.0, delay * 1000) } != 258 {
                     return Ok(());
                 }
             }
-            Err(state) => return Err(state),
         }
     };
     let mut sampler = power::Sampler::default();
@@ -199,8 +213,10 @@ fn worker(cache: &Mutex<Cache>, stop: &Handle) -> Result<(), State> {
             return Err(State::Unsupported);
         }
         let wanted = cache.lock().unwrap_or_else(|e| e.into_inner()).wants_cores(cpu, unsafe { GetTickCount64() });
+        let asleep_before = win::asleep_ns();
         let energy = device.energy(cpu, if wanted { &cores } else { &[] })?;
-        let (state, power) = sampler.sample(energy, win::asleep_ns());
+        let asleep_after = win::asleep_ns();
+        let (state, power) = sampler.sample(energy, asleep_before, asleep_after);
         {
             let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.state = state;
