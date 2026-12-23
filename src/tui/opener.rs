@@ -51,6 +51,22 @@ pub(super) fn refusal(e: &AuthError) -> String {
     }
 }
 
+/// A trusted local hello may have reached only the diagnostic slot. Check
+/// before either view commits a reconnect (resetting backoff and history).
+/// Keep the normal INFO + subscribe pipeline unchanged, including over TCP.
+fn open(addr: &str, token: &str) -> Result<Conn, ConnError> {
+    let mut cn = crate::auth::authenticate(Conn::new(proto::connect(addr)?), token, HANDSHAKE_MS)?;
+    if matches!(cn.stream(), proto::Stream::Local(_)) {
+        let mut b = Vec::new();
+        proto::empty_frame(&mut b, proto::req::INFO);
+        let info = cn.request(&b, proto::resp::INFO, proto::ms(3000))?;
+        if proto::diagnostic_info(&info) {
+            return Err(ConnError::Server(bedside_client::ServerError::Full));
+        }
+    }
+    Ok(cn)
+}
+
 /// The attempts to open one host's connection, at most one thread at a time.
 #[derive(Default)]
 pub(super) struct Opener {
@@ -78,7 +94,7 @@ impl Opener {
         let wake = wake.and_then(|w| w.try_clone().ok());
         // (no thread: its end of the channel is gone, a failed attempt)
         let _ = std::thread::Builder::new().name("open".into()).stack_size(512 << 10).spawn(move || {
-            let res = proto::connect(&addr).map_err(ConnError::Io).and_then(|s| crate::auth::authenticate(Conn::new(s), &token, HANDSHAKE_MS));
+            let res = open(&addr, &token);
             // nobody listens after a switch to another host: dropped
             if tx.send(res).is_ok()
                 && let Some(mut w) = wake

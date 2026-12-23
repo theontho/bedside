@@ -444,7 +444,7 @@ impl Handshake {
     /// Feed one received frame. Ok(None): keep going (an `x` may have been
     /// written to `out`); Ok(Some(_)): done (call [`Handshake::finish`]);
     /// Err: the daemon speaks another protocol version
-    /// ([`ConnError::Version`]) or authentication failed
+    /// ([`ConnError::Version`]), is full ([`ConnError::Server`]) or authentication failed
     /// ([`ConnError::Auth`]).
     pub fn on_frame(&mut self, ty: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<Option<Done>, ConnError> {
         match ty {
@@ -457,6 +457,9 @@ impl Handshake {
                 // a hello whose first byte (its caps) does not ask for it
                 if text == "EncryptRequired" {
                     return Err(ConnError::Version { daemon: 3 });
+                }
+                if text == bedside_proto::err::FULL {
+                    return Err(ConnError::Server(crate::ServerError::Full));
                 }
                 Err(AuthError::from_handshake(&text).into())
             }
@@ -708,6 +711,7 @@ mod tests {
         assert_eq!(b, [5, 0, 0, 0, b'a', 4, 0, 0, 0]);
         let mut out = Vec::new();
         assert!(matches!(hs.on_frame(bedside_proto::resp::ERR, b"AuthFailed", &mut out), Err(ConnError::Auth(AuthError::Rejected))));
+        assert!(matches!(hs.on_frame(bedside_proto::resp::ERR, b"Full", &mut out), Err(ConnError::Server(crate::ServerError::Full))));
         assert!(matches!(hs.on_frame(bedside_proto::resp::ERR, b"Sys", &mut out), Err(ConnError::Auth(AuthError::Other(s))) if s == "Sys"));
         assert!(matches!(hs.on_frame(resp::CHALLENGE, b"", &mut out), Err(ConnError::Auth(AuthError::BadChallenge))));
         assert!(matches!(hs.on_frame(resp::CHALLENGE, &challenge(Mode::Required, Some(&N1)), &mut out), Err(ConnError::Auth(AuthError::NoToken))));

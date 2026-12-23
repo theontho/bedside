@@ -91,6 +91,17 @@ pub fn system_pipe(addr: &str) -> bool {
     matches!(self::addr(addr), Ok(Addr::Local(p)) if LocalStream::is_system_address(&p))
 }
 
+/// A full daemon answered the hello but refused a slot.
+pub fn is_full_error(e: &io::Error) -> bool {
+    matches!(e.get_ref().and_then(|e| e.downcast_ref::<ConnError>()), Some(ConnError::Server(bedside_client::ServerError::Full)))
+}
+
+/// The reserved connection ends after this INFO; it cannot serve requests.
+#[cfg(any(feature = "storage", feature = "tui"))]
+pub fn diagnostic_info(payload: &[u8]) -> bool {
+    payload.split(|&b| b == b'\n').any(|line| line == b"clients.full=1")
+}
+
 /// An error of [`open`] that says a daemon answered in another protocol
 /// version: one runs there, so this is not "no daemon".
 pub fn is_version_error(e: &io::Error) -> bool {

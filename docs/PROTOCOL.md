@@ -60,7 +60,11 @@ Limits:
   in the socket); it answers them once the client has read enough. So one
   answer of up to 16 MiB always goes out whole, beyond the 8 MiB backlog.
   A subscriber whose unread output passes 8 MiB (17 MiB for Windows
-  system pipe readers, below) is disconnected at the next sample. Events
+  system pipe readers, below) is disconnected at the next sample. A
+  subscriber with output queued for 30 awake seconds without a successful
+  write is also disconnected. Quiet subscriptions with nothing queued do
+  not time out. This measures progress at the daemon socket, not whether
+  the application has consumed data buffered by the transport. Events
   wait in a queue of their own
   ([Events](#events-s-with-flag-1--h)): they go out only while less than
   256 KiB of the output is unread, and a queue past its bound is dropped
@@ -71,7 +75,9 @@ Limits:
   disconnected. When the slots a new connection may take are all taken, it
   displaces the longest-idle client that has not subscribed; if all have,
   a TCP connection is closed at once, and a local one displaces the oldest
-  TCP subscriber. One source address (IPv6 by /64) holds at most 32 TCP
+  TCP subscriber. The diagnostic connection below is only for trusted local
+  peers that would otherwise be refused; it never evicts a subscriber.
+  One source address (IPv6 by /64) holds at most 32 TCP
   connections (a new one displaces its longest-idle, or is closed when all
   have subscribed), and one token at most 16 (a new one displaces the
   token's own oldest, an idle one first). On the local socket the daemon
@@ -82,7 +88,20 @@ Limits:
   For these readers request intake pauses above 1 MiB of unread output;
   the subscription allows an additional 16 MiB for one draining answer.
   Subscriptions occupy a client slot even while idle. Reader admission
-  cannot evict an existing TCP client.
+  cannot evict an existing TCP client. If a slot cannot be made available,
+  the daemon sends `E Full` before closing (best effort during a burst),
+  with one exception for diagnostics.
+- **Local diagnostics.** One additional trusted local connection (never TCP
+  or a restricted Windows reader) may complete the ordinary protocol 4 hello
+  and request `i` once within two seconds. Its `I` includes the additive
+  `clients.full=1` line: this connection ends after INFO. Other requests,
+  including a pipelined subscribe, get `E Full`. No subscriber is displaced
+  to serve diagnostics. Trusted local `I` replies include a `clients` line:
+  slots used (including the caller only if it occupies a regular slot),
+  subscription and backlog counts, regular-slot refusals since startup,
+  and up to three leading local PIDs at connect time (when available).
+  These fields are transient and omitted from collector copies. PIDs are
+  diagnostic only; handles may be inherited and PIDs reused.
 - **Turns.** The daemon answers one client's pipelined requests for up to
   50 ms, then the other clients, and stops for the sample when it is due;
   the rest of the requests wait for the client's next turn, and are all
@@ -1037,7 +1056,7 @@ as a generic error:
 | `Corrupt` | a request payload that does not decode |
 | `UnknownRequest` | a request type the daemon does not know |
 | `LocalOnly` | `l`, `v`, `w` or `u` over TCP |
-| `Full` | a Windows system pipe connection exceeded an admission quota |
+| `Full` | no client slot available or Windows system pipe admission quota exceeded |
 | `AdminRequired` | a Windows system pipe reader requested anything outside the read-only list, including `t` with environment names |
 | `ReloadFailed` | `l` or `u` when the config file could not be applied |
 | `SaveFailed` | `u` when the config file could not be read or written; nothing changed |
