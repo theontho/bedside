@@ -357,9 +357,9 @@ pub(crate) fn is_duplicate_adapter(vendor_id: u32, luid: u64, pci: Option<(u32, 
 /// Merge WDDM per-process GPU statistics into a process row that may already
 /// carry NVML data. Never overwrites a real NVML `gpu` % or `gpu_mem` value.
 pub(crate) fn merge_win_gpu_proc(
-    gpu: &mut Option<f64>,
+    gpu: &mut Option<f32>,
     gpu_mem: &mut Option<u64>,
-    generic_pct: Option<f64>,
+    generic_pct: Option<f32>,
     generic_rt: i64,
     generic_mem: u64,
     nvml_wddm_mem: Option<u64>,
