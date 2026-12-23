@@ -161,6 +161,21 @@ fn exercise(mut c: Client) {
 }
 
 #[test]
+fn mark_without_a_daemon_explains_where_marks_are_kept() {
+    let s = scratch("missing-mark");
+    let mut cmd = Command::new(bin());
+    cmd.args(["mark", "test"]);
+    scratch_args(&mut cmd, &s.0);
+    let out = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    let addr = sock(&s.0);
+    #[cfg(windows)]
+    let addr = bedside_client::transport::pipe_name(&addr);
+    assert!(stderr.contains(&format!("no daemon at {addr}: it keeps the marks")), "{stderr}");
+}
+
+#[test]
 fn client_on_the_local_socket() {
     let s = scratch("local");
     let _d = start_daemon(&s.0);

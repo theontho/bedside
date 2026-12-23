@@ -875,7 +875,9 @@ mod tests {
             ..Config::default()
         };
         assert!(reload(&cfg).is_err());
-        assert!(crate::report::add_mark(&cfg, Some("test")).is_err());
+        let err = crate::report::add_mark(&cfg, Some("test")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "NoDaemon");
         storage_cmd(&cfg, Some("1G"), false).unwrap();
         assert_eq!(crate::config::load_storage(&cfg.config_path).unwrap().0.budgets.total, Some(1 << 30));
     }
