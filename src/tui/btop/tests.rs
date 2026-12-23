@@ -3409,3 +3409,180 @@ fn solo_net_table_columns_never_overlap_across_supported_widths() {
         }
     }
 }
+
+#[test]
+fn cpu_cluster_temps_render_cleanly_across_widths_and_hide_when_per_core_temps_exist() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.info.set(
+        b"os=windows\nhost=win-zenbook\ncpu=Snapdragon X2 Elite X2E88100\ncores=18\ncores.e=6\ncores.types=EEEEEEPPPPPPPPPPPP\n\
+gpu.g0=Qualcomm Adreno X2-90\ngpu_series.g0=qualcomm,g0.u,g0.mem,g0.memt,p.gpu,g0.t\n\
+npu=Qualcomm Hexagon NPU\n",
+    );
+    let mut series: Vec<(&str, u32, i64)> = vec![
+        ("cpu", 10, 80),
+        ("cpu.e", 1, 7),
+        ("cpu.p", 1, 1),
+        ("cpu.max", 10, 90),
+        ("cpu.nbusy", 1, 0),
+        ("cpu.mhz", 1, 2200),
+        ("cpu.e.mhz", 1, 2500),
+        ("cpu.p.mhz", 1, 2000),
+        ("load1", 100, 120),
+        ("load5", 100, 95),
+        ("load15", 100, 80),
+        ("t.cpu", 1, 82),
+        ("t.cpu.e", 1, 35),
+        ("t.cpu.p", 1, 82),
+        ("thermal", 1, 0),
+        ("mem.total", 1, 16007),
+        ("mem.used", 1, 10000),
+        ("mem.avail", 1, 6007),
+        ("g0.u", 1, 0),
+        ("g0.mem", 1, 147),
+        ("g0.memt", 1, 8131),
+        ("g0.t", 1, 41),
+        ("npu.u", 1, 0),
+        ("npu.mem", 1, 591),
+        ("npu.memt", 1, 8003),
+        ("t.npu", 1, 40),
+        ("p.sys", 10, 34),
+        ("p.cpu", 10, 7),
+    ];
+    let core_names: Vec<String> = (0..18).map(|i| format!("c.{i}")).collect();
+    for (i, cn) in core_names.iter().enumerate() {
+        series.push((cn.as_str(), 1, if i < 6 { 7 } else { 1 }));
+    }
+    st.dir.set_all(series.iter().map(|&(n, sc, _)| (n, sc)));
+    for (i, &(_, _, v)) in series.iter().enumerate() {
+        st.dir.vals[i] = v;
+    }
+    st.tracks.sync(&st.dir.names);
+    for _ in 0..4 {
+        let dir = &st.dir;
+        st.tracks.push(&|n| dir.get(n));
+    }
+
+    let mut s = Screen::default();
+    // Sweep desktop and narrow dashboard widths: zero clipping everywhere; desktop views show bottom border tag
+    for (w, h) in [(120, 60), (100, 44), (80, 40), (60, 40), (52, 40), (50, 40), (24, 24), (16, 20)] {
+        s.resize(w, h);
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped in normal view at {w}x{h}");
+        let txt = screen_lines(&s).join("\n");
+        if w >= 100 {
+            assert!(txt.contains("E 7% 35°C P 1% 82°C · max E0 9%"), "expected cluster temps in desktop view at {w}x{h}:\n{txt}");
+        }
+    }
+
+    // Direct narrow CPU box at 50, 52, 60, 80, 24 cols (tall enough for summary_on)
+    for w in [80usize, 60, 52, 50, 24] {
+        let h = 20;
+        s.resize(w, h);
+        s.clear();
+        s.clipped = 0;
+        let mut hits = Hits::default();
+        let mut graphs = GraphZones::default();
+        cpu::cpu_box(&st, &Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w, h }, true, true, false, &mut hits, &mut graphs);
+        assert_eq!(s.clipped, 0, "clipped in narrow cpu_box at {w}x{h}");
+        let txt = screen_lines(&s).join("\n");
+        if w >= 50 {
+            assert!(txt.contains("E 7% 35°C P 1% 82°C · max E0 9%"), "expected cluster temps in narrow cpu_box at {w}x{h}:\n{txt}");
+        } else {
+            assert!(txt.contains("E 7% 35°C P 1% 82°C"), "expected compact cluster temps in narrow cpu_box at {w}x{h}:\n{txt}");
+        }
+    }
+
+    // Color-coding check at 120x60: cool E-cluster (35°C) and hot P-cluster (82°C) get distinct temp foreground colors
+    s.resize(120, 60);
+    s.clear();
+    st.draw(&mut s);
+    let lines = screen_lines(&s);
+    let sum_y = lines.iter().position(|l| l.contains("E 7% 35°C P 1% 82°C")).expect("summary row");
+    let e_x = lines[sum_y][..lines[sum_y].find("35°C").unwrap()].chars().count();
+    let p_x = lines[sum_y][..lines[sum_y].find("82°C").unwrap()].chars().count();
+    assert_ne!(s.back[sum_y * s.w + e_x].st.fg, s.back[sum_y * s.w + p_x].st.fg, "35°C and 82°C should have distinct temp gradient colors");
+
+    // Solo CPU panel across widths: shows cluster temps in both inner panel border and CPU Telemetry strip
+    st.focus_panel = Some(BOX_CPU);
+    for (w, h) in [(120, 40), (100, 32), (80, 32), (60, 32), (52, 32), (50, 32)] {
+        s.resize(w, h);
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped in solo CPU at {w}x{h}");
+        let txt = screen_lines(&s).join("\n");
+        assert!(txt.contains("E 7% 35°C P 1% 82°C"), "expected cluster temps in solo CPU at {w}x{h}:\n{txt}");
+        if w >= 100 {
+            assert!(
+                txt.contains("E-cores 7% 2.50 GHz 35°C") && txt.contains("P-cores 1% 2.00 GHz 82°C"),
+                "expected cluster temps in solo CPU Telemetry strip at {w}x{h}:\n{txt}"
+            );
+        }
+    }
+
+    // 3-tier E/S/P cluster temps degrade gracefully at tight 44-col inner panel (box w=94 -> max_panel=44)
+    st.focus_panel = None;
+    let mut tri_series = series.clone();
+    tri_series.push(("cpu.s", 1, 15));
+    tri_series.push(("t.cpu.s", 1, 58));
+    st.dir.set_all(tri_series.iter().map(|&(n, sc, _)| (n, sc)));
+    for (i, &(_, _, v)) in tri_series.iter().enumerate() {
+        st.dir.vals[i] = v;
+    }
+    s.resize(94, 24);
+    s.clear();
+    s.clipped = 0;
+    let mut hits = Hits::default();
+    let mut graphs = GraphZones::default();
+    cpu::cpu_box(&st, &Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w: 94, h: 24 }, false, true, false, &mut hits, &mut graphs);
+    assert_eq!(s.clipped, 0);
+    let tri_txt = screen_lines(&s).join("\n");
+    assert!(tri_txt.contains("E 7% 35°C S 15% 58°C P 1% 82°C"), "expected 3-tier cluster temps even in tight 44-col panel:\n{tri_txt}");
+
+    // When per-core t.c.0 IS present (e.g. Apple Silicon / Linux Zenbook), suppress redundant cluster temps
+    let mut with_core_temps = series.clone();
+    with_core_temps.push(("t.c.0", 1, 44));
+    st.dir.set_all(with_core_temps.iter().map(|&(n, sc, _)| (n, sc)));
+    for (i, &(_, _, v)) in with_core_temps.iter().enumerate() {
+        st.dir.vals[i] = v;
+    }
+    st.tracks.sync(&st.dir.names);
+    s.resize(120, 60);
+    s.clear();
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let ct_txt = screen_lines(&s).join("\n");
+    assert!(ct_txt.contains("E 7% P 1% · max E0 9%"), "expected clean summary without cluster temps when t.c.0 exists:\n{ct_txt}");
+    assert!(!ct_txt.contains("E 7% 35°C"), "must not clutter summary with cluster temps when t.c.0 exists:\n{ct_txt}");
+    st.focus_panel = Some(BOX_CPU);
+    s.resize(120, 40);
+    s.clear();
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let ct_solo = screen_lines(&s).join("\n");
+    assert!(ct_solo.contains("E-cores 7% · 2.50 GHz"), "solo strip should keep standard format when t.c.0 exists:\n{ct_solo}");
+    assert!(!ct_solo.contains("E-cores 7% 2.50 GHz 35°C"), "must not show cluster temps in solo strip when t.c.0 exists:\n{ct_solo}");
+
+    // When show_coretemp = false, hide cluster temps even without t.c.0
+    st.dir.set_all(series.iter().map(|&(n, sc, _)| (n, sc)));
+    for (i, &(_, _, v)) in series.iter().enumerate() {
+        st.dir.vals[i] = v;
+    }
+    st.focus_panel = None;
+    let mut no_ct_opts = *st.look.opts();
+    no_ct_opts.coretemp = false;
+    st.look.set_opts(no_ct_opts);
+    s.resize(120, 60);
+    s.clear();
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let no_ct = screen_lines(&s).join("\n");
+    assert!(no_ct.contains("E 7% P 1% · max E0 9%"), "expected summary without cluster temps when coretemp=false:\n{no_ct}");
+    assert!(!no_ct.contains("E 7% 35°C"), "must hide cluster temps when coretemp=false:\n{no_ct}");
+}

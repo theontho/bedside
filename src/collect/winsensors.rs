@@ -1168,6 +1168,21 @@ fn strip_thermal_suffixes(mut s: &str) -> &str {
     }
 }
 
+/// Extract a 0-based hardware CPU cluster index from an ACPI `_STR` description
+/// (e.g. `"CPU Cluster 0 Thermal Zone"` -> `Some(0)`, `"CPU Cluster 2"` -> `Some(2)`).
+/// Requires an explicit `"cpu cluster <N>"` description so generic zones like
+/// `"Thermal Zone 0"`, `"CPU Die"`, or `"CPU Proximity (U5000)"` never match.
+pub(crate) fn acpi_cpu_cluster_index(acpi_str: Option<&str>) -> Option<usize> {
+    let raw = acpi_str?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let clean = strip_thermal_suffixes(raw).to_ascii_lowercase();
+    let rest = clean.strip_prefix("cpu cluster ").or_else(|| clean.strip_prefix("cpu_cluster_")).or_else(|| clean.strip_prefix("cpu cluster"))?;
+    let digits = rest.trim();
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| digits.parse::<usize>().ok()).flatten()
+}
+
 /// Map a Windows ACPI thermal zone path (plus optional DSDT/SSDT `_STR`
 /// description) to a canonical `bedside-proto` sensor group (`"cpu"`, `"gpu"`,
 /// `"soc"`, `"memory"`, `"drives"`, `"battery"`, `"board"`) and an
@@ -1488,6 +1503,11 @@ pub(crate) struct CpuClusters {
     /// Sorted `(group, logical_processor)` keys parallel to `types` for exact
     /// lookup of PerfLib `Processor Information` (`group,proc`) instances.
     pub core_keys: Vec<(u16, u8)>,
+    /// Tier (`Some(b'E' | b'P' | b'S')`) of each hardware CPU cluster indexed by
+    /// first-seen `(group, last_level_cache_index)` in `(group, lp)` order.
+    /// A cluster whose LLC is shared by mixed tiers (e.g. Intel Hybrid L3) is
+    /// `None` so thermal zones are never misattributed. Empty on homogeneous CPUs.
+    pub cluster_tiers: Vec<Option<u8>>,
 }
 
 impl CpuClusters {
@@ -1505,7 +1525,7 @@ pub(crate) fn parse_cpu_sets(bytes: &[u8]) -> CpuClusters {
     const CPU_SET_INFORMATION: u32 = 0;
     const MIN_RECORD: usize = 24;
     const MAX_CORES: usize = 1024;
-    let mut entries: Vec<(u16, u8, u8)> = Vec::new();
+    let mut entries: Vec<(u16, u8, u8, u8)> = Vec::new();
     let mut off = 0usize;
     while off.checked_add(MIN_RECORD).is_some_and(|end| end <= bytes.len()) {
         let size = le_u32(bytes, off) as usize;
@@ -1516,20 +1536,21 @@ pub(crate) fn parse_cpu_sets(bytes: &[u8]) -> CpuClusters {
         if ty == CPU_SET_INFORMATION && entries.len() < MAX_CORES {
             let group = le_u16(bytes, off + 12);
             let lp = bytes[off + 14];
+            let llc = bytes[off + 16];
             let eff = bytes[off + 18];
-            entries.push((group, lp, eff));
+            entries.push((group, lp, llc, eff));
         }
         off += size;
     }
-    entries.sort_unstable_by_key(|&(g, lp, _)| (g, lp));
-    entries.dedup_by_key(|&mut (g, lp, _)| (g, lp));
-    let Some(&(_, _, first_eff)) = entries.first() else {
+    entries.sort_unstable_by_key(|&(g, lp, _, _)| (g, lp));
+    entries.dedup_by_key(|&mut (g, lp, _, _)| (g, lp));
+    let Some(&(_, _, _, first_eff)) = entries.first() else {
         return CpuClusters::default();
     };
     let (mut min_eff, mut max_eff) = (first_eff, first_eff);
     let mut distinct_eff = [first_eff; 3];
     let mut n_distinct = 1usize;
-    for &(_, _, eff) in &entries {
+    for &(_, _, _, eff) in &entries {
         min_eff = min_eff.min(eff);
         max_eff = max_eff.max(eff);
         if !distinct_eff[..n_distinct].contains(&eff) && n_distinct < distinct_eff.len() {
@@ -1540,13 +1561,13 @@ pub(crate) fn parse_cpu_sets(bytes: &[u8]) -> CpuClusters {
     if min_eff == max_eff {
         return CpuClusters::default();
     }
-    let is_efficiency: Vec<bool> = entries.iter().map(|&(_, _, eff)| eff == min_eff).collect();
+    let is_efficiency: Vec<bool> = entries.iter().map(|&(_, _, _, eff)| eff == min_eff).collect();
     let first_p = is_efficiency.iter().position(|&e| !e).unwrap_or(is_efficiency.len());
     let leading_e = if first_p > 0 && is_efficiency[first_p..].iter().all(|&e| !e) { first_p } else { 0 };
     let three_tier = n_distinct >= 3;
     let types: String = entries
         .iter()
-        .map(|&(_, _, eff)| {
+        .map(|&(_, _, _, eff)| {
             if eff == min_eff {
                 'E'
             } else if three_tier && eff == max_eff {
@@ -1556,8 +1577,26 @@ pub(crate) fn parse_cpu_sets(bytes: &[u8]) -> CpuClusters {
             }
         })
         .collect();
-    let core_keys: Vec<(u16, u8)> = entries.iter().map(|&(g, lp, _)| (g, lp)).collect();
-    CpuClusters { is_efficiency, leading_e, types, core_keys }
+    let core_keys: Vec<(u16, u8)> = entries.iter().map(|&(g, lp, _, _)| (g, lp)).collect();
+    let mut llc_keys: Vec<(u16, u8)> = Vec::new();
+    let mut cluster_tiers: Vec<Option<u8>> = Vec::new();
+    for (&(group, _, llc, _), &tier) in entries.iter().zip(types.as_bytes()) {
+        if let Some(ci) = llc_keys.iter().position(|&k| k == (group, llc)) {
+            if cluster_tiers[ci] != Some(tier) {
+                cluster_tiers[ci] = None;
+            }
+        } else {
+            llc_keys.push((group, llc));
+            cluster_tiers.push(Some(tier));
+        }
+    }
+    // If every LP reported a distinct LLC even though at least one tier has
+    // multiple cores, LastLevelCacheIndex tracks private per-core caches
+    // rather than hardware clusters; refuse to index cluster thermal zones by LP.
+    if llc_keys.len() == entries.len() && entries.len() > n_distinct {
+        cluster_tiers.clear();
+    }
+    CpuClusters { is_efficiency, leading_e, types, core_keys, cluster_tiers }
 }
 
 /// Sum `(total_bytes, used_bytes)` across a `SYSTEM_PAGEFILE_INFORMATION`
@@ -2933,28 +2972,30 @@ mod tests {
 
     #[test]
     fn parses_cpu_set_efficiency_clusters() {
-        let make = |items: &[(u16, u8, u8)]| {
+        let make = |items: &[(u16, u8, u8, u8)]| {
             let mut out = Vec::with_capacity(items.len() * 32);
-            for &(grp, lp, eff) in items {
+            for &(grp, lp, llc, eff) in items {
                 let mut rec = [0u8; 32];
                 rec[0..4].copy_from_slice(&32u32.to_le_bytes()); // Size
                 rec[4..8].copy_from_slice(&0u32.to_le_bytes()); // CpuSetInformation
                 rec[12..14].copy_from_slice(&grp.to_le_bytes());
                 rec[14] = lp;
+                rec[16] = llc;
                 rec[18] = eff;
                 out.extend_from_slice(&rec);
             }
             out
         };
 
-        // Homogeneous CPU -> empty (no cpu.e/cpu.p)
-        let homo = make(&[(0, 0, 0), (0, 1, 0), (0, 2, 0), (0, 3, 0)]);
+        // Homogeneous CPU -> empty (no cpu.e/cpu.p, no cluster_tiers)
+        let homo = make(&[(0, 0, 0, 0), (0, 1, 0, 0), (0, 2, 0, 0), (0, 3, 0, 0)]);
         assert_eq!(parse_cpu_sets(&homo), CpuClusters::default());
 
-        // Snapdragon X2 Elite (18 cores: 6 E-cores first, then 12 P-cores)
+        // Snapdragon X2 Elite (18 cores: 6 E-cores at LLC 0, 6 P-cores at LLC 6, 6 P-cores at LLC 12)
         let mut x2 = Vec::new();
         for lp in 0..18u8 {
-            x2.push((0u16, lp, u8::from(lp >= 6)));
+            let llc = (lp / 6) * 6;
+            x2.push((0u16, lp, llc, u8::from(lp >= 6)));
         }
         let parsed = parse_cpu_sets(&make(&x2));
         assert_eq!(parsed.is_efficiency.len(), 18);
@@ -2962,26 +3003,46 @@ mod tests {
         assert_eq!(parsed.types, "EEEEEEPPPPPPPPPPPP");
         assert!(parsed.is_efficiency[..6].iter().all(|&e| e));
         assert!(parsed.is_efficiency[6..].iter().all(|&e| !e));
+        assert_eq!(parsed.cluster_tiers, vec![Some(b'E'), Some(b'P'), Some(b'P')]);
 
-        // Intel Hybrid (P-cores first, E-cores last): classifies both, omits leading cores.e, emits types
-        let intel = make(&[(0, 0, 1), (0, 1, 1), (0, 2, 0), (0, 3, 0)]);
+        // Intel Hybrid (P-cores first, E-cores last, all sharing L3 LLC 0):
+        // classifies both, omits leading cores.e, emits types, marks shared LLC ambiguous (None)
+        let intel = make(&[(0, 0, 0, 1), (0, 1, 0, 1), (0, 2, 0, 0), (0, 3, 0, 0)]);
         let parsed = parse_cpu_sets(&intel);
         assert_eq!(parsed.is_efficiency, vec![false, false, true, true]);
         assert_eq!(parsed.leading_e, 0);
         assert_eq!(parsed.types, "PPEE");
+        assert_eq!(parsed.cluster_tiers, vec![None]);
 
-        // 3-tier hybrid (E + P + S): lowest=E, middle=P, highest=S
-        let tri = make(&[(0, 0, 0), (0, 1, 0), (0, 2, 1), (0, 3, 1), (0, 4, 2), (0, 5, 2)]);
+        // Interleaved mixed tiers sharing one LLC stay ambiguous (never flip back to Some)
+        let mixed = make(&[(0, 0, 0, 1), (0, 1, 0, 0), (0, 2, 0, 1)]);
+        assert_eq!(parse_cpu_sets(&mixed).cluster_tiers, vec![None]);
+
+        // Per-core private LLCs (every LP has a distinct LLC despite multi-core tiers)
+        // must not map cluster thermal zones by LP index
+        let private_llc = make(&[(0, 0, 0, 0), (0, 1, 1, 0), (0, 2, 2, 1), (0, 3, 3, 1)]);
+        let parsed_priv = parse_cpu_sets(&private_llc);
+        assert_eq!(parsed_priv.types, "EEPP");
+        assert!(parsed_priv.cluster_tiers.is_empty());
+
+        // Asymmetric multi-core + single-core tier (e.g. 4E + 3P + 1S) still maps clusters
+        let asym = make(&[(0, 0, 0, 0), (0, 1, 0, 0), (0, 2, 0, 0), (0, 3, 0, 0), (0, 4, 4, 1), (0, 5, 4, 1), (0, 6, 4, 1), (0, 7, 7, 2)]);
+        assert_eq!(parse_cpu_sets(&asym).cluster_tiers, vec![Some(b'E'), Some(b'P'), Some(b'S')]);
+
+        // 3-tier hybrid (E + P + S) with distinct per-cluster LLCs: lowest=E, middle=P, highest=S
+        let tri = make(&[(0, 0, 0, 0), (0, 1, 0, 0), (0, 2, 2, 1), (0, 3, 2, 1), (0, 4, 4, 2), (0, 5, 4, 2)]);
         let parsed = parse_cpu_sets(&tri);
         assert_eq!(parsed.leading_e, 2);
         assert_eq!(parsed.types, "EEPPSS");
+        assert_eq!(parsed.cluster_tiers, vec![Some(b'E'), Some(b'P'), Some(b'S')]);
 
         // Unsorted / multi-group entries sort into (group, lp) order
-        let multi = make(&[(1, 0, 1), (0, 1, 0), (0, 0, 0)]);
+        let multi = make(&[(1, 0, 0, 1), (0, 1, 0, 0), (0, 0, 0, 0)]);
         let parsed = parse_cpu_sets(&multi);
         assert_eq!(parsed.is_efficiency, vec![true, true, false]);
         assert_eq!(parsed.leading_e, 2);
         assert_eq!(parsed.types, "EEP");
+        assert_eq!(parsed.cluster_tiers, vec![Some(b'E'), Some(b'P')]);
 
         // Truncated / bogus size stops cleanly
         assert_eq!(parse_cpu_sets(&[0u8; 10]), CpuClusters::default());
@@ -3165,6 +3226,19 @@ mod tests {
         assert_eq!(friendly_acpi_zone(r"\_TZ.TZ00", None), ("board", "Thermal Zone 0".into()));
         assert_eq!(friendly_acpi_zone(r"\_TZ.THM1", None), ("board", "Thermal Zone 1".into()));
         assert_eq!(friendly_acpi_zone(r"\_SB.PCI0.EC.SKIN", None), ("board", "Chassis Skin".into()));
+
+        // Explicit CPU cluster index parsing from ACPI _STR (no false matches on generic zones)
+        assert_eq!(acpi_cpu_cluster_index(Some("CPU Cluster 0 Thermal Zone")), Some(0));
+        assert_eq!(acpi_cpu_cluster_index(Some("CPU Cluster 1 Thermal Zone")), Some(1));
+        assert_eq!(acpi_cpu_cluster_index(Some("CPU Cluster 2")), Some(2));
+        assert_eq!(acpi_cpu_cluster_index(Some("CPU_CLUSTER_3 Thermal Sensor")), Some(3));
+        assert_eq!(acpi_cpu_cluster_index(Some("CPU Cluster0 Thermal Zone")), Some(0));
+        assert_eq!(acpi_cpu_cluster_index(Some("SOC CPU")), None);
+        assert_eq!(acpi_cpu_cluster_index(Some("CPU Thermal Zone")), None);
+        assert_eq!(acpi_cpu_cluster_index(Some("U5000(CPU)")), None);
+        assert_eq!(acpi_cpu_cluster_index(Some("GPU Thermal Zone")), None);
+        assert_eq!(acpi_cpu_cluster_index(Some("QMX0 Thermal Zone")), None);
+        assert_eq!(acpi_cpu_cluster_index(None), None);
     }
 
     #[test]

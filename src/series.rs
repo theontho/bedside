@@ -298,6 +298,9 @@ mod tests {
         assert_eq!(unit_of("wifi.cca"), Unit::Pct);
         assert_eq!(unit_of("m0.clk"), Unit::Mhz);
         assert_eq!(unit_of("t.c.3"), Unit::Celsius);
+        assert_eq!(unit_of("t.cpu.e"), Unit::Celsius);
+        assert_eq!(unit_of("t.cpu.p"), Unit::Celsius);
+        assert_eq!(unit_of("t.cpu.s"), Unit::Celsius);
         assert_eq!(unit_of("load15"), Unit::Load);
         assert_eq!(unit_of("g0.mem"), Unit::Mib);
         assert_eq!(unit_of("g0.pw"), Unit::Watts);

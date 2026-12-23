@@ -47,20 +47,36 @@ pub(super) fn core_label(st: &State, i: usize) -> crate::tui::SBuf<8> {
     sf!(8, "{}{i}", core_kind(st, i, nc))
 }
 
-/// "E 36% P 27% · max P2 57% · 3 of 12 ≥90%".
-fn core_summary(st: &State, nc: usize) -> crate::tui::SBuf<128> {
-    core_summary_inner(st, nc, None)
+/// Styled segments of the CPU core summary line (inner CPU panel bottom border
+/// and narrow-mode summary row). Cluster temperatures (`t.cpu.{e,s,p}`) are
+/// included and color-coded only when per-core `t.c.0` sensors are absent.
+struct CoreSummary {
+    parts: [crate::tui::SBuf<40>; 10],
+    styles: [Style; 10],
+    len: usize,
 }
 
-/// [`core_summary`], dropping the trailing hot-core count if the whole
-/// line does not fit in `w` columns.
-pub(super) fn core_summary_fit(st: &State, nc: usize, w: usize) -> crate::tui::SBuf<128> {
-    core_summary_inner(st, nc, Some(w))
+impl CoreSummary {
+    fn new() -> Self {
+        Self { parts: std::array::from_fn(|_| crate::tui::SBuf::new()), styles: [PLAIN; 10], len: 0 }
+    }
+
+    fn push(&mut self, text: crate::tui::SBuf<40>, style: Style) {
+        if !text.is_empty() && self.len < self.parts.len() {
+            self.parts[self.len] = text;
+            self.styles[self.len] = style;
+            self.len += 1;
+        }
+    }
+
+    fn width(&self) -> usize {
+        self.parts[..self.len].iter().map(|p| ulen(p)).sum()
+    }
 }
 
-fn core_summary_inner(st: &State, nc: usize, max_w: Option<usize>) -> crate::tui::SBuf<128> {
+fn build_core_summary(st: &State, cx: &Ctx, nc: usize, max_w: Option<usize>) -> CoreSummary {
     if nc == 0 {
-        return sf!(128, "");
+        return CoreSummary::new();
     }
     let d = &st.dir;
     let (mut top, mut topv, mut hot) = (0, -1.0, 0);
@@ -74,21 +90,109 @@ fn core_summary_inner(st: &State, nc: usize, max_w: Option<usize>) -> crate::tui
             hot += 1;
         }
     }
-    let ep = match (d.get("cpu.e"), d.get("cpu.p"), d.get("cpu.s")) {
-        (Some(e), Some(p), Some(su)) => sf!(48, "E {e:.0}% S {su:.0}% P {p:.0}% · "),
-        (None, Some(p), Some(su)) => sf!(48, "S {su:.0}% P {p:.0}% · "),
-        (Some(e), Some(p), None) => sf!(48, "E {e:.0}% P {p:.0}% · "),
-        (Some(e), None, Some(su)) => sf!(48, "E {e:.0}% S {su:.0}% · "),
-        _ => sf!(48, ""),
-    };
     if let Some(mx) = d.get("cpu.max") {
         topv = mx;
     }
     let top_k = core_kind(st, top, nc);
     let top_ch = if top_k == 'C' { 'c' } else { top_k };
-    let base = sf!(128, "{ep}max {top_ch}{top} {topv:.0}%");
-    let hots = if hot > 0 { sf!(32, " · {hot} of {nc} ≥90%") } else { sf!(32, "") };
-    if !hots.is_empty() && max_w.is_none_or(|w| ulen(&base) + ulen(&hots) <= w) { sf!(128, "{base}{hots}") } else { base }
+    let show_temps = cx.o.coretemp && !d.has("t.c.0");
+    let tiers: [(&str, Option<f64>, Option<f64>); 3] = [
+        ("E", d.get("cpu.e"), show_temps.then(|| d.get("t.cpu.e")).flatten()),
+        ("S", d.get("cpu.s"), show_temps.then(|| d.get("t.cpu.s")).flatten()),
+        ("P", d.get("cpu.p"), show_temps.then(|| d.get("t.cpu.p")).flatten()),
+    ];
+    let n_usage = tiers.iter().filter(|(_, u, _)| u.is_some()).count();
+    let n_active = tiers.iter().filter(|(_, u, t)| u.is_some() || t.is_some()).count();
+    let has_temps = tiers.iter().any(|(_, _, t)| t.is_some());
+    let has_clusters = n_active >= 2 || has_temps;
+    let dim = cx.gtext();
+
+    let compose = |with_clusters: bool, with_temps: bool, with_max: bool, with_hot: bool| -> CoreSummary {
+        let mut out = CoreSummary::new();
+        let mut wrote_cluster = false;
+        if with_clusters {
+            let mut buf = crate::tui::SBuf::<40>::new();
+            for &(lbl, u, t) in &tiers {
+                let t = with_temps.then_some(t).flatten();
+                if u.is_none() && t.is_none() {
+                    continue;
+                }
+                if !with_temps && n_usage < 2 {
+                    continue;
+                }
+                if wrote_cluster {
+                    let _ = write!(buf, " ");
+                }
+                match (u, t) {
+                    (Some(u), Some(tc)) => {
+                        let _ = write!(buf, "{lbl} {u:.0}% ");
+                        out.push(buf, dim);
+                        buf = crate::tui::SBuf::new();
+                        out.push(sf!(40, "{}", cx.temp(tc)), cx.temp_style(tc));
+                    }
+                    (Some(u), None) => {
+                        let _ = write!(buf, "{lbl} {u:.0}%");
+                    }
+                    (None, Some(tc)) => {
+                        let _ = write!(buf, "{lbl} ");
+                        out.push(buf, dim);
+                        buf = crate::tui::SBuf::new();
+                        out.push(sf!(40, "{}", cx.temp(tc)), cx.temp_style(tc));
+                    }
+                    (None, None) => {}
+                }
+                wrote_cluster = true;
+            }
+            if !buf.is_empty() {
+                out.push(buf, dim);
+            }
+        }
+        if with_max {
+            let sep = if wrote_cluster { " · " } else { "" };
+            out.push(sf!(40, "{sep}max {top_ch}{top} {topv:.0}%"), dim);
+            if with_hot && hot > 0 {
+                out.push(sf!(40, " · {hot} of {nc} ≥90%"), dim);
+            }
+        }
+        out
+    };
+
+    let fits = |cs: &CoreSummary| max_w.is_none_or(|w| cs.width() <= w);
+    if hot > 0 {
+        let full = compose(has_clusters, has_temps, true, true);
+        if fits(&full) {
+            return full;
+        }
+    }
+    let base = compose(has_clusters, has_temps, true, false);
+    if fits(&base) {
+        return base;
+    }
+    if has_clusters && has_temps {
+        // Keep color-coded cluster temps when width is tight (individual core % is already visible).
+        let clusters_only = compose(true, true, false, false);
+        if fits(&clusters_only) {
+            return clusters_only;
+        }
+        if n_usage >= 2 {
+            let usage_max = compose(true, false, true, false);
+            if fits(&usage_max) {
+                return usage_max;
+            }
+        }
+    }
+    compose(false, false, true, false)
+}
+
+/// Plain-text core summary from [`build_core_summary`], used by unit tests.
+#[cfg(test)]
+pub(super) fn core_summary_fit(st: &State, nc: usize, w: usize) -> crate::tui::SBuf<128> {
+    let cs = build_core_summary(st, &Ctx::DEFAULT, nc, Some(w));
+    let mut out = crate::tui::SBuf::<128>::new();
+    for part in &cs.parts[..cs.len] {
+        let _ = write!(out, "{part}");
+    }
+    out
 }
 
 fn count_cores(st: &State) -> usize {
@@ -472,7 +576,14 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
             y += core_numbers(st, s, in_.sub(0, y, w, in_.r.h - y), nc);
         }
         if summary_on && y < in_.r.h {
-            in_.text(s, 0, y, &core_summary_fit(st, nc, w), cx.gtext());
+            let cs = build_core_summary(st, cx, nc, Some(w));
+            let mut sx = 0;
+            for i in 0..cs.len {
+                if sx >= w {
+                    break;
+                }
+                sx += in_.text(s, sx, y, cut(&cs.parts[i], w - sx), cs.styles[i]);
+            }
             y += 1;
         }
         for g in &gr {
@@ -514,9 +625,15 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         if !freq.is_empty() {
             tag_r(cx, s, pr, pr.w - 1, 0, th.div_line, &[(&freq, cx.title_st())], false);
         }
-        let sum = core_summary(st, nc);
-        if !sum.is_empty() && pr.h > 2 {
-            tag(cx, s, pr, 2, pr.h - 1, th.div_line, &[(&sum, cx.gtext())], true);
+        if pr.h > 2 && pr.w > 5 {
+            let cs = build_core_summary(st, cx, nc, Some(pr.w - 5));
+            if cs.len > 0 {
+                let mut segs: [Seg<'_>; 10] = [("", PLAIN); 10];
+                for i in 0..cs.len {
+                    segs[i] = (&cs.parts[i], cs.styles[i]);
+                }
+                tag(cx, s, pr, 2, pr.h - 1, th.div_line, &segs[..cs.len], true);
+            }
         }
     }
     if pin.r.w > 0 && pin.r.h > 0 {
@@ -582,23 +699,33 @@ fn draw_solo_cpu_telemetry(st: &State, cx: &Ctx, s: &mut Screen, strip: Reg, nc:
         strip.put(s, x, 0, '─', st_(cx.th.div_line));
     }
     let fmt_clk = |mhz: f64| -> crate::tui::SBuf<16> { if mhz >= 1000.0 { sf!(16, "{:.2} GHz", mhz / 1000.0) } else { sf!(16, "{:.0} MHz", mhz) } };
-    // Row 1: cluster breakdown, clocks, package temp, thermal state
-    let mut r1: Vec<(crate::tui::SBuf<48>, Style)> = Vec::new();
-    for (lbl, u_key, f_key) in [("E-cores", "cpu.e", "cpu.e.mhz"), ("S-cores", "cpu.s", "cpu.s.mhz"), ("P-cores", "cpu.p", "cpu.p.mhz")] {
-        match (d.get(u_key), d.get(f_key).filter(|&v| v > 0.0)) {
-            (Some(u), Some(f)) => r1.push((sf!(48, "{lbl} {u:.0}% · {}", fmt_clk(f)), PLAIN)),
-            (Some(u), None) => r1.push((sf!(48, "{lbl} {u:.0}%"), PLAIN)),
-            (None, Some(f)) => r1.push((sf!(48, "{lbl} {}", fmt_clk(f)), PLAIN)),
-            (None, None) => {}
+    // Row 1: cluster breakdown, clocks, cluster temps (when per-core t.c.N absent),
+    // package temp, thermal state
+    type SoloPart = (crate::tui::SBuf<48>, Style, Option<(crate::tui::SBuf<16>, Style)>);
+    let show_cluster_temps = cx.o.coretemp && !d.has("t.c.0");
+    let mut r1: Vec<SoloPart> = Vec::new();
+    for (lbl, u_key, f_key, t_key) in
+        [("E-cores", "cpu.e", "cpu.e.mhz", "t.cpu.e"), ("S-cores", "cpu.s", "cpu.s.mhz", "t.cpu.s"), ("P-cores", "cpu.p", "cpu.p.mhz", "t.cpu.p")]
+    {
+        let u = d.get(u_key);
+        let f = d.get(f_key).filter(|&v| v > 0.0);
+        let extra = show_cluster_temps.then(|| d.get(t_key)).flatten().map(|t| (cx.temp(t), cx.temp_style(t)));
+        match (u, f, extra) {
+            (Some(u), Some(f), Some(ex)) => r1.push((sf!(48, "{lbl} {u:.0}% {}", fmt_clk(f)), PLAIN, Some(ex))),
+            (Some(u), Some(f), None) => r1.push((sf!(48, "{lbl} {u:.0}% · {}", fmt_clk(f)), PLAIN, None)),
+            (Some(u), None, ex) => r1.push((sf!(48, "{lbl} {u:.0}%"), PLAIN, ex)),
+            (None, Some(f), ex) => r1.push((sf!(48, "{lbl} {}", fmt_clk(f)), PLAIN, ex)),
+            (None, None, Some(ex)) => r1.push((sf!(48, "{lbl}"), PLAIN, Some(ex))),
+            (None, None, None) => {}
         }
     }
     if r1.is_empty()
         && let Some(mhz) = d.get("cpu.mhz").filter(|&v| v > 0.0)
     {
-        r1.push((sf!(48, "Clock {}", fmt_clk(mhz)), PLAIN));
+        r1.push((sf!(48, "Clock {}", fmt_clk(mhz)), PLAIN, None));
     }
     if let Some(t) = d.get("t.cpu") {
-        r1.push((sf!(48, "Temp {}", cx.temp(t)), cx.temp_style(t)));
+        r1.push((sf!(48, "Temp {}", cx.temp(t)), cx.temp_style(t), None));
     }
     if let Some(th) = d.get("thermal") {
         let (lbl, st_) = match th.round() as i64 {
@@ -607,12 +734,26 @@ fn draw_solo_cpu_telemetry(st: &State, cx: &Ctx, s: &mut Screen, strip: Reg, nc:
             2 => ("Thermal serious", cx.warn_st()),
             _ => ("Thermal critical", cx.warn_st()),
         };
-        r1.push((sf!(48, "{lbl}"), st_));
+        r1.push((sf!(48, "{lbl}"), st_, None));
     }
     if let Some(nb) = d.get("cpu.nbusy") {
-        r1.push((sf!(48, "Busy {nb:.0}/{nc} cores"), cx.gtext()));
+        r1.push((sf!(48, "Busy {nb:.0}/{nc} cores"), cx.gtext(), None));
     }
-    dot_parts(s, strip, 0, 1, r1.iter().map(|(b, st_)| (&**b, *st_)));
+    let mut x = 0;
+    for (i, (main_txt, main_sty, extra)) in r1.iter().enumerate() {
+        let sep = if i > 0 { 3 } else { 0 };
+        let extra_w = extra.as_ref().map_or(0, |(t, _)| 1 + ulen(t));
+        if x + sep + ulen(main_txt) + extra_w > w {
+            break;
+        }
+        if i > 0 {
+            x += strip.text(s, x, 1, " · ", cx.gtext());
+        }
+        x += strip.text(s, x, 1, main_txt, *main_sty);
+        if let Some((et, esty)) = extra {
+            x += 1 + strip.text(s, x + 1, 1, et, *esty);
+        }
+    }
 
     // Row 2: power rails, procs/threads, load averages
     let mut r2: Vec<(crate::tui::SBuf<48>, Style)> = Vec::new();

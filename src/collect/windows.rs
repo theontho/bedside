@@ -538,6 +538,7 @@ impl Win {
         let on_battery = self.batt_ids.is_some_and(|ids| s.get(ids[1]) == 0);
         let actual = self.queries.sample(&mut self.readings, on_battery, medium_tick);
         self.readings.record(reg, s);
+        self.readings.record_cluster_temps(&self.cpu_clusters, reg, s);
         self.readings.record_rapl(self.rapl.latest(), reg, s);
         if self.nv.is_none()
             && self.generic_gpu_ids.len() == 1
