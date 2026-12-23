@@ -1135,13 +1135,21 @@ fn smc_plausible(kind: u8, v: f64) -> bool {
     }
 }
 
+/// Whether an SMC key in the `"gpu"` group measures a GPU die/core diode
+/// (`Tg*`, `TVDG`, or Intel `TG*`) rather than a VRM/board sensor (`TC2*`).
+/// Used both to retain idle power-gated GPU die diodes at init and to decide
+/// whether `sensor_list` needs the IOHID `GPU Die` fallback.
+fn smc_is_gpu_die_key(group: &str, kb: &[u8; 4]) -> bool {
+    group == "gpu" && kb[0] == b'T' && (matches!(kb[1], b'g' | b'G') || kb == b"TVDG")
+}
+
 /// Whether an SMC key discovered during `enumerate_smc` should be kept in
-/// `smc_list`. Power-gated GPU die sensors (`Tg0*`) can read `0.0` or their
-/// ~9.2 C unpowered floor when the daemon starts with an idle GPU; keep them
-/// so `sensor_list` (which still filters via `smc_plausible`) shows them once
-/// the GPU wakes up.
-fn keep_smc_key_at_init(group: &str, kind: u8, v: f64) -> bool {
-    smc_plausible(kind, v) || (group == "gpu" && kind == b'T' && (0.0..150.0).contains(&v))
+/// `smc_list`. Power-gated GPU die sensors (`Tg0*`, `TVDG`) can read `0.0` or
+/// their ~9.2 C unpowered floor when the daemon starts with an idle GPU; keep
+/// them so `sensor_list` (which still filters via `smc_plausible`) shows them
+/// once the GPU wakes up.
+fn keep_smc_key_at_init(group: &str, kb: &[u8; 4], v: f64) -> bool {
+    smc_plausible(kb[0], v) || (smc_is_gpu_die_key(group, kb) && (0.0..150.0).contains(&v))
 }
 
 /// Mean of plausible SMC temperature readings (`smc_plausible(b'T', v)`).
@@ -1205,19 +1213,18 @@ enum SmcScan {
 
 /// Every SMC temperature, power, voltage and current key worth showing.
 /// Takes about 0.4 s (some two thousand keys at 0.2 ms).
-fn list_smc(sm: &d::Smc, m1: bool) -> Vec<SmcKey> {
-    let mut raw = Vec::new();
-    let mut desc = Vec::new();
+fn list_smc(sm: &d::Smc, chip: crate::sensors::SmcChip) -> Vec<SmcKey> {
+    let mut found = Vec::new();
     for i in 0..sm.key_count().min(8192) {
         let Some(key) = sm.key_at(i) else { continue };
         let kb = key.to_be_bytes();
-        let Some((group, what)) = crate::sensors::smc_describe_on(&kb, m1) else { continue };
+        let Some((group, what)) = crate::sensors::smc_describe_for(&kb, chip) else { continue };
         let Some(inf) = sm.key_info(key) else { continue };
         if !d::Smc::numeric_type(inf) {
             continue;
         }
         let Some(v) = sm.read_value(key, inf) else { continue };
-        if !keep_smc_key_at_init(group, kb[0], v) {
+        if !keep_smc_key_at_init(group, &kb, v) {
             continue;
         }
         let unit = match kb[0] {
@@ -1226,13 +1233,20 @@ fn list_smc(sm: &d::Smc, m1: bool) -> Vec<SmcKey> {
             b'V' => "V",
             _ => "A",
         };
-        raw.push((key, inf, group, unit, kb[0], v));
-        desc.push((group, what, kb));
+        found.push((key, kb, inf, group, what, unit, kb[0], v));
     }
+    // On M1-family SoCs, drop `+0` raw and `+2` unfiltered-peak shadow keys
+    // whenever their `+1` calibrated diode sibling is present.
+    if chip == crate::sensors::SmcChip::M1 {
+        let present: std::collections::HashSet<[u8; 4]> = found.iter().map(|e| e.1).collect();
+        found.retain(|e| crate::sensors::m1_triplet_calibrated_sibling(&e.1).is_none_or(|cal| !present.contains(&cal)));
+    }
+    let desc: Vec<_> = found.iter().map(|e| (e.3, e.4, e.1)).collect();
     let labels = crate::sensors::format_smc_labels(&desc);
-    raw.into_iter()
+    found
+        .into_iter()
         .zip(labels)
-        .map(|((key, info, group, unit, kind, v), label)| SmcKey { key, info, group, label, unit, kind, value: Some(v), rail: kind != b'T' })
+        .map(|((key, _, info, group, _, unit, kind, v), label)| SmcKey { key, info, group, label, unit, kind, value: Some(v), rail: kind != b'T' })
         .collect()
 }
 
@@ -2878,9 +2892,9 @@ impl Mac {
     fn enumerate_smc(&mut self) {
         match &self.smc_scan {
             SmcScan::NotAsked if self.smc.is_some() => {
-                let m1 = crate::sensors::is_m1_family(&self.cpu_name);
+                let chip = crate::sensors::SmcChip::from_cpu(&self.cpu_name);
                 let (tx, rx) = std::sync::mpsc::channel();
-                let run = move || drop(tx.send(d::Smc::open().map(|sm| list_smc(&sm, m1)).unwrap_or_default()));
+                let run = move || drop(tx.send(d::Smc::open().map(|sm| list_smc(&sm, chip)).unwrap_or_default()));
                 if std::thread::Builder::new().name("smc-keys".into()).spawn(run).is_ok() {
                     self.smc_scan = SmcScan::Running(rx);
                 }
@@ -2916,18 +2930,18 @@ impl Mac {
         }
         // no max: the SMC publishes no temperature limit (no Tjmax key on
         // Apple Silicon; an Intel Mac's is in an MSR that needs root)
-        let mut have_smc_gpu = false;
+        let mut have_smc_gpu_die = false;
         for k in &self.smc_list {
             let v = k.value.filter(|x| smc_plausible(k.kind, *x));
-            if k.group == "gpu" && v.is_some() {
-                have_smc_gpu = true;
+            if smc_is_gpu_die_key(k.group, &k.key.to_be_bytes()) && v.is_some() {
+                have_smc_gpu_die = true;
             }
             write_row(out, k.group, &k.label, k.unit, v, None);
         }
-        // When Apple Silicon GPU SMC diodes (`Tg0*`) are power-gated at idle
-        // (~0–9.2 C), surface the IOHID GPU fallback temperature so the `gpu`
-        // group stays populated in `⁷sensors`.
-        if !have_smc_gpu && let Some(t) = self.temp_last[1] {
+        // When Apple Silicon GPU SMC diodes (`Tg0*`, `TVDG`) are power-gated at
+        // idle (~0–9.2 C), surface the IOHID GPU fallback temperature even if
+        // GPU VRM sensors (`TC2*`) are reading normally.
+        if !have_smc_gpu_die && let Some(t) = self.temp_last[1] {
             write_row(out, "gpu", "GPU Die", "C", Some(t), None);
         }
         if !self.has_batt
@@ -3812,15 +3826,23 @@ mod tests {
         // Active die sensors ignore zero/power-gated slots
         assert_eq!(smc_temp_mean([0.0, 48.0, 9.2, 52.0]), Some(50.0));
 
-        // enumerate_smc retains power-gated GPU temp keys for later wake-up,
-        // but still rejects dead/unplugged non-GPU temperature keys
-        assert!(keep_smc_key_at_init("gpu", b'T', 0.0));
-        assert!(keep_smc_key_at_init("gpu", b'T', 9.2));
-        assert!(!keep_smc_key_at_init("gpu", b'T', -5.0));
-        assert!(!keep_smc_key_at_init("gpu", b'T', 150.0));
-        assert!(!keep_smc_key_at_init("other", b'T', 0.0));
-        assert!(!keep_smc_key_at_init("other", b'T', 9.2));
-        assert!(keep_smc_key_at_init("other", b'T', 25.0));
+        // enumerate_smc retains power-gated GPU die temp keys for later wake-up,
+        // but rejects dead/unplugged VRM or non-GPU temperature keys (and GPU
+        // VRM `TC2*` never counts as a GPU die diode for the IOHID fallback).
+        assert!(smc_is_gpu_die_key("gpu", b"Tg05"));
+        assert!(smc_is_gpu_die_key("gpu", b"TVDG"));
+        assert!(!smc_is_gpu_die_key("gpu", b"TC20"));
+        assert!(!smc_is_gpu_die_key("battery", b"TG0B"));
+        assert!(keep_smc_key_at_init("gpu", b"Tg05", 0.0));
+        assert!(keep_smc_key_at_init("gpu", b"Tg05", 9.2));
+        assert!(!keep_smc_key_at_init("gpu", b"Tg05", -5.0));
+        assert!(!keep_smc_key_at_init("gpu", b"Tg05", 150.0));
+        assert!(!keep_smc_key_at_init("gpu", b"TC20", 0.0));
+        assert!(!keep_smc_key_at_init("gpu", b"TC20", 9.2));
+        assert!(keep_smc_key_at_init("gpu", b"TC20", 46.0));
+        assert!(!keep_smc_key_at_init("other", b"TaLP", 0.0));
+        assert!(!keep_smc_key_at_init("other", b"TaLP", 9.2));
+        assert!(keep_smc_key_at_init("other", b"TaLP", 25.0));
     }
 
     #[test]
