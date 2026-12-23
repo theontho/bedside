@@ -132,7 +132,7 @@ pub(crate) fn fake_state(cfg: &Config, mac: bool) -> State<'_> {
     // the same banner whether or not this checkout builds as a dev build
     st.build = crate::sys::Build { dev: false, label: "", bar: "", ..crate::sys::BUILD };
     st.prefill_ns = 100_000_000;
-    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), ..Default::default() });
     let ncores = if mac { 10 } else { 12 };
     let fixed = [
         "cpu", "load1", "load5", "load15", "cpu.mhz", "t.cpu", "mem.total", "mem.used", "mem.avail", "mem.cache", "mem.free", "mem.app", "mem.wired",
@@ -395,7 +395,7 @@ fn a_first_switch_holds_frames_and_keeps_the_box_layout() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     fake_panels(&mut st);
-    st.hosts.push(Host { name: "other".into(), addr: "/nonexistent2".into(), token: String::new() });
+    st.hosts.push(Host { name: "other".into(), addr: "/nonexistent2".into(), ..Default::default() });
     let mut s = Screen::default();
     s.resize(200, 55);
     st.draw(&mut s);
@@ -479,7 +479,7 @@ fn leaving_the_btop_view_stops_the_process_and_sensor_requests() {
 fn number_keys_toggle_btop_panels_and_do_not_switch_hosts() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "second".into(), addr: "/nonexistent2".into(), token: String::new() });
+    st.hosts.push(Host { name: "second".into(), addr: "/nonexistent2".into(), ..Default::default() });
     fake_panels(&mut st);
     let mut s = Screen::default();
     s.resize(200, 55);
@@ -783,7 +783,7 @@ fn before_data_arrives_every_view_says_loading() {
 fn host_switch_keeps_each_hosts_processes_and_sensors() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "nas".into(), addr: "/nonexistent".into(), token: String::new() });
+    st.hosts.push(Host { name: "nas".into(), addr: "/nonexistent".into(), ..Default::default() });
     st.loaded = Some(0);
     st.pv.on_procs(b"sort=mem\nkeys=cpu,mem\nprocs=2\nwindow=2.00\n\n7\troot\t1.5\t4096\t-\t-\t-\t-\t-\tinit\t/sbin/init\n");
     st.pv.on_sensors(b"t=1\n\nfans\tFan 1\trpm\t1200\t5000\n");
@@ -805,7 +805,7 @@ fn host_switch_keeps_each_hosts_processes_and_sensors() {
 fn host_switch_a_b_a_never_shows_a_under_b() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "nas".into(), addr: "/nonexistent".into(), token: String::new() });
+    st.hosts.push(Host { name: "nas".into(), addr: "/nonexistent".into(), ..Default::default() });
     let mut s = Screen::default();
     s.resize(160, 50);
     st.loaded = Some(0);
@@ -1168,7 +1168,7 @@ fn help_banner_marks_a_dev_build_and_its_branch() {
 fn mobile_bare_layout_and_keyboard_free_tap_targets() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "nas".into(), addr: "/nonexistent".into(), token: String::new() });
+    st.hosts.push(Host { name: "nas".into(), addr: "/nonexistent".into(), ..Default::default() });
     let mut s = Screen::default();
     for (w, h) in [(45, 49), (49, 45)] {
         s.resize(w, h);
@@ -1458,7 +1458,7 @@ fn battery_only_host_renders_power_graph_box_on_battery_and_ac() {
     let mut st = State::new(&cfg);
     st.build = crate::sys::Build { dev: false, label: "", bar: "", ..crate::sys::BUILD };
     st.prefill_ns = 100_000_000;
-    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), ..Default::default() });
     st.dir.set_all(
         [("cpu", 1), ("mem.total", 1), ("mem.used", 1), ("mem.avail", 1), ("q0.u", 1), ("q0.t", 1), ("batt.w", 10), ("batt", 1), ("ac", 1), ("batt.min", 1)]
             .into_iter(),
@@ -1509,7 +1509,7 @@ fn heterogeneous_cores_label_e_p_s_and_summarize_clusters() {
     let mut st = State::new(&cfg);
     st.build = crate::sys::Build { dev: false, label: "", bar: "", ..crate::sys::BUILD };
     st.prefill_ns = 100_000_000;
-    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), ..Default::default() });
     let mut names: Vec<String> = ["cpu", "cpu.e", "cpu.p", "cpu.s", "mem.total", "mem.used", "mem.avail"].into_iter().map(String::from).collect();
     names.extend((0..10).map(|i| format!("c.{i}")));
     st.dir.set_all(names.iter().map(|n| (n.as_str(), 1)));
@@ -2324,7 +2324,7 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     let cfg_subsec = Config { interval: 1, subsec_ms: 500, ..Config::default() };
     let mut st_local = State::new(&cfg_subsec);
     st_local.build = crate::sys::Build { dev: false, label: "", bar: "", ..crate::sys::BUILD };
-    st_local.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new() });
+    st_local.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), ..Default::default() });
     st_local.start_local();
     st_local.local_sample(false);
     s.resize(45, 30);
@@ -2673,7 +2673,7 @@ fn graph_hover_narrow_mobile_and_dev_bar_never_clip() {
 fn graph_hover_review_edge_cases_zoom_bucket_staleness_scroll_hits_and_sumsrc() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "h2".into(), addr: "127.0.0.1:9999".into(), token: String::new() });
+    st.hosts.push(Host { name: "h2".into(), addr: "127.0.0.1:9999".into(), ..Default::default() });
 
     // 1. Zoomed peak source bucket: 40 buckets mapped to 20 subcolumns.
     // Slot 19 covers buckets [38, 39]; bucket 38 has peak CPU 90% and CPU=100W/GPU=0W,

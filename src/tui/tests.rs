@@ -65,7 +65,7 @@ fn hist_ring_pads_left() {
 fn keys_zoom_direction() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Default::default() });
     st.on_keys(b"-");
     assert_eq!(st.mode, Mode::H1);
     st.on_keys(b"--+");
@@ -251,7 +251,7 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     assert_eq!(st.storage.choice.unwrap().set, [true, true, false]);
     assert!(st.on_keys(b"q") && st.overlay != Overlay::Storage);
     // a remote host: read-only, nothing written
-    st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new() });
+    st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), ..Default::default() });
     st.host_i = 1;
     let mut info = st.info.as_str().to_string();
     info.push_str("store.raw=9646899,2306867,2592000,,102\nstore.1m=2306867,207564,63072000,,31\nstore.15m=239718,6553,315360000,,6\nstore.total=12193484,2520984,,,139\n");
@@ -346,7 +346,7 @@ fn storage_page_of_a_live_only_daemon_is_read_only() {
     s.resize(100, 30);
     for remote in [false, true] {
         if remote {
-            st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new() });
+            st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), ..Default::default() });
             st.host_i = 1;
         }
         for late in [false, true] {
@@ -398,7 +398,7 @@ fn amd_gpu_temperature_falls_back_to_its_own_sensor() {
     for (agpu, want) in [(None, "61°C"), (Some(55), "55°C")] {
         let mut st = State::new(&cfg);
         st.have_data = true;
-        st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+        st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Default::default() });
         st.info.set(b"host=testbox\ncpu=Test CPU\ngpu.a0=Test APU\ninterval=1\n");
         let mut names = vec!["cpu", "mem.used", "mem.total", "a0.u", "a0.t"];
         let mut vals = vec![42, 4096, 16384, 30, 61];
@@ -425,7 +425,7 @@ fn disk_rates_use_the_real_device_at_privacy_2() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
     st.have_data = true;
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Default::default() });
     st.info.set(b"host=testbox\ncpu=Test CPU\ninterval=1\n");
     // two disks under no filesystem: each gets an I/O entry
     let names = ["cpu", "mem.used", "mem.total", "d.nvme0n1.u", "d.nvme0n1.r", "d.nvme0n1.w", "d.sda.u", "d.sda.r", "d.sda.w"];
@@ -482,8 +482,8 @@ fn f1_f2_and_modified_arrows_are_not_read_as_their_bytes() {
     // shift+right (ESC [ 1 ; 2 C) switched to host 2
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), token: String::new() });
-    st.hosts.push(Host { name: "five".into(), addr: "/nonexistent-5".into(), token: String::new() });
+    st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), ..Default::default() });
+    st.hosts.push(Host { name: "five".into(), addr: "/nonexistent-5".into(), ..Default::default() });
     let priv0 = st.privacy;
     for seq in [&b"\x1bOP"[..], b"\x1bOQ", b"\x1bOS", b"\x1b[1;2C", b"\x1b[1;5C", b"\x1b[15~", b"\x1b[2~", b"\x1b[1;2D"] {
         st.on_keys(seq);
@@ -663,7 +663,7 @@ fn mouse_reports_never_act_as_keys_split_or_in_bursts() {
     // cut by a read or a whole burst of them must not type any of it
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), token: String::new() });
+    st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), ..Default::default() });
     let priv0 = st.privacy;
     let mut s = Screen::default();
     s.resize(120, 40);
@@ -768,7 +768,7 @@ fn fleet_a_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     for i in 1..30 {
-        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new() });
+        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), ..Default::default() });
     }
     st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
     st.view = View::Fleet;
@@ -841,8 +841,8 @@ fn fleet_a_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows() {
 fn privacy_masks_the_host_in_the_status_line_at_once() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new() });
-    st.hosts.push(Host { name: "zqbox".into(), addr: "zqaddr:1".into(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), ..Default::default() });
+    st.hosts.push(Host { name: "zqbox".into(), addr: "zqaddr:1".into(), ..Default::default() });
     st.host_i = 1;
     st.have_data = true;
     type Case = (&'static str, fn(&mut State));
@@ -904,7 +904,7 @@ fn a_rate_limited_host_is_retried_after_a_long_wait() {
 fn opening_a_connection_has_a_deadline() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "far".into(), addr: "far:1".into(), token: String::new() });
+    st.hosts.push(Host { name: "far".into(), addr: "far:1".into(), ..Default::default() });
     st.host_i = 1;
     let (tx, rx) = std::sync::mpsc::channel();
     (st.opener, st.connecting) = (Opener::fake(rx), true);
@@ -977,7 +977,7 @@ fn the_host_view_connects_beside_the_loop() {
     st.hosts = [&silent, &l]
         .iter()
         .enumerate()
-        .map(|(i, l)| Host { name: format!("h{i}"), addr: l.local_addr().unwrap().to_string(), token: String::new() })
+        .map(|(i, l)| Host { name: format!("h{i}"), addr: l.local_addr().unwrap().to_string(), ..Default::default() })
         .collect();
     let daemon = std::thread::spawn(move || {
         (0..2)
@@ -1179,7 +1179,7 @@ fn a_signal_never_reaches_another_process_than_the_one_picked() {
     // picked on a remote host, then Tab to this one and K, y in one read
     st.hosts.truncate(1);
     st.hosts[0].addr = "gpu-box:7777".into();
-    st.hosts.push(Host { name: "here".into(), addr: "/nonexistent".into(), token: String::new() });
+    st.hosts.push(Host { name: "here".into(), addr: "/nonexistent".into(), ..Default::default() });
     st.host_i = 0;
     st.pv.selected_pid = Some(pid);
     st.on_keys(b"\tKy");
@@ -1275,7 +1275,7 @@ fn fleet_table_and_period_view_keep_their_last_rows_above_the_touch_dock() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     for i in 1..30 {
-        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new() });
+        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), ..Default::default() });
     }
     st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
     st.view = View::Fleet;
@@ -1315,7 +1315,7 @@ fn live_numbers_show_before_the_history_fill_in_answers() {
     use std::io::Write as _;
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Default::default() });
     let (a, mut b) = LocalStream::pair().unwrap();
     st.conn = Some(Conn::new(Stream::Local(a)));
     st.start_prefill(None);
@@ -1586,7 +1586,7 @@ fn zoom_goes_out_to_a_year_and_not_past_the_oldest_data() {
     assert_eq!(ZOOM_LEVELS, 7);
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Default::default() });
     // an older daemon (no changes answer): as far as the retention goes
     st.on_keys(b"------");
     assert_eq!(st.mode, Mode::Y1);
@@ -1650,7 +1650,7 @@ fn zooming_asks_once_per_connection_how_far_the_history_goes() {
     use std::io::Read as _;
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Default::default() });
     let (a, mut b) = LocalStream::pair().unwrap();
     st.conn = Some(Conn::new(Stream::Local(a)));
     st.mode = Mode::Mo3;
@@ -1683,7 +1683,7 @@ fn transient_notices_expire_and_clear_on_esc_zoom_or_host_switch() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     fake_panels(&mut st);
-    st.hosts.push(Host { name: "remote".into(), addr: "remote:7777".into(), token: String::new() });
+    st.hosts.push(Host { name: "remote".into(), addr: "remote:7777".into(), ..Default::default() });
     let mut s = Screen::default();
     s.resize(140, 40);
     // Simulate a 40-day history limit; zooming past 3mo sets "history starts …".
@@ -1861,7 +1861,7 @@ fn rapid_tab_cycling_interrupted_prefill_never_loses_slow_remote_live_history() 
     let cfg = Config::default();
     let mut st = State::new(&cfg);
     for name in ["local", "linux-desk", "pi-shelf"] {
-        st.hosts.push(Host { name: name.into(), addr: format!("{name}:9100"), token: String::new() });
+        st.hosts.push(Host { name: name.into(), addr: format!("{name}:9100"), ..Default::default() });
     }
     let now = sys::now();
 
@@ -1951,7 +1951,7 @@ fn rapid_tab_sweeping_across_cached_hosts_preserves_history_and_gap_watermark() 
     let cfg = Config::default();
     let mut st = State::new(&cfg);
     for name in ["local", "linux-desk", "pi-shelf"] {
-        st.hosts.push(Host { name: name.into(), addr: format!("{name}:9100"), token: String::new() });
+        st.hosts.push(Host { name: name.into(), addr: format!("{name}:9100"), ..Default::default() });
     }
     let now = sys::now();
     let old_t = now - 45;
@@ -2028,7 +2028,7 @@ fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbe
     let cfg = Config::default();
     let mut st = State::new(&cfg);
     for name in ["local", "pi-shelf"] {
-        st.hosts.push(Host { name: name.into(), addr: format!("{name}:9100"), token: String::new() });
+        st.hosts.push(Host { name: name.into(), addr: format!("{name}:9100"), ..Default::default() });
     }
     let now = sys::now();
 
@@ -2173,7 +2173,7 @@ fn host_cache_scales_past_max_cached_and_clears_stale_reconnect_and_zoom_on_swit
     let cfg = Config::default();
     let mut st = State::new(&cfg);
     for i in 0..12 {
-        st.hosts.push(Host { name: format!("h{i}"), addr: format!("h{i}:9100"), token: String::new() });
+        st.hosts.push(Host { name: format!("h{i}"), addr: format!("h{i}:9100"), ..Default::default() });
     }
     let now = sys::now();
 
@@ -2215,7 +2215,7 @@ fn sgr_mouse_move_parsing_and_no_op_redraw_avoidance() {
 
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "h2".into(), addr: "127.0.0.1:9999".into(), token: String::new() });
+    st.hosts.push(Host { name: "h2".into(), addr: "127.0.0.1:9999".into(), ..Default::default() });
     let mut s = Screen::default();
     s.resize(160, 50);
     st.draw(&mut s);
@@ -2262,7 +2262,7 @@ fn sgr_mouse_move_parsing_and_no_op_redraw_avoidance() {
 fn graph_hover_clears_on_esc_host_switch_zoom_pan_and_modal() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "remote".into(), addr: "127.0.0.1:9999".into(), token: String::new() });
+    st.hosts.push(Host { name: "remote".into(), addr: "127.0.0.1:9999".into(), ..Default::default() });
     let mut s = Screen::default();
     s.resize(160, 50);
     st.draw(&mut s);
@@ -2344,7 +2344,7 @@ fn graph_hover_clears_on_esc_host_switch_zoom_pan_and_modal() {
 #[test]
 fn fleet_hover_interactions_scroll_clear_click_privacy_and_noop_redraw() {
     let cfg = Config::default();
-    let hosts: Vec<Host> = (0..4).map(|i| Host { name: format!("node-{i}"), addr: format!("127.0.0.1:{}", 9000 + i), token: String::new() }).collect();
+    let hosts: Vec<Host> = (0..4).map(|i| Host { name: format!("node-{i}"), addr: format!("127.0.0.1:{}", 9000 + i), ..Default::default() }).collect();
     let mut st = State::new(&cfg);
     st.hosts = hosts;
     st.build = crate::sys::Build { dev: true, label: "feat/hover", bar: "feat/hover - abc1234", ..crate::sys::BUILD };
@@ -2479,8 +2479,8 @@ fn fleet_hover_interactions_scroll_clear_click_privacy_and_noop_redraw() {
 fn fleet_cards_show_timespan_with_dev_bar_and_hover_coexistence() {
     let cfg = Config::default();
     let hosts = vec![
-        Host { name: "linux-1s".into(), addr: "127.0.0.1:9101".into(), token: String::new() },
-        Host { name: "mac-2s".into(), addr: "127.0.0.1:9102".into(), token: String::new() },
+        Host { name: "linux-1s".into(), addr: "127.0.0.1:9101".into(), ..Default::default() },
+        Host { name: "mac-2s".into(), addr: "127.0.0.1:9102".into(), ..Default::default() },
     ];
     let mut st = State::new(&cfg);
     st.hosts = hosts;
@@ -2524,7 +2524,7 @@ fn marks_show_on_the_zoomed_cpu_graph() {
     use crate::proto::marks::{self, Mark, MarkKind};
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "a".into(), addr: "/nonexistent".into(), token: String::new() });
+    st.hosts.push(Host { name: "a".into(), addr: "/nonexistent".into(), ..Default::default() });
     let now = sys::now();
     let (mut peer, _) = attach_host_pipe(&mut st);
     send_host_greeting(&mut st, &mut peer, "a", Some(330), now);
@@ -2576,7 +2576,7 @@ fn a_zoomed_window_is_marked_until_its_own_history_arrives() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
     for n in ["a", "b"] {
-        st.hosts.push(Host { name: n.into(), addr: "/nonexistent".into(), token: String::new() });
+        st.hosts.push(Host { name: n.into(), addr: "/nonexistent".into(), ..Default::default() });
     }
     st.host_i = 1;
     let now = sys::now();
@@ -2867,7 +2867,7 @@ fn every_view_draws_inside_the_screen_at_every_width_and_height() {
     for (name, setup) in views {
         let mut st = privacy_state(&cfg);
         for i in 1..9 {
-            st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new() });
+            st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), ..Default::default() });
         }
         setup(&mut st);
         let mut s = Screen::default();
@@ -2930,4 +2930,64 @@ fn the_process_page_is_local_and_shows_the_environment_only_when_asked() {
     st.privacy = 1;
     assert!(!draw(&mut st).contains("PATH="));
     assert!(press(&mut st, b"q") && st.overlay == Overlay::None && st.proc_page.is_none());
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn hosts_settings_overlay_disconnects_persists_and_skips_in_tab() {
+    let td = crate::store::TmpDir::new("tui-hosts-disc");
+    let cfg_path = td.0.join("config.toml");
+    std::fs::write(&cfg_path, "[hosts]\nminipc = \"100.77.201.81:7777\"\nspare = { addr = \"100.99.61.93:7777\", machine = \"netbook\" }\n").unwrap();
+    let cfg = crate::config::load(Some(cfg_path.to_str().unwrap())).unwrap();
+    let mut st = State::new(&cfg);
+    st.persist_cfg = Some(cfg_path.clone());
+    st.hosts = vec![Host::new("local", "/nonexistent")];
+    st.hosts.extend(cfg.hosts.iter().cloned());
+    st.have_data = true;
+
+    let draw_txt = |st: &mut State, w: usize, h: usize| {
+        let mut s = Screen::default();
+        s.resize(w, h);
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
+        s.back.iter().map(|c| c.ch).collect::<String>()
+    };
+
+    // Open via `?` -> `H`, verify render at wide & narrow sizes and privacy masking
+    assert!(st.on_keys(b"?") && st.overlay == Overlay::Help);
+    assert!(st.on_keys(b"H") && st.overlay == Overlay::Hosts);
+    assert_eq!(st.hosts_view.sel, 1, "starts on first remote host");
+    let wide = draw_txt(&mut st, 100, 24);
+    assert!(wide.contains("minipc") && wide.contains("spare (netbook)") && wide.contains("[Disconnect]"), "{wide}");
+    let _narrow = draw_txt(&mut st, 40, 16);
+    st.privacy = 1;
+    let priv_txt = draw_txt(&mut st, 100, 24);
+    assert!(!priv_txt.contains("minipc") && !priv_txt.contains("100.77.201.81") && priv_txt.contains("host 2"), "{priv_txt}");
+    st.privacy = 0;
+
+    // Move to `spare` (row 2) and press Enter to disconnect -> persisted to config.toml
+    assert!(st.on_keys(b"j") && st.hosts_view.sel == 2);
+    assert!(st.on_keys(b"\r"));
+    assert!(st.hosts[2].disconnected);
+    let saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved.contains("disconnected = true"), "{saved}");
+    let after = draw_txt(&mut st, 100, 24);
+    assert!(after.contains("disconnected") && after.contains("[Reconnect]"), "{after}");
+
+    // Close overlay; Tab cycles local -> minipc -> local (skipping disconnected spare)
+    assert!(st.on_keys(b"H") && st.overlay == Overlay::None);
+    assert_eq!(st.host_i, 0);
+    assert!(st.on_keys(b"\t") && st.host_i == 1);
+    assert!(st.on_keys(b"\t") && st.host_i == 0);
+
+    // Manually switching to disconnected host does NOT open a connection; `r` reconnects and persists
+    st.host_i = 2;
+    st.connect_host();
+    assert!(!st.connecting && st.conn.is_none() && st.reconnect_at_ns == 0);
+    assert!(st.conn_status().contains("disconnected"), "{}", st.conn_status());
+    assert!(st.on_keys(b"r"));
+    assert!(!st.hosts[2].disconnected && st.want_connect);
+    let saved2 = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(!saved2.contains("disconnected = true"), "{saved2}");
 }

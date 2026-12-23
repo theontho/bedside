@@ -624,7 +624,7 @@ fn main() {
         };
         match cfg.hosts.iter_mut().find(|x| x.name == h) {
             Some(x) => x.token = t.to_string(),
-            None => cfg.hosts.push(config::Host { name: h.into(), addr: h.into(), token: t.into() }),
+            None => cfg.hosts.push(config::Host { name: h.into(), addr: h.into(), token: t.into(), ..Default::default() }),
         }
     }
     // the zone days and times are shown in (`--tz`, else the config's `tz`)

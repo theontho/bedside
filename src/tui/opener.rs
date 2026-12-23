@@ -31,10 +31,25 @@ pub(super) fn retryable(e: &AuthError) -> bool {
 }
 
 /// The wait after a connection that was lost or not made, in ms: 1 s
-/// doubling to 10.
+/// doubling to 10 (single-host view, where the user is watching one host).
 pub(super) fn lost_wait_ms(last: u64) -> u64 {
     last.saturating_mul(2).clamp(1000, 10_000)
 }
+
+/// The wait after a fleet host connection is lost or unreachable, in ms:
+/// 2 s doubling up to 5 minutes so powered-off or dual-booted hosts do not
+/// hammer reconnects forever.
+pub(super) fn fleet_lost_wait_ms(last: u64) -> u64 {
+    last.saturating_mul(2).clamp(2000, 300_000)
+}
+
+/// Calm retry interval (5 minutes) for an offline dual-boot sibling while
+/// another OS profile of the same `machine` is live.
+pub(super) const FLEET_SIBLING_WAIT_MS: u64 = 300_000;
+
+/// Once a fleet host's backoff reaches this threshold (16 s: after ~3 failed
+/// attempts), it settles into the compact offline strip unless expanded (`o`).
+pub(super) const FLEET_OFFLINE_FOLD_MS: u64 = 16_000;
 
 /// The wait after a refusal worth retrying, in ms: 1 minute doubling to 5
 /// when the daemon limits this address, else from 10 s.

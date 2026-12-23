@@ -249,6 +249,8 @@ pub enum Act {
     /// a column heading of the fleet's table or period view: sort by it
     /// (again: the other way round)
     FleetSort(u8),
+    /// toggle disconnect/reconnect for a host in the Hosts settings overlay
+    HostToggle(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

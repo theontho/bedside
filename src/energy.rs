@@ -192,6 +192,30 @@ impl WallPlan {
         }
         None
     }
+
+    /// True when this bucket has any whole-machine, CPU, APU, module or
+    /// battery power reading (not just discrete GPU board power).
+    #[inline]
+    pub fn has_non_gpu_power(&self, get: impl Fn(usize) -> Option<f64>) -> bool {
+        self.p_sys.and_then(&get).is_some()
+            || self.p_module.and_then(&get).is_some()
+            || self.p_apu.and_then(&get).is_some()
+            || self.p_cpu.and_then(&get).is_some()
+            || self.p_pkg.and_then(&get).is_some()
+            || self.batt_w.and_then(&get).is_some_and(|bw| bw < -0.05 || (self.params.power_est.is_some() && self.cpu.and_then(&get).is_some()))
+    }
+
+    /// Sum of discrete GPU board power readings in this bucket, if any.
+    #[inline]
+    pub fn gpu_sum(&self, get: impl Fn(usize) -> Option<f64>) -> Option<f64> {
+        let mut sum: Option<f64> = None;
+        for &g in &self.gpus {
+            if let Some(w) = get(g) {
+                sum = Some(sum.unwrap_or(0.0) + w);
+            }
+        }
+        sum
+    }
 }
 
 /// gN.pw (NVIDIA), aN.pw (discrete AMD), and iN.pw (discrete Intel).

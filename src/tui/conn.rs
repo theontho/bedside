@@ -336,8 +336,20 @@ impl<'c> State<'c> {
         let since = if retry && self.local.is_some() { None } else { self.switch_state() };
         self.auth_err = None;
         self.version_err = None;
-        self.connecting = true;
         let h = &self.hosts[self.host_i];
+        if self.host_i > 0 && h.disconnected {
+            self.connecting = false;
+            self.reconnect_at_ns = 0;
+            self.backoff_ms = 0;
+            let raw_name = h.name.clone();
+            let idx = self.host_i;
+            self.set_conn_status(true, |p| {
+                let n = masked(p, 1, "host ", idx + 1, &raw_name);
+                format!("{n} is disconnected (r or ? → H reconnects)")
+            });
+            return;
+        }
+        self.connecting = true;
         self.opener.start(&h.addr, &h.token, self.wake.as_ref());
         self.opening = (retry, since);
         if self.tty {
