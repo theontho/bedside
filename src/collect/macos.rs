@@ -520,8 +520,6 @@ enum ChanKind {
     MediaEnc,
     /// `SoC Stats` / `Device States` video decoder (`AVD_SYS`)
     MediaDec,
-    /// M1-family fallback: `SoC Stats` / `Cluster Power States` Neural Engine (`ANE0`, ...)
-    AneCluster,
     /// M1-family fallback: `PMP` / `*AVE*Flo*` video encoder (`AVE0`, ...)
     PmpMediaEnc,
     /// M1-family fallback: `PMP` / `*AVD*Flo*` video decoder (`AVD0`, ...)
@@ -590,15 +588,6 @@ fn classify_soc_device(name: &str) -> Option<ChanKind> {
     } else {
         None
     }
-}
-
-/// Match `SoC Stats` / `Cluster Power States` Neural Engine channels on
-/// M1-family SoCs (`ANE`, `ANE0`, `ANE1`, `DIE_0_ANE0`) where `Device States`
-/// is not exposed.
-fn classify_soc_cluster_ane(name: &str) -> Option<ChanKind> {
-    let rest = strip_die_prefix(name)?;
-    let tail = rest.strip_prefix("ANE")?;
-    (tail.len() <= 2 && tail.bytes().all(|b| b.is_ascii_digit())).then_some(ChanKind::AneCluster)
 }
 
 /// Match M1-family `PMP` video encoder/decoder frequency-floor residency
@@ -721,8 +710,6 @@ fn classify_channel(group: &str, sub_group: &str, name: &str) -> ChanKind {
         classify_amc_bw(name).unwrap_or(ChanKind::Skip)
     } else if group == "SoC Stats" && sub_group == "Device States" {
         classify_soc_device(name).unwrap_or(ChanKind::Skip)
-    } else if group == "SoC Stats" && sub_group == "Cluster Power States" {
-        classify_soc_cluster_ane(name).unwrap_or(ChanKind::Skip)
     } else {
         ChanKind::Skip
     }
@@ -733,10 +720,10 @@ fn dvfs_state_active(st: &str) -> bool {
     st != "OFF" && st != "IDLE" && st != "DOWN"
 }
 
-/// `SoC Stats` (`Device States` / `Cluster Power States`) and `PMP` media floor
-/// states that count as active/busy (`RUNMAX`, `ON`, `ACT`, `F1`, `F2`, `FNOM`,
-/// `FMAX`, ...; excludes `PWROFF`, `CLKOFF`, `OFF`, `IDLE`, `DOWN`, `INACT`,
-/// `SLEEP`, `FMIN`, `VMIN`).
+/// `SoC Stats` / `Device States` and `PMP` media floor states that count as
+/// active/busy (`RUNMAX`, `ON`, `ACT`, `F1`, `F2`, `FNOM`, `FMAX`, ...;
+/// excludes `PWROFF`, `CLKOFF`, `OFF`, `IDLE`, `DOWN`, `INACT`, `SLEEP`,
+/// `FMIN`, `VMIN`).
 fn soc_dev_state_active(st: &str) -> bool {
     !matches!(st, "PWROFF" | "CLKOFF" | "OFF" | "IDLE" | "DOWN" | "INACT" | "SLEEP" | "FMIN" | "VMIN")
 }
@@ -891,10 +878,9 @@ fn power_delta(r: &d::IOReport, items: &[CFTypeRef], slots: &mut Vec<ChanSlot>, 
             | ChanKind::AneDev
             | ChanKind::MediaEnc
             | ChanKind::MediaDec
-            | ChanKind::AneCluster
             | ChanKind::PmpMediaEnc
             | ChanKind::PmpMediaDec => {
-                // SAFETY: GPUPH, CPU DVFS, SoC Device/Cluster States and PMP channels are state channels; indices stay below their count.
+                // SAFETY: GPUPH, CPU DVFS, SoC Device States and PMP channels are state channels; indices stay below their count.
                 let n = unsafe { (r.state_get_count)(it) }.max(0) as usize;
                 let mut stale = sl.states.len() != n;
                 if !stale {
@@ -909,10 +895,7 @@ fn power_delta(r: &d::IOReport, items: &[CFTypeRef], slots: &mut Vec<ChanSlot>, 
                 }
                 let is_pmp_energy = matches!(sl.kind, ChanKind::PmpCpu | ChanKind::PmpGpu);
                 let is_pmp_bw = sl.kind == ChanKind::PmpMemBw;
-                let is_soc_dev = matches!(
-                    sl.kind,
-                    ChanKind::AneDev | ChanKind::MediaEnc | ChanKind::MediaDec | ChanKind::AneCluster | ChanKind::PmpMediaEnc | ChanKind::PmpMediaDec
-                );
+                let is_soc_dev = matches!(sl.kind, ChanKind::AneDev | ChanKind::MediaEnc | ChanKind::MediaDec | ChanKind::PmpMediaEnc | ChanKind::PmpMediaDec);
                 if stale {
                     sl.states.clear();
                     if is_pmp_energy || is_pmp_bw {
@@ -986,7 +969,7 @@ fn power_delta(r: &d::IOReport, items: &[CFTypeRef], slots: &mut Vec<ChanSlot>, 
                         // SAFETY: as above.
                         let res = unsafe { (r.state_get_residency)(it, k as i32) }.max(0) as f64;
                         match sl.kind {
-                            ChanKind::AneDev | ChanKind::AneCluster => {
+                            ChanKind::AneDev => {
                                 out.ane_all += res;
                                 if entry.active {
                                     out.ane_busy += res;
@@ -1152,18 +1135,25 @@ fn classify_hid_services<T: Copy>(items: impl IntoIterator<Item = (String, T)>) 
     HidTempSet { mtr_e, mtr_p, list, hid_has_mtr }
 }
 
-/// Map discovered E-core, S-core (3-tier Apple Silicon such as M6), and P-core
-/// temperature sensors onto logical CPU indices (`0..n_e`, `n_e..n_e+n_s`,
-/// `n_e+n_s..ncores`), matching `c.N` ordering without ever crossing tiers or
-/// exceeding `ncores`.
-fn map_core_sensors_3tier(e_count: usize, s_count: usize, p_count: usize, n_e: usize, n_s: usize, ncores: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+/// Map positional per-tier sensor presence flags (`true` = key/group available)
+/// onto `(table_idx, logical_cpu)` pairs (`0..n_e`, `n_e..n_e+n_s`,
+/// `n_e+n_s..ncores`). Unavailable nonterminal sensors stay omitted instead of
+/// shifting subsequent cores onto earlier CPU slots.
+fn map_positional_core_sensors_3tier(
+    e_present: &[bool],
+    s_present: &[bool],
+    p_present: &[bool],
+    n_e: usize,
+    n_s: usize,
+    ncores: usize,
+) -> [Vec<(usize, usize)>; 3] {
     let e_lim = n_e.min(ncores);
     let s_lim = n_s.min(ncores.saturating_sub(e_lim));
     let p_lim = ncores.saturating_sub(e_lim + s_lim);
-    let e_cpus = (0..e_count.min(e_lim)).collect();
-    let s_cpus = (0..s_count.min(s_lim)).map(|i| e_lim + i).collect();
-    let p_cpus = (0..p_count.min(p_lim)).map(|i| e_lim + s_lim + i).collect();
-    (e_cpus, s_cpus, p_cpus)
+    let e = e_present.iter().enumerate().take(e_lim).filter_map(|(i, &ok)| ok.then_some((i, i))).collect();
+    let s = s_present.iter().enumerate().take(s_lim).filter_map(|(i, &ok)| ok.then_some((i, e_lim + i))).collect();
+    let p = p_present.iter().enumerate().take(p_lim).filter_map(|(i, &ok)| ok.then_some((i, e_lim + s_lim + i))).collect();
+    [e, s, p]
 }
 
 /// Map discovered E-core and P-core temperature sensors onto logical CPU indices
@@ -1171,7 +1161,10 @@ fn map_core_sensors_3tier(e_count: usize, s_count: usize, p_count: usize, n_e: u
 /// `c.N` ordering on Apple Silicon without ever assigning a P-core sensor to an
 /// E-core slot or exceeding `ncores`.
 fn map_core_sensors(e_count: usize, p_count: usize, n_e: usize, ncores: usize) -> (Vec<usize>, Vec<usize>) {
-    let (e_cpus, _, p_cpus) = map_core_sensors_3tier(e_count, 0, p_count, n_e, 0, ncores);
+    let e_lim = n_e.min(ncores);
+    let p_lim = ncores.saturating_sub(e_lim);
+    let e_cpus = (0..e_count.min(e_lim)).collect();
+    let p_cpus = (0..p_count.min(p_lim)).map(|i| e_lim + i).collect();
     (e_cpus, p_cpus)
 }
 
@@ -1894,13 +1887,14 @@ impl Mac {
         }
         let mut all = all?;
         // Detect whether Energy Model exposes CPU / GPU / ANE energy directly (M1–M5),
-        // and whether SoC Stats / Device States exposes ANE and video encode/decode (M2+).
+        // and whether SoC Stats / Device States exposes video encode/decode (M2+).
         // On M6 (`pmgr2,arch`), Energy Model omits CPU Energy and ANE, so merge `PMP` / `Energy`
         // and enable `macos-helper` `R` polling. On M1-family SoCs where `SoC Stats` / `Device
-        // States` is absent, merge `SoC Stats` / `Cluster Power States` (for `ANE*`) and `PMP`
-        // (for `AVE*`/`AVD*` floor residency).
+        // States` is absent, merge `PMP` for `AVE*`/`AVD*` floor residency (`ane.u` stays
+        // intentionally omitted on M1–M5 because `Cluster Power States / ANE0` only reflects
+        // power-gate wake state, not compute utilization; see docs/PLATFORM-SUPPORT.md).
         let (mut has_em_cpu, mut has_em_gpu, mut has_em_ane) = (false, false, false);
-        let (mut has_dev_ane, mut has_dev_enc, mut has_dev_dec) = (false, false, false);
+        let (mut has_dev_enc, mut has_dev_dec) = (false, false);
         let (mut gbuf, mut sgbuf, mut nbuf) = ([0u8; 256], [0u8; 256], [0u8; 256]);
         let arr0 = d::dict_get(all.ptr(), &self.k.channels);
         if !arr0.is_null() {
@@ -1913,7 +1907,6 @@ impl Mac {
                 let name = d::to_str(unsafe { (r.channel_get_channel_name)(it) }, &mut nbuf);
                 if grp == "SoC Stats" && sgrp == "Device States" {
                     match classify_soc_device(name) {
-                        Some(ChanKind::AneDev) => has_dev_ane = true,
                         Some(ChanKind::MediaEnc) => has_dev_enc = true,
                         Some(ChanKind::MediaDec) => has_dev_dec = true,
                         _ => {}
@@ -1935,14 +1928,8 @@ impl Mac {
         let want_pmp_cpu = !has_em_cpu;
         let want_pmp_gpu = !has_em_gpu;
         let need_helper_power = !has_em_cpu || !has_em_ane;
-        let want_cluster_ane = !has_dev_ane;
         let want_pmp_enc = !has_dev_enc;
         let want_pmp_dec = !has_dev_dec;
-        if want_cluster_ane {
-            let mut opt = Some(all);
-            merge_group(&mut opt, "SoC Stats", Some("Cluster Power States"));
-            all = opt?;
-        }
         if want_pmp_enc || want_pmp_dec {
             let mut opt = Some(all);
             merge_group(&mut opt, "PMP", None);
@@ -1976,7 +1963,6 @@ impl Mac {
                     ChanKind::Skip => false,
                     ChanKind::PmpCpu => want_pmp_cpu,
                     ChanKind::PmpGpu => want_pmp_gpu,
-                    ChanKind::AneCluster => want_cluster_ane,
                     ChanKind::PmpMediaEnc => want_pmp_enc,
                     ChanKind::PmpMediaDec => want_pmp_dec,
                     ChanKind::CpuDvfsS | ChanKind::CpuDvfsM => self.n_s > 0,
@@ -2015,7 +2001,7 @@ impl Mac {
                     ChanKind::CpuDvfsE => has_cpu_e_dvfs = true,
                     ChanKind::CpuDvfsP | ChanKind::CpuDvfsM => has_cpu_p_dvfs = true,
                     ChanKind::CpuDvfsS => has_cpu_s_dvfs = true,
-                    ChanKind::AneDev | ChanKind::AneCluster => has_ane_dev = true,
+                    ChanKind::AneDev => has_ane_dev = true,
                     ChanKind::MediaEnc | ChanKind::PmpMediaEnc => has_media_enc = true,
                     ChanKind::MediaDec | ChanKind::PmpMediaDec => has_media_dec = true,
                     ChanKind::PmpMemBw | ChanKind::AmcMemBw => has_mem_bw = true,
@@ -2798,29 +2784,30 @@ impl Mac {
             }
         }
         if crate::sensors::SmcChip::from_cpu(&self.cpu_name) == crate::sensors::SmcChip::M6 && !self.hid_has_mtr[0] && self.core_temp_ids.is_empty() {
-            let e_keys: Vec<_> = crate::sensors::M6_E_CORE_KEYS.iter().filter_map(|k| numeric(k)).collect();
-            let s_groups: Vec<Vec<_>> = crate::sensors::M6_S_CORE_KEY_GROUPS
-                .iter()
-                .map(|grp| grp.iter().filter_map(|k| numeric(k)).collect::<Vec<_>>())
-                .filter(|g| !g.is_empty())
-                .collect();
-            let p_keys: Vec<_> = crate::sensors::M6_P_CORE_KEYS.iter().filter_map(|k| numeric(k)).collect();
-            let (e_cpus, s_cpus, p_cpus) = map_core_sensors_3tier(e_keys.len(), s_groups.len(), p_keys.len(), self.n_e, self.n_s, self.ncores);
-            for (cpu, (k, inf)) in e_cpus.into_iter().zip(e_keys) {
+            let e_keys: Vec<_> = crate::sensors::M6_E_CORE_KEYS.iter().map(|k| numeric(k)).collect();
+            let s_groups: Vec<Vec<_>> = crate::sensors::M6_S_CORE_KEY_GROUPS.iter().map(|grp| grp.iter().filter_map(|k| numeric(k)).collect()).collect();
+            let p_keys: Vec<_> = crate::sensors::M6_P_CORE_KEYS.iter().map(|k| numeric(k)).collect();
+            let e_present: Vec<bool> = e_keys.iter().map(Option::is_some).collect();
+            let s_present: Vec<bool> = s_groups.iter().map(|g| !g.is_empty()).collect();
+            let p_present: Vec<bool> = p_keys.iter().map(Option::is_some).collect();
+            let [e_map, s_map, p_map] = map_positional_core_sensors_3tier(&e_present, &s_present, &p_present, self.n_e, self.n_s, self.ncores);
+            for (idx, cpu) in e_map {
+                let (k, inf) = e_keys[idx].expect("e_present checked");
                 let slot = self.core_temp_ids.len();
                 self.core_temp_ids.push(reg.add(&format!("t.c.{cpu}"), 1));
                 self.core_temp_last.push(None);
                 self.smc_core_temp.push((k, inf, slot));
             }
-            for (cpu, grp) in s_cpus.into_iter().zip(s_groups) {
+            for (idx, cpu) in s_map {
                 let slot = self.core_temp_ids.len();
                 self.core_temp_ids.push(reg.add(&format!("t.c.{cpu}"), 1));
                 self.core_temp_last.push(None);
-                for (k, inf) in grp {
+                for &(k, inf) in &s_groups[idx] {
                     self.smc_core_temp.push((k, inf, slot));
                 }
             }
-            for (cpu, (k, inf)) in p_cpus.into_iter().zip(p_keys) {
+            for (idx, cpu) in p_map {
+                let (k, inf) = p_keys[idx].expect("p_present checked");
                 let slot = self.core_temp_ids.len();
                 self.core_temp_ids.push(reg.add(&format!("t.c.{cpu}"), 1));
                 self.core_temp_last.push(None);
@@ -3910,20 +3897,27 @@ mod tests {
 
         // M6 3-tier: 6 E-cores (c.0..5), 2 S-cores (c.6..7), 4 P-cores (c.8..11)
         assert_eq!(
-            map_core_sensors_3tier(
-                crate::sensors::M6_E_CORE_KEYS.len(),
-                crate::sensors::M6_S_CORE_KEY_GROUPS.len(),
-                crate::sensors::M6_P_CORE_KEYS.len(),
+            map_positional_core_sensors_3tier(
+                &[true; crate::sensors::M6_E_CORE_KEYS.len()],
+                &[true; crate::sensors::M6_S_CORE_KEY_GROUPS.len()],
+                &[true; crate::sensors::M6_P_CORE_KEYS.len()],
                 6,
                 2,
                 12
             ),
-            (vec![0, 1, 2, 3, 4, 5], vec![6, 7], vec![8, 9, 10, 11])
+            [vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)], vec![(0, 6), (1, 7)], vec![(0, 8), (1, 9), (2, 10), (3, 11)]]
         );
-        // Partial sensor counts never cross tier boundaries
-        assert_eq!(map_core_sensors_3tier(4, 1, 3, 6, 2, 12), (vec![0, 1, 2, 3], vec![6], vec![8, 9, 10]));
-        // Excess sensors are capped to each tier's core count
-        assert_eq!(map_core_sensors_3tier(8, 4, 6, 6, 2, 12), (vec![0, 1, 2, 3, 4, 5], vec![6, 7], vec![8, 9, 10, 11]));
+        // Missing nonterminal E key, empty S group, and missing nonterminal P key leave their
+        // CPU slots unreported instead of shifting later sensors onto earlier cores
+        assert_eq!(
+            map_positional_core_sensors_3tier(&[true, false, true, true, false, true], &[false, true], &[true, false, true, true], 6, 2, 12),
+            [vec![(0, 0), (2, 2), (3, 3), (5, 5)], vec![(1, 7)], vec![(0, 8), (2, 10), (3, 11)]]
+        );
+        // Excess table entries are capped to each tier's core count without crossing tiers
+        assert_eq!(
+            map_positional_core_sensors_3tier(&[true; 8], &[true; 4], &[true; 6], 6, 2, 12),
+            [vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)], vec![(0, 6), (1, 7)], vec![(0, 8), (1, 9), (2, 10), (3, 11)]]
+        );
     }
 
     fn collect_two() -> (Registry, Sample, Mac) {
@@ -4113,11 +4107,12 @@ mod tests {
         assert_eq!(classify_channel("SoC Stats", "Device States", "VENC_SYS"), MediaEnc);
         assert_eq!(classify_channel("SoC Stats", "Device States", "AVD_SYS"), MediaDec);
         assert_eq!(classify_channel("SoC Stats", "Device States", "ISP_SYS"), Skip);
-        // M1-family fallbacks: SoC Cluster Power States ANE + PMP AVE/AVD frequency floor channels
-        assert_eq!(classify_channel("SoC Stats", "Cluster Power States", "ANE0"), AneCluster);
-        assert_eq!(classify_channel("SoC Stats", "Cluster Power States", "DIE_0_ANE1"), AneCluster);
+        // Cluster Power States / ANE0 only reflects power-gate wake state, not compute utilization
+        assert_eq!(classify_channel("SoC Stats", "Cluster Power States", "ANE0"), Skip);
+        assert_eq!(classify_channel("SoC Stats", "Cluster Power States", "DIE_0_ANE1"), Skip);
         assert_eq!(classify_channel("SoC Stats", "Cluster Power States", "AVEMSR"), Skip);
         assert_eq!(classify_channel("SoC Stats", "Cluster Power States", "EACC"), Skip);
+        // M1-family fallbacks: PMP AVE/AVD frequency floor channels
         assert_eq!(classify_channel("PMP", "AVEMSR0_AVE Flo", "AVE0"), PmpMediaEnc);
         assert_eq!(classify_channel("PMP", "AVEMSR1_AVE Flo", "DIE_1_AVE1"), PmpMediaEnc);
         assert_eq!(classify_channel("PMP", "SOC0_AVD Floor", "AVD0"), PmpMediaDec);
@@ -4288,8 +4283,6 @@ mod tests {
                 }
             } else if let Some(kind) = if grp == "SoC Stats" && sgrp == "Device States" {
                 classify_soc_device(&name)
-            } else if grp == "SoC Stats" && sgrp == "Cluster Power States" {
-                classify_soc_cluster_ane(&name)
             } else if grp == "PMP" {
                 classify_pmp_media(&sgrp, &name)
             } else {
@@ -4302,7 +4295,7 @@ mod tests {
                         let st = d::to_string((r.state_get_name_for_index)(it, k));
                         let act = soc_dev_state_active(&st);
                         match kind {
-                            ChanKind::AneDev | ChanKind::AneCluster => {
+                            ChanKind::AneDev => {
                                 o.ane_all += res;
                                 if act {
                                     o.ane_busy += res;
@@ -4690,8 +4683,6 @@ mod tests {
         assert_eq!(classify_soc_device("AVD_SYS"), Some(ChanKind::MediaDec));
         assert_eq!(classify_soc_device("ANE0_CPU"), None);
         assert_eq!(classify_soc_device("ISP_SYS"), None);
-        assert_eq!(classify_soc_cluster_ane("ANE0"), Some(ChanKind::AneCluster));
-        assert_eq!(classify_soc_cluster_ane("ANE0_SYS"), None);
         assert_eq!(classify_pmp_media("AVEMSR0_AVE Flo", "AVE0"), Some(ChanKind::PmpMediaEnc));
         assert_eq!(classify_pmp_media("SOC0_AVD Floor", "AVD0"), Some(ChanKind::PmpMediaDec));
         assert_eq!(classify_pmp_media("DCS Floor", "AVE0"), None);
