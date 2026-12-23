@@ -45,7 +45,7 @@ fn scratch_args(cmd: &mut Command, dir: &Path) {
         .env("XDG_CONFIG_HOME", dir.join("xdg"));
 }
 
-fn start_daemon(dir: &Path) -> Daemon {
+fn start_daemon_ready(dir: &Path) -> (Daemon, Client) {
     let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
     let mut cmd = Command::new(bin());
     cmd.args(["daemon", "--interval", "1"]).stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log);
@@ -53,11 +53,20 @@ fn start_daemon(dir: &Path) -> Daemon {
     let d = Daemon(cmd.spawn().unwrap());
     let sock = sock(dir);
     let until = Instant::now() + Duration::from_secs(20);
-    while Client::open(&sock, None).is_err() {
-        assert!(Instant::now() < until, "no daemon after 20 s: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    d
+    let first = loop {
+        match Client::open(&sock, None) {
+            Ok(c) => break c,
+            Err(_) => {
+                assert!(Instant::now() < until, "no daemon after 20 s: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    };
+    (d, first)
+}
+
+fn start_daemon(dir: &Path) -> Daemon {
+    start_daemon_ready(dir).0
 }
 
 /// A port that was free a moment ago, for a daemon's `[api] listen`. The
@@ -187,9 +196,12 @@ fn client_on_the_local_socket() {
 #[test]
 fn status_names_holders_without_displacing_any_of_64_subscriptions() {
     let s = scratch("full");
-    let _d = start_daemon(&s.0);
+    // Reuse the readiness-probe client as the first subscriber so its close
+    // through the Windows named-pipe bridge cannot still hold a slot when the
+    // 64th subscription opens (#323).
+    let (_d, first) = start_daemon_ready(&s.0);
     let open = || Client::open(&sock(&s.0), None).unwrap();
-    let mut held: Vec<_> = (0..64).map(|_| open().subscribe().unwrap()).collect();
+    let mut held: Vec<_> = std::iter::once(first).chain((1..64).map(|_| open())).map(|c| c.subscribe().unwrap()).collect();
     // The daemon sees the last diagnostic client leave a moment after it did
     // (through the pipe's bridge on Windows): until then Full is the right
     // answer, which status and the TUI retry.
