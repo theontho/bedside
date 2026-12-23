@@ -33,8 +33,11 @@ pub(crate) const D3DKMT_QUERYSTATISTICS_PROCESS_NODE: u32 = 6;
 pub(crate) const KMTQAITYPE_ADAPTERADDRESS: u32 = 6;
 pub(crate) const KMTQAITYPE_ADAPTERTYPE: u32 = 15;
 pub(crate) const KMTQAITYPE_NODEMETADATA: u32 = 25;
+pub(crate) const KMTQAITYPE_NODEPERFDATA: u32 = 61;
 pub(crate) const D3DKMT_ADAPTERTYPE_SOFTWARE_DEVICE: u32 = 1 << 2;
 pub(crate) const D3DKMT_ADAPTERTYPE_HYBRID_INTEGRATED: u32 = 1 << 5;
+pub(crate) const DXGK_ENGINE_TYPE_OTHER: u32 = 0;
+pub(crate) const DXGK_ENGINE_TYPE_3D: u32 = 1;
 pub(crate) const DXGK_ENGINE_TYPE_VIDEO_DECODE: u32 = 2;
 pub(crate) const DXGK_ENGINE_TYPE_VIDEO_ENCODE: u32 = 3;
 
@@ -251,6 +254,24 @@ pub(crate) struct D3dkmtAdapterAddress {
     pub function_number: u32,
 }
 
+/// `D3DKMT_NODE_PERFDATA` from `d3dkmthk.h` (56 bytes on 64-bit).
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct D3dkmtNodePerfData {
+    pub node_ordinal: u32,
+    pub physical_adapter_index: u32,
+    /// Current engine clock frequency in Hz.
+    pub frequency: u64,
+    /// Default maximum non-overclocked engine clock frequency in Hz.
+    pub max_frequency: u64,
+    /// Maximum overclocked engine clock frequency in Hz.
+    pub max_frequency_oc: u64,
+    pub voltage: u32,
+    pub voltage_max: u32,
+    pub voltage_max_oc: u32,
+    pub max_transition_latency: u64,
+}
+
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(std::mem::size_of::<Guid>() == 16);
@@ -287,6 +308,14 @@ const _: () = {
     assert!(std::mem::offset_of!(D3dkmtQueryAdapterInfo, private_driver_data) == 8);
     assert!(std::mem::offset_of!(D3dkmtQueryAdapterInfo, private_driver_data_size) == 16);
     assert!(std::mem::size_of::<D3dkmtAdapterAddress>() == 12);
+    assert!(std::mem::size_of::<D3dkmtNodePerfData>() == 56);
+    assert!(std::mem::offset_of!(D3dkmtNodePerfData, node_ordinal) == 0);
+    assert!(std::mem::offset_of!(D3dkmtNodePerfData, physical_adapter_index) == 4);
+    assert!(std::mem::offset_of!(D3dkmtNodePerfData, frequency) == 8);
+    assert!(std::mem::offset_of!(D3dkmtNodePerfData, max_frequency) == 16);
+    assert!(std::mem::offset_of!(D3dkmtNodePerfData, max_frequency_oc) == 24);
+    assert!(std::mem::offset_of!(D3dkmtNodePerfData, voltage) == 32);
+    assert!(std::mem::offset_of!(D3dkmtNodePerfData, max_transition_latency) == 48);
 };
 
 // ---------------------------------------------------------------- pure logic
@@ -376,13 +405,68 @@ pub(crate) fn merge_win_gpu_proc(
     }
 }
 
-/// Trim and bound a DXGI adapter description to 63 UTF-8 bytes.
+/// Trim, remove trademark tokens (`(R)`, `(TM)`), normalize redundant Qualcomm
+/// Adreno `"GPU"` suffixes (matching Linux `"Qualcomm Adreno X2-90"`), and
+/// bound a DXGI adapter description to 63 UTF-8 bytes.
 pub(crate) fn clean_adapter_name(raw: &str) -> String {
-    let s = raw.trim();
-    if s.is_empty() {
+    let cleaned = raw.trim().replace("(R)", "").replace("(TM)", "");
+    let mut compact: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.contains("Adreno")
+        && let Some(stripped) = compact.strip_suffix(" GPU")
+    {
+        compact = stripped.trim_end().to_string();
+    }
+    if compact.is_empty() {
         return "GPU".into();
     }
-    crate::sys::str_prefix(s, 63).to_string()
+    crate::sys::str_prefix(&compact, 63).to_string()
+}
+
+/// Logical role of a WDDM engine node from `KMTQAITYPE_NODEMETADATA`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeEngineKind {
+    ThreeD,
+    VideoDecode,
+    VideoEncode,
+    Other,
+}
+
+/// Classify a WDDM engine node using its `DXGK_ENGINE_TYPE` and `FriendlyName`.
+/// Standard drivers use `DXGK_ENGINE_TYPE_VIDEO_DECODE` (2) / `VIDEO_ENCODE` (3);
+/// Qualcomm Adreno WDDM drivers report hardware video codec engines as
+/// `DXGK_ENGINE_TYPE_OTHER` (0) with names like `"Video Engine 1"`.
+pub(crate) fn classify_node_engine(engine_type: u32, friendly_name: &str) -> NodeEngineKind {
+    match engine_type {
+        DXGK_ENGINE_TYPE_3D => NodeEngineKind::ThreeD,
+        DXGK_ENGINE_TYPE_VIDEO_DECODE => NodeEngineKind::VideoDecode,
+        DXGK_ENGINE_TYPE_VIDEO_ENCODE => NodeEngineKind::VideoEncode,
+        DXGK_ENGINE_TYPE_OTHER => {
+            let lo = friendly_name.trim().to_ascii_lowercase();
+            if lo.contains("video") && lo.contains("encode") && !lo.contains("decode") {
+                NodeEngineKind::VideoEncode
+            } else if (lo.contains("video") && lo.contains("decode")) || lo.starts_with("video engine") || lo.contains("video codec") {
+                NodeEngineKind::VideoDecode
+            } else {
+                NodeEngineKind::Other
+            }
+        }
+        _ => NodeEngineKind::Other,
+    }
+}
+
+/// Convert `D3DKMT_NODE_PERFDATA` `(frequency_hz, max_frequency_hz)` into MHz.
+/// Returns `None` when the node does not report clocks (both zero) or exceeds
+/// a plausible GPU clock ceiling (20 GHz). Returns `Some(0)` when a clock-capable
+/// node (`max_frequency_hz > 0`) is currently clock-gated at 0 Hz.
+pub(crate) fn node_clock_mhz(freq_hz: u64, max_freq_hz: u64) -> Option<u32> {
+    const MAX_PLAUSIBLE_HZ: u64 = 20_000_000_000;
+    if freq_hz == 0 && max_freq_hz == 0 {
+        return None;
+    }
+    if freq_hz > MAX_PLAUSIBLE_HZ {
+        return None;
+    }
+    Some(((freq_hz.saturating_add(500_000)) / 1_000_000) as u32)
 }
 
 /// Shorten and clean a DXCore NPU driver description:
@@ -563,6 +647,7 @@ pub(crate) struct GenericGpuStats {
     pub mem_total: Option<u64>,
     pub enc: Option<u32>,
     pub dec: Option<u32>,
+    pub sm_mhz: Option<u32>,
 }
 
 /// The 14 NVML series suffixes for `gN.*`, in the same order and scale as
@@ -751,22 +836,62 @@ mod imp {
             (adapter_type, pci)
         }
 
-        /// Probe `KMTQAITYPE_NODEMETADATA` for each node of `luid` to identify
-        /// dedicated video encode and decode engines (`(encode_mask, decode_mask)`).
-        fn query_node_engine_masks(&self, luid: Luid, node_count: u32) -> (u64, u64) {
+        /// Query `KMTQAITYPE_NODEPERFDATA` (61) on an already-opened adapter handle.
+        fn query_node_perf_mhz(&self, query: FnD3dkmtQueryAdapterInfo, h_adapter: u32, node: u32) -> Option<u32> {
+            let mut perf = D3dkmtNodePerfData { node_ordinal: node, physical_adapter_index: 0, ..Default::default() };
+            let mut qi = D3dkmtQueryAdapterInfo {
+                h_adapter,
+                query_type: KMTQAITYPE_NODEPERFDATA,
+                private_driver_data: (&mut perf as *mut D3dkmtNodePerfData).cast(),
+                private_driver_data_size: std::mem::size_of::<D3dkmtNodePerfData>() as u32,
+            };
+            // SAFETY: qi points to perf with exact Windows SDK size (56 bytes).
+            if unsafe { query(&mut qi) } != 0 {
+                return None;
+            }
+            node_clock_mhz(perf.frequency, perf.max_frequency)
+        }
+
+        /// Query live engine clock frequency (MHz) for `node` on `luid` via
+        /// `D3DKMTQueryAdapterInfo(KMTQAITYPE_NODEPERFDATA)`. Opens and closes
+        /// the adapter handle immediately so WDDM adapter teardown/TDR is never
+        /// pinned across driver reloads.
+        fn query_node_clock_mhz(&self, luid: Luid, node: u32) -> Option<u32> {
             let (Some(open), Some(query), Some(close)) = (self.open_adapter, self.query_adapter_info, self.close_adapter) else {
-                return (0, 0);
+                return None;
+            };
+            let mut oa = D3dkmtOpenAdapterFromLuid { adapter_luid: luid, h_adapter: 0 };
+            // SAFETY: oa is a valid in/out D3DKMT_OPENADAPTERFROMLUID.
+            if unsafe { open(&mut oa) } != 0 || oa.h_adapter == 0 {
+                return None;
+            }
+            let mhz = self.query_node_perf_mhz(query, oa.h_adapter, node);
+            let ca = D3dkmtCloseAdapter { h_adapter: oa.h_adapter };
+            // SAFETY: oa.h_adapter came from D3DKMTOpenAdapterFromLuid and is closed once.
+            unsafe { close(&ca) };
+            mhz
+        }
+
+        /// Probe `KMTQAITYPE_NODEMETADATA` and `KMTQAITYPE_NODEPERFDATA` for
+        /// each node of `luid` to identify dedicated video encode/decode
+        /// engines and the primary 3D/compute clock node:
+        /// `(encode_mask, decode_mask, clock_node)`.
+        fn probe_node_meta(&self, luid: Luid, node_count: u32) -> (u64, u64, Option<u32>) {
+            let (Some(open), Some(query), Some(close)) = (self.open_adapter, self.query_adapter_info, self.close_adapter) else {
+                return (0, 0, None);
             };
             if node_count == 0 {
-                return (0, 0);
+                return (0, 0, None);
             }
             let mut oa = D3dkmtOpenAdapterFromLuid { adapter_luid: luid, h_adapter: 0 };
             // SAFETY: oa is a valid in/out D3DKMT_OPENADAPTERFROMLUID.
             if unsafe { open(&mut oa) } != 0 || oa.h_adapter == 0 {
-                return (0, 0);
+                return (0, 0, None);
             }
             let h = oa.h_adapter;
             let (mut enc_mask, mut dec_mask) = (0u64, 0u64);
+            let mut three_d_clock: Option<u32> = None;
+            let mut fallback_clock: Option<u32> = None;
             for node in 0..node_count.min(MAX_NODES) {
                 let mut meta = D3dkmtNodeMetadata {
                     node_ordinal_and_adapter_index: node,
@@ -785,17 +910,28 @@ mod imp {
                 // SAFETY: qi points to meta with exact packed SDK size (78 bytes).
                 if unsafe { query(&mut qi) } == 0 {
                     let et = meta.engine_type;
-                    if et == DXGK_ENGINE_TYPE_VIDEO_ENCODE {
-                        enc_mask |= 1u64 << node;
-                    } else if et == DXGK_ENGINE_TYPE_VIDEO_DECODE {
-                        dec_mask |= 1u64 << node;
+                    let fname_raw = meta.friendly_name;
+                    let fname = crate::win::from_wide(&fname_raw);
+                    match classify_node_engine(et, &fname) {
+                        NodeEngineKind::VideoEncode => enc_mask |= 1u64 << node,
+                        NodeEngineKind::VideoDecode => dec_mask |= 1u64 << node,
+                        NodeEngineKind::ThreeD => {
+                            if three_d_clock.is_none() && self.query_node_perf_mhz(query, h, node).is_some() {
+                                three_d_clock = Some(node);
+                            }
+                        }
+                        NodeEngineKind::Other => {
+                            if three_d_clock.is_none() && fallback_clock.is_none() && self.query_node_perf_mhz(query, h, node).is_some() {
+                                fallback_clock = Some(node);
+                            }
+                        }
                     }
                 }
             }
             let ca = D3dkmtCloseAdapter { h_adapter: h };
             // SAFETY: h came from D3DKMTOpenAdapterFromLuid and is closed once.
             unsafe { close(&ca) };
-            (enc_mask, dec_mask)
+            (enc_mask, dec_mask, three_d_clock.or(fallback_clock))
         }
 
         /// Query `(nb_segments, node_count)` for an adapter LUID.
@@ -945,6 +1081,7 @@ mod imp {
         valid_node_mask: u64,
         encode_mask: u64,
         decode_mask: u64,
+        clock_node: Option<u32>,
         mem_used: Option<u64>,
         mem_total: Option<u64>,
         prev_nodes: Vec<Option<i64>>,
@@ -1074,7 +1211,7 @@ mod imp {
 
                 let (nb_segments, node_count) = wg.d3dkmt.and_then(|d| d.query_adapter_counts(desc.adapter_luid)).unwrap_or((0, 0));
                 let valid_node_mask = wg.d3dkmt.map_or(0, |d| d.probe_nodes(desc.adapter_luid, node_count));
-                let (encode_mask, decode_mask) = wg.d3dkmt.map_or((0, 0), |d| d.query_node_engine_masks(desc.adapter_luid, node_count));
+                let (encode_mask, decode_mask, clock_node) = wg.d3dkmt.map_or((0, 0, None), |d| d.probe_node_meta(desc.adapter_luid, node_count));
                 let (initial_segs, valid_mask, aperture_mask) = wg.d3dkmt.map_or((None, 0, 0), |d| d.probe_segments(desc.adapter_luid, nb_segments));
                 let segment_mask = select_segment_mask(dedicated_total, is_integrated, nb_segments, valid_mask, aperture_mask);
                 let (mem_used, mem_total) = resolve_vram(dedicated_total, shared_total, is_integrated, initial_segs);
@@ -1090,6 +1227,7 @@ mod imp {
                     valid_node_mask,
                     encode_mask,
                     decode_mask,
+                    clock_node,
                     mem_used,
                     mem_total,
                     prev_nodes: Vec::with_capacity(node_count as usize),
@@ -1132,10 +1270,15 @@ mod imp {
             self.adapters[i].decode_mask != 0
         }
 
+        pub(crate) fn has_clock(&self, i: usize) -> bool {
+            self.adapters[i].clock_node.is_some()
+        }
+
         /// Sample GPU `i`. Engine utilization (`gN.u`, plus `gN.enc`/`gN.dec`
-        /// when dedicated video engines exist) runs every call; VRAM segment
-        /// queries run only when `read_mem` is true (cadenced to 5 s, matching
-        /// NVML) and are held in `ad.mem_used`/`ad.mem_total` between medium ticks.
+        /// when dedicated video engines exist) and live GPU clock (`gN.sm` via
+        /// `KMTQAITYPE_NODEPERFDATA`) run every call; VRAM segment queries run
+        /// only when `read_mem` is true (cadenced to 5 s, matching NVML) and
+        /// are held in `ad.mem_used`/`ad.mem_total` between medium ticks.
         pub(crate) fn sample(&mut self, i: usize, dt_s: f64, read_mem: bool) -> GenericGpuStats {
             let d3dkmt = self.d3dkmt;
             let ad = &mut self.adapters[i];
@@ -1163,7 +1306,8 @@ mod imp {
                 ad.prev_nodes.clear();
                 ad.lost = ad.answered;
             }
-            GenericGpuStats { util, mem_used: ad.mem_used, mem_total: ad.mem_total, enc, dec }
+            let sm_mhz = if !ad.lost { d3dkmt.and_then(|d| ad.clock_node.and_then(|node| d.query_node_clock_mhz(ad.luid, node))) } else { None };
+            GenericGpuStats { util, mem_used: ad.mem_used, mem_total: ad.mem_total, enc, dec, sm_mhz }
         }
 
         /// Query cumulative WDDM `(running_time_100ns, committed_bytes)` using
@@ -1465,6 +1609,7 @@ mod imp {
                     valid_node_mask,
                     encode_mask: 0,
                     decode_mask: 0,
+                    clock_node: None,
                     mem_used,
                     mem_total,
                     prev_nodes: Vec::with_capacity(node_count as usize),
@@ -1498,7 +1643,7 @@ mod imp {
                 ad.prev_nodes.clear();
                 ad.lost = ad.answered;
             }
-            GenericGpuStats { util, mem_used: ad.mem_used, mem_total: ad.mem_total, enc: None, dec: None }
+            GenericGpuStats { util, mem_used: ad.mem_used, mem_total: ad.mem_total, enc: None, dec: None, sm_mhz: None }
         }
 
         /// Query cumulative WDDM `(running_time_100ns, committed_bytes)` using
@@ -1524,6 +1669,10 @@ mod tests {
         assert_eq!(std::mem::size_of::<D3dkmtCloseAdapter>(), 4);
         assert_eq!(std::mem::size_of::<D3dkmtAdapterAddress>(), 12);
         assert_eq!(std::mem::size_of::<D3dkmtNodeMetadata>(), 78);
+        assert_eq!(std::mem::size_of::<D3dkmtNodePerfData>(), 56);
+        assert_eq!(std::mem::offset_of!(D3dkmtNodePerfData, frequency), 8);
+        assert_eq!(std::mem::offset_of!(D3dkmtNodePerfData, max_frequency), 16);
+        assert_eq!(std::mem::offset_of!(D3dkmtNodePerfData, max_transition_latency), 48);
         assert_eq!(std::mem::offset_of!(D3dkmtSegmentInfoHead, commit_limit), 0);
         assert_eq!(std::mem::offset_of!(D3dkmtSegmentInfoHead, bytes_committed), 8);
         assert_eq!(std::mem::offset_of!(D3dkmtSegmentInfoHead, bytes_resident), 16);
@@ -1688,6 +1837,8 @@ mod tests {
         assert_eq!(vendor_name(VENDOR_QUALCOMM_ACPI), "qualcomm");
         assert_eq!(vendor_name(0x1AF4), "other");
         assert_eq!(clean_adapter_name("  AMD Radeon RX 7900 XTX  "), "AMD Radeon RX 7900 XTX");
+        assert_eq!(clean_adapter_name("Qualcomm(R) Adreno(TM) X2-90 GPU"), "Qualcomm Adreno X2-90");
+        assert_eq!(clean_adapter_name("Intel(R) UHD Graphics 770"), "Intel UHD Graphics 770");
         assert_eq!(clean_adapter_name("   "), "GPU");
         assert_eq!(clean_npu_name("Snapdragon(R) X2 Elite - X2E88100 - Qualcomm(R) Hexagon(TM) NPU"), "Qualcomm Hexagon NPU");
         assert_eq!(clean_npu_name("Intel(R) AI Boost"), "Intel AI Boost");
@@ -1696,6 +1847,25 @@ mod tests {
         let cleaned = clean_adapter_name(&long);
         assert!(cleaned.len() <= 63 && cleaned.is_char_boundary(cleaned.len()));
         assert_eq!(Luid { low_part: 0x0000_1234, high_part: 1 }.as_u64(), 0x0000_0001_0000_1234);
+
+        // WDDM engine classification (standard DXGK types + Qualcomm Adreno named nodes)
+        assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_3D, ""), NodeEngineKind::ThreeD);
+        assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_VIDEO_DECODE, ""), NodeEngineKind::VideoDecode);
+        assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_VIDEO_ENCODE, ""), NodeEngineKind::VideoEncode);
+        assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "Video Engine 1"), NodeEngineKind::VideoDecode);
+        assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "Video Engine 2"), NodeEngineKind::VideoDecode);
+        assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "Video Decode 0"), NodeEngineKind::VideoDecode);
+        assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "Video Encode 0"), NodeEngineKind::VideoEncode);
+        assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "Compute"), NodeEngineKind::Other);
+        assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "HW Rotator"), NodeEngineKind::Other);
+        assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "Decryption"), NodeEngineKind::Other);
+
+        // WDDM node clock Hz -> MHz conversion
+        assert_eq!(node_clock_mhz(0, 0), None);
+        assert_eq!(node_clock_mhz(0, 1_700_000_000), Some(0));
+        assert_eq!(node_clock_mhz(310_000_000, 1_700_000_000), Some(310));
+        assert_eq!(node_clock_mhz(1_950_000_000, 2_130_000_000), Some(1950));
+        assert_eq!(node_clock_mhz(38_092_800_000, 38_092_800_000), None);
 
         // Per-process WDDM GPU % delta
         assert_eq!(proc_gpu_pct(None, 1_000_000, false, 1.0), None);
