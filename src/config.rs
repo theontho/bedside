@@ -1076,15 +1076,18 @@ pub fn load_storage(path: &std::path::Path) -> io::Result<(Storage, StorageAuto)
 }
 
 /// Rewrite one `[hosts]` entry in `text` to set or clear `disconnected = true`,
-/// keeping every other key, comment and section as written.
-pub fn set_host_disconnected_text(text: &str, host: &str, disconnected: bool) -> String {
+/// keeping every other key, comment and section as written. Returns the new
+/// text and whether a matching `[hosts]` entry was found.
+pub fn set_host_disconnected_text(text: &str, host: &str, disconnected: bool) -> (String, bool) {
     let mut out: Vec<String> = Vec::new();
+    let mut found = false;
     let body = text.strip_suffix('\n').unwrap_or(text);
     for l in toml::lines(body).filter(|_| !text.is_empty()) {
         if l.section == "hosts"
             && let toml::Kind::Pair(k, v) = l.kind
             && k == host
         {
+            found = true;
             let comment = &l.text[l.code.len()..];
             let eq = l.code.find('=').unwrap_or(l.code.len());
             let lhs = l.code[..eq].trim_end();
@@ -1127,13 +1130,21 @@ pub fn set_host_disconnected_text(text: &str, host: &str, disconnected: bool) ->
     if !result.is_empty() {
         result.push('\n');
     }
-    result
+    (result, found)
 }
 
 /// Persist `disconnected` for `[hosts]` entry `host` in `path`, keeping
-/// comments, formatting and all other host keys intact.
-pub fn save_host_disconnected(path: &std::path::Path, host: &str, disconnected: bool) -> io::Result<()> {
-    edit_file(path, |text| set_host_disconnected_text(text, host, disconnected))
+/// comments, formatting and all other host keys intact. Returns `Ok(true)` if
+/// a matching `[hosts]` entry was found in `path`, or `Ok(false)` when the
+/// host is ad-hoc (not listed in `[hosts]`, so the change is session-only).
+pub fn save_host_disconnected(path: &std::path::Path, host: &str, disconnected: bool) -> io::Result<bool> {
+    let mut found = false;
+    edit_file(path, |text| {
+        let (new, hit) = set_host_disconnected_text(text, host, disconnected);
+        found = hit;
+        new
+    })?;
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -1644,22 +1655,28 @@ nas = "100.64.0.2:7777"  # simple
         assert!(apply(&mut Config::default(), "[hosts]\nx = { addr = \"1.2.3.4:7777\", disconnected = yes }\n").is_err());
 
         // set_host_disconnected_text toggles both inline-table and string hosts without losing comments/keys
-        let t1 = set_host_disconnected_text(raw, "minipc", true);
-        assert!(t1.contains("machine = \"gpu-box\", disconnected = true }") && t1.contains("# win"), "{t1}");
-        let t2 = set_host_disconnected_text(&t1, "lin-big", false);
-        assert!(t2.contains("lin-big = { addr = \"100.86.204.19:7777\", token = \"file:~/.config/bedside/keys/fleet\", machine = \"gpu-box\" }"), "{t2}");
-        let t3 = set_host_disconnected_text(&t2, "nas", true);
-        assert!(t3.contains("nas = { addr = \"100.64.0.2:7777\", disconnected = true }") && t3.contains("# simple"), "{t3}");
+        let (t1, found1) = set_host_disconnected_text(raw, "minipc", true);
+        assert!(found1 && t1.contains("machine = \"gpu-box\", disconnected = true }") && t1.contains("# win"), "{t1}");
+        let (t2, found2) = set_host_disconnected_text(&t1, "lin-big", false);
+        assert!(
+            found2 && t2.contains("lin-big = { addr = \"100.86.204.19:7777\", token = \"file:~/.config/bedside/keys/fleet\", machine = \"gpu-box\" }"),
+            "{t2}"
+        );
+        let (t3, found3) = set_host_disconnected_text(&t2, "nas", true);
+        assert!(found3 && t3.contains("nas = { addr = \"100.64.0.2:7777\", disconnected = true }") && t3.contains("# simple"), "{t3}");
+        let (_, found_missing) = set_host_disconnected_text(&t3, "ad-hoc:7777", true);
+        assert!(!found_missing);
 
         // save_host_disconnected persists atomically to disk and re-parses cleanly
         let td = crate::store::TmpDir::new("host-disc");
         let path = td.0.join("config.toml");
         std::fs::write(&path, raw).unwrap();
-        save_host_disconnected(&path, "nas", true).unwrap();
+        assert!(save_host_disconnected(&path, "nas", true).unwrap());
         let loaded = load(Some(path.to_str().unwrap())).unwrap();
         assert!(loaded.hosts.iter().find(|h| h.name == "nas").unwrap().disconnected);
-        save_host_disconnected(&path, "nas", false).unwrap();
+        assert!(save_host_disconnected(&path, "nas", false).unwrap());
         let loaded2 = load(Some(path.to_str().unwrap())).unwrap();
         assert!(!loaded2.hosts.iter().find(|h| h.name == "nas").unwrap().disconnected);
+        assert!(!save_host_disconnected(&path, "ad-hoc:7777", true).unwrap());
     }
 }

@@ -193,16 +193,24 @@ impl WallPlan {
         None
     }
 
-    /// True when this bucket has any whole-machine, CPU, APU, module or
-    /// battery power reading (not just discrete GPU board power).
+    /// True when this bucket has any whole-machine, CPU, APU, module, or
+    /// effective battery power reading (matching `WallPlan::eval`, where
+    /// discrete GPU power takes precedence over the battery fallback when no
+    /// system/CPU rail exists).
     #[inline]
     pub fn has_non_gpu_power(&self, get: impl Fn(usize) -> Option<f64>) -> bool {
-        self.p_sys.and_then(&get).is_some()
+        if self.p_sys.and_then(&get).is_some()
             || self.p_module.and_then(&get).is_some()
             || self.p_apu.and_then(&get).is_some()
             || self.p_cpu.and_then(&get).is_some()
             || self.p_pkg.and_then(&get).is_some()
-            || self.batt_w.and_then(&get).is_some_and(|bw| bw < -0.05 || (self.params.power_est.is_some() && self.cpu.and_then(&get).is_some()))
+        {
+            return true;
+        }
+        // Only count the battery fallback when no discrete GPU rail would
+        // preempt it in `WallPlan::eval`.
+        self.gpu_sum(&get).is_none()
+            && self.batt_w.and_then(&get).is_some_and(|bw| bw < -0.05 || (self.params.power_est.is_some() && self.cpu.and_then(&get).is_some()))
     }
 
     /// Sum of discrete GPU board power readings in this bucket, if any.

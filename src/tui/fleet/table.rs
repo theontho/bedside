@@ -1758,6 +1758,15 @@ mod tests {
         assert!(!e_full.gpu_only && (e_full.wh - 100.0).abs() < 1e-6, "{e_full:?}");
         assert!(e_gpu.gpu_only && (e_gpu.wh - 50.0).abs() < 1e-6, "GPU-only Wh should not add baseline/PSU: {e_gpu:?}");
 
+        // GPU board power + battery discharge (no CPU/system rail): WallPlan::eval
+        // picks GPU before battery fallback, so period energy must still be gpu_only.
+        let mut r_gpu_batt = mk_rf("g0.pw", 50.0);
+        let mut batt_s = mk_rf("batt.w", -30.0).series.remove(0);
+        batt_s.name = "batt.w".into();
+        r_gpu_batt.series.push(batt_s);
+        let e_gpu_batt = energy_of(&f.hosts[1].info, 1, &r_gpu_batt, start);
+        assert!(e_gpu_batt.gpu_only && (e_gpu_batt.wh - 50.0).abs() < 1e-6, "{e_gpu_batt:?}");
+
         f.hosts[0].energy = Some(e_full);
         f.hosts[1].energy = Some(e_gpu);
         f.period_on = true;

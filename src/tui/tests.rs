@@ -947,7 +947,7 @@ fn finish_connect_on_full_keeps_local_sampling_and_backoff() {
     });
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: socket.to_string_lossy().into_owned(), token: String::new() });
+    st.hosts.push(Host::new("local", &socket.to_string_lossy()));
     st.connect_host();
     assert!(st.status.contains("daemon is full") && st.local.is_some());
     let local = std::ptr::from_ref(st.local.as_deref().unwrap());
@@ -2990,4 +2990,29 @@ fn hosts_settings_overlay_disconnects_persists_and_skips_in_tab() {
     assert!(!st.hosts[2].disconnected && st.want_connect);
     let saved2 = std::fs::read_to_string(&cfg_path).unwrap();
     assert!(!saved2.contains("disconnected = true"), "{saved2}");
+
+    // Typing `H` and `D` inside Fleet `/` filter types characters instead of triggering shortcuts
+    st.toggle_fleet();
+    assert_eq!(st.view, View::Fleet);
+    assert!(st.on_keys(b"/HD\r"));
+    assert_eq!(st.overlay, Overlay::None);
+    assert_eq!(st.fleet.as_ref().unwrap().filter, "HD");
+    assert!(!st.hosts[1].disconnected && !st.hosts[2].disconnected);
+
+    // After closing Fleet, `?` -> `H` from an offline Host view shows Host status and `r` retries it
+    st.toggle_fleet();
+    assert_eq!(st.view, View::Host);
+    st.host_i = 1;
+    st.reconnect_at_ns = sys::mono_ns() + 5_000_000_000;
+    st.want_connect = false;
+    st.open_hosts();
+    let rows = st.hosts_rows(0);
+    assert_eq!(rows[1].status, "offline");
+    assert!(st.on_keys(b"r"));
+    assert!(st.want_connect && st.hosts_view.msg.contains("retrying"));
+
+    // Disconnecting an ad-hoc host (not in config.toml) reports session-only instead of saved
+    st.hosts.push(Host::new("adhoc:7777", "adhoc:7777"));
+    st.set_host_disconnected(3, true);
+    assert!(st.hosts_view.msg.contains("session only"), "{}", st.hosts_view.msg);
 }

@@ -325,7 +325,8 @@ impl<'c> State<'c> {
                     if self.local.is_some() { ("local".into(), true, false) } else { ("live".into(), true, false) }
                 } else if h.disconnected {
                     ("disconnected".into(), false, false)
-                } else if let Some(f) = self.fleet.as_ref()
+                } else if self.view == View::Fleet
+                    && let Some(f) = self.fleet.as_ref()
                     && idx < f.hosts_len()
                 {
                     f.host_status_summary(idx, privacy)
@@ -367,6 +368,10 @@ impl<'c> State<'c> {
         }
         let raw_name = self.hosts[idx].name.clone();
         let disp_name = masked(self.privacy, 1, "host ", idx + 1, &raw_name).into_owned();
+        if self.hosts[idx].disconnected == disc {
+            self.hosts_view.msg = if disc { format!("{disp_name} is already disconnected") } else { format!("{disp_name} is already enabled") };
+            return;
+        }
         self.hosts[idx].disconnected = disc;
         if let Some(f) = self.fleet.as_mut() {
             f.set_disconnected(idx, disc);
@@ -393,7 +398,8 @@ impl<'c> State<'c> {
         }
         let save_note = match self.persist_cfg.as_ref() {
             Some(path) => match crate::config::save_host_disconnected(path, &raw_name, disc) {
-                Ok(()) => " (saved)",
+                Ok(true) => " (saved)",
+                Ok(false) => " (session only)",
                 Err(e) => {
                     let msg = format!("{} {disp_name}; save failed: {e}", if disc { "disconnected" } else { "reconnecting" });
                     self.hosts_view.msg = msg.clone();

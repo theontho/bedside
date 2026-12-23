@@ -507,7 +507,9 @@ impl Fleet {
         if !h.is_live() && self.sibling_online(hi).is_some() {
             return true;
         }
-        h.state == HostState::Down && h.backoff_ms >= FLEET_OFFLINE_FOLD_MS
+        // Keep long-offline hosts folded during background retry attempts so
+        // they do not flicker back into the grid/table every 5 minutes.
+        matches!(h.state, HostState::Down | HostState::Connecting) && h.backoff_ms >= FLEET_OFFLINE_FOLD_MS
     }
 
     /// Hosts currently folded into the compact offline strip. Empty when `o`
@@ -542,11 +544,14 @@ impl Fleet {
             h.state = HostState::Disconnected;
             h.why.clear();
         } else {
+            h.conn = None;
+            h.opener.stop();
             h.backoff_ms = 0;
             h.reconnect_at_ns = 0;
             h.why.clear();
             h.state = HostState::Idle;
             if self.open && !h.dup {
+                h.opener = Opener::default();
                 h.start_connect(self.wake.as_ref());
             }
         }
@@ -722,6 +727,9 @@ impl Fleet {
         let mut changed = false;
         for hi in 0..self.hosts.len() {
             if self.hosts[hi].dup || self.hosts[hi].is_disconnected() {
+                // Drain any stopped in-flight opener so a late connection is
+                // dropped and closed promptly instead of sitting in the channel.
+                self.hosts[hi].opener.poll();
                 continue;
             }
             let sibling_live = self.sibling_online(hi).is_some();
@@ -2224,11 +2232,11 @@ pub(crate) mod tests {
     fn fleet_full_does_not_reset_backoff() {
         let mut f = Fleet::new(&hosts(&[("a", "127.0.0.1:1")]));
         let h = &mut f.hosts[0];
-        for wait in [1000, 2000, 4000, 8000, 10000, 10000] {
+        for wait in [2000, 4000, 8000, 16_000, 32_000, 64_000, 128_000, 256_000, 300_000, 300_000] {
             let (tx, rx) = std::sync::mpsc::channel();
             h.opener = Opener::fake(rx);
             tx.send(Err(ConnError::Server(bedside_client::ServerError::Full))).unwrap();
-            assert!(h.finish_connect());
+            assert!(h.finish_connect(false));
             assert_eq!(h.backoff_ms, wait);
             assert_eq!(h.why, "daemon is full");
             assert_eq!(h.state, HostState::Down);
@@ -3119,6 +3127,11 @@ pub(crate) mod tests {
         assert_eq!(f.folded_hosts(), vec![2, 3, 4]);
         assert_eq!(table::order(&f, 0), vec![0, 1]);
 
+        // Automatic background retry (`Connecting` with escalated backoff) stays folded
+        f.hosts[4].state = HostState::Connecting;
+        assert_eq!(f.folded_hosts(), vec![2, 3, 4]);
+        f.hosts[4].state = HostState::Down;
+
         // Cards draw compact offline strip with dual-boot & disconnected notes, zero clipping
         let mut s = Screen::default();
         for (w, h) in [(120, 30), (80, 24), (40, 12)] {
@@ -3159,9 +3172,15 @@ pub(crate) mod tests {
         f.set_disconnected(3, false);
         assert!(!f.hosts[3].disconnected);
         assert_eq!(f.hosts[3].state, HostState::Connecting);
-        // Manual disconnect stops it cleanly
+        // Manual disconnect stops it cleanly and tick() drains late stopped connections
+        let (a, mut b) = LocalStream::pair().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        f.hosts[3].opener = Opener::fake(rx);
         f.set_disconnected(3, true);
         assert_eq!(f.hosts[3].state, HostState::Disconnected);
         assert_eq!(f.hosts[3].reconnect_at_ns, 0);
+        tx.send(Ok(Conn::new(proto::Stream::Local(a)))).unwrap();
+        assert!(!f.tick() && f.hosts[3].conn.is_none());
+        assert_eq!(std::io::Read::read(&mut b, &mut [0u8; 8]).unwrap(), 0, "late connection closed on tick");
     }
 }

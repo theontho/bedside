@@ -216,12 +216,14 @@ impl<'c> State<'c> {
             // the fleet's cards, table and period view: sort keys, `/`
             // filter, `v` cards or table, `o` offline toggle, `e` periods, `d` period
             if self.fleet_keys() {
-                if k == b'H' {
+                let filtering = self.fleet.as_ref().is_some_and(|f| f.filter_edit);
+                if !filtering && k == b'H' {
                     self.open_hosts();
                     changed = true;
                     continue;
                 }
-                if k == b'D'
+                if !filtering
+                    && k == b'D'
                     && let Some(idx) = self.fleet.as_ref().and_then(|f| f.picked())
                 {
                     self.toggle_host_disconnected(idx);
@@ -519,7 +521,9 @@ impl<'c> State<'c> {
                 self.set_host_disconnected(idx, false);
             }
             b'r' | b'R' => {
-                if let Some(f) = self.fleet.as_mut() {
+                if self.view == View::Fleet
+                    && let Some(f) = self.fleet.as_mut()
+                {
                     let n = f.retry_now();
                     self.hosts_view.msg =
                         if n > 0 { format!("retrying {n} offline host{}", if n == 1 { "" } else { "s" }) } else { "no offline hosts to retry".into() };
