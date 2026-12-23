@@ -790,6 +790,50 @@ unused devices: <none>
         assert_eq!(sh.smart_temp("nvme0"), Some(41));
         assert_eq!(sh.smart_temp("disk1"), None);
 
+        // Verify direct set_smart + record_sample path used by Windows async SMART poller
+        let mut s2 = Sample::new();
+        sh.set_smart(
+            &mut reg,
+            vec![(
+                SmartHealth {
+                    dev: "disk1".into(),
+                    healthy: true,
+                    critical_warning: 0,
+                    temp_c: Some(36),
+                    wear_pct: Some(5),
+                    avail_spare: None,
+                    power_on_hours: Some(200),
+                    media_errors: Some(0),
+                },
+                false,
+            )],
+            false,
+        );
+        sh.record_sample(&mut s2);
+        assert_eq!(reg.find("d.disk1.health").map(|id| s2.get(id)), Some(0));
+        assert_eq!(reg.find("d.disk1.wear").map(|id| s2.get(id)), Some(5));
+        assert_eq!(reg.find("d.disk1.err").map(|id| s2.get(id)), Some(0));
+        assert_eq!(sh.smart_temp("disk1"), Some(36));
+        assert_eq!(sh.smart_temp("nvme0"), None);
+        // Restore nvme0 entry so assertions below remain unchanged
+        sh.set_smart(
+            &mut reg,
+            vec![(
+                SmartHealth {
+                    dev: "nvme0".into(),
+                    healthy: false,
+                    critical_warning: 0x04,
+                    temp_c: Some(41),
+                    wear_pct: Some(12),
+                    avail_spare: Some(95),
+                    power_on_hours: Some(500),
+                    media_errors: Some(2),
+                },
+                false,
+            )],
+            false,
+        );
+
         let mut info = String::new();
         sh.info(&mut info);
         assert!(info.contains("zfs.nas=ONLINE\n"), "{info}");
