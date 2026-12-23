@@ -118,7 +118,10 @@ fn folder(id: i32) -> Option<PathBuf> {
 
 /// Walk down from a machine known folder, refusing reparse points and
 /// writable ancestors before opening a descendant. Check the actual handle.
-fn protected_file(root: &Path, path: &Path, missing: State) -> Result<File, State> {
+/// When `read_content` is false, the leaf is opened for metadata only so a
+/// concurrent exclusive handle on an unread file (such as `bedside.exe`)
+/// cannot keep the check busy.
+fn protected_file(root: &Path, path: &Path, missing: State, read_content: bool) -> Result<File, State> {
     use std::os::windows::fs::MetadataExt;
     const READ_CONTROL_AND_ATTRIBUTES: u32 = 0x0002_0080;
     const BACKUP_SEMANTICS_AND_OPEN_REPARSE_POINT: u32 = 0x0220_0000;
@@ -127,9 +130,10 @@ fn protected_file(root: &Path, path: &Path, missing: State) -> Result<File, Stat
     let mut parts = relative.components();
     loop {
         let next = parts.next();
-        // Metadata-only opens do not request directory data access. Don't
-        // deny sharing on directories; the pinned leaf must not be writable.
-        let (access, share) = if next.is_some() {
+        // Metadata-only opens do not request directory/file data access. Don't
+        // deny sharing on directories or unread files; pinned content leaves
+        // must not be writable while hashed.
+        let (access, share) = if next.is_some() || !read_content {
             (READ_CONTROL_AND_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         } else {
             (GENERIC_READ, FILE_SHARE_READ)
@@ -166,7 +170,7 @@ pub(super) fn open_error(e: io::Error, missing: State) -> State {
 fn install_root() -> Result<PathBuf, State> {
     let root = folder(0x26).ok_or(State::Trust)?;
     let exe = std::env::current_exe().map_err(|_| State::Trust)?;
-    protected_file(&root, &exe, State::Trust)?;
+    protected_file(&root, &exe, State::Trust, false)?;
     Ok(root)
 }
 
@@ -233,9 +237,9 @@ pub(super) fn verified_module<T>(load: impl FnOnce(&mut [u8]) -> Result<T, State
         return Err(State::Driver);
     }
     let (system, path) = driver_path().ok_or(State::Trust)?;
-    pinned(protected_file(&system, &path, State::Driver)?, 136504, DRIVER, |_| Ok(()))?;
+    pinned(protected_file(&system, &path, State::Driver, true)?, 136504, DRIVER, |_| Ok(()))?;
     let path = root.join(r"bedside\PawnIO\AMDFamily17.bin");
-    pinned(protected_file(&root, &path, State::Module)?, 10652, AMD, load)
+    pinned(protected_file(&root, &path, State::Module, true)?, 10652, AMD, load)
 }
 
 #[cfg(test)]
@@ -268,10 +272,19 @@ mod tests {
         let public_read = format!("{strict}(A;;FRFX;;;BU)");
         assert!(accepts(&public_read, false));
         assert!(!accepts(&public_read, true));
+        // Inherit-only CREATOR OWNER and explicit deny ACEs are accepted.
+        assert!(accepts(&format!("{strict}(A;OICIIO;GA;;;CO)"), false));
+        assert!(accepts(&format!("{strict}(D;;FW;;;BU)"), false));
+        // TrustedInstaller owner is accepted on Program Files/DriverStore files, rejected on the device.
+        let ti = "O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+        assert!(accepts(ti, false));
+        assert!(!accepts(ti, true));
         assert!(!accepts("O:BUD:P(A;;FA;;;SY)", false));
         assert!(!accepts("O:SYD:NO_ACCESS_CONTROL", true));
         for ace in [
             "(A;;FW;;;BU)",
+            "(A;;0x4;;;BU)",
+            "(A;;0x40;;;BU)",
             "(A;;WD;;;AU)",
             "(A;;WO;;;WD)",
             "(A;;SD;;;BU)",

@@ -184,16 +184,97 @@ impl State {
     }
 }
 
+const SLEEP_TOLERANCE_NS: u64 = 50_000_000;
+
+/// Startup retry cadence in seconds. Transient driver startup stops after the
+/// initial ramp; sharing conflicts (`Busy`) keep retrying slowly at 60 s so a
+/// temporary external lock never leaves power disabled until a restart.
+pub(super) fn startup_retry_secs(state: State, attempt: usize) -> Option<u32> {
+    const RAMP: [u32; 6] = [1, 2, 4, 8, 16, 30];
+    match state {
+        State::Busy => Some(RAMP.get(attempt).copied().unwrap_or(60)),
+        State::Driver => RAMP.get(attempt).copied(),
+        _ => None,
+    }
+}
+
+/// Inspect a raw `RawSMBIOSData` buffer (`GetSystemFirmwareTable('RSMB', 0)`)
+/// for known virtualization vendors in Type 0 (BIOS) or Type 1 (System)
+/// strings. Returns false on missing/unparseable tables or bare-metal firmware.
+pub(super) fn smbios_is_vm(raw: &[u8]) -> bool {
+    const VM_MARKERS: &[&str] = &[
+        "vmware", "virtualbox", "innotek", "qemu", "bochs", "parallels", "xen", "bhyve", "kvm", "virtual machine", "amazon ec2", "google compute engine",
+        "openstack", "nutanix",
+    ];
+    if raw.len() < 8 {
+        return false;
+    }
+    let table_len = u32::from_le_bytes(raw[4..8].try_into().unwrap_or([0; 4])) as usize;
+    let table = &raw[8..raw.len().min(8usize.saturating_add(table_len))];
+    let mut pos = 0usize;
+    while pos + 4 <= table.len() {
+        let kind = table[pos];
+        let len = table[pos + 1] as usize;
+        if len < 4 || pos + len > table.len() {
+            break;
+        }
+        let formatted = &table[pos..pos + len];
+        let strings_start = pos + len;
+        // String section is a sequence of NUL-terminated strings ending in an
+        // extra NUL (or two NUL bytes when no strings exist).
+        let mut cursor = strings_start;
+        let mut strings: Vec<&[u8]> = Vec::new();
+        while cursor < table.len() {
+            if table[cursor] == 0 {
+                if cursor == strings_start {
+                    cursor = cursor.saturating_add(2);
+                } else {
+                    cursor += 1;
+                }
+                break;
+            }
+            let end = table[cursor..].iter().position(|&b| b == 0).map_or(table.len(), |i| cursor + i);
+            strings.push(&table[cursor..end]);
+            cursor = if end < table.len() { end + 1 } else { table.len() };
+        }
+        if matches!(kind, 0 | 1) {
+            for &idx_off in &[4usize, 5usize] {
+                if let Some(&str_idx) = formatted.get(idx_off)
+                    && str_idx > 0
+                    && let Some(bytes) = strings.get(usize::from(str_idx - 1))
+                {
+                    let lower = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+                    if VM_MARKERS.iter().any(|m| lower.contains(m)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if kind == 127 || cursor <= pos {
+            break;
+        }
+        pos = cursor;
+    }
+    false
+}
+
 #[derive(Default)]
 pub(super) struct Sampler {
     prev: Option<(Energy, u64)>,
 }
 
 impl Sampler {
-    pub fn sample(&mut self, energy: Energy, asleep_ns: u64) -> (State, Option<Power>) {
-        let old = self.prev.take().filter(|(_, sleep)| sleep.abs_diff(asleep_ns) <= 50_000_000);
+    pub fn sample(&mut self, energy: Energy, asleep_before_ns: u64, asleep_after_ns: u64) -> (State, Option<Power>) {
+        // Drop the sample and clear the baseline if sleep occurred while
+        // reading the MSRs, so a suspend-induced counter reset cannot look
+        // like a wrap.
+        if asleep_before_ns.abs_diff(asleep_after_ns) > SLEEP_TOLERANCE_NS {
+            self.prev = None;
+            return (State::Warming, None);
+        }
+        let old = self.prev.take().filter(|(_, sleep)| sleep.abs_diff(asleep_before_ns) <= SLEEP_TOLERANCE_NS);
         let power = old.as_ref().and_then(|(prev, _)| energy.delta(prev));
-        self.prev = Some((energy, asleep_ns));
+        self.prev = Some((energy, asleep_after_ns));
         let state = if power.is_some() {
             State::Active
         } else if old.is_none() {
@@ -265,7 +346,7 @@ pub fn decode(bytes: &[u8]) -> Option<Option<Power>> {
         return None;
     }
     let (mut package, mut cores) = (None, None);
-    for record in bytes[16..].chunks_exact(7) {
+    for record in bytes[16..].as_chunks::<7>().0 {
         let v = i32::from_le_bytes(record[3..].try_into().ok()?);
         if !(1..=MAX_TENTHS).contains(&v) {
             return None;
@@ -382,15 +463,19 @@ mod tests {
             package: Some(i as u32 * 65536),
             cores: if cores { vec![i as u32 * 32768] } else { Vec::new() },
         };
-        assert_eq!(s.sample(sample(1, true), 0), (State::Warming, None));
-        assert_eq!(s.sample(sample(2, true), 0), (State::Active, Power::new(2000, Some(10), Some(5))));
-        assert_eq!(s.sample(sample(3, false), 0), (State::Active, Power::new(3000, Some(10), None)));
-        assert_eq!(s.sample(sample(4, true), 0), (State::Active, Power::new(4000, Some(10), None)));
-        assert_eq!(s.sample(sample(5, true), 100_000_000), (State::Warming, None));
-        assert_eq!(s.sample(sample(6, true), 100_000_000).0, State::Active);
-        assert_eq!(s.sample(Energy::default(), 100_000_000), (State::Fault, None));
-        assert_eq!(s.sample(sample(8, true), 100_000_000), (State::Fault, None));
-        assert_eq!(s.sample(sample(9, true), 100_000_000).0, State::Active);
+        assert_eq!(s.sample(sample(1, true), 0, 0), (State::Warming, None));
+        assert_eq!(s.sample(sample(2, true), 0, 0), (State::Active, Power::new(2000, Some(10), Some(5))));
+        assert_eq!(s.sample(sample(3, false), 0, 0), (State::Active, Power::new(3000, Some(10), None)));
+        assert_eq!(s.sample(sample(4, true), 0, 0), (State::Active, Power::new(4000, Some(10), None)));
+        assert_eq!(s.sample(sample(5, true), 100_000_000, 100_000_000), (State::Warming, None));
+        assert_eq!(s.sample(sample(6, true), 100_000_000, 100_000_000).0, State::Active);
+        // Sleep occurring between before and after MSR reads drops the sample and resets baseline.
+        assert_eq!(s.sample(sample(7, true), 100_000_000, 250_000_000), (State::Warming, None));
+        assert_eq!(s.sample(sample(8, true), 250_000_000, 250_000_000), (State::Warming, None));
+        assert_eq!(s.sample(sample(9, true), 250_000_000, 250_000_000).0, State::Active);
+        assert_eq!(s.sample(Energy::default(), 250_000_000, 250_000_000), (State::Fault, None));
+        assert_eq!(s.sample(sample(11, true), 250_000_000, 250_000_000), (State::Fault, None));
+        assert_eq!(s.sample(sample(12, true), 250_000_000, 250_000_000).0, State::Active);
     }
 
     #[test]
@@ -416,8 +501,55 @@ mod tests {
         let mut sampler = Sampler::default();
         let prev = Energy { package: Some(4_293_921_609), exponent: 16, ..Default::default() };
         let next = Energy { package: Some(3_969_402), exponent: 16, ns: 1_009_315_600, ms: 1016, ..Default::default() };
-        assert_eq!(sampler.sample(prev, 0), (State::Warming, None));
-        assert_eq!(sampler.sample(next, 0), (State::Active, Power::new(1016, Some(758), None)));
+        assert_eq!(sampler.sample(prev, 0, 0), (State::Warming, None));
+        assert_eq!(sampler.sample(next, 0, 0), (State::Active, Power::new(1016, Some(758), None)));
+    }
+
+    #[test]
+    fn startup_retry_cadence_keeps_retrying_busy() {
+        assert_eq!(
+            (0..8).map(|i| startup_retry_secs(State::Busy, i)).collect::<Vec<_>>(),
+            vec![Some(1), Some(2), Some(4), Some(8), Some(16), Some(30), Some(60), Some(60)]
+        );
+        assert_eq!(
+            (0..8).map(|i| startup_retry_secs(State::Driver, i)).collect::<Vec<_>>(),
+            vec![Some(1), Some(2), Some(4), Some(8), Some(16), Some(30), None, None]
+        );
+        assert_eq!(startup_retry_secs(State::Trust, 0), None);
+        assert_eq!(startup_retry_secs(State::Module, 0), None);
+    }
+
+    #[test]
+    fn smbios_vm_vendor_detection() {
+        fn build_raw(records: &[(u8, &[&str])]) -> Vec<u8> {
+            let mut body = Vec::new();
+            for &(kind, strings) in records {
+                body.extend([kind, 6, 0, 0, if !strings.is_empty() { 1 } else { 0 }, if strings.len() > 1 { 2 } else { 0 }]);
+                if strings.is_empty() {
+                    body.extend([0, 0]);
+                } else {
+                    for s in strings {
+                        body.extend_from_slice(s.as_bytes());
+                        body.push(0);
+                    }
+                    body.push(0);
+                }
+            }
+            let mut raw = vec![0, 3, 3, 0];
+            raw.extend((body.len() as u32).to_le_bytes());
+            raw.extend(body);
+            raw
+        }
+
+        assert!(!smbios_is_vm(&[]));
+        assert!(!smbios_is_vm(&build_raw(&[
+            (0, &["American Megatrends International, LLC.", "F13"]),
+            (1, &["Gigabyte Technology Co., Ltd.", "B550I AORUS PRO AX"])
+        ])));
+        assert!(smbios_is_vm(&build_raw(&[(1, &["Microsoft Corporation", "Virtual Machine"])])));
+        assert!(smbios_is_vm(&build_raw(&[(0, &["SeaBIOS", "1.16"]), (1, &["QEMU", "Standard PC (Q35)"])])));
+        assert!(smbios_is_vm(&build_raw(&[(1, &["VMware, Inc.", "VMware Virtual Platform"])])));
+        assert!(smbios_is_vm(&build_raw(&[(0, &["innotek GmbH", "VirtualBox"])])));
     }
 
     #[test]
