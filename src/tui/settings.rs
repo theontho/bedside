@@ -3,19 +3,34 @@
 use super::*;
 
 impl<'c> State<'c> {
-    pub(super) fn cycle_net_iface(&mut self) {
-        self.hover = None;
+    /// All recorded interfaces selectable in the net box: physical NICs first,
+    /// then Tailscale, other VPNs, and virtual/other interfaces.
+    pub(super) fn net_ifaces(&self) -> Vec<String> {
         let mut ifaces: Vec<String> = Vec::new();
-        for kind_pass in 0..2 {
+        for kind_pass in 0..4 {
             for name in &self.dir.names {
                 let Some(ifn) = name.strip_prefix("n.").and_then(|x| x.strip_suffix(".rx")) else { continue };
+                if ifn.is_empty() {
+                    continue;
+                }
                 let k = self.iface_kind(ifn);
-                let ok = if kind_pass == 0 { matches!(k, "ether" | "wifi") } else { k == "tailscale" };
+                let ok = match kind_pass {
+                    0 => matches!(k, "ether" | "wifi"),
+                    1 => k == "tailscale",
+                    2 => k == "vpn",
+                    _ => !matches!(k, "ether" | "wifi" | "tailscale" | "vpn"),
+                };
                 if ok && !ifaces.iter().any(|x| x == ifn) {
                     ifaces.push(ifn.to_string());
                 }
             }
         }
+        ifaces
+    }
+
+    pub(super) fn cycle_net_iface(&mut self) {
+        self.hover = None;
+        let ifaces = self.net_ifaces();
         if ifaces.is_empty() {
             self.net_iface = None;
             return;
@@ -27,6 +42,19 @@ impl<'c> State<'c> {
                 _ => None,
             },
         };
+    }
+
+    /// Pin interface `idx` from [`Self::net_ifaces`], or unpin if already pinned.
+    pub(super) fn toggle_net_iface(&mut self, idx: usize) -> bool {
+        let ifaces = self.net_ifaces();
+        let Some(target) = ifaces.get(idx) else { return false };
+        self.hover = None;
+        if self.net_iface.as_deref() == Some(target.as_str()) {
+            self.net_iface = None;
+        } else {
+            self.net_iface = Some(target.clone());
+        }
+        true
     }
 
     pub(super) fn apply_preset(&mut self, p: u8) {

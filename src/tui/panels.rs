@@ -179,11 +179,14 @@ pub struct PanelState {
     pub hist_sort: u8,
     /// True when the latest `proc_box` frame rendered `top-procs` history or `units` (`view_len` owns scroll).
     custom_view_len: bool,
-    /// Full-screen solo `⁷sensors` interactive view state: scroll, sort and filter.
+    /// Full-screen solo `⁷sensors` interactive view state: scroll, sort, group, detail and filter.
     pub sensor_scroll: usize,
     pub sensor_visible: usize,
     pub sensor_total: usize,
     pub sensor_sort: SensorSort,
+    pub sensor_group: Option<String>,
+    pub sensor_groups: Vec<String>,
+    pub sensor_detailed: bool,
     pub sensor_filter: String,
     pub sensor_filter_edit: bool,
     sensor_typed: Typed,
@@ -265,6 +268,8 @@ impl PanelState {
         self.sensor_scroll = 0;
         self.sensor_visible = 0;
         self.sensor_total = 0;
+        self.sensor_group = None;
+        self.sensor_groups.clear();
         self.sensor_filter_edit = false;
     }
 
@@ -294,8 +299,37 @@ impl PanelState {
         true
     }
 
+    /// Select the active solo `⁷sensors` group by pill index (`0` = all, `1 + i` = `sensor_groups[i]`).
+    pub fn select_sensor_group_idx(&mut self, idx: usize) {
+        self.sensor_group = if idx == 0 { None } else { self.sensor_groups.get(idx - 1).cloned() };
+        self.sensor_scroll = 0;
+    }
+
+    /// Cycle solo `⁷sensors` group filter across `all` + populated groups.
+    pub fn cycle_sensor_group(&mut self, dir: isize) -> bool {
+        let mut groups: Vec<Option<&str>> = vec![None];
+        let show_all = self.sensor_detailed || !self.sensor_filter.is_empty();
+        for ent in &self.ents {
+            if !show_all && is_detailed_only_sensor(ent) {
+                continue;
+            }
+            let g = Some(ent.group.name());
+            if !groups.contains(&g) {
+                groups.push(g);
+            }
+        }
+        if groups.len() <= 2 {
+            return false;
+        }
+        let cur = groups.iter().position(|&g| g == self.sensor_group.as_deref()).unwrap_or(0);
+        let next = (cur as isize + dir).rem_euclid(groups.len() as isize) as usize;
+        self.sensor_group = groups[next].map(str::to_owned);
+        self.sensor_scroll = 0;
+        true
+    }
+
     /// Interactive keys for the full-screen solo `⁷sensors` view (`/` filter,
-    /// `s` sort cycle, `j`/`k` scroll).
+    /// `g`/`G` group filter, `d` simple/all toggle, `s` sort cycle, `j`/`k` scroll).
     pub fn on_sensor_key(&mut self, k: u8) -> bool {
         if self.sensor_filter_edit {
             return self.on_sensor_filter_key(k);
@@ -310,17 +344,29 @@ impl PanelState {
                 self.sensor_scroll = 0;
                 true
             }
+            b'd' => {
+                self.sensor_detailed = !self.sensor_detailed;
+                self.sensor_scroll = 0;
+                true
+            }
+            b'g' => self.cycle_sensor_group(1),
+            b'G' => self.cycle_sensor_group(-1),
             b'j' => self.sensor_nav(super::input::Nav::Down),
             b'k' => self.sensor_nav(super::input::Nav::Up),
             _ => false,
         }
     }
 
-    /// `Esc` inside solo `⁷sensors`: clears the filter first before exiting solo mode.
+    /// `Esc` inside solo `⁷sensors`: clears the `/` filter first, then resets
+    /// any active group filter back to `all`, before exiting solo mode.
     pub fn on_sensor_esc(&mut self) -> bool {
         if self.sensor_filter_edit || !self.sensor_filter.is_empty() {
             self.sensor_filter_edit = false;
             self.sensor_filter.clear();
+            self.sensor_scroll = 0;
+            return true;
+        }
+        if self.sensor_group.take().is_some() {
             self.sensor_scroll = 0;
             return true;
         }
@@ -1287,10 +1333,12 @@ enum Col {
     Pid,
     User,
     Cpu,
+    Gpu,
     Mem,
     Disk,
     Net,
     Energy,
+    Threads,
     Time,
 }
 
@@ -1344,7 +1392,7 @@ fn cpu_shown(o: &btheme::Opts, v: Option<f64>, cores: f64) -> Option<f64> {
 /// The process box: a header row and one row per process, sorted by the
 /// chosen key; the sort keys the host offers are tags in the top border,
 /// the scroll position in the bottom one.
-pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
+pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, solo: bool) {
     let loading = st.loading_msg();
     st.pv.want_procs = true;
     st.pv.custom_view_len = false;
@@ -1677,21 +1725,26 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
     // command lines come only where the daemon's proc_args allows
     let any_args = pv.rows.iter().any(|r| !r.args.is_empty());
     let net_data = pv.rows.iter().any(|r| r.rx.is_some() || r.tx.is_some());
-    // columns (right to left priority: what is dropped first when narrow)
-    let want: [(Col, usize, bool); 8] = [
+    let gpu_data = pv.rows.iter().any(|r| r.gpu.is_some());
+    let thr_data = pv.rows.iter().any(|r| r.threads > 0);
+    // columns (right to left priority: what is dropped first when narrow).
+    // Full-screen solo `⁶proc` reveals Gpu% and Thr columns when width allows.
+    let want: [(Col, usize, bool); 10] = [
         (Col::Pid, 8, !grouped), // Linux pids reach 7 digits; omitted in Group mode
         (Col::User, 9, cx.privacy == 0 && w_ >= 66),
         (Col::Cpu, 6, true),
+        (Col::Gpu, 6, solo && gpu_data && w_ >= 88),
         (Col::Mem, 7, true),
         (Col::Disk, 8, has(Key::Disk)),
         (Col::Net, 8, has(Key::Net) && (net_data || pv.key == Key::Net)),
         (Col::Energy, 7, has(Key::Energy)),
-        // TIME+ only when sorting by it or on wide boxes
-        (Col::Time, 10, has(Key::Time) && (pv.key == Key::Time || w_ >= 100)),
+        (Col::Threads, 5, solo && !grouped && thr_data && w_ >= 104),
+        // TIME+ only when sorting by it or on wide boxes (earlier in solo)
+        (Col::Time, 10, has(Key::Time) && (pv.key == Key::Time || w_ >= if solo { 86 } else { 100 })),
     ];
-    let mut on: [bool; 8] = want.map(|x| x.2);
+    let mut on: [bool; 10] = want.map(|x| x.2);
     const NAME_MIN: usize = 14;
-    const DROP_ORDER: [Col; 7] = [Col::Time, Col::User, Col::Net, Col::Disk, Col::Energy, Col::Pid, Col::Mem];
+    const DROP_ORDER: [Col; 9] = [Col::Threads, Col::Gpu, Col::Time, Col::User, Col::Net, Col::Disk, Col::Energy, Col::Pid, Col::Mem];
     loop {
         let used: usize = want.iter().zip(on).filter(|(_, o)| *o).map(|(x, _)| x.1).sum();
         if used + NAME_MIN <= w_ {
@@ -1749,6 +1802,8 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
                         "Cpu%Σ"
                     }
                 }
+                Col::Gpu => "Gpu%",
+                Col::Threads => "Thr",
                 Col::Time => "TIME+",
                 Col::Mem => {
                     if pv.mem_pct {
@@ -2836,8 +2891,8 @@ fn detail_extras(cx: &btop::Ctx, row: &procs::Row, e12span: f64) -> String {
 fn draw_metric_cols(
     s: &mut Screen,
     table_in: Reg,
-    want: &[(Col, usize, bool); 8],
-    on: &[bool; 8],
+    want: &[(Col, usize, bool); 10],
+    on: &[bool; 10],
     x0: usize,
     y: usize,
     row: &procs::Row,
@@ -2865,6 +2920,18 @@ fn draw_metric_cols(
                     None => sf!(24, "-"),
                 };
                 table_in.text_r(s, x + cw, y, &t, cx.pct_style(c.map(|v| v.min(100.0))));
+            }
+            Col::Gpu => {
+                let t = match row.gpu {
+                    Some(v) if v >= 100.0 => sf!(16, "{:.0}", v),
+                    Some(v) => sf!(16, "{:.1}", v),
+                    None => sf!(16, "-"),
+                };
+                table_in.text_r(s, x + cw, y, &t, cx.pct_style(row.gpu.map(|v| v.min(100.0))));
+            }
+            Col::Threads => {
+                let t = if row.threads > 0 { sf!(16, "{}", row.threads) } else { sf!(16, "-") };
+                table_in.text_r(s, x + cw, y, &t, cx.gtext());
             }
             Col::Time => {
                 let t = row.time.map_or_else(|| sf!(16, "-"), fmt_time);
@@ -3355,9 +3422,44 @@ enum SensorLine<'a> {
     Row { idx: usize, group_name: &'a str, group_ord: usize },
 }
 
+/// Whether a sensor reading is a repetitive low-level board/PMU/zone/rail
+/// entry hidden in solo `⁷sensors` Simple mode (shown with `d` All or when
+/// matching an active `/` search).
+pub(crate) fn is_detailed_only_sensor(ent: &Reading) -> bool {
+    let l = ent.label.as_str();
+    let trailing_num = |prefix: &str| l.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+    trailing_num("Power Manager ")
+        || trailing_num("Aux Power Manager ")
+        || trailing_num("Display Zone ")
+        || trailing_num("SoC Virtual ")
+        || trailing_num("Power Zone ")
+        || l.starts_with("Power Manager Buck")
+        || l.starts_with("Power Manager LDO")
+        || l.starts_with("Power Manager Switch")
+        || l.starts_with("Aux Power Rail")
+        || l.starts_with("Aux Power LDO")
+        || l.starts_with("Aux Power Switch")
+        || l.starts_with("Battery Rail")
+        || l.starts_with("CPU Core Rail")
+        || l.starts_with("GPU Rail")
+        || l.starts_with("SoC Rail")
+        || l.starts_with("PMU Die")
+}
+
+fn sensor_group_short(name: &str) -> &str {
+    match name {
+        "memory" => "mem",
+        "battery" => "batt",
+        "voltage" => "volt",
+        "current" => "curr",
+        other => other,
+    }
+}
+
 /// Full-screen interactive solo `⁷sensors` view: shows every sensor reading in
-/// a scrollable table with `/` live filtering, `s` sort (`group` / `hot` /
-/// `name`), temperature heat meters, and a scrollbar + range indicator.
+/// a scrollable table with clickable group tabs (`g`/`G`), Simple/All mode
+/// (`d`), `/` live filtering, `s` sort (`group` / `hot` / `name`), temperature
+/// heat meters, and a scrollbar + range indicator.
 fn sensors_box_solo(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
     let loading = st.loading_msg();
     st.pv.want_sensors = true;
@@ -3382,9 +3484,33 @@ fn sensors_box_solo(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
         return;
     }
 
-    let ents = &st.pv.ents;
     let needle = st.pv.sensor_filter.to_lowercase();
     let sort = st.pv.sensor_sort;
+    let detailed = st.pv.sensor_detailed;
+    // Active `/` search always scans all sensors so users can find buck/zone rails without toggling `d`.
+    let show_all = detailed || !needle.is_empty();
+    let hidden_detailed = st.pv.ents.iter().filter(|e| is_detailed_only_sensor(e)).count();
+
+    // Tally visible groups (before active group filter) for the clickable pill bar.
+    let mut group_pills: Vec<(String, usize)> = Vec::new();
+    let mut visible_total = 0usize;
+    for ent in &st.pv.ents {
+        if !show_all && is_detailed_only_sensor(ent) {
+            continue;
+        }
+        visible_total += 1;
+        let gn = ent.group.name();
+        if let Some(slot) = group_pills.iter_mut().find(|(g, _)| g == gn) {
+            slot.1 += 1;
+        } else {
+            group_pills.push((gn.to_owned(), 1));
+        }
+    }
+    st.pv.sensor_groups = group_pills.iter().map(|(g, _)| g.clone()).collect();
+    // If the previously selected group is no longer present, fall back to `all`.
+    let active_group = st.pv.sensor_group.clone().filter(|g| group_pills.iter().any(|(pg, _)| pg == g));
+    st.pv.sensor_group = active_group.clone();
+    let ents = &st.pv.ents;
 
     // Assign per-group 1-based ordinal for privacy >= 2 masking
     let mut group_counts: HashMap<&str, usize> = HashMap::new();
@@ -3396,6 +3522,14 @@ fn sensors_box_solo(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
             *c += 1;
             *c
         };
+        if !show_all && is_detailed_only_sensor(ent) {
+            continue;
+        }
+        if let Some(ref ag) = active_group
+            && gname != ag
+        {
+            continue;
+        }
         if !needle.is_empty() {
             let label_lc = if cx.privacy >= 2 { format!("{gname} {ord}") } else { ent.label.to_lowercase() };
             if !gname.to_lowercase().contains(&needle) && !label_lc.contains(&needle) {
@@ -3454,7 +3588,8 @@ fn sensors_box_solo(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
     }
 
     // Top-right border tags: filter badge first (so active filters stay visible
-    // even on narrow phones), then sort (clickable), then count.
+    // even on narrow phones), then sort (clickable), then Simple/All toggle
+    // (clickable when detailed sensors exist), then count.
     let mut end = r.w.saturating_sub(1);
     let min_x = 14usize;
     if !needle.is_empty() {
@@ -3473,13 +3608,68 @@ fn sensors_box_solo(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
             end = end.saturating_sub(w_drawn);
         }
     }
-    let cnt_lbl = if !needle.is_empty() { sf!(32, "{total_matched}/{total_all}") } else { sf!(32, "{total_all} sensors") };
+    if hidden_detailed > 0 {
+        let mode_lbl = if detailed { " all" } else { " simple" };
+        let det_segs: [Seg; 2] = [("d", cx.hi_st()), (mode_lbl, if detailed { cx.title_st() } else { cx.gtext() })];
+        let det_w = btop::tag_width(&det_segs);
+        if end > min_x + det_w {
+            let w_drawn = btop::tag_r(cx, s, r, end, 0, col, &det_segs, false);
+            if w_drawn > 0 {
+                st.hits.add(r.x + end - w_drawn, r.y, w_drawn, 1, Act::Key(b'd'));
+                end = end.saturating_sub(w_drawn);
+            }
+        }
+    }
+    let cnt_lbl = if total_matched != total_all { sf!(32, "{total_matched}/{total_all}") } else { sf!(32, "{total_all} sensors") };
     if end > min_x + ulen(&cnt_lbl) + 3 {
         btop::tag_r(cx, s, r, end, 0, col, &[(&cnt_lbl, cx.gtext())], false);
     }
 
-    let head = in_.r.h >= 3;
-    let body_y = usize::from(head);
+    // 1-row clickable group pill bar when multiple groups exist and height allows.
+    let show_pills = group_pills.len() > 1 && in_.r.h >= 4;
+    if show_pills {
+        let mut px = 0usize;
+        let max_w = in_.r.w;
+        // Build pill list `(act_idx, label, count, is_selected)`: `0` = all, `1 + i` = group_pills[i].
+        // On narrow screens put the active group right after `all` so it is always visible.
+        let mut ordered: Vec<(usize, &str, usize, bool)> = Vec::with_capacity(group_pills.len() + 1);
+        ordered.push((0, "all", visible_total, active_group.is_none()));
+        if max_w < 72
+            && let Some(ref ag) = active_group
+            && let Some((gi, (gn, cnt))) = group_pills.iter().enumerate().find(|(_, (g, _))| g == ag)
+        {
+            ordered.push((gi + 1, sensor_group_short(gn), *cnt, true));
+        }
+        for (gi, (gn, cnt)) in group_pills.iter().enumerate() {
+            if !ordered.iter().any(|(ai, _, _, _)| *ai == gi + 1) {
+                ordered.push((gi + 1, sensor_group_short(gn), *cnt, active_group.as_deref() == Some(gn.as_str())));
+            }
+        }
+        let show_counts = max_w >= 90;
+        for (act_idx, name, cnt, is_sel) in ordered {
+            let txt = match (is_sel, show_counts) {
+                (true, true) => sf!(24, "[{name}:{cnt}]"),
+                (true, false) => sf!(24, "[{name}]"),
+                (false, true) => sf!(24, "{name}:{cnt}"),
+                (false, false) => sf!(24, "{name}"),
+            };
+            let tw = ulen(&txt);
+            if px + tw > max_w {
+                break;
+            }
+            let sty = if is_sel { cx.hi_st() } else { cx.gtext() };
+            let used = in_.text(s, px, 0, &txt, sty);
+            if used > 0 {
+                st.hits.add(in_.r.x + px, in_.r.y, used, 1, Act::SensorGroup(act_idx));
+            }
+            px += used + 1;
+        }
+    }
+
+    let pill_h = usize::from(show_pills);
+    let head = in_.r.h >= pill_h + 3;
+    let head_y = pill_h;
+    let body_y = pill_h + usize::from(head);
     let body_h = in_.r.h.saturating_sub(body_y);
     st.pv.sensor_visible = body_h;
     st.pv.sensor_total = lines.len();
@@ -3506,17 +3696,21 @@ fn sensors_box_solo(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
     if head {
         let hst = cx.gtext();
         if show_group {
-            in_.text(s, x_grp, 0, cut("GROUP", group_w), hst);
+            in_.text(s, x_grp, head_y, cut("GROUP", group_w), hst);
         }
-        in_.text(s, x_lbl, 0, cut("SENSOR", label_w), hst);
-        in_.text_r(s, x_val_end.min(content_w), 0, "VALUE", hst);
+        in_.text(s, x_lbl, head_y, cut("SENSOR", label_w), hst);
+        in_.text_r(s, x_val_end.min(content_w), head_y, "VALUE", hst);
         if bar_w > 0 && x_bar < content_w {
-            in_.text(s, x_bar, 0, cut("LEVEL", bar_w), hst);
+            in_.text(s, x_bar, head_y, cut("LEVEL", bar_w), hst);
         }
     }
 
     if lines.is_empty() && body_h > 0 {
-        let msg = sf!(64, "no sensor matches \"{}\"", cut(&st.pv.sensor_filter, 32));
+        let msg = if st.pv.sensor_filter.is_empty() && !detailed && hidden_detailed > 0 {
+            sf!(64, "all sensors hidden in simple mode (press d for all)")
+        } else {
+            sf!(64, "no sensor matches \"{}\"", cut(&st.pv.sensor_filter, 32))
+        };
         in_.text(s, 0, body_y, &msg, cx.inactive());
     }
 
@@ -3637,7 +3831,7 @@ mod tests {
             s.resize(w, h);
             s.clear();
             s.clipped = 0;
-            proc_box(st, &btop::Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w, h });
+            proc_box(st, &btop::Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w, h }, false);
             assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
             (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
         };
@@ -3879,7 +4073,7 @@ mod tests {
             let mut s = Screen::default();
             s.resize(w, 14);
             let cx = btop::Ctx { bare, ..btop::Ctx::DEFAULT };
-            proc_box(st, &cx, &mut s, Rect { x: 0, y: 0, w, h: 14 });
+            proc_box(st, &cx, &mut s, Rect { x: 0, y: 0, w, h: 14 }, false);
             s.back.iter().map(|c| c.ch).collect::<String>()
         };
         assert!(!draw(&mut st, 90, false).contains("top 2/900"), "the plain list is the top rows");
@@ -4184,7 +4378,7 @@ mod tests {
             s.clear();
             s.clipped = 0;
             st.hits.clear();
-            proc_box(st, cx, &mut s, Rect { x: 0, y: 0, w, h });
+            proc_box(st, cx, &mut s, Rect { x: 0, y: 0, w, h }, false);
             assert_eq!(s.clipped, 0, "clipped at {w}x{h} privacy={} grouped={}", cx.privacy, st.pv.grouped);
             (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
         };
@@ -4279,7 +4473,7 @@ mod tests {
             s.clear();
             s.clipped = 0;
             st.hits.clear();
-            proc_box(st, &btop::Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w, h });
+            proc_box(st, &btop::Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w, h }, false);
             assert_eq!(s.clipped, 0);
             (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
         };

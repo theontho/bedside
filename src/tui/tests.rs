@@ -3189,3 +3189,248 @@ fn solo_panel_review_edge_cases_mobile_filter_menu_and_unavailable_host() {
     assert!(st.on_keys(b"M"));
     assert!(st.active_focus_panel(st.has_power()).is_some(), "M should focus an available panel");
 }
+
+#[test]
+fn solo_sensors_groups_and_simple_detailed_mode() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, true);
+    fake_panels(&mut st);
+    let payload = concat!(
+        "t=1\n\n",
+        "cpu\tPerformance Core 1\tC\t54.0\t-\n",
+        "gpu\tGPU Core 1\tC\t48.0\t-\n",
+        "fans\tSystem Fan\trpm\t1800\t5000\n",
+        "other\tPower Manager Peak\tC\t44.0\t-\n",
+        "other\tPower Manager 1\tC\t41.0\t-\n",
+        "other\tDisplay Peak\tC\t31.0\t-\n",
+        "other\tDisplay Zone 1\tC\t27.0\t-\n",
+        "power\tSystem Total\tW\t14.5\t-\n",
+        "power\tPower Manager Buck 1\tW\t0.35\t-\n",
+        "power\tAux Power Rail 1\tW\t0.20\t-\n",
+        "voltage\tDC Input\tV\t20.1\t-\n",
+        "voltage\tCPU Core Rail 1\tV\t0.92\t-\n",
+    );
+    st.pv.on_sensors(payload.as_bytes());
+
+    let draw_txt = |st: &mut State, w: usize, h: usize| {
+        let mut s = Screen::default();
+        s.resize(w, h);
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
+        (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
+    };
+
+    // Enter solo sensors: Simple mode hides repetitive buck/rail/zone/numbered-PMU noise
+    // while keeping Peak/Total/Core/Fan sensors.
+    assert!(st.on_keys(b"M") && st.on_keys(b"7"));
+    assert!(!st.pv.sensor_detailed);
+    let simple = draw_txt(&mut st, 120, 30);
+    assert!(simple.contains("Performance Core 1") && simple.contains("Power Manager Peak") && simple.contains("Display Peak"), "{simple}");
+    assert!(!simple.contains("Power Manager Buck 1") && !simple.contains("Display Zone 1") && !simple.contains("CPU Core Rail 1"), "{simple}");
+    assert!(simple.contains("simple") && simple.contains("[all:"), "{simple}");
+
+    // Active `/` search finds detailed-only sensors even while in Simple mode
+    assert!(st.on_keys(b"/buck\r"));
+    let search = draw_txt(&mut st, 120, 30);
+    assert!(search.contains("Power Manager Buck 1"), "{search}");
+    assert!(st.on_esc() && st.pv.sensor_filter.is_empty() && st.focus_panel == Some(btop::BOX_SENSORS));
+
+    // `d` toggles All mode so every detailed sensor is shown
+    assert!(st.on_keys(b"d") && st.pv.sensor_detailed);
+    let all_txt = draw_txt(&mut st, 120, 30);
+    assert!(all_txt.contains("Power Manager Buck 1") && all_txt.contains("Display Zone 1") && all_txt.contains("CPU Core Rail 1"), "{all_txt}");
+
+    // Click GPU group pill (`Act::SensorGroup(gpu_idx)`), then `g`/`G`, then Esc unwinds group -> solo
+    let gpu_idx = st.pv.sensor_groups.iter().position(|g| g == "gpu").expect("gpu in sensor_groups") + 1;
+    let gpu_hit = hit_of(&st, Act::SensorGroup(gpu_idx)).expect("gpu group pill hit");
+    let mut s = Screen::default();
+    s.resize(120, 30);
+    st.draw(&mut s);
+    assert!(click(&mut st, &mut s, gpu_hit.x + 1, gpu_hit.y));
+    assert_eq!(st.pv.sensor_group.as_deref(), Some("gpu"));
+    let gpu_only = draw_txt(&mut st, 120, 30);
+    assert!(gpu_only.contains("GPU Core 1") && !gpu_only.contains("Performance Core 1"), "{gpu_only}");
+    assert!(st.on_keys(b"g") && st.pv.sensor_group.as_deref() != Some("gpu"));
+    assert!(st.on_keys(b"G") && st.pv.sensor_group.as_deref() == Some("gpu"));
+
+    // Narrow & mobile viewports draw cleanly with zero clipping
+    for (w, h) in [(90, 24), (44, 36)] {
+        let _ = draw_txt(&mut st, w, h);
+    }
+
+    // First Esc resets group to `all`, second Esc exits solo
+    assert!(st.on_esc() && st.pv.sensor_group.is_none() && st.focus_panel == Some(btop::BOX_SENSORS));
+    assert!(st.on_esc() && st.focus_panel.is_none());
+}
+
+#[test]
+fn solo_cpu_net_and_proc_expanded_layouts() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, true);
+    fake_panels(&mut st);
+    // Populate GPU% and thread count on a process row to verify solo `⁶proc` extra columns
+    if let Some(first) = st.pv.rows.first_mut() {
+        first.gpu = Some(23.5);
+        first.threads = 14;
+    }
+
+    let draw_txt = |st: &mut State, w: usize, h: usize| {
+        let mut s = Screen::default();
+        s.resize(w, h);
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped at {w}x{h} focus={:?}", st.focus_panel);
+        (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
+    };
+
+    // 1) Solo `¹cpu`: telemetry strip renders cleanly at wide size and never clips when narrow
+    assert!(st.on_keys(b"M") && st.on_keys(b"1"));
+    let cpu_wide = draw_txt(&mut st, 160, 40);
+    assert!(cpu_wide.contains("CPU Telemetry"), "{cpu_wide}");
+    for (w, h) in [(90, 24), (44, 36)] {
+        let _ = draw_txt(&mut st, w, h);
+    }
+
+    // 2) Solo `⁴net`: clickable per-interface table pins and unpins the interface
+    assert!(st.on_keys(b"4"));
+    let net_wide = draw_txt(&mut st, 160, 40);
+    assert!(net_wide.contains("Interfaces") && net_wide.contains("IFACE"), "{net_wide}");
+    let if_hit = hit_of(&st, Act::NetIface(0)).expect("net interface row hit");
+    let mut s = Screen::default();
+    s.resize(160, 40);
+    st.draw(&mut s);
+    assert!(click(&mut st, &mut s, if_hit.x + 1, if_hit.y));
+    assert!(st.net_iface.is_some());
+    assert!(click(&mut st, &mut s, if_hit.x + 1, if_hit.y));
+    assert!(st.net_iface.is_none());
+    for (w, h) in [(90, 24), (44, 36)] {
+        let _ = draw_txt(&mut st, w, h);
+    }
+
+    // 3) Solo `⁶proc`: wide solo reveals Gpu% and Thr columns; narrow still draws without clipping
+    assert!(st.on_keys(b"6"));
+    let proc_wide = draw_txt(&mut st, 160, 40);
+    assert!(proc_wide.contains("Gpu%") && proc_wide.contains("23.5") && proc_wide.contains("Thr") && proc_wide.contains("14"), "{proc_wide}");
+    for (w, h) in [(90, 24), (44, 36)] {
+        let _ = draw_txt(&mut st, w, h);
+    }
+}
+
+#[test]
+fn solo_net_ifaces_includes_vpn_virtual_non_overlapping_and_paged() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+
+    // Populate 8 interfaces across every kind (ether, wifi, tailscale, vpn, virtual)
+    // with 1.00 MiB/s (1024 KiB/s) rates, GiB totals, and 15-char IPv4 addresses.
+    let if_specs: [(&str, &str, &str, f64, f64); 8] = [
+        ("eno1", "ether", "192.168.100.101", 1024.0, 512.0),
+        ("wlan0", "wifi", "192.168.100.102", 2048.0, 256.0),
+        ("tailscale0", "tailscale", "100.100.100.100", 1024.0, 128.0),
+        ("wg0", "vpn", "10.200.200.100", 1024.0, 64.0),
+        ("wg1", "vpn", "10.200.201.100", 512.0, 32.0),
+        ("br0", "virtual", "172.17.0.1", 1024.0, 16.0),
+        ("bond0", "virtual", "172.18.0.1", 256.0, 8.0),
+        ("vlan20", "virtual", "172.19.0.1", 128.0, 4.0),
+    ];
+
+    let mut info = st.info.as_str().to_string();
+    let mut series: Vec<(String, i64)> = vec![("cpu".into(), 1000)];
+    for &(name, kind, ip, rx_kib, tx_kib) in &if_specs {
+        if name != "eno1" {
+            info.push_str(&format!("if.{name}={kind}\n"));
+        }
+        info.push_str(&format!("addr.{name}={ip}\n"));
+        for (suf, val) in [("rx", rx_kib), ("tx", tx_kib), ("rxtot", 12_500.0), ("txtot", 6_250.0)] {
+            series.push((format!("n.{name}.{suf}"), (val * 100.0) as i64));
+        }
+    }
+    st.info.set(info.as_bytes());
+    st.dir.set_all(series.iter().map(|(n, _)| (n.as_str(), 100)));
+    for (i, (_, v)) in series.iter().enumerate() {
+        st.dir.vals[i] = *v;
+    }
+
+    // 1) All 8 recorded interfaces are enumerated in priority order, while aggregate
+    //    traffic (`derive`) still sums ONLY physical (`ether` + `wifi`) interfaces.
+    let listed = st.net_ifaces();
+    assert_eq!(listed, vec!["eno1", "wlan0", "tailscale0", "wg0", "wg1", "br0", "bond0", "vlan20"]);
+    let der = st.derive(&|n| st.dir.get(n));
+    assert_eq!(der.rx, Some((1024.0 + 2048.0) * 1024.0));
+    assert_eq!(der.tx, Some((512.0 + 256.0) * 1024.0));
+
+    let draw_rows = |st: &mut State, w: usize, h: usize| -> Vec<String> {
+        let mut s = Screen::default();
+        s.resize(w, h);
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
+        (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect()
+    };
+
+    assert!(st.on_keys(b"M") && st.on_keys(b"4"));
+
+    // 2) Non-overlapping columns at critical widths: box width 64 => tbl.r.w = 62,
+    //    66 => tbl.r.w = 64, 74 => tbl.r.w = 72, 80 => tbl.r.w = 78,
+    //    88 => tbl.r.w = 86, plus wide (92, 120, 160).
+    let _ = draw_rows(&mut st, 50, 36); // bare narrow mode: no clipping
+    let _ = draw_rows(&mut st, 60, 36); // bare narrow mode (< BARE_BELOW=64): no clipping
+    for w in [64, 66, 74, 80, 88, 92, 120, 160] {
+        let rows = draw_rows(&mut st, w, 36);
+        let wg0_row = rows.iter().find(|r| r.contains("wg0")).unwrap_or_else(|| panic!("wg0 missing at w={w}:\n{}", rows.join("\n")));
+        assert!(wg0_row.contains("vpn"), "TYPE 'vpn' overwritten at w={w}: {wg0_row:?}");
+        assert!(wg0_row.contains("1.00 MiB/s"), "RX rate overwritten at w={w}: {wg0_row:?}");
+        assert!(wg0_row.contains("64.0 KiB/s"), "TX rate overwritten at w={w}: {wg0_row:?}");
+        let ts_row = rows.iter().find(|r| r.contains("tailscale0")).unwrap_or_else(|| panic!("tailscale0 missing at w={w}"));
+        assert!(ts_row.contains("tailscale ") || ts_row.contains("tailscale│"), "TYPE 'tailscale' overwritten at w={w}: {ts_row:?}");
+        let br0_row = rows.iter().find(|r| r.contains("br0")).unwrap_or_else(|| panic!("br0 missing at w={w}"));
+        assert!(br0_row.contains("virtual "), "TYPE 'virtual' overwritten at w={w}: {br0_row:?}");
+        // When ADDR column is present, IPv4 text must have a space gap before RX/s
+        if rows.iter().any(|r| r.contains("ADDR")) {
+            let expected_ip = if w >= 92 { "10.200.200.100 " } else { "10.200.200.1" };
+            assert!(wg0_row.contains(expected_ip), "ADDR overwritten or missing gap at w={w}: {wg0_row:?}");
+            assert!(!wg0_row.contains("10.200.200.1.00"), "RX rate overwrote ADDR at w={w}: {wg0_row:?}");
+        }
+    }
+
+    // 3) Clicking a `vpn` (`wg0`, idx 3) and `virtual` (`br0`, idx 5) row pins and unpins it.
+    let mut s = Screen::default();
+    s.resize(140, 36);
+    st.draw(&mut s);
+    let wg0_hit = hit_of(&st, Act::NetIface(3)).expect("wg0 row hit");
+    assert!(click(&mut st, &mut s, wg0_hit.x + 1, wg0_hit.y));
+    assert_eq!(st.net_iface.as_deref(), Some("wg0"));
+    let br0_hit = hit_of(&st, Act::NetIface(5)).expect("br0 row hit");
+    assert!(click(&mut st, &mut s, br0_hit.x + 1, br0_hit.y));
+    assert_eq!(st.net_iface.as_deref(), Some("br0"));
+    assert!(click(&mut st, &mut s, br0_hit.x + 1, br0_hit.y));
+    assert_eq!(st.net_iface, None);
+
+    // 4) Paging on a short viewport (90x20: footer=1 => box h=19 => in_.r.h=17 => solo_tbl_h=5 => 3 visible rows):
+    //    cycling `i` to later interfaces pages the table so the pinned interface and its
+    //    click target are revealed.
+    let p1 = draw_rows(&mut st, 90, 20).join("\n");
+    assert!(p1.contains("1-3/8") && p1.contains("eno1") && !p1.contains("vlan20"), "{p1}");
+    assert!(hit_of(&st, Act::NetIface(7)).is_none());
+
+    // Cycle `i` 8 times to reach `vlan20` (index 7)
+    for _ in 0..8 {
+        assert!(st.on_keys(b"i"));
+    }
+    assert_eq!(st.net_iface.as_deref(), Some("vlan20"));
+    let p2 = draw_rows(&mut st, 90, 20).join("\n");
+    assert!(p2.contains("6-8/8") && p2.contains("▸ vlan20"), "{p2}");
+    let vlan_hit = hit_of(&st, Act::NetIface(7)).expect("paged vlan20 click target");
+    let mut s2 = Screen::default();
+    s2.resize(90, 20);
+    st.draw(&mut s2);
+    assert!(click(&mut st, &mut s2, vlan_hit.x + 1, vlan_hit.y));
+    assert_eq!(st.net_iface, None, "clicking paged row should unpin vlan20");
+
+    // Privacy level 2 preserves true 1-based interface numbering on later pages (`nic6..nic8`).
+    st.net_iface = Some("vlan20".into());
+    st.privacy = 2;
+    let p2_priv = draw_rows(&mut st, 90, 20).join("\n");
+    assert!(p2_priv.contains("▸ nic8") && !p2_priv.contains("nic1"), "{p2_priv}");
+}
