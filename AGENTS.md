@@ -25,6 +25,21 @@ shootout pages in `site/`.
   (build, size, footprint and storage measured against Zig) are in
   bedside-testlangs at `testlangs/rust/docs/DEV-NOTES.md`.
 
+## Local dev deploys by default
+
+After finishing code changes (features, fixes, or UI updates), build and deploy
+the updated release binary locally on this machine by default so the owner can
+test immediately without asking.
+
+- Atomically install the built binary to the active install path (e.g.,
+  `~/.local/bin/bedside` on macOS/Linux or `C:\Program Files\bedside\bin\bedside.exe`
+  on Windows), update any privileged helper binary when privileges are already
+  available (e.g., `/Library/PrivilegedHelperTools/bedside` via active
+  `sudo-session`, or Linux `bedside-read`/`bedside-smart`/`bedside-vcio`), and
+  restart the local daemon/service so the running `bedside` matches the new
+  build.
+- Skip only for docs-only changes or when explicitly asked not to deploy.
+
 ## Adding new hardware or OS support
 
 When adding or upgrading support for a hardware platform, SoC, GPU/NPU,
