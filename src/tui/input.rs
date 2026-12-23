@@ -251,6 +251,10 @@ pub enum Act {
     FleetSort(u8),
     /// toggle disconnect/reconnect for a host in the Hosts settings overlay
     HostToggle(usize),
+    /// toggle full-screen solo view for one host panel (`BOX_CPU`..`BOX_GPU`)
+    FocusPanel(usize),
+    /// exit full-screen solo panel view back to the multi-panel dashboard
+    UnfocusPanel,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

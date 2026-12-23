@@ -53,6 +53,7 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
     } else {
         vec![
             ("1-8", "toggle boxes (cpu mem disk net pwr proc sens gpu)"),
+            ("M  [ ]  click", "full-screen one panel (scroll/filter sensors, proc…) · Esc back"),
             ("+/-  h/l", "zoom history + recorded top procs · scroll · L live"),
             ("@", "go to a date or time in the history"),
             ("hover", "inspect any graph; zoomed: click, Enter, + zoom in there"),

@@ -55,6 +55,35 @@ impl Plan {
             (BOX_GPU, self.gpu),
         ]
     }
+
+    /// Set box `idx`'s rect.
+    pub fn set_box(&mut self, idx: usize, r: Rect) {
+        match idx {
+            BOX_CPU => self.cpu = r,
+            BOX_MEM => self.mem = r,
+            BOX_DISKS => self.disks = r,
+            BOX_NET => self.net = r,
+            BOX_POWER => self.power = r,
+            BOX_PROCS => self.procs = r,
+            BOX_SENSORS => self.sensors = r,
+            BOX_GPU => self.gpu = r,
+            _ => {}
+        }
+    }
+}
+
+/// Full-screen solo plan giving one panel (`BOX_CPU`..`BOX_GPU`) the entire
+/// viewport above the footer (or above the 3-row touch dock on phones).
+pub fn plan_solo(w: usize, h: usize, focus: usize) -> Plan {
+    let kind = kind_of(w, h);
+    if kind == Kind::Ticker {
+        return empty_plan(Kind::Ticker, h);
+    }
+    let avail = if touch_dock(w, h) { h - 3 } else { h.saturating_sub(1).max(1) };
+    let mut p = empty_plan(kind, avail);
+    p.page_h = avail;
+    p.set_box(focus, Rect { x: 0, y: 0, w, h: avail });
+    p
 }
 
 /// At most this many rows: no boxes, the unboxed summary lines (the ticker).
@@ -87,6 +116,8 @@ pub const BOX_SENSORS: usize = 6;
 pub const BOX_GPU: usize = 7;
 
 pub(super) const BOX_SUP: [&str; BOX_COUNT] = ["¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸"];
+
+pub(crate) const BOX_NAMES: [&str; BOX_COUNT] = ["cpu", "mem", "disks", "net", "power", "proc", "sensors", "gpu"];
 
 /// Which boxes exist on the host and the user's visibility choices (`1`–`8`,
 /// `panels` in `[btop]`). `show[i] == None` uses the default: every

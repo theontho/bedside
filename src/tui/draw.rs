@@ -282,6 +282,51 @@ impl State<'_> {
             input::hint_line(s, y, w, &segs, 1, Some(&mut self.hits));
             return;
         }
+        // Full-screen solo panel footer (`M`, `[`/`]`, or clicking a box title)
+        if let Some(focus) = self.active_focus_panel(self.has_power()) {
+            if focus == btop::BOX_SENSORS && self.pv.sensor_filter_edit {
+                let fl = sf!(96, "/{}▏ Enter keeps · Esc clears", self.pv.sensor_filter);
+                let segs = [Hint::new(&fl).styled(cx.hi_st())];
+                input::hint_line(s, y, w, &segs, 0, Some(&mut self.hits));
+                return;
+            }
+            let pname = btop::BOX_NAMES[focus];
+            let badge = sf!(24, "solo: {pname}");
+            let extra1 = match focus {
+                btop::BOX_SENSORS => Hint::act("/ filter", Act::Key(b'/')),
+                btop::BOX_NET => Hint::act(if self.net_sync { "s unsync" } else { "s sync" }, Act::Key(b's')),
+                btop::BOX_DISKS => Hint::act("I io", Act::Key(b'I')),
+                btop::BOX_PROCS => Hint::act("/ filter", Act::Key(b'/')),
+                _ => Hint::act("+", Act::Key(b'+')),
+            };
+            let extra2 = match focus {
+                btop::BOX_SENSORS => Hint::act("s sort", Act::Key(b's')),
+                btop::BOX_NET => Hint::act("i iface", Act::Key(b'i')),
+                btop::BOX_PROCS => Hint::act("t tree", Act::Key(b't')),
+                btop::BOX_DISKS => Hint::new(""),
+                _ => Hint::act("- zoom", Act::Key(b'-')),
+            };
+            let extra3 = match focus {
+                btop::BOX_SENSORS => Hint::new("↑↓ scroll"),
+                btop::BOX_PROCS => Hint::act("G group", Act::Key(b'G')),
+                _ => Hint::new(""),
+            };
+            let segs = [
+                Hint::act("Esc back", Act::UnfocusPanel).styled(cx.hi_st()),
+                Hint::new(&badge),
+                Hint::act("[", Act::Key(b'[')),
+                Hint::new("/").joined(),
+                Hint::act("]", Act::Key(b']')).joined(),
+                Hint::new(" panel").joined(),
+                Hint::new("1-8 switch"),
+                extra1,
+                extra2,
+                extra3,
+                Hint::act("? help", Act::Key(b'?')),
+            ];
+            input::hint_line(s, y, w, &segs, 0, Some(&mut self.hits));
+            return;
+        }
         if w < 72 {
             // Compact touch/phone footer: every key view and control fits in
             // ~45 columns with generous tap targets so no keyboard is needed.
@@ -326,6 +371,7 @@ impl State<'_> {
             Hint::act(if self.mode != Mode::Live { "@ go to" } else { "" }, Act::Key(b'@')),
             Hint::act(sync, Act::Key(b's')),
             Hint::new(panels_hint),
+            Hint::act("M solo", Act::Key(b'M')),
             Hint::act(if self.hosts.len() > 1 { "tab host" } else { "" }, Act::Key(b'\t')),
             Hint::act(if self.hosts.len() > 1 { "f fleet" } else { "" }, Act::Key(b'f')),
             Hint::act("b ports", Act::Key(b'b')),

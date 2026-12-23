@@ -106,7 +106,11 @@ pub(crate) fn draw(st: &mut State, cx: &Ctx, s: &mut Screen) {
     // the GPU lives in the CPU box (mirrored graph, GPU row and detail line)
     // unless its own box (`8`) is on
     let o = st.box_opts(has_power);
-    let p = plan_with(s.w, s.h, o);
+    let solo = st.active_focus_panel(has_power);
+    let p = match solo {
+        Some(idx) => plan_solo(s.w, s.h, idx),
+        None => plan_with(s.w, s.h, o),
+    };
     st.pv.want_procs = false;
     st.pv.want_sensors = false;
     let cx = &Ctx { bare: s.w < BARE_BELOW && p.kind == Kind::Narrow, ..*cx };
@@ -114,33 +118,51 @@ pub(crate) fn draw(st: &mut State, cx: &Ctx, s: &mut Screen) {
         st.vscroll = 0;
         return draw_ticker(st, cx, s);
     }
-    let (p, scrollbar) = paged_plan(s.w, s.h, o, p, cx.bare);
-    paged(st, cx, s, p, scrollbar, |st, cx, v| draw_boxes(st, cx, v, p));
+    let (p, scrollbar) = if solo.is_some() { (p, false) } else { paged_plan(s.w, s.h, o, p, cx.bare) };
+    paged(st, cx, s, p, scrollbar, |st, cx, v| draw_boxes(st, cx, v, p, solo));
     st.footer(cx, s, p.footer_y, s.w);
 }
 
-fn draw_boxes(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan) {
+fn draw_boxes(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan, solo: Option<usize>) {
     let mut hits = std::mem::take(&mut st.hits);
     let mut graphs = std::mem::take(&mut st.graphs);
+    // Register a clickable hit on each drawn box's top-left title tag (`¹cpu`,
+    // `⁷sensors`, etc.) so clicking any panel title zooms it full-screen (and
+    // clicking it again exits).
+    let add_title_hit = |hits: &mut Hits, num: usize, r: Rect| {
+        if r.w >= 6 && r.h >= 2 {
+            // `┐¹title┌`: 2 corners + 1 superscript + title length
+            let tw = 3 + ulen(BOX_NAMES[num]);
+            if 2 + tw < r.w {
+                hits.add(r.x + 2, r.y, tw, 1, Act::FocusPanel(num));
+            }
+        }
+    };
     {
         let st: &State = st;
         let pw = st.power(&|n| st.dir.get(n));
         if p.cpu.h > 0 {
+            add_title_hit(&mut hits, BOX_CPU, p.cpu);
             cpu_box(st, cx, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90), p.gpu.h == 0, &mut hits, &mut graphs);
         }
         if p.mem.h > 0 {
+            add_title_hit(&mut hits, BOX_MEM, p.mem);
             mem_box(st, cx, s, p.mem, &mut hits, &mut graphs);
         }
         if p.disks.h > 0 {
+            add_title_hit(&mut hits, BOX_DISKS, p.disks);
             disk_box(st, cx, s, p.disks, &mut hits, &mut graphs);
         }
         if p.net.h > 0 {
+            add_title_hit(&mut hits, BOX_NET, p.net);
             net_box(st, cx, s, p.net, &mut hits, &mut graphs);
         }
         if p.gpu.h > 0 {
+            add_title_hit(&mut hits, BOX_GPU, p.gpu);
             gpu_box(st, cx, s, p.gpu, &mut hits, &mut graphs);
         }
         if p.power.h > 0 {
+            add_title_hit(&mut hits, BOX_POWER, p.power);
             power_box(st, cx, s, p.power, &pw, &mut hits, &mut graphs);
         }
     }
@@ -148,9 +170,11 @@ fn draw_boxes(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan) {
     st.graphs = graphs;
     if p.procs.h > 0 {
         super::panels::proc_box(st, cx, s, p.procs);
+        add_title_hit(&mut st.hits, BOX_PROCS, p.procs);
     }
     if p.sensors.h > 0 {
-        super::panels::sensors_box(st, cx, s, p.sensors);
+        super::panels::sensors_box(st, cx, s, p.sensors, solo == Some(BOX_SENSORS));
+        add_title_hit(&mut st.hits, BOX_SENSORS, p.sensors);
     }
 }
 
