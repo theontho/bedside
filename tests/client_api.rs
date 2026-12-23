@@ -190,6 +190,18 @@ fn status_names_holders_without_displacing_any_of_64_subscriptions() {
     let _d = start_daemon(&s.0);
     let open = || Client::open(&sock(&s.0), None).unwrap();
     let mut held: Vec<_> = (0..64).map(|_| open().subscribe().unwrap()).collect();
+    // The daemon sees the last diagnostic client leave a moment after it did
+    // (through the pipe's bridge on Windows): until then Full is the right
+    // answer, which status and the TUI retry.
+    let open_diagnostic = || {
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            match Client::open(&sock(&s.0), None) {
+                Err(ConnError::Server(ServerError::Full)) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+                c => return c.unwrap(),
+            }
+        }
+    };
     let command = |args: &[&str]| {
         let mut cmd = Command::new(bin());
         cmd.args(args);
@@ -203,15 +215,15 @@ fn status_names_holders_without_displacing_any_of_64_subscriptions() {
     };
     // Once through the diagnostic hello, once refused at hello itself.
     for busy in [false, true] {
-        let _busy = busy.then(open);
+        let _busy = busy.then(open_diagnostic);
         assert_full(&["reload"]);
         #[cfg(feature = "storage")]
         assert_full(&["storage", "--target", "1G"]);
         assert_eq!(std::fs::read(s.0.join("config.toml")).unwrap(), b"");
     }
-    assert!(matches!(open().subscribe().err().unwrap().error(), ConnError::Server(ServerError::Full)));
+    assert!(matches!(open_diagnostic().subscribe().err().unwrap().error(), ConnError::Server(ServerError::Full)));
     // Another client has completed hello and not requested INFO yet.
-    let busy = open();
+    let busy = open_diagnostic();
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(350));
         drop(busy);
