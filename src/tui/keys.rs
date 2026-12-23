@@ -957,6 +957,16 @@ impl<'c> State<'c> {
                     false
                 }
             }
+            Act::SensorGroup(idx) => {
+                if self.view == View::Host && self.active_focus_panel(self.has_power()) == Some(btop::BOX_SENSORS) {
+                    self.pv.select_sensor_group_idx(idx);
+                    self.hover = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            Act::NetIface(idx) => self.toggle_net_iface(idx),
             Act::Procs => false,
             Act::ProcRow(pid) => {
                 self.pv.select_pid(pid);

@@ -143,7 +143,17 @@ fn draw_boxes(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan, solo: Option<us
         let pw = st.power(&|n| st.dir.get(n));
         if p.cpu.h > 0 {
             add_title_hit(&mut hits, BOX_CPU, p.cpu);
-            cpu_box(st, cx, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90), p.gpu.h == 0, &mut hits, &mut graphs);
+            cpu_box(
+                st,
+                cx,
+                s,
+                p.cpu,
+                p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90),
+                p.gpu.h == 0,
+                solo == Some(BOX_CPU),
+                &mut hits,
+                &mut graphs,
+            );
         }
         if p.mem.h > 0 {
             add_title_hit(&mut hits, BOX_MEM, p.mem);
@@ -155,7 +165,7 @@ fn draw_boxes(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan, solo: Option<us
         }
         if p.net.h > 0 {
             add_title_hit(&mut hits, BOX_NET, p.net);
-            net_box(st, cx, s, p.net, &mut hits, &mut graphs);
+            net_box(st, cx, s, p.net, solo == Some(BOX_NET), &mut hits, &mut graphs);
         }
         if p.gpu.h > 0 {
             add_title_hit(&mut hits, BOX_GPU, p.gpu);
@@ -169,7 +179,7 @@ fn draw_boxes(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan, solo: Option<us
     st.hits = hits;
     st.graphs = graphs;
     if p.procs.h > 0 {
-        super::panels::proc_box(st, cx, s, p.procs);
+        super::panels::proc_box(st, cx, s, p.procs, solo == Some(BOX_PROCS));
         add_title_hit(&mut st.hits, BOX_PROCS, p.procs);
     }
     if p.sensors.h > 0 {

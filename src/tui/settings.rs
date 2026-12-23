@@ -3,8 +3,8 @@
 use super::*;
 
 impl<'c> State<'c> {
-    pub(super) fn cycle_net_iface(&mut self) {
-        self.hover = None;
+    /// Interfaces selectable in the net box: physical NICs first, then Tailscale.
+    pub(super) fn net_ifaces(&self) -> Vec<String> {
         let mut ifaces: Vec<String> = Vec::new();
         for kind_pass in 0..2 {
             for name in &self.dir.names {
@@ -16,6 +16,12 @@ impl<'c> State<'c> {
                 }
             }
         }
+        ifaces
+    }
+
+    pub(super) fn cycle_net_iface(&mut self) {
+        self.hover = None;
+        let ifaces = self.net_ifaces();
         if ifaces.is_empty() {
             self.net_iface = None;
             return;
@@ -27,6 +33,19 @@ impl<'c> State<'c> {
                 _ => None,
             },
         };
+    }
+
+    /// Pin interface `idx` from [`Self::net_ifaces`], or unpin if already pinned.
+    pub(super) fn toggle_net_iface(&mut self, idx: usize) -> bool {
+        let ifaces = self.net_ifaces();
+        let Some(target) = ifaces.get(idx) else { return false };
+        self.hover = None;
+        if self.net_iface.as_deref() == Some(target.as_str()) {
+            self.net_iface = None;
+        } else {
+            self.net_iface = Some(target.clone());
+        }
+        true
     }
 
     pub(super) fn apply_preset(&mut self, p: u8) {

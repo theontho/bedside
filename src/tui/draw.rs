@@ -303,15 +303,19 @@ impl State<'_> {
                 _ => Hint::act("+", Act::Key(b'+')),
             };
             let extra2 = match focus {
-                btop::BOX_SENSORS => Hint::act("s sort", Act::Key(b's')),
+                btop::BOX_SENSORS => Hint::act("g group", Act::Key(b'g')),
                 btop::BOX_NET => Hint::act("i iface", Act::Key(b'i')),
                 btop::BOX_PROCS => Hint::act("t tree", Act::Key(b't')),
                 btop::BOX_DISKS => Hint::new(""),
                 _ => Hint::act("- zoom", Act::Key(b'-')),
             };
             let extra3 = match focus {
-                btop::BOX_SENSORS => Hint::new("↑↓ scroll"),
+                btop::BOX_SENSORS => Hint::act(if self.pv.sensor_detailed { "d simple" } else { "d all" }, Act::Key(b'd')),
                 btop::BOX_PROCS => Hint::act("G group", Act::Key(b'G')),
+                _ => Hint::new(""),
+            };
+            let extra4 = match focus {
+                btop::BOX_SENSORS => Hint::act("s sort", Act::Key(b's')),
                 _ => Hint::new(""),
             };
             let segs = [
@@ -325,6 +329,7 @@ impl State<'_> {
                 extra1,
                 extra2,
                 extra3,
+                extra4,
                 Hint::act("? help", Act::Key(b'?')),
             ];
             input::hint_line(s, y, w, &segs, 0, Some(&mut self.hits));

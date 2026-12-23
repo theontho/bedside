@@ -255,6 +255,10 @@ pub enum Act {
     FocusPanel(usize),
     /// exit full-screen solo panel view back to the multi-panel dashboard
     UnfocusPanel,
+    /// filter solo `⁷sensors` to one group (`0` = all groups, `1 + i` = `pv.sensor_groups[i]`)
+    SensorGroup(usize),
+    /// pin or unpin one network interface row in solo `⁴net`
+    NetIface(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

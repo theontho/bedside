@@ -3189,3 +3189,130 @@ fn solo_panel_review_edge_cases_mobile_filter_menu_and_unavailable_host() {
     assert!(st.on_keys(b"M"));
     assert!(st.active_focus_panel(st.has_power()).is_some(), "M should focus an available panel");
 }
+
+#[test]
+fn solo_sensors_groups_and_simple_detailed_mode() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, true);
+    fake_panels(&mut st);
+    let payload = concat!(
+        "t=1\n\n",
+        "cpu\tPerformance Core 1\tC\t54.0\t-\n",
+        "gpu\tGPU Core 1\tC\t48.0\t-\n",
+        "fans\tSystem Fan\trpm\t1800\t5000\n",
+        "other\tPower Manager Peak\tC\t44.0\t-\n",
+        "other\tPower Manager 1\tC\t41.0\t-\n",
+        "other\tDisplay Peak\tC\t31.0\t-\n",
+        "other\tDisplay Zone 1\tC\t27.0\t-\n",
+        "power\tSystem Total\tW\t14.5\t-\n",
+        "power\tPower Manager Buck 1\tW\t0.35\t-\n",
+        "power\tAux Power Rail 1\tW\t0.20\t-\n",
+        "voltage\tDC Input\tV\t20.1\t-\n",
+        "voltage\tCPU Core Rail 1\tV\t0.92\t-\n",
+    );
+    st.pv.on_sensors(payload.as_bytes());
+
+    let draw_txt = |st: &mut State, w: usize, h: usize| {
+        let mut s = Screen::default();
+        s.resize(w, h);
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
+        (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
+    };
+
+    // Enter solo sensors: Simple mode hides repetitive buck/rail/zone/numbered-PMU noise
+    // while keeping Peak/Total/Core/Fan sensors.
+    assert!(st.on_keys(b"M") && st.on_keys(b"7"));
+    assert!(!st.pv.sensor_detailed);
+    let simple = draw_txt(&mut st, 120, 30);
+    assert!(simple.contains("Performance Core 1") && simple.contains("Power Manager Peak") && simple.contains("Display Peak"), "{simple}");
+    assert!(!simple.contains("Power Manager Buck 1") && !simple.contains("Display Zone 1") && !simple.contains("CPU Core Rail 1"), "{simple}");
+    assert!(simple.contains("simple") && simple.contains("[all:"), "{simple}");
+
+    // Active `/` search finds detailed-only sensors even while in Simple mode
+    assert!(st.on_keys(b"/buck\r"));
+    let search = draw_txt(&mut st, 120, 30);
+    assert!(search.contains("Power Manager Buck 1"), "{search}");
+    assert!(st.on_esc() && st.pv.sensor_filter.is_empty() && st.focus_panel == Some(btop::BOX_SENSORS));
+
+    // `d` toggles All mode so every detailed sensor is shown
+    assert!(st.on_keys(b"d") && st.pv.sensor_detailed);
+    let all_txt = draw_txt(&mut st, 120, 30);
+    assert!(all_txt.contains("Power Manager Buck 1") && all_txt.contains("Display Zone 1") && all_txt.contains("CPU Core Rail 1"), "{all_txt}");
+
+    // Click GPU group pill (`Act::SensorGroup(gpu_idx)`), then `g`/`G`, then Esc unwinds group -> solo
+    let gpu_idx = st.pv.sensor_groups.iter().position(|g| g == "gpu").expect("gpu in sensor_groups") + 1;
+    let gpu_hit = hit_of(&st, Act::SensorGroup(gpu_idx)).expect("gpu group pill hit");
+    let mut s = Screen::default();
+    s.resize(120, 30);
+    st.draw(&mut s);
+    assert!(click(&mut st, &mut s, gpu_hit.x + 1, gpu_hit.y));
+    assert_eq!(st.pv.sensor_group.as_deref(), Some("gpu"));
+    let gpu_only = draw_txt(&mut st, 120, 30);
+    assert!(gpu_only.contains("GPU Core 1") && !gpu_only.contains("Performance Core 1"), "{gpu_only}");
+    assert!(st.on_keys(b"g") && st.pv.sensor_group.as_deref() != Some("gpu"));
+    assert!(st.on_keys(b"G") && st.pv.sensor_group.as_deref() == Some("gpu"));
+
+    // Narrow & mobile viewports draw cleanly with zero clipping
+    for (w, h) in [(90, 24), (44, 36)] {
+        let _ = draw_txt(&mut st, w, h);
+    }
+
+    // First Esc resets group to `all`, second Esc exits solo
+    assert!(st.on_esc() && st.pv.sensor_group.is_none() && st.focus_panel == Some(btop::BOX_SENSORS));
+    assert!(st.on_esc() && st.focus_panel.is_none());
+}
+
+#[test]
+fn solo_cpu_net_and_proc_expanded_layouts() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, true);
+    fake_panels(&mut st);
+    // Populate GPU% and thread count on a process row to verify solo `⁶proc` extra columns
+    if let Some(first) = st.pv.rows.first_mut() {
+        first.gpu = Some(23.5);
+        first.threads = 14;
+    }
+
+    let draw_txt = |st: &mut State, w: usize, h: usize| {
+        let mut s = Screen::default();
+        s.resize(w, h);
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped at {w}x{h} focus={:?}", st.focus_panel);
+        (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
+    };
+
+    // 1) Solo `¹cpu`: telemetry strip renders cleanly at wide size and never clips when narrow
+    assert!(st.on_keys(b"M") && st.on_keys(b"1"));
+    let cpu_wide = draw_txt(&mut st, 160, 40);
+    assert!(cpu_wide.contains("CPU Telemetry"), "{cpu_wide}");
+    for (w, h) in [(90, 24), (44, 36)] {
+        let _ = draw_txt(&mut st, w, h);
+    }
+
+    // 2) Solo `⁴net`: clickable per-interface table pins and unpins the interface
+    assert!(st.on_keys(b"4"));
+    let net_wide = draw_txt(&mut st, 160, 40);
+    assert!(net_wide.contains("Interfaces") && net_wide.contains("IFACE"), "{net_wide}");
+    let if_hit = hit_of(&st, Act::NetIface(0)).expect("net interface row hit");
+    let mut s = Screen::default();
+    s.resize(160, 40);
+    st.draw(&mut s);
+    assert!(click(&mut st, &mut s, if_hit.x + 1, if_hit.y));
+    assert!(st.net_iface.is_some());
+    assert!(click(&mut st, &mut s, if_hit.x + 1, if_hit.y));
+    assert!(st.net_iface.is_none());
+    for (w, h) in [(90, 24), (44, 36)] {
+        let _ = draw_txt(&mut st, w, h);
+    }
+
+    // 3) Solo `⁶proc`: wide solo reveals Gpu% and Thr columns; narrow still draws without clipping
+    assert!(st.on_keys(b"6"));
+    let proc_wide = draw_txt(&mut st, 160, 40);
+    assert!(proc_wide.contains("Gpu%") && proc_wide.contains("23.5") && proc_wide.contains("Thr") && proc_wide.contains("14"), "{proc_wide}");
+    for (w, h) in [(90, 24), (44, 36)] {
+        let _ = draw_txt(&mut st, w, h);
+    }
+}
