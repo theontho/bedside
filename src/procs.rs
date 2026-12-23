@@ -3857,8 +3857,10 @@ mod tests {
         assert_eq!(fd_id(&s.prev[&100].stat_fd), st100);
         assert_eq!(fd_id(&s.prev[&100].io_fd), io100);
         assert_eq!(s.list.iter().find(|p| p.pid == 100).unwrap().rd, Some(2048.0));
-        // a process that is gone: its fds close after the next scan
-        std::fs::remove_dir_all(root.join("100")).unwrap();
+        // a process that is gone: its fds close after the next scan; rename
+        // instead of unlinking so the inodes stay allocated until cleanup and
+        // cannot be recycled by a parallel test before fd_is() checks them
+        std::fs::rename(root.join("100"), root.join("gone-100")).unwrap();
         s.scan(5000 * ms, None);
         assert_eq!(s.list.len(), 1);
         assert_eq!(s.open_fds, 2);
