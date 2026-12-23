@@ -735,7 +735,7 @@ impl<'a> Daemon<'a> {
                 // over the output cap: only write until the client catches up;
                 // after its EOF there is nothing more to read, and while its
                 // requests are held back nothing is
-                events: if c.pending() > MAX_OUT || c.eof || c.held_ns != 0 { 0 } else { crate::sys::POLLIN }
+                events: if c.output_blocked() || c.eof || c.held_ns != 0 { 0 } else { crate::sys::POLLIN }
                     | if c.pending() > 0 { crate::sys::POLLOUT } else { 0 },
                 revents: 0,
             }));
@@ -917,7 +917,7 @@ impl<'a> Daemon<'a> {
                 continue;
             }
             // a subscriber that stopped reading
-            if self.clients[i].pending() > MAX_OUT {
+            if self.clients[i].output_blocked() {
                 self.clients[i].dead = true;
                 continue;
             }

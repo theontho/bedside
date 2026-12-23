@@ -75,6 +75,22 @@ pub fn open(addr: &str) -> io::Result<Conn> {
     bedside_client::auth::run(cn, bedside_client::auth::Handshake::with_key(None), ms(5000)).map_err(io::Error::from)
 }
 
+/// Administrative operations, including their planning reads, must stay
+/// on the configured daemon even if its pipe is missing or its hello fails.
+pub fn open_exact(addr: &str) -> io::Result<Conn> {
+    #[cfg(windows)]
+    if let Addr::Local(path) = self::addr(addr)? {
+        let cn = Conn::new(Stream::Local(LocalStream::connect_exact(path)?));
+        return bedside_client::auth::handshake(cn, None, ms(5000)).map_err(io::Error::from);
+    }
+    open(addr)
+}
+
+#[cfg(all(windows, any(feature = "storage", feature = "tui")))]
+pub fn system_pipe(addr: &str) -> bool {
+    matches!(self::addr(addr), Ok(Addr::Local(p)) if LocalStream::is_system_address(&p))
+}
+
 /// An error of [`open`] that says a daemon answered in another protocol
 /// version: one runs there, so this is not "no daemon".
 pub fn is_version_error(e: &io::Error) -> bool {

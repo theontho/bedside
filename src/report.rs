@@ -1808,6 +1808,12 @@ pub fn add_mark(cfg: &Config, text: Option<&str>) -> io::Result<()> {
     if text.is_empty() {
         return Err(bad_args("mark: say what to note (bedside mark \"new kernel\")".into()));
     }
+    #[cfg(windows)]
+    let mut src = match proto::open_exact(&cfg.socket) {
+        Ok(cn) => Source::from_daemon(cfg, (&cfg.socket, ""), cn)?,
+        Err(e) => return Err(io::Error::new(e.kind(), format!("cannot add mark on {}: {e}", cfg.socket))),
+    };
+    #[cfg(unix)]
     let mut src = Source::open_unlisted(cfg, None)?;
     let Some(cn) = &mut src.conn else {
         elog!("no daemon at {}: it keeps the marks", cfg.socket);

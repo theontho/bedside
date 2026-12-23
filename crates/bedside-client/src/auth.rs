@@ -574,7 +574,7 @@ pub fn run(cn: Conn, hs: Handshake, timeout: Option<Duration>) -> Result<Conn, C
         }
         let pipe = match crate::transport::LocalStream::connect_system() {
             Ok(pipe) => pipe,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return first,
+            Err(e) if crate::win::pipe::fallback_unavailable(&e) => return first,
             Err(e) => return Err(e.into()),
         };
         let cn = Conn::new(crate::transport::Stream::Local(pipe));

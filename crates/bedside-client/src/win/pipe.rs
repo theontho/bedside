@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 const PREFIX: &str = r"\\.\pipe\";
-pub(crate) const SYSTEM_PIPE: &str = r"\\.\pipe\bedside-system";
+const SYSTEM_PIPE: &str = r"\\.\pipe\bedside-system";
 // READ_CONTROL | SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA |
 // FILE_WRITE_DATA. GENERIC_WRITE would also grant FILE_CREATE_PIPE_INSTANCE.
 const CLIENT_ACCESS: u32 = 0x0012_0083;
@@ -59,6 +59,12 @@ pub fn pipe_name(addr: &str) -> String {
 pub fn default_name() -> String {
     let who = super::my_sid().unwrap_or_else(|| std::env::var("USERNAME").unwrap_or_default());
     format!("{PREFIX}bedside-{who}")
+}
+
+// A missing service, an older admin-only service or an untrusted pipe
+// owner cannot turn an automatic probe into a different user-facing error.
+pub(crate) fn fallback_unavailable(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied)
 }
 
 fn last_error() -> u32 {
@@ -192,7 +198,10 @@ enum Endpoint {
 }
 
 impl LocalStream {
-    fn connect_exact(name: &str) -> io::Result<LocalStream> {
+    fn open_handle(name: &str) -> io::Result<Handle> {
+        #[cfg(test)]
+        let w = super::wide(tests::scratch_address(name));
+        #[cfg(not(test))]
         let w = super::wide(name);
         let mut tries = 0;
         let h = loop {
@@ -224,15 +233,14 @@ impl LocalStream {
             return Err(os_err(e));
         };
         check_owner(&h, name)?;
+        Ok(h)
+    }
+
+    fn open_pipe(name: &str) -> io::Result<Self> {
+        let h = Self::open_handle(name)?;
         let (a, b) = tcp_pair()?;
         bridge(h, b, None)?;
-        let endpoint = if name.eq_ignore_ascii_case(SYSTEM_PIPE) {
-            Endpoint::System
-        } else if name.eq_ignore_ascii_case(&default_name()) {
-            Endpoint::User
-        } else {
-            Endpoint::Other
-        };
+        let endpoint = if name.eq_ignore_ascii_case(SYSTEM_PIPE) { Endpoint::System } else { Endpoint::Other };
         Ok(LocalStream(a, endpoint))
     }
 
@@ -243,20 +251,28 @@ impl LocalStream {
     /// `--system` Windows Service is running and accessible to this token.
     pub fn connect(addr: impl AsRef<Path>) -> io::Result<LocalStream> {
         let name = pipe_name(&addr.as_ref().to_string_lossy());
-        if name.eq_ignore_ascii_case(SYSTEM_PIPE) {
-            return Self::connect_system();
+        if !name.eq_ignore_ascii_case(&default_name()) {
+            return Self::connect_exact(name);
         }
-        match Self::connect_exact(&name) {
-            Ok(s) => Ok(s),
-            Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) && name.eq_ignore_ascii_case(&default_name()) => {
-                Self::connect_system().map_err(|err| if err.kind() == io::ErrorKind::NotFound { e } else { err })
+        match Self::open_pipe(&name) {
+            Ok(Self(stream, _)) => Ok(Self(stream, Endpoint::User)),
+            Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
+                Self::connect_system().map_err(|err| if fallback_unavailable(&err) { e } else { err })
             }
             Err(e) => Err(e),
         }
     }
 
+    /// Use only the configured pipe, even if the hello fails. For operations
+    /// that must never switch from a user's daemon to the system service.
+    #[doc(hidden)]
+    pub fn connect_exact(addr: impl AsRef<Path>) -> io::Result<Self> {
+        let name = pipe_name(&addr.as_ref().to_string_lossy());
+        if name.eq_ignore_ascii_case(SYSTEM_PIPE) { Self::connect_system() } else { Self::open_pipe(&name) }
+    }
+
     pub(crate) fn connect_system() -> io::Result<Self> {
-        Self::connect_exact(SYSTEM_PIPE).map_err(|e| {
+        Self::open_pipe(SYSTEM_PIPE).map_err(|e| {
             if e.kind() == io::ErrorKind::PermissionDenied {
                 io::Error::new(e.kind(), format!("a bedside system service is running but this account can't open its pipe: {e}"))
             } else {
@@ -267,6 +283,12 @@ impl LocalStream {
 
     pub(crate) fn is_user_pipe(&self) -> bool {
         matches!(self.1, Endpoint::User)
+    }
+
+    /// Is this the well-known system address, not the user default?
+    #[doc(hidden)]
+    pub fn is_system_address(addr: impl AsRef<Path>) -> bool {
+        pipe_name(&addr.as_ref().to_string_lossy()).eq_ignore_ascii_case(SYSTEM_PIPE)
     }
 
     /// The system service address, including after automatic fallback.
@@ -386,16 +408,31 @@ impl Drop for Sd {
 impl Sd {
     fn for_listener(shared: bool) -> io::Result<Sd> {
         let sid = super::my_sid().ok_or_else(|| io::Error::other("cannot read this user's SID"))?;
-        let sddl = super::wide(if shared {
+        let sddl = if shared {
             // The kernel rejects remote opens independently of the logon type.
-            format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{CLIENT_ACCESS:08x};;;AU)S:(ML;;NWNR;;;ME)")
+            let owner = "O:SY";
+            // Scratch tests cannot assign SYSTEM ownership from a user token.
+            #[cfg(test)]
+            let owner = if sid == "S-1-5-18" {
+                owner
+            } else if tests::elevated() {
+                "O:BA"
+            } else {
+                ""
+            };
+            format!("{owner}D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{CLIENT_ACCESS:08x};;;AU)S:(ML;;NWNR;;;ME)")
         } else if sid == "S-1-5-18" {
             // When the daemon runs as LocalSystem (Windows Service), allow
             // local Administrators to reach its named pipe as well.
             "D:P(A;;GA;;;SY)(A;;GA;;;BA)".to_string()
         } else {
             format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})")
-        });
+        };
+        Self::from_sddl(&sddl)
+    }
+
+    fn from_sddl(sddl: &str) -> io::Result<Sd> {
+        let sddl = super::wide(sddl);
         let mut sd = null_mut();
         // SAFETY: sddl is NUL-terminated; sd receives a LocalAlloc'd block.
         if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
@@ -429,10 +466,11 @@ struct Slots(Arc<Mutex<Vec<std::sync::Weak<Slot>>>>);
 struct Slot(String);
 
 impl Slots {
-    fn take(&self, sid: String) -> Option<Arc<Slot>> {
+    fn take(&self, sid: String, per_sid: usize) -> Option<Arc<Slot>> {
         let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
         slots.retain(|s| s.strong_count() != 0);
-        if slots.len() >= 32 || slots.iter().filter_map(|s| s.upgrade()).filter(|s| s.0 == sid).count() >= 8 {
+        let limit = if sid.is_empty() { 2 } else { per_sid };
+        if slots.len() >= 32 || slots.iter().filter_map(|s| s.upgrade()).filter(|s| s.0 == sid).count() >= limit {
             return None;
         }
         let slot = Arc::new(Slot(sid));
@@ -493,6 +531,15 @@ fn identify(pipe: &Handle) -> Option<(String, bool)> {
     Some((sid, enabled(BUILTIN_ADMINISTRATORS) || enabled(LOCAL_SYSTEM)))
 }
 
+// Before admission there is no Conn yet. A tiny error fits in the empty
+// pipe buffer; never hold the listener waiting for a client to drain it.
+fn refuse_full(pipe: &Handle, stop: &Handle) {
+    let Ok(ev) = event() else { return };
+    let mut frame = Vec::new();
+    bedside_proto::frame(&mut frame, bedside_proto::resp::ERR, b"Full");
+    let _ = pipe_io(pipe, &ev, stop, false, frame.as_mut_ptr(), frame.len(), 0);
+}
+
 fn enqueue(pipe: Handle, endpoint: Endpoint, prefix: &[u8], tx: &mpsc::Sender<LocalStream>, mut poke: &TcpStream) {
     let Ok((a, mut b)) = tcp_pair() else { return };
     let slot = match &endpoint {
@@ -517,19 +564,19 @@ impl LocalListener {
     /// Create the pipe for `addr` ([`pipe_name`]), open to this user and
     /// SYSTEM only; fails when another program holds the name.
     pub fn bind(addr: impl AsRef<Path>) -> io::Result<LocalListener> {
-        Self::listen(addr.as_ref(), false)
+        Self::listen(addr.as_ref(), None)
     }
 
     /// Opt in to authenticated local readers when running as LocalSystem.
     /// Callers must enforce `LocalStream::read_only` on every request.
     #[doc(hidden)]
-    pub fn bind_daemon(addr: impl AsRef<Path>) -> io::Result<LocalListener> {
-        Self::listen(addr.as_ref(), super::my_sid().as_deref() == Some("S-1-5-18"))
+    pub fn bind_daemon(addr: impl AsRef<Path>, log_drop: fn(&str)) -> io::Result<LocalListener> {
+        Self::listen(addr.as_ref(), (super::my_sid().as_deref() == Some("S-1-5-18")).then_some(log_drop))
     }
 
-    fn listen(addr: &Path, shared: bool) -> io::Result<LocalListener> {
+    fn listen(addr: &Path, shared: Option<fn(&str)>) -> io::Result<LocalListener> {
         let name = pipe_name(&addr.to_string_lossy());
-        let sd = Sd::for_listener(shared)?;
+        let sd = Sd::for_listener(shared.is_some())?;
         let first = create_instance(&name, &sd, true)?;
         let (notify, poke) = tcp_pair()?;
         let (tx, rx) = mpsc::channel();
@@ -568,12 +615,13 @@ impl Drop for LocalListener {
     }
 }
 
-fn serve(name: &str, sd: &Sd, mut cur: Handle, tx: mpsc::Sender<LocalStream>, poke: TcpStream, stop: Arc<Handle>, shared: bool) {
+fn serve(name: &str, sd: &Sd, first: Handle, tx: mpsc::Sender<LocalStream>, poke: TcpStream, stop: Arc<Handle>, shared: Option<fn(&str)>) {
     let pending = Slots::default();
     let readers = Slots::default();
     let poke = Arc::new(poke);
     let Ok(ev) = event() else { return };
-    loop {
+    let mut next = Some(first);
+    while let Some(cur) = next.take() {
         let mut ov = OVERLAPPED { Internal: 0, InternalHigh: 0, Offset: 0, OffsetHigh: 0, hEvent: ev.0 };
         // SAFETY: an overlapped pipe instance; ov outlives the operation
         // (waited for or cancelled and waited for below).
@@ -601,9 +649,14 @@ fn serve(name: &str, sd: &Sd, mut cur: Handle, tx: mpsc::Sender<LocalStream>, po
             }
         };
         // the next instance first, so a client always finds one waiting
-        let next = loop {
-            if let Ok(h) = create_instance(name, sd, false) {
-                break h;
+        next = loop {
+            match create_instance(name, sd, false) {
+                Ok(h) => break Some(h),
+                // A non-admin test listener can serve its initial instance
+                // only: its own DACL correctly prevents creating a second.
+                #[cfg(test)]
+                Err(e) if shared.is_some() && e.kind() == io::ErrorKind::PermissionDenied => break None,
+                Err(_) => {}
             }
             let hs = [stop.0];
             // SAFETY: a valid event; retry in a second unless stopped.
@@ -611,30 +664,46 @@ fn serve(name: &str, sd: &Sd, mut cur: Handle, tx: mpsc::Sender<LocalStream>, po
                 return;
             }
         };
-        let client = std::mem::replace(&mut cur, next);
+        let client = cur;
         if !connected {
             continue; // dropped: closed
         }
-        if shared {
+        if let Some(log_drop) = shared {
             // A PID is only a best-effort pre-read quota key, never authority.
-            let Some(slot) = pending.take(process_key(&client)) else { continue };
+            let Some(slot) = pending.take(process_key(&client), 8) else {
+                log_drop("pending quota");
+                refuse_full(&client, &stop);
+                continue;
+            };
             let (tx, poke, stop, readers) = (tx.clone(), poke.clone(), stop.clone(), readers.clone());
-            let _ = spawn("bedside pipe identify", move || {
+            if spawn("bedside pipe identify", move || {
                 let _pending = slot;
                 let Ok(ev) = event() else { return };
                 let mut byte = 0;
-                if !matches!(pipe_io(&client, &ev, &stop, true, &mut byte, 1, 3000), Ok(1)) {
+                if !matches!(pipe_io(&client, &ev, &stop, true, &mut byte, 1, 1000), Ok(1)) {
+                    log_drop("no first byte within one second");
                     return;
                 }
-                let Some((sid, admin)) = identify(&client) else { return };
+                let Some((sid, admin)) = identify(&client) else {
+                    log_drop("unidentified client");
+                    return;
+                };
                 let endpoint = if admin {
                     Endpoint::Other
                 } else {
-                    let Some(slot) = readers.take(sid) else { return };
+                    let Some(slot) = readers.take(sid, 4) else {
+                        log_drop("reader quota");
+                        refuse_full(&client, &stop);
+                        return;
+                    };
                     Endpoint::Reader(slot)
                 };
                 enqueue(client, endpoint, &[byte], &tx, &poke);
-            });
+            })
+            .is_err()
+            {
+                log_drop("cannot start identification thread");
+            }
         } else {
             enqueue(client, Endpoint::Other, &[], &tx, &poke);
         }
@@ -650,56 +719,274 @@ mod tests {
         let slots = Slots::default();
         let mut held = Vec::new();
         for sid in ["a", "b", "c", "d"] {
-            held.extend((0..8).map(|_| slots.take(sid.into()).unwrap()));
-            assert!(slots.take(sid.into()).is_none());
+            held.extend((0..8).map(|_| slots.take(sid.into(), 8).unwrap()));
+            assert!(slots.take(sid.into(), 8).is_none());
         }
-        assert!(slots.take("another".into()).is_none());
+        assert!(slots.take("another".into(), 8).is_none());
         held.clear();
-        assert!(slots.take("a".into()).is_some());
+        assert!(slots.take("a".into(), 8).is_some());
+        held.extend((0..2).map(|_| slots.take(String::new(), 8).unwrap()));
+        assert!(slots.take(String::new(), 8).is_none());
+        held.extend((0..4).map(|_| slots.take("reader".into(), 4).unwrap()));
+        assert!(slots.take("reader".into(), 4).is_none());
     }
 
-    #[test]
-    fn low_integrity_cannot_open_system_pipe_acl() {
-        let name = format!(r"\\.\pipe\bedside-low-{}", std::process::id());
-        let sd = Sd::for_listener(true).unwrap();
-        let _pipe = create_instance(&name, &sd, true).unwrap();
-        assert_eq!(CLIENT_ACCESS & 4, 0, "FILE_CREATE_PIPE_INSTANCE");
-        assert_low_denied(&name);
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut std::ffi::c_void,
+        attributes: u32,
     }
 
-    fn assert_low_denied(name: &str) {
-        #[repr(C)]
-        struct Label {
-            sid: *mut std::ffi::c_void,
-            attributes: u32,
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn CreateRestrictedToken(
+            token: HANDLE,
+            flags: u32,
+            count: u32,
+            disable: *const SidAndAttributes,
+            privileges: u32,
+            delete: *const std::ffi::c_void,
+            restricted: u32,
+            restrict: *const SidAndAttributes,
+            out: *mut HANDLE,
+        ) -> BOOL;
+        fn DuplicateTokenEx(token: HANDLE, access: u32, sa: *mut SECURITY_ATTRIBUTES, level: u32, kind: u32, out: *mut HANDLE) -> BOOL;
+        fn SetTokenInformation(token: HANDLE, class: u32, info: *mut SidAndAttributes, len: u32) -> BOOL;
+        fn SetThreadToken(thread: *mut HANDLE, token: HANDLE) -> BOOL;
+    }
+
+    pub(super) fn elevated() -> bool {
+        let mut sid = [0u64; 16];
+        let mut member = 0;
+        // SAFETY: WinBuiltinAdministratorsSid, aligned buffer, current token.
+        unsafe {
+            assert_ne!(CreateWellKnownSid(26, null_mut(), sid.as_mut_ptr().cast(), &mut 128), 0);
+            assert_ne!(CheckTokenMembership(null_mut(), sid.as_mut_ptr().cast(), &mut member), 0);
         }
-        #[link(name = "advapi32")]
-        unsafe extern "system" {
-            fn DuplicateTokenEx(token: HANDLE, access: u32, sa: *mut SECURITY_ATTRIBUTES, level: u32, kind: u32, out: *mut HANDLE) -> BOOL;
-            fn SetTokenInformation(token: HANDLE, class: u32, info: *mut Label, len: u32) -> BOOL;
-            fn SetThreadToken(thread: *mut HANDLE, token: HANDLE) -> BOOL;
-        }
+        member != 0
+    }
+
+    // Both controls start with the same token, with BA disabled even when
+    // this test runs elevated. Only the mandatory integrity level differs.
+    fn as_reader<T>(label_kind: u32, f: impl FnOnce() -> T) -> T {
         let mut h = null_mut();
         let mut sid = [0u64; 16];
         let mut len = 128;
-        let w = super::super::wide(name);
-        // SAFETY: duplicate our own token for this thread, lower it to
-        // WinLowLabelSid (66), and revert before inspecting the open result.
+        // SAFETY: valid handle outputs, one aligned SID_AND_ATTRIBUTES,
+        // SecurityImpersonation, TokenImpersonation and TokenIntegrityLevel.
         unsafe {
-            assert_ne!(OpenProcessToken(GetCurrentProcess(), 2, &mut h), 0); // TOKEN_DUPLICATE
+            assert_ne!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | 2, &mut h), 0);
             let process = Handle(h);
-            assert_ne!(DuplicateTokenEx(process.0, 0x008c, null_mut(), 2, 2, &mut h), 0);
-            let low = Handle(h);
-            let mut label = Label { sid: sid.as_mut_ptr().cast(), attributes: 0x20 };
-            assert_ne!(CreateWellKnownSid(66, null_mut(), label.sid, &mut len), 0);
-            assert_ne!(SetTokenInformation(low.0, 25, &mut label, std::mem::size_of::<Label>() as u32 + len), 0);
-            assert_ne!(SetThreadToken(null_mut(), low.0), 0);
-            let opened = CreateFileW(w.as_ptr(), CLIENT_ACCESS, 0, null_mut(), OPEN_EXISTING, FILE_FLAG_OVERLAPPED, null_mut());
-            let error = last_error();
-            assert_ne!(RevertToSelf(), 0);
-            assert_eq!(opened, INVALID_HANDLE_VALUE);
-            assert_eq!(error, ERROR_ACCESS_DENIED);
+            let mut label = SidAndAttributes { sid: sid.as_mut_ptr().cast(), attributes: 0 };
+            assert_ne!(CreateWellKnownSid(26, null_mut(), label.sid, &mut len), 0);
+            assert_ne!(CreateRestrictedToken(process.0, 0, 1, &label, 0, std::ptr::null(), 0, std::ptr::null(), &mut h), 0);
+            let filtered = Handle(h);
+            assert_ne!(DuplicateTokenEx(filtered.0, 0x008c, null_mut(), 2, 2, &mut h), 0);
+            let token = Handle(h);
+            label.attributes = 0x20;
+            len = 128;
+            assert_ne!(CreateWellKnownSid(label_kind, null_mut(), label.sid, &mut len), 0);
+            assert_ne!(SetTokenInformation(token.0, 25, &mut label, std::mem::size_of::<SidAndAttributes>() as u32 + len), 0);
+            assert_ne!(SetThreadToken(null_mut(), token.0), 0);
         }
+        struct Revert;
+        impl Drop for Revert {
+            fn drop(&mut self) {
+                // SAFETY: revert only the current test thread.
+                assert_ne!(unsafe { RevertToSelf() }, 0);
+            }
+        }
+        let _revert = Revert;
+        f()
+    }
+
+    // Redirect only CreateFileW on this test thread. Exercise the real
+    // default-address selection, owner checks and hello retry without ever
+    // binding the logged-in user's or a running service's pipe.
+    thread_local! {
+        static SCRATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    struct Scratch;
+
+    impl Scratch {
+        fn enter() -> Self {
+            SCRATCH.set(true);
+            Self
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            SCRATCH.set(false);
+        }
+    }
+
+    pub(super) fn scratch_address(name: &str) -> String {
+        if SCRATCH.get() {
+            let kind = if name == SYSTEM_PIPE {
+                "system"
+            } else {
+                assert_eq!(name, default_name());
+                "user"
+            };
+            return format!(r"\\.\pipe\bedside-test-{}-{:?}-{kind}", std::process::id(), std::thread::current().id());
+        }
+        name.into()
+    }
+
+    fn hello_server(listener: LocalListener, replies: &[bool]) -> std::thread::JoinHandle<()> {
+        let replies = replies.to_vec();
+        std::thread::spawn(move || {
+            listener.notify.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            for reply in replies {
+                let (mut s, ()) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut hello = [0; 9];
+                s.read_exact(&mut hello).unwrap();
+                let mut expected = Vec::new();
+                bedside_proto::auth::hello_frame(&mut expected);
+                assert_eq!(hello.as_slice(), expected);
+                if reply {
+                    let mut b = Vec::new();
+                    bedside_proto::auth::challenge_frame(&mut b, bedside_proto::auth::Mode::Off, None);
+                    s.write_all(&b).unwrap();
+                }
+            }
+        })
+    }
+
+    fn handshake(pipe: LocalStream) -> Result<crate::Conn, crate::ConnError> {
+        crate::auth::handshake(crate::Conn::new(crate::transport::Stream::Local(pipe)), None, Some(Duration::from_secs(4)))
+    }
+
+    #[test]
+    fn missing_or_untrusted_system_pipe_keeps_the_original_error() {
+        let _scratch = Scratch::enter();
+        let user = default_name();
+        let missing = || LocalStream::connect(&user).err().unwrap().raw_os_error();
+        assert_eq!(missing(), Some(ERROR_FILE_NOT_FOUND as i32));
+        let sid = super::super::my_sid().unwrap();
+        if sid == "S-1-5-18" {
+            eprintln!("SYSTEM cannot pose as an unprivileged pipe owner");
+            return;
+        }
+        let sd = Sd::from_sddl(&format!("O:{sid}D:P(A;;GA;;;{sid})")).unwrap();
+        let service = scratch_address(SYSTEM_PIPE);
+        for attempt in 0..3 {
+            let _squatter = create_instance(&service, &sd, true).unwrap();
+            match attempt {
+                0 => {
+                    let err = LocalStream::connect_system().err().unwrap();
+                    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                    assert!(err.to_string().contains("belongs to another user"));
+                }
+                1 => assert_eq!(missing(), Some(ERROR_FILE_NOT_FOUND as i32)),
+                _ => {
+                    let stale = hello_server(LocalListener::bind(scratch_address(&user)).unwrap(), &[false]);
+                    assert!(matches!(handshake(LocalStream::connect(&user).unwrap()), Err(crate::ConnError::Closed)));
+                    stale.join().unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_monitoring_falls_back_after_missing_pipe_or_closed_hello() {
+        if !elevated() {
+            eprintln!("creating a trusted administrators-owned test service requires elevation");
+            return;
+        }
+        let _scratch = Scratch::enter();
+        let user = default_name();
+        let system = hello_server(shared(&scratch_address(SYSTEM_PIPE)), &[true, true]);
+        let monitor = || {
+            let cn = handshake(LocalStream::connect(&user).unwrap()).unwrap();
+            assert!(matches!(cn.stream(), crate::transport::Stream::Local(p) if p.system_pipe() == Some(SYSTEM_PIPE)));
+        };
+        assert_eq!(LocalStream::connect_exact(&user).err().unwrap().kind(), io::ErrorKind::NotFound);
+        monitor();
+        let stale = hello_server(LocalListener::bind(scratch_address(&user)).unwrap(), &[false, false]);
+        assert!(matches!(handshake(LocalStream::connect_exact(&user).unwrap()), Err(crate::ConnError::Closed)));
+        monitor();
+        stale.join().unwrap();
+        system.join().unwrap();
+    }
+
+    fn medium_client(name: &str) -> LocalStream {
+        // The pipe captures the static identity on open. Set up the loopback
+        // bridge only after reverting (Winsock rejects restricted tokens).
+        let h = as_reader(67, || LocalStream::open_handle(name)).unwrap();
+        let (a, b) = tcp_pair().unwrap();
+        bridge(h, b, None).unwrap();
+        LocalStream(a, Endpoint::Other)
+    }
+
+    fn assert_low_denied(name: &str) {
+        let err = as_reader(66, || LocalStream::open_handle(name)).err().expect("Low opened pipe");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    fn shared(name: &str) -> LocalListener {
+        let listener = LocalListener::listen(Path::new(name), Some(|reason| eprintln!("{reason}"))).unwrap();
+        listener.notify.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        listener
+    }
+
+    fn exchange(listener: &LocalListener, mut client: LocalStream, reader: bool) -> LocalStream {
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(b"hello").unwrap();
+        let (mut server, ()) = listener.accept().unwrap();
+        assert_eq!(server.read_only(), reader);
+        assert_eq!(server.try_clone().unwrap().read_only(), reader);
+        server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut data = [0; 5];
+        server.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"hello");
+        server.write_all(b"reply").unwrap();
+        client.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"reply");
+        server
+    }
+
+    #[test]
+    fn shared_listener_checks_enabled_administrators() {
+        let name = format!(r"\\.\pipe\bedside-own-{}", std::process::id());
+        let listener = shared(&name);
+        exchange(&listener, LocalStream::connect_exact(&name).unwrap(), !elevated());
+    }
+
+    #[test]
+    fn medium_can_exchange_but_not_create_instances_and_low_is_denied() {
+        let name = format!(r"\\.\pipe\bedside-medium-{}", std::process::id());
+        let listener = shared(&name);
+        let sd = Sd::for_listener(true).unwrap();
+        let err = as_reader(67, || create_instance(&name, &sd, false)).err().expect("reader created a second server");
+        assert_eq!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+        assert_low_denied(&name);
+        let client = medium_client(&name);
+        exchange(&listener, client, true);
+    }
+
+    #[test]
+    fn fifth_reader_gets_a_full_error() {
+        if !elevated() {
+            eprintln!("a non-admin listener cannot create multiple shared pipe instances");
+            return;
+        }
+        let name = format!(r"\\.\pipe\bedside-full-{}", std::process::id());
+        let listener = shared(&name);
+        let connect = || medium_client(&name);
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(exchange(&listener, connect(), true));
+        }
+        let mut extra = connect();
+        extra.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        extra.write_all(b"a").unwrap();
+        let mut b = [0; 9];
+        extra.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"\x05\0\0\0EFull");
     }
 
     /// Run from a standard console with the system service installed.
@@ -716,6 +1003,7 @@ mod tests {
         bedside_proto::empty_frame(&mut b, req::INFO);
         let info = cn.request(&b, resp::INFO, timeout).unwrap();
         assert!(!String::from_utf8_lossy(&info).contains("machine_id="));
+        assert!(!String::from_utf8_lossy(&info).contains("storage_cfg="));
         for ty in [req::RELOAD, req::SET_STORAGE, req::ADD_MARK, req::STORAGE, req::LISTENING, 255] {
             b.clear();
             if ty == req::LISTENING {

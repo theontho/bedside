@@ -131,6 +131,20 @@ fn storage_page_too_small_says_so_and_still_closes() {
     }
 }
 
+#[cfg(all(windows, feature = "storage"))]
+#[test]
+fn system_pipe_without_storage_access_never_edits_a_local_file() {
+    let (_dir, cfg) = storage_cfg("tui-storage-reader");
+    let mut st = fake_state(&cfg, false);
+    st.persist_cfg = Some(cfg.config_path.clone());
+    st.hosts[0].addr = r"\\.\pipe\bedside-system".into();
+    st.info.set(b"proto=4\n");
+    st.open_storage();
+    assert!(!st.storage.editable());
+    assert!(st.storage.msg.contains("AdminRequired"));
+    assert!(!cfg.config_path.exists());
+}
+
 /// The local host (its daemon has no `storage_cfg`): the files are
 /// measured here, the slider and the rows edit, Enter shows the summary,
 /// Esc leaves it, `y` writes the config file (only those keys); remote

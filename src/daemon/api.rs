@@ -403,7 +403,15 @@ impl Daemon<'_> {
             req::INFO => {
                 no_payload(payload)?;
                 let at = proto::begin(out, resp::INFO);
-                out.extend_from_slice(&self.info);
+                if self.clients[ci].read_only_pipe {
+                    for line in self.info.split_inclusive(|&b| b == b'\n') {
+                        if !line.starts_with(b"storage_cfg=") {
+                            out.extend_from_slice(line);
+                        }
+                    }
+                } else {
+                    out.extend_from_slice(&self.info);
+                }
                 if let Some(id) = &self.machine_id
                     && send_machine_id(self.clients[ci].session())
                 {
@@ -577,8 +585,9 @@ mod tests {
         proto::listening::request_frame(&mut env, &["PATH"]);
         assert_eq!(d.handle(0, req::LISTENING, &env[5..], &mut out), Err("AdminRequired"));
         d.machine_id = Some("not-for-readers".into());
+        d.info = b"storage_cfg=1\nproto=4\n".to_vec();
         d.handle(0, req::INFO, &[], &mut out).unwrap();
-        assert!(!String::from_utf8_lossy(&out).contains("machine_id="));
+        assert_eq!(&out[5..], b"proto=4\n");
         out.clear();
         d.handle(0, req::SUBSCRIBE, &[proto::SUBSCRIBE_EVENTS], &mut out).unwrap();
         assert!(!d.clients[0].events.as_ref().unwrap().view.args);

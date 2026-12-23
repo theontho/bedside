@@ -34,8 +34,11 @@ command lines (even with `proc_args = "all"`), process environments or
 handle inspection. `ports --env` (even for your own processes), `reload`,
 storage settings including reads, adding marks and unrecognized requests
 get `AdminRequired`. Use an elevated shell for administration. The daemon
-limits pending handshakes and readers separately (32 each, 8 per SID),
-waits up to three seconds for the first byte and bounds blocked writes.
+limits pending connections to 32 (8 per SID, 2 with unknown SID), waits one
+second for the first byte and admits up to 32 readers (4 per SID). It bounds
+blocked writes, pauses requests above 1 MiB of unsent output and logs drops
+at most once a minute. One complete answer can cross the threshold. Storage
+settings, marks and reloads never automatically switch to the service.
 
 The optional `bedside-helper` Windows Service
 (`bedside win-helper`) exposes only read-only PerfLib V2 counter queries

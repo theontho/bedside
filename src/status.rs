@@ -273,7 +273,7 @@ fn storage_note(daemon_info: Option<&str>) -> Option<String> {
 /// `bedside reload`: the local daemon re-reads `[retention]` and `[budget]`
 /// (as SIGHUP does; the request is refused over TCP).
 pub fn reload(cfg: &Config) -> io::Result<()> {
-    let mut cn = crate::proto::open(&cfg.socket).map_err(|e| {
+    let mut cn = crate::proto::open_exact(&cfg.socket).map_err(|e| {
         if crate::proto::is_version_error(&e) {
             io::Error::new(e.kind(), format!("{}: {e}", cfg.socket))
         } else {
@@ -304,11 +304,15 @@ pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Res
     // the daemon's own figures and config file, when it serves them
     let mut daemon: Option<(crate::proto::Conn, bool)> = None;
     let mut input = None;
-    let opened = crate::proto::open(&cfg.socket);
+    let opened = crate::proto::open_exact(&cfg.socket);
+    #[cfg(windows)]
+    let explicit_system = proto::system_pipe(&cfg.socket);
+    #[cfg(unix)]
+    let explicit_system = false;
     // a daemon of another version runs there: neither ask it nor write
     // its config file behind its back
     if let Err(e) = &opened
-        && crate::proto::is_version_error(e)
+        && (crate::proto::is_version_error(e) || explicit_system)
     {
         return Err(io::Error::new(e.kind(), format!("{}: {e}", cfg.socket)));
     }
@@ -317,6 +321,9 @@ pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Res
         proto::empty_frame(&mut b, proto::req::INFO);
         let info = cn.request(&b, resp::INFO, crate::proto::ms(3000)).unwrap_or_default();
         let serves = proto::info::Info::parse(&info).serves_storage_cfg();
+        if explicit_system && !serves {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "storage: AdminRequired"));
+        }
         if serves {
             let mut b = Vec::new();
             proto::empty_frame(&mut b, proto::req::STORAGE);
@@ -855,6 +862,22 @@ mod tests {
         let line = t.lines().find(|l| l.contains("set → auto")).unwrap_or_else(|| panic!("{t}"));
         assert!(line.ends_with("set → auto") || line.contains("set → auto  deletes "), "{t}");
         assert!(line.contains("deletes"), "{t}");
+    }
+
+    #[cfg(all(windows, feature = "storage"))]
+    #[test]
+    fn missing_pipe_keeps_storage_local_and_refuses_reload_and_mark() {
+        let dir = store::TmpDir::new("storage-local");
+        let cfg = Config {
+            data_dir: dir.0.join("data"),
+            config_path: dir.0.join("config.toml"),
+            socket: format!(r"\\.\pipe\bedside-missing-{}", std::process::id()),
+            ..Config::default()
+        };
+        assert!(reload(&cfg).is_err());
+        assert!(crate::report::add_mark(&cfg, Some("test")).is_err());
+        storage_cmd(&cfg, Some("1G"), false).unwrap();
+        assert_eq!(crate::config::load_storage(&cfg.config_path).unwrap().0.budgets.total, Some(1 << 30));
     }
 
     /// The JSON form with no daemon: nulls where there is nothing, and the

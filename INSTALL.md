@@ -311,11 +311,15 @@ restarts the daemon on it. The files it installs (or copy them by hand):
   users on `\\.\pipe\bedside-system` (pass `--config`, `--data` or
   `--socket` to `service enable --system` to override them; query it locally
   with `bedside status --socket \\.\pipe\bedside-system`). Normally the TUI
-  and CLI try your per-user daemon first, then the service if that pipe is
-  missing or closes or speaks the wrong protocol during the hello. `status`
-  reports the pipe used. Standard users get [read-only monitoring](docs/SECURITY.md#the-local-socket),
-  without command lines or environments. Elevate for storage settings,
-  reloads or adding marks. Upgrade both daemon and client for this access.
+  and monitoring commands try your default per-user daemon first, then the
+  service if that pipe is missing, or if the hello fails with a closed
+  connection, I/O error, malformed frame or wrong protocol version (not a
+  timeout or authentication failure). `status` reports the pipe used. An
+  inaccessible service is ignored unless requested explicitly. Standard users
+  get [read-only monitoring](docs/SECURITY.md#the-local-socket), without
+  command lines or environments. Upgrade both daemon and client for this access.
+  Storage planning and changes, reloads and adding marks never switch pipes:
+  elevate and specify `--socket \\.\pipe\bedside-system` to administer the service.
   Because it runs as LocalSystem, `enable` refuses a `bedside.exe` outside Program Files
   and the Windows directory, and a data directory or `config.toml` that
   exists already and does not belong to the administrators (any user can

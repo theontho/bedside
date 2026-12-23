@@ -78,6 +78,9 @@ Limits:
   daemon also allows [local readers](SECURITY.md#the-local-socket): after
   the hello, only `i`, `s`, `c`, `p`, `n`, `t` with zero names, `y`, `r`,
   `m` and `j`. They never get command lines, including in `H` events.
+  These readers pause above 1 MiB of unread output instead of 8 MiB; a
+  single answer can still reach 16 MiB. Subscriptions occupy a client slot
+  even while idle. Reader admission cannot evict an existing TCP client.
 - **Turns.** The daemon answers one client's pipelined requests for up to
   50 ms, then the other clients, and stops for the sample when it is due;
   the rest of the requests wait for the client's next turn, and are all
@@ -1032,6 +1035,7 @@ as a generic error:
 | `Corrupt` | a request payload that does not decode |
 | `UnknownRequest` | a request type the daemon does not know |
 | `LocalOnly` | `l`, `v`, `w` or `u` over TCP |
+| `Full` | a Windows system pipe connection exceeded an admission quota |
 | `AdminRequired` | a Windows system pipe reader requested anything outside the read-only list, including `t` with environment names |
 | `ReloadFailed` | `l` or `u` when the config file could not be applied |
 | `SaveFailed` | `u` when the config file could not be read or written; nothing changed |
@@ -1091,7 +1095,7 @@ as a generic error:
 | `baseline_watts`, `psu_efficiency` | `30`, `0.9` | wall-power estimate parameters |
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
 | `sensors` | `1` | the daemon answers `n` |
-| `storage_cfg` | `1` | the daemon answers `v` and `u` on its local socket (absent from daemons built without storage) |
+| `storage_cfg` | `1` | the daemon answers `v` and `u` on its local socket (absent from daemons built without storage and for Windows system pipe readers) |
 | `caps` | `changes,events,names,marks,procs-name,top-procs` | protocol features beyond the requests of version 4, comma-separated, in any order: `events` (it pushes events, `s` with flag 1 → `H`: [Events](#events-s-with-flag-1--h)), `changes` (it answers `y`: [Changes](#changes-y--y)), `names` (it answers `r`), `marks` (it answers `m` and `w`: [Marks](#marks-m-and-w--m)), `procs-name` (a `p` request may look for a name: [By name](#by-name)), `top-procs` (it records periodic top-process snapshots, `j` → `J`: [Top process history](#top-process-history-j--j)). Later versions may add names; a client ignores those it does not know. Absent or without a name: the daemon has none of them |
 | `storage` | `memory` | only from a daemon built without storage: it keeps its history in memory, and sends no `store.*` |
 | `history` | `3600` | with `storage=memory`: seconds of history it keeps |
