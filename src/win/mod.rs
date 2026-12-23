@@ -35,6 +35,12 @@ pub fn mono_ns() -> u64 {
     (c as u128 * 1_000_000_000 / f as u128) as u64
 }
 
+pub fn awake_ns() -> u64 {
+    let mut awake = 0;
+    // SAFETY: a valid out-pointer. Unbiased interrupt time excludes sleep.
+    if unsafe { QueryUnbiasedInterruptTime(&mut awake) } != 0 { awake.saturating_mul(100) } else { mono_ns() }
+}
+
 /// Time suspended since boot, in nanoseconds: GetTickCount64 goes on in
 /// suspend, the unbiased interrupt time (100 ns units) does not.
 pub fn asleep_ns() -> u64 {

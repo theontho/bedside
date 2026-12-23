@@ -183,6 +183,9 @@ pub struct Daemon<'a> {
     asleep_ns: u64,
     listeners: Vec<Listener>,
     clients: Vec<Client>,
+    refusals: Vec<Client>,
+    full_count: u64,
+    next_full_log: u64,
     socket_path: String,
     info: Vec<u8>,
     /// the `store.*` info lines (crate::budget::info_lines), refreshed
@@ -295,6 +298,9 @@ impl<'a> Daemon<'a> {
             asleep_ns: sys::asleep_ns(),
             listeners: Vec::new(),
             clients: Vec::new(),
+            refusals: Vec::new(),
+            full_count: 0,
+            next_full_log: 0,
             socket_path: String::new(),
             info: Vec::new(),
             store_info: String::new(),
@@ -730,7 +736,7 @@ impl<'a> Daemon<'a> {
             }
             pfds.clear();
             pfds.extend(self.listeners.iter().map(|l| crate::sys::PollFd { fd: l.fd(), events: crate::sys::POLLIN, revents: 0 }));
-            pfds.extend(self.clients.iter().map(|c| crate::sys::PollFd {
+            pfds.extend(self.clients.iter().chain(&self.refusals).map(|c| crate::sys::PollFd {
                 fd: c.stream.as_raw_fd(),
                 // over the output cap: only write until the client catches up;
                 // after its EOF there is nothing more to read, and while its
@@ -743,14 +749,17 @@ impl<'a> Daemon<'a> {
             let held = self.held_ms(now_ns);
             let ms = (wait_ns / 1_000_000 + 1).min(1000) as i32;
             let n = sys::poll(&mut pfds, held.map_or(ms, |h| h.min(ms)));
-            sweep_idle(&mut self.clients, sys::mono_ns());
+            let now = sys::mono_ns();
+            let end = self.listeners.len() + self.clients.len();
+            self.drain_refusals(&pfds[end..], now);
+            sweep_idle(&mut self.clients, now);
             if n <= 0 && held.is_none() {
                 self.clients.retain(|c| !c.dead);
                 continue;
             }
             let nl = self.listeners.len();
             // clients first: accepting may evict one and reorder the list
-            self.serve_clients(&pfds[nl..], now_ns.saturating_add(wait_ns as u64));
+            self.serve_clients(&pfds[nl..end], now_ns.saturating_add(wait_ns as u64));
             for (i, p) in pfds[..nl].iter().enumerate() {
                 if p.revents & crate::sys::POLLIN != 0 {
                     self.accept(i);

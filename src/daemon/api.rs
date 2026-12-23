@@ -412,6 +412,11 @@ impl Daemon<'_> {
                 } else {
                     out.extend_from_slice(&self.info);
                 }
+                if self.clients[ci].session().local {
+                    out.extend_from_slice(b"clients=");
+                    out.extend_from_slice(self.client_counts().as_bytes());
+                    out.push(b'\n');
+                }
                 if let Some(id) = &self.machine_id
                     && send_machine_id(self.clients[ci].session())
                 {

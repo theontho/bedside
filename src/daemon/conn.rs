@@ -44,6 +44,8 @@ pub(super) const AUTH_DEADLINE_NS: u64 = 10_000_000_000;
 /// and dropped (so the close does not reset the connection and lose the
 /// frame) for at most this long.
 const LINGER_NS: u64 = 2_000_000_000;
+/// Refusals draining a hello after sending Full; never service their requests.
+const MAX_REFUSALS: usize = 8;
 /// Reads of one client per poll round (each at most 16 KiB, or the rest of
 /// one request). A client that sent small requests as fast as it read the
 /// answers kept the loop to itself (it stops only when a read leaves the
@@ -135,6 +137,10 @@ pub(super) struct Client {
     pub(super) dead: bool,
     /// last accept, complete request or successful write (monotonic ns)
     pub(super) active_ns: u64,
+    /// First sweep with pending output since the last successful write.
+    stalled_since: Option<u64>,
+    /// Local peer at accept time. Diagnostics only, never authority.
+    pid: Option<u32>,
     pub(super) gate: Gate,
     /// source address of a TCP client (rate limits, logs)
     pub(super) peer: Option<IpAddr>,
@@ -186,6 +192,8 @@ impl Client {
             tcp,
             dead: false,
             active_ns: now,
+            stalled_since: None,
+            pid: None,
             gate: Gate::Hello,
             peer: None,
             user: String::new(),
@@ -286,7 +294,7 @@ impl Client {
     /// a time ahead of the socket and write the records.
     #[cfg(feature = "net")]
     fn flush_sealed(&mut self) {
-        let Client { sec, stream, out, out_pos, dead, active_ns, .. } = self;
+        let Client { sec, stream, out, out_pos, dead, active_ns, stalled_since, .. } = self;
         let Some(s) = sec.as_mut() else { return };
         loop {
             if s.wire_pos == s.wire.len() {
@@ -311,6 +319,7 @@ impl Client {
                 }
                 Ok(n) => {
                     *active_ns = sys::mono_ns();
+                    *stalled_since = None;
                     s.wire_pos += n;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => break,
@@ -343,6 +352,7 @@ impl Client {
                 }
                 Ok(n) => {
                     self.active_ns = sys::mono_ns();
+                    self.stalled_since = None;
                     self.out_pos += n;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => break,
@@ -531,33 +541,6 @@ fn tcp_count(clients: &[Client]) -> usize {
     clients.iter().filter(|c| c.tcp).count()
 }
 
-/// Serve a new connection from the source `new` (TCP). When the slots it may
-/// take are all taken, [`victim`] makes room, or the new one is closed
-/// (dropped).
-pub(super) fn add_client(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, new: Option<IpAddr>, now: u64) -> Result<(), &'static str> {
-    clients.retain(|c| !c.dead);
-    // Unprivileged local users cannot evict a fleet or admin connection.
-    #[cfg(windows)]
-    if clients.len() >= MAX_CLIENTS - 4 && matches!(&s, proto::Stream::Local(pipe) if pipe.read_only()) {
-        log_pipe_drop("daemon full");
-        let mut s = s;
-        let mut error = Vec::new();
-        proto::frame(&mut error, resp::ERR, b"Full");
-        if s.set_nonblocking(true).is_ok() {
-            let _ = s.write_all(&error);
-            let _ = s.shutdown_write();
-        }
-        return Err("Full");
-    }
-    if clients.len() >= MAX_CLIENTS || tcp && tcp_count(clients) >= TCP_SLOTS {
-        let v = victim(clients, tcp, new).ok_or("Full")?;
-        clients.swap_remove(v);
-    }
-    s.set_nonblocking(true).map_err(|_| "Sys")?;
-    clients.push(Client::new(s, tcp, now));
-    Ok(())
-}
-
 /// The unauthenticated connection among those `among` takes to drop for a
 /// newcomer from source `new`: the oldest of `new`'s own, else the oldest of
 /// the source with the most (ties: the source whose oldest is older), so one
@@ -582,13 +565,16 @@ fn pending_victim(clients: &[Client], new: Option<IpAddr>, among: impl Fn(&Clien
     oldest_of(src(&clients[i]))
 }
 
-/// Serve a new connection from `peer` (TCP) and put it behind the auth
-/// gate. A source at its `MAX_PENDING_PER_SOURCE` loses its oldest
-/// unauthenticated connection first; one at its `MAX_PER_SOURCE` its longest
-/// idle one, or gets no other when all have subscribed.
-pub(super) fn add_peer(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, peer: Option<IpAddr>, mode: Mode, now: u64) -> Result<(), &'static str> {
+/// Make room before adding a client. A refusal keeps its stream so the
+/// daemon can send the reason before closing it.
+fn make_room(clients: &mut Vec<Client>, incoming: &Client, mode: Mode) -> Result<(), &'static str> {
     clients.retain(|c| !c.dead);
-    let key = peer.map(auth::source_key);
+    // Unprivileged local users cannot evict a fleet or admin connection.
+    if incoming.read_only_pipe && clients.len() >= MAX_CLIENTS - 4 {
+        return Err("Full");
+    }
+    let tcp = incoming.tcp;
+    let key = incoming.peer.map(auth::source_key);
     if tcp && key.is_some() {
         let mine = |c: &Client| c.peer.map(auth::source_key) == key;
         let pending = || clients.iter().enumerate().filter(|(_, c)| mine(c) && c.gate != Gate::Open);
@@ -603,10 +589,26 @@ pub(super) fn add_peer(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, p
             clients.swap_remove(v);
         }
     }
-    add_client(clients, s, tcp, key, now)?;
-    let c = clients.last_mut().expect("just added");
-    c.peer = peer;
+    if clients.len() >= MAX_CLIENTS || tcp && tcp_count(clients) >= TCP_SLOTS {
+        let v = victim(clients, tcp, key).ok_or("Full")?;
+        clients.swap_remove(v);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn add_peer(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, peer: Option<IpAddr>, mode: Mode, now: u64) -> Result<(), &'static str> {
+    s.set_nonblocking(true).map_err(|_| "Sys")?;
+    let mut c = Client::new(s, tcp, now);
+    c.peer = peer;
+    make_room(clients, &c, mode)?;
+    clients.push(c);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn add_client(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, peer: Option<IpAddr>, now: u64) -> Result<(), &'static str> {
+    add_peer(clients, s, tcp, peer, Mode::Off, now)
 }
 
 /// Client `ci` has just authenticated: when its token now has more than
@@ -623,11 +625,18 @@ pub(super) fn make_token_room(clients: &mut [Client], ci: usize) {
     }
 }
 
-/// Close clients that have not subscribed and have been idle for `IDLE_NS`
-/// (no request, no output taken): idle or half-open connections must not
-/// hold the 64 slots.
+/// Sweep idle clients, stalled subscribers and unfinished handshakes.
 pub(super) fn sweep_idle(clients: &mut [Client], now: u64) {
+    sweep_at(clients, now, sys::awake_ns());
+}
+
+fn sweep_at(clients: &mut [Client], now: u64, awake: u64) {
     for c in clients {
+        // Requests are not evidence of output progress. A quiet subscriber
+        // with nothing to send, however, can stay connected indefinitely.
+        if c.subscribed && c.pending() > 0 && awake.saturating_sub(*c.stalled_since.get_or_insert(awake)) >= IDLE_NS {
+            c.dead = true;
+        }
         if !c.subscribed && now.saturating_sub(c.active_ns) >= IDLE_NS {
             c.dead = true;
         }
@@ -715,23 +724,33 @@ fn set_backlog(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// The user id at the other end of a Unix socket connection.
+/// The user id and (when available) PID at the other end of a Unix socket connection.
 #[cfg(unix)]
-pub(super) fn peer_uid(fd: RawFd) -> Option<u32> {
+fn peer_credentials(fd: RawFd) -> (Option<u32>, Option<u32>) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
         let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
         // SAFETY: fd is a socket we own; cred and len are valid out pointers.
         let r = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
-        (r == 0).then_some(cred.uid)
+        ((r == 0).then_some(cred.uid), (r == 0 && cred.pid > 0).then_some(cred.pid as u32))
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         let (mut uid, mut gid) = (u32::MAX, u32::MAX);
         // SAFETY: fd is a socket we own; uid and gid are valid out pointers.
         let r = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
-        (r == 0).then_some(uid)
+        #[cfg(target_os = "macos")]
+        let pid = {
+            let mut pid: libc::pid_t = 0;
+            let mut len = std::mem::size_of_val(&pid) as libc::socklen_t;
+            // SAFETY: fd is our local socket; valid out-pointers.
+            let rc = unsafe { libc::getsockopt(fd, libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&mut pid as *mut libc::pid_t).cast(), &mut len) };
+            (rc == 0 && pid > 0).then_some(pid as u32)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let pid = None;
+        ((r == 0).then_some(uid), pid)
     }
 }
 
@@ -753,8 +772,8 @@ impl Daemon<'_> {
         for _ in 0..limit {
             let Ok((s, peer)) = self.listeners[li].accept() else { return };
             #[cfg(unix)]
-            if !tcp {
-                let uid = peer_uid(s.as_raw_fd());
+            let pid = if !tcp {
+                let (uid, pid) = peer_credentials(s.as_raw_fd());
                 if !local_uid_allowed(uid) {
                     if !self.refused_local {
                         self.refused_local = true;
@@ -762,13 +781,85 @@ impl Daemon<'_> {
                     }
                     continue;
                 }
-            }
-            // refused: dropping the stream closes the connection
-            if tcp && !self.adopt_tokens() {
+                pid
+            } else {
+                None
+            };
+            #[cfg(windows)]
+            let pid = match &s {
+                proto::Stream::Local(pipe) => pipe.client_pid(),
+                _ => None,
+            };
+            if tcp && !self.adopt_tokens() || s.set_nonblocking(true).is_err() {
                 continue;
             }
-            let _ = add_peer(&mut self.clients, s, tcp, peer, self.mode, sys::mono_ns());
+            let mut c = Client::new(s, tcp, sys::mono_ns());
+            c.peer = peer;
+            c.pid = pid;
+            self.admit(c);
         }
+    }
+
+    fn admit(&mut self, mut c: Client) {
+        if make_room(&mut self.clients, &c, self.mode).is_ok() {
+            self.clients.push(c);
+            return;
+        }
+        self.full_count = self.full_count.saturating_add(1);
+        let now = c.born_ns;
+        if now >= self.next_full_log {
+            self.next_full_log = now.saturating_add(60_000_000_000);
+            let transport = if c.tcp { "TCP" } else { "local" };
+            elog!("{transport} connection refused (Full): {}; suppressing further refusals for one minute", self.client_counts());
+        }
+        proto::frame(&mut c.out, resp::ERR, proto::err::FULL.as_bytes());
+        c.close(now);
+        c.flush();
+        // Closing a socket with an unread hello can reset it, losing Full.
+        // Beyond this small extra budget the write is best effort only.
+        if !c.dead && self.refusals.len() < MAX_REFUSALS {
+            self.refusals.push(c);
+        }
+    }
+
+    pub(super) fn drain_refusals(&mut self, polled: &[sys::PollFd], now: u64) {
+        use crate::sys::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
+        for (c, p) in self.refusals.iter_mut().zip(polled) {
+            if now >= c.close_at_ns || p.revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+                c.dead = true;
+                continue;
+            }
+            if p.revents & POLLOUT != 0 {
+                c.flush();
+            }
+            if p.revents & POLLIN != 0 {
+                // Closing: discard only, never parse or answer a request.
+                c.read_input(&mut self.read_buf);
+            }
+        }
+        self.refusals.retain(|c| !c.dead);
+    }
+
+    /// Local diagnostics only. Count the caller, not the refusal queue.
+    pub(super) fn client_counts(&self) -> String {
+        use std::fmt::Write;
+        let mut holders = std::collections::BTreeMap::new();
+        let (mut total, mut subscribed, mut stalled) = (0, 0, 0);
+        for c in self.clients.iter().filter(|c| !c.dead) {
+            total += 1;
+            subscribed += usize::from(c.subscribed);
+            stalled += usize::from(c.stalled_since.is_some());
+            if let Some(pid) = c.pid {
+                *holders.entry(pid).or_insert(0) += 1;
+            }
+        }
+        let mut top: Vec<_> = holders.into_iter().collect();
+        top.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+        let mut summary = format!("{total}/{MAX_CLIENTS} clients, {subscribed} subscribed, {stalled} backed up, {} refused", self.full_count);
+        for (pid, count) in top.into_iter().take(3) {
+            let _ = write!(summary, ", {count} from pid {pid}");
+        }
+        summary
     }
 
     pub(super) fn retry_listeners(&mut self) {
@@ -986,8 +1077,8 @@ mod tests {
     fn local_connections_from_other_users_are_refused() {
         let me = unsafe { libc::geteuid() };
         let (a, b) = LocalStream::pair().unwrap();
-        assert_eq!(peer_uid(a.as_raw_fd()), Some(me));
-        assert_eq!(peer_uid(b.as_raw_fd()), Some(me));
+        assert_eq!(peer_credentials(a.as_raw_fd()).0, Some(me));
+        assert_eq!(peer_credentials(b.as_raw_fd()).0, Some(me));
         assert!(local_uid_allowed(Some(me)));
         assert!(local_uid_allowed(Some(0)));
         assert!(!local_uid_allowed(Some(me.wrapping_add(1).max(1))));
@@ -1004,6 +1095,8 @@ mod tests {
         assert!(!d.refused_local);
         assert!(!d.clients[0].read_only_pipe);
         assert!(d.clients[0].session().local);
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        assert_eq!(d.clients[0].pid, Some(std::process::id()));
     }
 
     /// Many small requests sent back to back, cut across reads at odd
@@ -1158,6 +1251,89 @@ mod tests {
         d.read_client(0);
         assert!(!d.clients[0].dead);
         assert!(d.clients[0].pending() <= MAX_OUT + proto::MAX_FRAME as usize, "{} bytes buffered", d.clients[0].pending());
+    }
+
+    #[test]
+    fn subscribed_stall_counts_only_awake_time_without_output_progress() {
+        for tcp in [false, true] {
+            let (_peer, stream) = pair_stream();
+            let mut clients = [Client::new(stream, tcp, 0)];
+            clients[0].open();
+            clients[0].subscribed = true;
+            sweep_at(&mut clients, IDLE_NS, IDLE_NS);
+            assert!(!clients[0].dead);
+            clients[0].out.push(1);
+            sweep_at(&mut clients, IDLE_NS, IDLE_NS);
+            // A sleep does not use up the deadline.
+            sweep_at(&mut clients, 100 * IDLE_NS, 2 * IDLE_NS - 1);
+            assert!(!clients[0].dead);
+            clients[0].flush();
+            assert_eq!(clients[0].pending(), 0);
+            clients[0].out.push(2);
+            sweep_at(&mut clients, 101 * IDLE_NS, 3 * IDLE_NS);
+            assert!(!clients[0].dead);
+            // Even a peer sending requests cannot keep the slot this way.
+            clients[0].active_ns = 102 * IDLE_NS;
+            sweep_at(&mut clients, 102 * IDLE_NS, 4 * IDLE_NS);
+            assert!(clients[0].dead);
+        }
+    }
+
+    #[test]
+    fn full_refusals_are_bounded_drain_only_and_never_take_slots() {
+        let (_root, cfg) = test_cfg("dfull");
+        let mut d = test_daemon(&cfg);
+        let mut peers = Vec::new();
+        for _ in 0..MAX_CLIENTS {
+            peers.push(attach(&mut d));
+            let c = d.clients.last_mut().unwrap();
+            c.subscribed = true;
+            c.pid = Some(42);
+        }
+        let mut refused = Vec::new();
+        for i in 0..64 {
+            let (mut a, b) = pair_stream();
+            b.set_nonblocking(true).unwrap();
+            a.write_all(b"\x05\0\0\0a\x04\0\0\0\x01\0\0\0s").unwrap();
+            d.admit(Client::new(b, i % 2 == 0, i));
+            if i < MAX_REFUSALS as u64 {
+                a.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+                let mut reply = Vec::new();
+                a.read_to_end(&mut reply).unwrap();
+                assert_eq!(reply, b"\x05\0\0\0EFull");
+                refused.push(a);
+            }
+        }
+        assert_eq!(d.clients.len(), MAX_CLIENTS);
+        assert_eq!(d.refusals.len(), MAX_REFUSALS);
+        assert_eq!(d.full_count, 64);
+        assert_eq!(d.next_full_log, 60_000_000_000);
+        assert!(d.client_counts().contains("64 from pid 42"));
+        let ready = || vec![sys::PollFd { fd: 0, events: 0, revents: sys::POLLIN }; MAX_REFUSALS];
+        d.drain_refusals(&ready(), 100);
+        assert!(d.refusals.iter().all(|c| !c.subscribed && c.inbuf.is_empty()));
+        drop(refused.pop());
+        d.drain_refusals(&ready(), 200);
+        assert!(d.refusals.len() < MAX_REFUSALS);
+        d.drain_refusals(&ready(), LINGER_NS + 100);
+        assert!(d.refusals.is_empty());
+    }
+
+    #[test]
+    fn only_trusted_local_info_reports_client_holders() {
+        let (_root, cfg) = test_cfg("dholders");
+        let mut d = test_daemon(&cfg);
+        let _peer = attach(&mut d);
+        d.clients[0].pid = Some(42);
+        for (tcp, reader) in [(false, false), (false, true), (true, false)] {
+            d.clients[0].tcp = tcp;
+            d.clients[0].read_only_pipe = reader;
+            let mut out = Vec::new();
+            d.handle(0, proto::req::INFO, &[], &mut out).unwrap();
+            let info = String::from_utf8_lossy(&out[5..]);
+            assert_eq!(info.contains("clients=1/64"), !tcp && !reader);
+            assert_eq!(info.contains("1 from pid 42"), !tcp && !reader);
+        }
     }
 
     /// Regression: 64 idle connections locked every other client out.

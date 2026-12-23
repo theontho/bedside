@@ -298,7 +298,7 @@ number that is not known is `null`. Times are Unix seconds.
 | `running` | a daemon accepted the connection on `socket` |
 | `answered` | it gave its info; false also for a daemon of another protocol version |
 | `error` | why not |
-| `info` | the daemon's info, every key and value as strings (docs/PROTOCOL.md) |
+| `info` | the daemon's info, every key and value as strings; trusted local clients see slot usage and leading local PIDs in `info.clients` (docs/PROTOCOL.md) |
 | `data_dir`, `wal_bytes` | the store read here, and its open hour's size |
 | `storage` | `limit_bytes` (`null`: no limit), `limit_auto`, `bytes`, `steady_bytes`, and `tiers`: `tier` (`raw`, `1m`, `15m`), `files`, `bytes`, `bytes_per_day`, `oldest`, `retention_s`, `budget_bytes`, `goes_back_days`, `set` (by hand). `null` when nothing is on disk, or this build cannot read it |
 | `collector` | with a collector: per host `host`, `configured`, `pulled`, `until`, `files`, `bytes`, `error` |

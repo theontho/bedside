@@ -194,7 +194,7 @@ enum Endpoint {
     Other,
     User,
     System,
-    Reader(Arc<Slot>),
+    Accepted { pid: Option<u32>, reader: Option<Arc<Slot>> },
 }
 
 impl LocalStream {
@@ -299,7 +299,16 @@ impl LocalStream {
     /// A system daemon must limit this connection to the read-only API.
     #[doc(hidden)]
     pub fn read_only(&self) -> bool {
-        matches!(self.1, Endpoint::Reader(_))
+        matches!(self.1, Endpoint::Accepted { reader: Some(_), .. })
+    }
+
+    /// Diagnostic only: a PID may be recycled or the pipe handle inherited.
+    #[doc(hidden)]
+    pub fn client_pid(&self) -> Option<u32> {
+        match self.1 {
+            Endpoint::Accepted { pid, .. } => pid,
+            _ => None,
+        }
     }
 
     /// A connected pair (loopback sockets).
@@ -479,10 +488,14 @@ impl Slots {
     }
 }
 
-fn process_key(pipe: &Handle) -> String {
+fn client_pid(pipe: &Handle) -> Option<u32> {
     let mut pid = 0;
     // SAFETY: a connected server instance and a PID out-pointer.
-    if unsafe { GetNamedPipeClientProcessId(pipe.0, &mut pid) } != 0 {
+    (unsafe { GetNamedPipeClientProcessId(pipe.0, &mut pid) } != 0).then_some(pid)
+}
+
+fn process_key(pid: Option<u32>) -> String {
+    if let Some(pid) = pid {
         // SAFETY: PROCESS_QUERY_LIMITED_INFORMATION; non-inheritable.
         let p = unsafe { OpenProcess(0x1000, 0, pid) };
         if !p.is_null() {
@@ -536,17 +549,14 @@ fn identify(pipe: &Handle) -> Option<(String, bool)> {
 fn refuse_full(pipe: &Handle, stop: &Handle) {
     let Ok(ev) = event() else { return };
     let mut frame = Vec::new();
-    bedside_proto::frame(&mut frame, bedside_proto::resp::ERR, b"Full");
+    bedside_proto::frame(&mut frame, bedside_proto::resp::ERR, bedside_proto::err::FULL.as_bytes());
     let _ = pipe_io(pipe, &ev, stop, false, frame.as_mut_ptr(), frame.len(), 0);
 }
 
-fn enqueue(pipe: Handle, endpoint: Endpoint, prefix: &[u8], tx: &mpsc::Sender<LocalStream>, mut poke: &TcpStream) {
+fn enqueue(pipe: Handle, pid: Option<u32>, reader: Option<Arc<Slot>>, prefix: &[u8], tx: &mpsc::Sender<LocalStream>, mut poke: &TcpStream) {
     let Ok((a, mut b)) = tcp_pair() else { return };
-    let slot = match &endpoint {
-        Endpoint::Reader(s) => Some(s.clone()),
-        _ => None,
-    };
-    if b.write_all(prefix).is_ok() && bridge(pipe, b, slot).is_ok() && tx.send(LocalStream(a, endpoint)).is_ok() {
+    let endpoint = Endpoint::Accepted { pid, reader: reader.clone() };
+    if b.write_all(prefix).is_ok() && bridge(pipe, b, reader).is_ok() && tx.send(LocalStream(a, endpoint)).is_ok() {
         let _ = poke.write_all(&[1]);
     }
 }
@@ -668,9 +678,10 @@ fn serve(name: &str, sd: &Sd, first: Handle, tx: mpsc::Sender<LocalStream>, poke
         if !connected {
             continue; // dropped: closed
         }
+        let pid = client_pid(&client);
         if let Some(log_drop) = shared {
             // A PID is only a best-effort pre-read quota key, never authority.
-            let Some(slot) = pending.take(process_key(&client), 8) else {
+            let Some(slot) = pending.take(process_key(pid), 8) else {
                 log_drop("pending quota");
                 refuse_full(&client, &stop);
                 continue;
@@ -688,24 +699,24 @@ fn serve(name: &str, sd: &Sd, first: Handle, tx: mpsc::Sender<LocalStream>, poke
                     log_drop("unidentified client");
                     return;
                 };
-                let endpoint = if admin {
-                    Endpoint::Other
+                let reader = if admin {
+                    None
                 } else {
                     let Some(slot) = readers.take(sid, 4) else {
                         log_drop("reader quota");
                         refuse_full(&client, &stop);
                         return;
                     };
-                    Endpoint::Reader(slot)
+                    Some(slot)
                 };
-                enqueue(client, endpoint, &[byte], &tx, &poke);
+                enqueue(client, pid, reader, &[byte], &tx, &poke);
             })
             .is_err()
             {
                 log_drop("cannot start identification thread");
             }
         } else {
-            enqueue(client, Endpoint::Other, &[], &tx, &poke);
+            enqueue(client, pid, None, &[], &tx, &poke);
         }
     }
 }
@@ -938,6 +949,7 @@ mod tests {
         client.write_all(b"hello").unwrap();
         let (mut server, ()) = listener.accept().unwrap();
         assert_eq!(server.read_only(), reader);
+        assert_eq!(server.client_pid(), Some(std::process::id()));
         assert_eq!(server.try_clone().unwrap().read_only(), reader);
         server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut data = [0; 5];
