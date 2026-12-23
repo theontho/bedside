@@ -3275,3 +3275,61 @@ fn npu_row_renders_temp_and_zoom_when_present() {
     let narrow = screen_lines(&s).join("\n");
     assert!(narrow.contains("27%"), "expected NPU util in narrow layout:\n{narrow}");
 }
+
+#[test]
+fn solo_net_table_columns_never_overlap_across_supported_widths() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    let mut info = st.info.as_str().to_string();
+    info.push_str("if.tailscale0=tailscale\naddr.tailscale0=100.100.100.100\nif.wg0=vpn\naddr.wg0=192.168.100.200\n");
+    st.info.set(info.as_bytes());
+    let series = [
+        ("n.eno1.rx", 102_400),
+        ("n.eno1.tx", 51_200),
+        ("n.eno1.rxtot", 1_250_000),
+        ("n.eno1.txtot", 625_000),
+        ("n.tailscale0.rx", 102_400),
+        ("n.tailscale0.tx", 25_600),
+        ("n.tailscale0.rxtot", 125_000),
+        ("n.tailscale0.txtot", 62_500),
+        ("n.wg0.rx", 102_400),
+        ("n.wg0.tx", 12_800),
+        ("n.wg0.rxtot", 62_500),
+        ("n.wg0.txtot", 31_250),
+    ];
+    st.dir.set_all(series.iter().map(|&(n, _)| (n, 100)));
+    for (i, &(_, v)) in series.iter().enumerate() {
+        st.dir.vals[i] = v;
+    }
+
+    // Sweep every supported inner table width 48..=120 (box width = tbl_w + 2),
+    // explicitly covering tbl_w = 48, 60, 72, 78, 86, 90, 120.
+    for tbl_w in 48..=120 {
+        let w = tbl_w + 2;
+        let h = 22;
+        let mut s = Screen::default();
+        s.resize(w, h);
+        s.clear();
+        s.clipped = 0;
+        let mut hits = Hits::default();
+        let mut graphs = GraphZones::default();
+        io::net_box(&st, &Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w, h }, true, &mut hits, &mut graphs);
+        assert_eq!(s.clipped, 0, "clipped at tbl_w={tbl_w}");
+        let lines = screen_lines(&s);
+        let ts_row = lines.iter().find(|r| r.contains("tailscale0")).unwrap_or_else(|| panic!("tailscale0 missing at tbl_w={tbl_w}"));
+        let wg_row = lines.iter().find(|r| r.contains("wg0")).unwrap_or_else(|| panic!("wg0 missing at tbl_w={tbl_w}"));
+        assert!(
+            ts_row.contains(" tailscale ") && ts_row.contains(" 1.00 MiB/s ") && ts_row.contains(" 256 KiB/s"),
+            "overlap on tailscale0 at tbl_w={tbl_w}: {ts_row:?}"
+        );
+        assert!(wg_row.contains(" vpn ") && wg_row.contains(" 1.00 MiB/s ") && wg_row.contains(" 128 KiB/s"), "overlap on wg0 at tbl_w={tbl_w}: {wg_row:?}");
+        if lines.iter().any(|r| r.contains("ADDR")) {
+            // ADDR column must be separated by whitespace from both TYPE and RX/s
+            assert!(!wg_row.contains("192.168.100.1.00") && wg_row.contains(" 192.168.100"), "ADDR overlapped at tbl_w={tbl_w}: {wg_row:?}");
+            let ip_pos = wg_row.find("192.168.100").unwrap();
+            let rx_pos = wg_row.find("1.00 MiB/s").unwrap();
+            assert!(rx_pos > ip_pos + 12, "ADDR too close to RX/s at tbl_w={tbl_w}: {wg_row:?}");
+            assert_eq!(wg_row.as_bytes()[rx_pos - 1], b' ', "missing separator before RX/s at tbl_w={tbl_w}: {wg_row:?}");
+        }
+    }
+}

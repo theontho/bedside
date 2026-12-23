@@ -655,9 +655,9 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, solo: bool,
         None => &tx_all,
     };
     // In full-screen solo `⁴net`, reserve the bottom section for a clickable
-    // per-interface breakdown table + full Wi-Fi link details.
+    // per-interface breakdown table.
     let ifaces = if solo { st.net_ifaces() } else { Vec::new() };
-    let solo_tbl_h = if solo && !cx.bare && !ifaces.is_empty() && in_.r.w >= 48 && in_.r.h >= 14 { (ifaces.len() + 2).min(in_.r.h / 3).max(4) } else { 0 };
+    let solo_tbl_h = if solo && !cx.bare && !ifaces.is_empty() && in_.r.w >= 48 && in_.r.h >= 14 { (ifaces.len() + 2).min((in_.r.h / 3).max(3)) } else { 0 };
     let graph_in = in_.sub(0, 0, in_.r.w, in_.r.h.saturating_sub(solo_tbl_h));
 
     // rates box on the right when there is room, else two lines below
@@ -734,42 +734,65 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, solo: bool,
 fn draw_solo_net_ifaces(st: &State, cx: &Ctx, s: &mut Screen, tbl: Reg, ifaces: &[String], pinned: Option<&str>, hits: &mut Hits) {
     let d = &st.dir;
     let w = tbl.r.w;
-    if tbl.r.h < 3 || w < 30 {
+    let rate_w = 12usize;
+    let tot_w = 10usize;
+    let kind_w = 9usize;
+    let min_if_w = 10usize;
+    let rates_need = 1 + rate_w + 1 + rate_w; // sep + RX/s + sep + TX/s
+    let min_w = min_if_w + 1 + kind_w + rates_need;
+    if tbl.r.h < 3 || w < min_w {
         return;
     }
-    let hdr = "── Interfaces (click row or press i to pin) ";
-    let used = tbl.text(s, 0, 0, cut(hdr, w), cx.title_st());
-    for x in used..w {
+
+    let max_rows = tbl.r.h - 2;
+    let pinned_idx = pinned.and_then(|p| ifaces.iter().position(|x| x == p));
+    let start = if ifaces.len() > max_rows { pinned_idx.map_or(0, |pi| (pi / max_rows) * max_rows).min(ifaces.len() - max_rows) } else { 0 };
+    let end = (start + max_rows).min(ifaces.len());
+
+    let range = if ifaces.len() > max_rows { sf!(24, " {}-{}/{}", start + 1, end, ifaces.len()) } else { sf!(24, "") };
+    let range_w = ulen(&range);
+    let hdr_max = w.saturating_sub(range_w);
+    let hdr = if hdr_max >= 44 { "── Interfaces (click row or press i to pin) " } else { "── Interfaces (click or i to pin) " };
+    let used = tbl.text(s, 0, 0, cut(hdr, hdr_max), cx.title_st());
+    for x in used..hdr_max {
         tbl.put(s, x, 0, '─', st_(cx.th.div_line));
     }
-    let show_addr = cx.privacy == 0 && w >= 72;
-    let show_tot = w >= 60;
-    let if_w = 14usize.min(w / 4).max(10);
-    let kind_w = 10usize;
-    let addr_w = if show_addr { 18usize.min(w.saturating_sub(if_w + kind_w + 46).max(14)) } else { 0 };
-    let rate_w = 12usize;
-    let tot_w = if show_tot { 10usize } else { 0 };
+    if range_w > 0 {
+        tbl.text_r(s, w, 0, &range, cx.gtext());
+    }
 
+    let if_w = (w / 4).clamp(min_if_w, 14).min(w - (1 + kind_w + rates_need));
     let x_if = 0;
     let x_kind = x_if + if_w + 1;
-    let x_addr = x_kind + kind_w + 1;
-    let mut rx_end = w;
+    let left_end = x_kind + kind_w;
+
+    // Reserve both rate columns + separators first, then enable totals when
+    // they fit without colliding, then give ADDR whatever width remains.
+    let totals_need = 1 + tot_w + 1 + tot_w; // sep + TOTAL RX + sep + TOTAL TX
+    let show_tot = left_end + rates_need + totals_need <= w;
+    let mut cur_end = w;
     let (x_tot_tx_end, x_tot_rx_end) = if show_tot {
-        let tx_e = rx_end;
-        rx_end = rx_end.saturating_sub(tot_w + 1);
-        let rx_e = rx_end;
-        rx_end = rx_end.saturating_sub(tot_w + 1);
+        let tx_e = cur_end;
+        cur_end -= tot_w + 1;
+        let rx_e = cur_end;
+        cur_end -= tot_w + 1;
         (tx_e, rx_e)
     } else {
         (0, 0)
     };
-    let x_tx_end = rx_end;
-    let x_rx_end = x_tx_end.saturating_sub(rate_w + 1);
+    let x_tx_end = cur_end;
+    let x_rx_end = x_tx_end - (rate_w + 1);
+    let x_rx_start = x_rx_end - rate_w;
+
+    let x_addr = left_end + 1;
+    let addr_avail = x_rx_start.saturating_sub(x_addr + 1);
+    let show_addr = cx.privacy == 0 && addr_avail >= 12;
+    let addr_w = if show_addr { addr_avail.min(24) } else { 0 };
 
     let hst = cx.gtext();
     tbl.text(s, x_if, 1, cut("IFACE", if_w), hst);
     tbl.text(s, x_kind, 1, cut("TYPE", kind_w), hst);
-    if show_addr && x_addr + 4 < x_rx_end.saturating_sub(rate_w) {
+    if show_addr {
         tbl.text(s, x_addr, 1, cut("ADDR", addr_w), hst);
     }
     tbl.text_r(s, x_rx_end, 1, "▼ RX/s", hst);
@@ -779,8 +802,8 @@ fn draw_solo_net_ifaces(st: &State, cx: &Ctx, s: &mut Screen, tbl: Reg, ifaces: 
         tbl.text_r(s, x_tot_tx_end, 1, "▲ TOTAL", hst);
     }
 
-    for (idx, ifn) in ifaces.iter().take(tbl.r.h - 2).enumerate() {
-        let y = 2 + idx;
+    for (row, (idx, ifn)) in ifaces.iter().enumerate().skip(start).take(max_rows).enumerate() {
+        let y = 2 + row;
         let is_pinned = pinned == Some(ifn.as_str());
         let name_lbl = if cx.privacy >= 2 {
             sf!(32, "{}nic{}", if is_pinned { "▸ " } else { "  " }, idx + 1)
@@ -790,21 +813,29 @@ fn draw_solo_net_ifaces(st: &State, cx: &Ctx, s: &mut Screen, tbl: Reg, ifaces: 
         let nst = if is_pinned { cx.hi_st() } else { PLAIN };
         tbl.text(s, x_if, y, cut(&name_lbl, if_w), nst);
         let kind = st.iface_kind(ifn);
-        let kind_lbl = if kind == "tailscale" && cx.privacy > 0 { crate::tui::vpn_label(cx.privacy) } else { kind };
+        let kind_lbl = if kind == "tailscale" && cx.privacy > 0 {
+            crate::tui::vpn_label(cx.privacy)
+        } else if kind.is_empty() {
+            "-"
+        } else {
+            kind
+        };
         tbl.text(s, x_kind, y, cut(kind_lbl, kind_w), cx.gtext());
-        if show_addr && x_addr + 4 < x_rx_end.saturating_sub(rate_w) {
+        if show_addr {
             let ip = st.info.get2("addr.", ifn).unwrap_or("-");
             tbl.text(s, x_addr, y, cut(ip, addr_w), cx.gtext());
         }
         let irx = d.get(&sf!(96, "n.{ifn}.rx")).unwrap_or(0.0) * 1024.0;
         let itx = d.get(&sf!(96, "n.{ifn}.tx")).unwrap_or(0.0) * 1024.0;
-        tbl.text_r(s, x_rx_end, y, &cx.rate(irx), st_(cx.th.download.e));
-        tbl.text_r(s, x_tx_end, y, &cx.rate(itx), st_(cx.th.upload.e));
+        let rxs = cx.rate(irx);
+        let txs = cx.rate(itx);
+        tbl.text_r(s, x_rx_end, y, cut(&rxs, rate_w), st_(cx.th.download.e));
+        tbl.text_r(s, x_tx_end, y, cut(&txs, rate_w), st_(cx.th.upload.e));
         if show_tot {
             let rtot = d.get(&sf!(96, "n.{ifn}.rxtot")).map_or_else(|| sf!(24, "-"), |m| cx.mib(m));
             let ttot = d.get(&sf!(96, "n.{ifn}.txtot")).map_or_else(|| sf!(24, "-"), |m| cx.mib(m));
-            tbl.text_r(s, x_tot_rx_end, y, &rtot, cx.gtext());
-            tbl.text_r(s, x_tot_tx_end, y, &ttot, cx.gtext());
+            tbl.text_r(s, x_tot_rx_end, y, cut(&rtot, tot_w), cx.gtext());
+            tbl.text_r(s, x_tot_tx_end, y, cut(&ttot, tot_w), cx.gtext());
         }
         hits.add(tbl.r.x, tbl.r.y + y, tbl.r.w, 1, Act::NetIface(idx));
     }

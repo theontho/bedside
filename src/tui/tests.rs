@@ -3316,3 +3316,121 @@ fn solo_cpu_net_and_proc_expanded_layouts() {
         let _ = draw_txt(&mut st, w, h);
     }
 }
+
+#[test]
+fn solo_net_ifaces_includes_vpn_virtual_non_overlapping_and_paged() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+
+    // Populate 8 interfaces across every kind (ether, wifi, tailscale, vpn, virtual)
+    // with 1.00 MiB/s (1024 KiB/s) rates, GiB totals, and 15-char IPv4 addresses.
+    let if_specs: [(&str, &str, &str, f64, f64); 8] = [
+        ("eno1", "ether", "192.168.100.101", 1024.0, 512.0),
+        ("wlan0", "wifi", "192.168.100.102", 2048.0, 256.0),
+        ("tailscale0", "tailscale", "100.100.100.100", 1024.0, 128.0),
+        ("wg0", "vpn", "10.200.200.100", 1024.0, 64.0),
+        ("wg1", "vpn", "10.200.201.100", 512.0, 32.0),
+        ("br0", "virtual", "172.17.0.1", 1024.0, 16.0),
+        ("bond0", "virtual", "172.18.0.1", 256.0, 8.0),
+        ("vlan20", "virtual", "172.19.0.1", 128.0, 4.0),
+    ];
+
+    let mut info = st.info.as_str().to_string();
+    let mut series: Vec<(String, i64)> = vec![("cpu".into(), 1000)];
+    for &(name, kind, ip, rx_kib, tx_kib) in &if_specs {
+        if name != "eno1" {
+            info.push_str(&format!("if.{name}={kind}\n"));
+        }
+        info.push_str(&format!("addr.{name}={ip}\n"));
+        for (suf, val) in [("rx", rx_kib), ("tx", tx_kib), ("rxtot", 12_500.0), ("txtot", 6_250.0)] {
+            series.push((format!("n.{name}.{suf}"), (val * 100.0) as i64));
+        }
+    }
+    st.info.set(info.as_bytes());
+    st.dir.set_all(series.iter().map(|(n, _)| (n.as_str(), 100)));
+    for (i, (_, v)) in series.iter().enumerate() {
+        st.dir.vals[i] = *v;
+    }
+
+    // 1) All 8 recorded interfaces are enumerated in priority order, while aggregate
+    //    traffic (`derive`) still sums ONLY physical (`ether` + `wifi`) interfaces.
+    let listed = st.net_ifaces();
+    assert_eq!(listed, vec!["eno1", "wlan0", "tailscale0", "wg0", "wg1", "br0", "bond0", "vlan20"]);
+    let der = st.derive(&|n| st.dir.get(n));
+    assert_eq!(der.rx, Some((1024.0 + 2048.0) * 1024.0));
+    assert_eq!(der.tx, Some((512.0 + 256.0) * 1024.0));
+
+    let draw_rows = |st: &mut State, w: usize, h: usize| -> Vec<String> {
+        let mut s = Screen::default();
+        s.resize(w, h);
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
+        (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect()
+    };
+
+    assert!(st.on_keys(b"M") && st.on_keys(b"4"));
+
+    // 2) Non-overlapping columns at critical widths: box width 64 => tbl.r.w = 62,
+    //    66 => tbl.r.w = 64, 74 => tbl.r.w = 72, 80 => tbl.r.w = 78,
+    //    88 => tbl.r.w = 86, plus wide (92, 120, 160).
+    let _ = draw_rows(&mut st, 50, 36); // bare narrow mode: no clipping
+    let _ = draw_rows(&mut st, 60, 36); // bare narrow mode (< BARE_BELOW=64): no clipping
+    for w in [64, 66, 74, 80, 88, 92, 120, 160] {
+        let rows = draw_rows(&mut st, w, 36);
+        let wg0_row = rows.iter().find(|r| r.contains("wg0")).unwrap_or_else(|| panic!("wg0 missing at w={w}:\n{}", rows.join("\n")));
+        assert!(wg0_row.contains("vpn"), "TYPE 'vpn' overwritten at w={w}: {wg0_row:?}");
+        assert!(wg0_row.contains("1.00 MiB/s"), "RX rate overwritten at w={w}: {wg0_row:?}");
+        assert!(wg0_row.contains("64.0 KiB/s"), "TX rate overwritten at w={w}: {wg0_row:?}");
+        let ts_row = rows.iter().find(|r| r.contains("tailscale0")).unwrap_or_else(|| panic!("tailscale0 missing at w={w}"));
+        assert!(ts_row.contains("tailscale ") || ts_row.contains("tailscale│"), "TYPE 'tailscale' overwritten at w={w}: {ts_row:?}");
+        let br0_row = rows.iter().find(|r| r.contains("br0")).unwrap_or_else(|| panic!("br0 missing at w={w}"));
+        assert!(br0_row.contains("virtual "), "TYPE 'virtual' overwritten at w={w}: {br0_row:?}");
+        // When ADDR column is present, IPv4 text must have a space gap before RX/s
+        if rows.iter().any(|r| r.contains("ADDR")) {
+            let expected_ip = if w >= 92 { "10.200.200.100 " } else { "10.200.200.1" };
+            assert!(wg0_row.contains(expected_ip), "ADDR overwritten or missing gap at w={w}: {wg0_row:?}");
+            assert!(!wg0_row.contains("10.200.200.1.00"), "RX rate overwrote ADDR at w={w}: {wg0_row:?}");
+        }
+    }
+
+    // 3) Clicking a `vpn` (`wg0`, idx 3) and `virtual` (`br0`, idx 5) row pins and unpins it.
+    let mut s = Screen::default();
+    s.resize(140, 36);
+    st.draw(&mut s);
+    let wg0_hit = hit_of(&st, Act::NetIface(3)).expect("wg0 row hit");
+    assert!(click(&mut st, &mut s, wg0_hit.x + 1, wg0_hit.y));
+    assert_eq!(st.net_iface.as_deref(), Some("wg0"));
+    let br0_hit = hit_of(&st, Act::NetIface(5)).expect("br0 row hit");
+    assert!(click(&mut st, &mut s, br0_hit.x + 1, br0_hit.y));
+    assert_eq!(st.net_iface.as_deref(), Some("br0"));
+    assert!(click(&mut st, &mut s, br0_hit.x + 1, br0_hit.y));
+    assert_eq!(st.net_iface, None);
+
+    // 4) Paging on a short viewport (90x20: footer=1 => box h=19 => in_.r.h=17 => solo_tbl_h=5 => 3 visible rows):
+    //    cycling `i` to later interfaces pages the table so the pinned interface and its
+    //    click target are revealed.
+    let p1 = draw_rows(&mut st, 90, 20).join("\n");
+    assert!(p1.contains("1-3/8") && p1.contains("eno1") && !p1.contains("vlan20"), "{p1}");
+    assert!(hit_of(&st, Act::NetIface(7)).is_none());
+
+    // Cycle `i` 8 times to reach `vlan20` (index 7)
+    for _ in 0..8 {
+        assert!(st.on_keys(b"i"));
+    }
+    assert_eq!(st.net_iface.as_deref(), Some("vlan20"));
+    let p2 = draw_rows(&mut st, 90, 20).join("\n");
+    assert!(p2.contains("6-8/8") && p2.contains("▸ vlan20"), "{p2}");
+    let vlan_hit = hit_of(&st, Act::NetIface(7)).expect("paged vlan20 click target");
+    let mut s2 = Screen::default();
+    s2.resize(90, 20);
+    st.draw(&mut s2);
+    assert!(click(&mut st, &mut s2, vlan_hit.x + 1, vlan_hit.y));
+    assert_eq!(st.net_iface, None, "clicking paged row should unpin vlan20");
+
+    // Privacy level 2 preserves true 1-based interface numbering on later pages (`nic6..nic8`).
+    st.net_iface = Some("vlan20".into());
+    st.privacy = 2;
+    let p2_priv = draw_rows(&mut st, 90, 20).join("\n");
+    assert!(p2_priv.contains("▸ nic8") && !p2_priv.contains("nic1"), "{p2_priv}");
+}

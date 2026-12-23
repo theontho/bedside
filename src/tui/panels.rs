@@ -3706,7 +3706,11 @@ fn sensors_box_solo(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
     }
 
     if lines.is_empty() && body_h > 0 {
-        let msg = sf!(64, "no sensor matches \"{}\"", cut(&st.pv.sensor_filter, 32));
+        let msg = if st.pv.sensor_filter.is_empty() && !detailed && hidden_detailed > 0 {
+            sf!(64, "all sensors hidden in simple mode (press d for all)")
+        } else {
+            sf!(64, "no sensor matches \"{}\"", cut(&st.pv.sensor_filter, 32))
+        };
         in_.text(s, 0, body_y, &msg, cx.inactive());
     }
 
