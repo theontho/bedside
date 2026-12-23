@@ -44,7 +44,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bedside-client"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bedside-proto",
  "libc",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "bedside-proto"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "blake2"
