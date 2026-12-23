@@ -1090,7 +1090,7 @@ as a generic error:
 | `vcio` | `direct`, `helper` | Linux (Raspberry Pi): how `/dev/vcio` mailbox telemetry (core voltage, PMIC temperature) is read |
 | `note.vcio` | text | Linux (Raspberry Pi): why `/dev/vcio` is unavailable (add user to `video` group or install `bedside-vcio`) |
 | `note.power` | `IOReport unavailable` | macOS: why the `p.*` power series are missing |
-| `helper` | `1` | macOS: the root helper (`bedside macos-helper`) answers |
+| `helper` | `1` | macOS: the root helper (`bedside macos-helper`) answers; Windows: using helper counters |
 | `note.helper` | `stale (update /Library/PrivilegedHelperTools/bedside)` | macOS: the active helper binary is older than the daemon and missing newer capabilities (`C` query) |
 | `nvml_paged_kib` | `18868` | NVML init memory paged out at start |
 | `price_per_kwh`, `currency` | `0.55`, `$` | from the config |
@@ -1236,7 +1236,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `media.enc`, `media.dec` | % | 1 | hardware video encoder/decoder active residency (Apple Silicon `VENC*_SYS`/`AVE*_SYS`/`AVD*_SYS` every 4 s; Linux V4L2 video codec runtime PM such as Qualcomm Iris `media.dec` every 5 s) |
 | `p.module` | W | 10 | Jetson AGX Orin module input (sum of all three rails below) or external I²C `ina2xx` (`ina219`/`ina226`/`ina260`) hwmon `power1_input` |
 | `p.module.gpu_soc`, `p.module.cpu_cv`, `p.module.5v` | W | 10 | INA3221 VDD_GPU_SOC, VDD_CPU_CV and VIN_SYS_5V0 respectively (mV × mA / 10⁶) |
-| `p.pkg`, `p.core`, `p.psys` | W | 10 | Linux RAPL / `amd_energy` package (summed across sockets), CPU cores, and platform (`psys`) power |
+| `p.pkg`, `p.core`, `p.psys` | W | 10 | Linux RAPL / `amd_energy` package (summed across sockets), CPU cores, and platform (`psys`) power; Windows x64 optional helper RAPL `p.pkg` and `p.core` only |
 | `p.apu`, `p.apu.cpu`, `p.apu.soc`, `p.apu.gfx` | W | 10 | AMD APU (gpu_metrics) |
 | `p.cpu`, `p.gpu`, `p.ane`, `p.npu`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages, `p.ane` for the Neural Engine; on M6+, where unprivileged `Energy Model` omits CPU/ANE energy, `macos-helper` vends `powermetrics` CPU/GPU/ANE/DRAM watts when active, and unprivileged `p.cpu` falls back to `PMP` / `Energy` histograms) or Windows Energy Meter (interval averages, `p.npu` for the NPU). On Linux, `p.dram` is RAPL DRAM power. |
 | `p.sys` | W | 10 | whole-system power: Windows Energy Meter system rail; macOS SMC `PSTR` (on desktop Macs without a battery, adds `PowerTelemetryData` `AdapterEfficiencyLoss` for internal AC/DC PSU loss; without `PSTR`, falls back to `WallEnergyEstimate` / `SystemLoad`); on Raspberry Pi 4 without a hardware power sensor, estimated AC wall power (`power_method=model`) |
@@ -1272,6 +1272,14 @@ once it has done I/O. Disk images are skipped.
 Whole-machine power for cost figures is `p.sys` if present,
 else `(measured parts + baseline_watts) / psu_efficiency`, where parts are
 `p.module`, or `p.apu`, or `p.cpu + p.gpu + p.ane + p.npu + p.dram`, or `p.pkg + Σ gN.pw + Σ aN.pw + Σ iN.pw`.
+
+## Windows helper power protocol
+
+The local `win-helper` pipe is separate from daemon protocol 4. `V\n`
+still returns `[0,3]`; `R`, `Z` and `S` are unchanged. On a dedicated
+connection `C\n` asks for CPU power capabilities, `H\n` for a cached
+snapshot. Old helpers close this connection on `C`; there is no fallback
+to raw hardware reads. [Wire layout and state codes](WINDOWS-RING0.md#transport-and-surfaces).
 
 ## bedside-read helper protocol
 

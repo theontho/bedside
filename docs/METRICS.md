@@ -233,6 +233,12 @@ Server 2016 and newer, which is what Rust supports):
   automatically falls back to the optional read-only `bedside-helper`
   service (`bedside service enable --helper`, see INSTALL.md).
   The sets and rails depend on the hardware and firmware.
+- Windows x64 [optional CPU power](../INSTALL.md#windows-x64-optional-cpu-power):
+  `p.pkg` is RAPL package power when `p.cpu` is unavailable. `p.core` is
+  the core subdomain (Intel PP0 or the sum across AMD physical cores, never
+  SMT siblings), not additional power. Watts are energy deltas divided by
+  elapsed capture time, sampled about once per second. Unsupported domains,
+  resets, incomplete core sets and stale data leave gaps. Neither is wall power.
 - A 1/5/15-minute load average. Windows keeps none, so bedside computes the
   Unix one: runnable threads counted every 5 s, damped the same way, along
   with `procs.blk` (threads waiting on paging/memory I/O).

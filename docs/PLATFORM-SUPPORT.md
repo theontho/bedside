@@ -74,7 +74,8 @@ security boundary rather than by hardware vendor:
 - **Windows (`bedside win-helper` LocalSystem service):**
   - Serves stateless PerfLib V2 and service-map reads over a hardened named
     pipe (client ACLs omit `FILE_CREATE_PIPE_INSTANCE`, bounded deadlines,
-    slot limits, TTL response caching).
+    slot limits, TTL response caching). The separate [x64 CPU power opt-in](WINDOWS-RING0.md)
+    adds fixed RAPL MSR reads only; no PCI, SMN or board access.
 
 ## Case Studies from Recent Bring-Ups
 

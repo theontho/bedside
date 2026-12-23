@@ -42,10 +42,20 @@ subscriber is dropped at a sampling tick only above 17 MiB of backlog. Storage
 settings, marks and reloads never automatically switch to the service.
 
 The optional `bedside-helper` Windows Service
-(`bedside win-helper`) exposes only read-only PerfLib V2 counter queries
+(`bedside win-helper`) exposes PerfLib V2 counters and the active service PID map
 over `\\.\pipe\bedside-win-helper` to local authenticated users
 (`PIPE_REJECT_REMOTE_CLIENTS`; clients verify SYSTEM/Administrators
-ownership before sending anything).
+ownership before sending anything). With the separate administrator opt-in
+`--helper --pawnio` on x64, these same readers also get cached CPU watts.
+No client names a module, path, CPU, register or operation, or controls poll
+frequency. Local processes can still infer workload activity. Only the
+LocalSystem worker opens the admin-only driver; it checks device permissions,
+the pinned on-disk driver and exact signed module bytes before loading. The
+helper only requests fixed energy/unit MSR reads. Neither the driver nor its
+signed modules are inherently read-only. Administrators, Windows Code
+Integrity, the driver and module publisher are trusted; a kernel fault can
+crash or compromise the host. See [the design](WINDOWS-RING0.md) and
+[opt-in and removal](../INSTALL.md#windows-x64-optional-cpu-power).
 
 The Unix socket is mode 0600 in a directory created mode 0700 (more below).
 
