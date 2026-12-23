@@ -350,6 +350,7 @@ pub(crate) fn is_nvml_covered_adapter(vendor_id: u32, pci: Option<(u32, u32)>, n
 
 /// True when a DXGI adapter is already covered: either its LUID was already
 /// seen in this DXGI enumeration, or NVML is active and already reports it.
+#[cfg(test)]
 pub(crate) fn is_duplicate_adapter(vendor_id: u32, luid: u64, pci: Option<(u32, u32)>, seen_luids: &[u64], nvml_active: bool, nvml_pci: &[(u32, u32)]) -> bool {
     seen_luids.contains(&luid) || is_nvml_covered_adapter(vendor_id, pci, nvml_active, nvml_pci)
 }
