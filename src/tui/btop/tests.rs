@@ -3542,6 +3542,63 @@ npu=Qualcomm Hexagon NPU\n",
     let tri_txt = screen_lines(&s).join("\n");
     assert!(tri_txt.contains("E 7% 35°C S 15% 58°C P 1% 82°C"), "expected 3-tier cluster temps even in tight 44-col panel:\n{tri_txt}");
 
+    // 3-tier narrow 24-col box falls back to temp-only "E 35°C S 58°C P 82°C" instead of losing temps
+    s.resize(24, 24);
+    s.clear();
+    s.clipped = 0;
+    let mut hits = Hits::default();
+    let mut graphs = GraphZones::default();
+    cpu::cpu_box(&st, &Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w: 24, h: 24 }, true, true, false, &mut hits, &mut graphs);
+    assert_eq!(s.clipped, 0);
+    let tri_narrow = screen_lines(&s).join("\n");
+    assert!(tri_narrow.contains("E 35°C S 58°C P 82°C"), "expected temp-only 3-tier fallback at 24 cols:\n{tri_narrow}");
+
+    // Solo CPU strip keeps Thermal critical visible when narrow width (80 cols) would crowd it out with optional cluster temps
+    let mut crit_series = series.clone();
+    for entry in &mut crit_series {
+        if entry.0 == "thermal" {
+            entry.2 = 3;
+        }
+    }
+    st.dir.set_all(crit_series.iter().map(|&(n, sc, _)| (n, sc)));
+    for (i, &(_, _, v)) in crit_series.iter().enumerate() {
+        st.dir.vals[i] = v;
+    }
+    s.resize(80, 24);
+    s.clear();
+    s.clipped = 0;
+    let mut hits = Hits::default();
+    let mut graphs = GraphZones::default();
+    cpu::cpu_box(&st, &Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w: 80, h: 24 }, false, true, true, &mut hits, &mut graphs);
+    assert_eq!(s.clipped, 0);
+    let crit_solo = screen_lines(&s).join("\n");
+    assert!(crit_solo.contains("Thermal critical"), "optional cluster temps must not crowd out Thermal critical:\n{crit_solo}");
+
+    // Registered-but-MISSING t.c.0 does not hide cluster temps; live t.c.1 suppresses them
+    let mut missing_c0 = series.clone();
+    missing_c0.push(("t.c.0", 1, crate::series::MISSING));
+    st.dir.set_all(missing_c0.iter().map(|&(n, sc, _)| (n, sc)));
+    for (i, &(_, _, v)) in missing_c0.iter().enumerate() {
+        st.dir.vals[i] = v;
+    }
+    s.resize(120, 60);
+    s.clear();
+    st.draw(&mut s);
+    let miss_txt = screen_lines(&s).join("\n");
+    assert!(miss_txt.contains("E 7% 35°C P 1% 82°C"), "MISSING t.c.0 must not suppress cluster temps:\n{miss_txt}");
+
+    let mut live_c1 = series.clone();
+    live_c1.push(("t.c.1", 1, 44));
+    st.dir.set_all(live_c1.iter().map(|&(n, sc, _)| (n, sc)));
+    for (i, &(_, _, v)) in live_c1.iter().enumerate() {
+        st.dir.vals[i] = v;
+    }
+    s.resize(120, 60);
+    s.clear();
+    st.draw(&mut s);
+    let c1_txt = screen_lines(&s).join("\n");
+    assert!(!c1_txt.contains("E 7% 35°C"), "live t.c.1 must suppress cluster temps:\n{c1_txt}");
+
     // When per-core t.c.0 IS present (e.g. Apple Silicon / Linux Zenbook), suppress redundant cluster temps
     let mut with_core_temps = series.clone();
     with_core_temps.push(("t.c.0", 1, 44));

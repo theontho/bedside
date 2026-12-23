@@ -206,7 +206,14 @@ Server 2016 and newer, which is what Rust supports):
   thermal zone (such as Qualcomm's
   `GPU Thermal Zone`) feeds `g0.t` on single-iGPU hosts, and `thermal`
   reports the passive throttling level (`0` nominal, `1` fair, `2` serious,
-  `3` critical) from `% Passive Limit` and `Throttle Reasons`. Thermal Zone
+  `3` critical) from `% Passive Limit` and `Throttle Reasons`. On
+  heterogeneous multi-cluster hosts whose ACPI `_STR` exposes
+  `"CPU Cluster N"` thermal zones mapped cleanly to distinct
+  `LastLevelCacheIndex` clusters (such as Snapdragon X2 Elite), `t.cpu.e`,
+  `t.cpu.p`, and `t.cpu.s` record the hottest measured cluster in each tier
+  (a tier is omitted when no matching cluster zone is active, and the series
+  share the same PerfLib V2 / `bedside-helper` access requirements as
+  `t.cpu`). Thermal Zone
   Information's High Precision Temperature is in tenths of a kelvin; zero
   (inactive) and readings outside 0–125 °C are ignored. The zones are read
   every 5 s and held between readings. Desktop boards often have one zone

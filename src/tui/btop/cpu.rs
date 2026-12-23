@@ -47,9 +47,14 @@ pub(super) fn core_label(st: &State, i: usize) -> crate::tui::SBuf<8> {
     sf!(8, "{}{i}", core_kind(st, i, nc))
 }
 
+/// Whether any logical CPU currently has a live per-core temperature (`t.c.N`).
+fn has_core_temps(d: &crate::tui::Dir, nc: usize) -> bool {
+    (0..nc.min(512)).any(|i| d.get(&sf!(16, "t.c.{i}")).is_some())
+}
+
 /// Styled segments of the CPU core summary line (inner CPU panel bottom border
 /// and narrow-mode summary row). Cluster temperatures (`t.cpu.{e,s,p}`) are
-/// included and color-coded only when per-core `t.c.0` sensors are absent.
+/// included and color-coded only when per-core `t.c.N` sensors are absent.
 struct CoreSummary {
     parts: [crate::tui::SBuf<40>; 10],
     styles: [Style; 10],
@@ -95,7 +100,7 @@ fn build_core_summary(st: &State, cx: &Ctx, nc: usize, max_w: Option<usize>) -> 
     }
     let top_k = core_kind(st, top, nc);
     let top_ch = if top_k == 'C' { 'c' } else { top_k };
-    let show_temps = cx.o.coretemp && !d.has("t.c.0");
+    let show_temps = cx.o.coretemp && !has_core_temps(d, nc);
     let tiers: [(&str, Option<f64>, Option<f64>); 3] = [
         ("E", d.get("cpu.e"), show_temps.then(|| d.get("t.cpu.e")).flatten()),
         ("S", d.get("cpu.s"), show_temps.then(|| d.get("t.cpu.s")).flatten()),
@@ -104,20 +109,18 @@ fn build_core_summary(st: &State, cx: &Ctx, nc: usize, max_w: Option<usize>) -> 
     let n_usage = tiers.iter().filter(|(_, u, _)| u.is_some()).count();
     let n_active = tiers.iter().filter(|(_, u, t)| u.is_some() || t.is_some()).count();
     let has_temps = tiers.iter().any(|(_, _, t)| t.is_some());
-    let has_clusters = n_active >= 2 || has_temps;
+    let has_usage = n_usage >= 2 || (has_temps && n_active >= 2);
     let dim = cx.gtext();
 
-    let compose = |with_clusters: bool, with_temps: bool, with_max: bool, with_hot: bool| -> CoreSummary {
+    let compose = |with_usage: bool, with_temps: bool, with_max: bool, with_hot: bool| -> CoreSummary {
         let mut out = CoreSummary::new();
         let mut wrote_cluster = false;
-        if with_clusters {
+        if with_usage || with_temps {
             let mut buf = crate::tui::SBuf::<40>::new();
             for &(lbl, u, t) in &tiers {
+                let u = with_usage.then_some(u).flatten();
                 let t = with_temps.then_some(t).flatten();
                 if u.is_none() && t.is_none() {
-                    continue;
-                }
-                if !with_temps && n_usage < 2 {
                     continue;
                 }
                 if wrote_cluster {
@@ -159,20 +162,26 @@ fn build_core_summary(st: &State, cx: &Ctx, nc: usize, max_w: Option<usize>) -> 
 
     let fits = |cs: &CoreSummary| max_w.is_none_or(|w| cs.width() <= w);
     if hot > 0 {
-        let full = compose(has_clusters, has_temps, true, true);
+        let full = compose(has_usage, has_temps, true, true);
         if fits(&full) {
             return full;
         }
     }
-    let base = compose(has_clusters, has_temps, true, false);
+    let base = compose(has_usage, has_temps, true, false);
     if fits(&base) {
         return base;
     }
-    if has_clusters && has_temps {
+    if has_temps {
         // Keep color-coded cluster temps when width is tight (individual core % is already visible).
-        let clusters_only = compose(true, true, false, false);
-        if fits(&clusters_only) {
-            return clusters_only;
+        if has_usage {
+            let clusters_only = compose(true, true, false, false);
+            if fits(&clusters_only) {
+                return clusters_only;
+            }
+        }
+        let temps_only = compose(false, true, false, false);
+        if fits(&temps_only) {
+            return temps_only;
         }
         if n_usage >= 2 {
             let usage_max = compose(true, false, true, false);
@@ -338,7 +347,7 @@ fn cpu_panel_layout(st: &State, cx: &Ctx, in_r: Rect, nc: usize, gr: &[GpuRow], 
         cols += 1;
     }
     // per-core temperatures only where the host reports them
-    let temp_on = cx.o.coretemp && d.has("t.c.0");
+    let temp_on = cx.o.coretemp && has_core_temps(d, nc);
     let max_panel = in_r.w * if solo { 54 } else { 48 } / 100;
     // no more columns than the panel has room for, each with its name and
     // % (a short box shows the first cores rather than none legibly)
@@ -629,8 +638,8 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
             let cs = build_core_summary(st, cx, nc, Some(pr.w - 5));
             if cs.len > 0 {
                 let mut segs: [Seg<'_>; 10] = [("", PLAIN); 10];
-                for i in 0..cs.len {
-                    segs[i] = (&cs.parts[i], cs.styles[i]);
+                for (slot, (part, &sty)) in segs.iter_mut().zip(cs.parts.iter().zip(&cs.styles)).take(cs.len) {
+                    *slot = (part, sty);
                 }
                 tag(cx, s, pr, 2, pr.h - 1, th.div_line, &segs[..cs.len], true);
             }
@@ -702,42 +711,63 @@ fn draw_solo_cpu_telemetry(st: &State, cx: &Ctx, s: &mut Screen, strip: Reg, nc:
     // Row 1: cluster breakdown, clocks, cluster temps (when per-core t.c.N absent),
     // package temp, thermal state
     type SoloPart = (crate::tui::SBuf<48>, Style, Option<(crate::tui::SBuf<16>, Style)>);
-    let show_cluster_temps = cx.o.coretemp && !d.has("t.c.0");
-    let mut r1: Vec<SoloPart> = Vec::new();
-    for (lbl, u_key, f_key, t_key) in
-        [("E-cores", "cpu.e", "cpu.e.mhz", "t.cpu.e"), ("S-cores", "cpu.s", "cpu.s.mhz", "t.cpu.s"), ("P-cores", "cpu.p", "cpu.p.mhz", "t.cpu.p")]
-    {
-        let u = d.get(u_key);
-        let f = d.get(f_key).filter(|&v| v > 0.0);
-        let extra = show_cluster_temps.then(|| d.get(t_key)).flatten().map(|t| (cx.temp(t), cx.temp_style(t)));
-        match (u, f, extra) {
-            (Some(u), Some(f), Some(ex)) => r1.push((sf!(48, "{lbl} {u:.0}% {}", fmt_clk(f)), PLAIN, Some(ex))),
-            (Some(u), Some(f), None) => r1.push((sf!(48, "{lbl} {u:.0}% · {}", fmt_clk(f)), PLAIN, None)),
-            (Some(u), None, ex) => r1.push((sf!(48, "{lbl} {u:.0}%"), PLAIN, ex)),
-            (None, Some(f), ex) => r1.push((sf!(48, "{lbl} {}", fmt_clk(f)), PLAIN, ex)),
-            (None, None, Some(ex)) => r1.push((sf!(48, "{lbl}"), PLAIN, Some(ex))),
-            (None, None, None) => {}
+    let show_cluster_temps = cx.o.coretemp && !has_core_temps(d, nc);
+    let build_r1 = |with_cluster_temps: bool| -> (Vec<SoloPart>, Option<usize>) {
+        let mut items: Vec<SoloPart> = Vec::new();
+        for (lbl, u_key, f_key, t_key) in
+            [("E-cores", "cpu.e", "cpu.e.mhz", "t.cpu.e"), ("S-cores", "cpu.s", "cpu.s.mhz", "t.cpu.s"), ("P-cores", "cpu.p", "cpu.p.mhz", "t.cpu.p")]
+        {
+            let u = d.get(u_key);
+            let f = d.get(f_key).filter(|&v| v > 0.0);
+            let extra = with_cluster_temps.then(|| d.get(t_key)).flatten().map(|t| (cx.temp(t), cx.temp_style(t)));
+            match (u, f, extra) {
+                (Some(u), Some(f), Some(ex)) => items.push((sf!(48, "{lbl} {u:.0}% {}", fmt_clk(f)), PLAIN, Some(ex))),
+                (Some(u), Some(f), None) => items.push((sf!(48, "{lbl} {u:.0}% · {}", fmt_clk(f)), PLAIN, None)),
+                (Some(u), None, ex) => items.push((sf!(48, "{lbl} {u:.0}%"), PLAIN, ex)),
+                (None, Some(f), ex) => items.push((sf!(48, "{lbl} {}", fmt_clk(f)), PLAIN, ex)),
+                (None, None, Some(ex)) => items.push((sf!(48, "{lbl}"), PLAIN, Some(ex))),
+                (None, None, None) => {}
+            }
         }
-    }
-    if r1.is_empty()
-        && let Some(mhz) = d.get("cpu.mhz").filter(|&v| v > 0.0)
+        if items.is_empty()
+            && let Some(mhz) = d.get("cpu.mhz").filter(|&v| v > 0.0)
+        {
+            items.push((sf!(48, "Clock {}", fmt_clk(mhz)), PLAIN, None));
+        }
+        if let Some(t) = d.get("t.cpu") {
+            items.push((sf!(48, "Temp {}", cx.temp(t)), cx.temp_style(t), None));
+        }
+        let mut warn_idx = None;
+        if let Some(th) = d.get("thermal") {
+            let lvl = th.round() as i64;
+            let (lbl, st_) = match lvl {
+                0 => ("Thermal nominal", cx.gtext()),
+                1 => ("Thermal fair", cx.warn_st()),
+                2 => ("Thermal serious", cx.warn_st()),
+                _ => ("Thermal critical", cx.warn_st()),
+            };
+            if lvl >= 1 {
+                warn_idx = Some(items.len());
+            }
+            items.push((sf!(48, "{lbl}"), st_, None));
+        }
+        if let Some(nb) = d.get("cpu.nbusy") {
+            items.push((sf!(48, "Busy {nb:.0}/{nc} cores"), cx.gtext(), None));
+        }
+        (items, warn_idx)
+    };
+    let width_upto = |items: &[SoloPart], end: usize| -> usize {
+        items[..=end].iter().enumerate().map(|(i, (m, _, ex))| (if i > 0 { 3 } else { 0 }) + ulen(m) + ex.as_ref().map_or(0, |(t, _)| 1 + ulen(t))).sum()
+    };
+    let (mut r1, warn_idx) = build_r1(show_cluster_temps);
+    if show_cluster_temps
+        && let Some(wi) = warn_idx
+        && width_upto(&r1, wi) > w
     {
-        r1.push((sf!(48, "Clock {}", fmt_clk(mhz)), PLAIN, None));
-    }
-    if let Some(t) = d.get("t.cpu") {
-        r1.push((sf!(48, "Temp {}", cx.temp(t)), cx.temp_style(t), None));
-    }
-    if let Some(th) = d.get("thermal") {
-        let (lbl, st_) = match th.round() as i64 {
-            0 => ("Thermal nominal", cx.gtext()),
-            1 => ("Thermal fair", cx.warn_st()),
-            2 => ("Thermal serious", cx.warn_st()),
-            _ => ("Thermal critical", cx.warn_st()),
-        };
-        r1.push((sf!(48, "{lbl}"), st_, None));
-    }
-    if let Some(nb) = d.get("cpu.nbusy") {
-        r1.push((sf!(48, "Busy {nb:.0}/{nc} cores"), cx.gtext(), None));
+        let (compact, cwi) = build_r1(false);
+        if cwi.is_some_and(|idx| width_upto(&compact, idx) <= w) {
+            r1 = compact;
+        }
     }
     let mut x = 0;
     for (i, (main_txt, main_sty, extra)) in r1.iter().enumerate() {
