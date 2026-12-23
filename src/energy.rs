@@ -192,6 +192,38 @@ impl WallPlan {
         }
         None
     }
+
+    /// True when this bucket has any whole-machine, CPU, APU, module, or
+    /// effective battery power reading (matching `WallPlan::eval`, where
+    /// discrete GPU power takes precedence over the battery fallback when no
+    /// system/CPU rail exists).
+    #[inline]
+    pub fn has_non_gpu_power(&self, get: impl Fn(usize) -> Option<f64>) -> bool {
+        if self.p_sys.and_then(&get).is_some()
+            || self.p_module.and_then(&get).is_some()
+            || self.p_apu.and_then(&get).is_some()
+            || self.p_cpu.and_then(&get).is_some()
+            || self.p_pkg.and_then(&get).is_some()
+        {
+            return true;
+        }
+        // Only count the battery fallback when no discrete GPU rail would
+        // preempt it in `WallPlan::eval`.
+        self.gpu_sum(&get).is_none()
+            && self.batt_w.and_then(&get).is_some_and(|bw| bw < -0.05 || (self.params.power_est.is_some() && self.cpu.and_then(&get).is_some()))
+    }
+
+    /// Sum of discrete GPU board power readings in this bucket, if any.
+    #[inline]
+    pub fn gpu_sum(&self, get: impl Fn(usize) -> Option<f64>) -> Option<f64> {
+        let mut sum: Option<f64> = None;
+        for &g in &self.gpus {
+            if let Some(w) = get(g) {
+                sum = Some(sum.unwrap_or(0.0) + w);
+            }
+        }
+        sum
+    }
 }
 
 /// gN.pw (NVIDIA), aN.pw (discrete AMD), and iN.pw (discrete Intel).

@@ -297,4 +297,120 @@ impl<'c> State<'c> {
         self.open_storage();
         self.storage.msg = msg;
     }
+
+    /// Open the Hosts settings overlay (`H` in `?` help or fleet view).
+    pub(super) fn open_hosts(&mut self) {
+        self.overlay = Overlay::Hosts;
+        self.hover = None;
+        self.hosts_view.msg.clear();
+        if self.hosts_view.sel >= self.hosts.len() {
+            self.hosts_view.sel = self.hosts.len().saturating_sub(1);
+        }
+        // Default selection to the first remote host when opening on row 0.
+        if self.hosts_view.sel == 0 && self.hosts.len() > 1 {
+            self.hosts_view.sel = 1;
+        }
+    }
+
+    /// Build the rows shown by `Overlay::Hosts`.
+    pub(super) fn hosts_rows(&self, privacy: u8) -> Vec<hostsview::RowInfo> {
+        self.hosts
+            .iter()
+            .enumerate()
+            .map(|(idx, h)| {
+                let is_local = idx == 0;
+                let name = masked(privacy, 1, "host ", idx + 1, &h.name).into_owned();
+                let addr = if privacy >= 1 { String::new() } else { h.addr.clone() };
+                let (status, live, warn) = if is_local {
+                    if self.local.is_some() { ("local".into(), true, false) } else { ("live".into(), true, false) }
+                } else if h.disconnected {
+                    ("disconnected".into(), false, false)
+                } else if self.view == View::Fleet
+                    && let Some(f) = self.fleet.as_ref()
+                    && idx < f.hosts_len()
+                {
+                    f.host_status_summary(idx, privacy)
+                } else if idx == self.host_i {
+                    if self.conn.is_some() && self.have_data {
+                        ("live".into(), true, false)
+                    } else if self.connecting {
+                        ("connecting…".into(), false, false)
+                    } else if self.auth_err.is_some() {
+                        ("auth failed".into(), false, true)
+                    } else if self.version_err.is_some() {
+                        ("version err".into(), false, true)
+                    } else if self.reconnect_at_ns != 0 {
+                        ("offline".into(), false, true)
+                    } else {
+                        ("idle".into(), false, false)
+                    }
+                } else {
+                    ("enabled".into(), false, false)
+                };
+                hostsview::RowInfo { idx, name, addr, machine: h.machine.clone(), status, disconnected: h.disconnected, is_local, live, warn }
+            })
+            .collect()
+    }
+
+    /// Toggle disconnect/reconnect for host `idx` (no-op for local host 0).
+    pub(super) fn toggle_host_disconnected(&mut self, idx: usize) {
+        let Some(h) = self.hosts.get(idx) else { return };
+        let next = !h.disconnected;
+        self.set_host_disconnected(idx, next);
+    }
+
+    /// Set host `idx` as disconnected or reconnected, immediately updating live
+    /// connections (host view + fleet view) and persisting to `config.toml`.
+    pub(super) fn set_host_disconnected(&mut self, idx: usize, disc: bool) {
+        if idx == 0 || idx >= self.hosts.len() {
+            self.hosts_view.msg = "local host cannot be disconnected".into();
+            return;
+        }
+        let raw_name = self.hosts[idx].name.clone();
+        let disp_name = masked(self.privacy, 1, "host ", idx + 1, &raw_name).into_owned();
+        if self.hosts[idx].disconnected == disc {
+            self.hosts_view.msg = if disc { format!("{disp_name} is already disconnected") } else { format!("{disp_name} is already enabled") };
+            return;
+        }
+        self.hosts[idx].disconnected = disc;
+        if let Some(f) = self.fleet.as_mut() {
+            f.set_disconnected(idx, disc);
+        }
+        if self.host_i == idx {
+            if disc {
+                self.conn = None;
+                self.opener.stop();
+                self.connecting = false;
+                self.reconnect_at_ns = 0;
+                self.backoff_ms = 0;
+                self.auth_err = None;
+                self.version_err = None;
+                self.set_conn_status(true, |p| {
+                    let n = masked(p, 1, "host ", idx + 1, &raw_name);
+                    format!("{n} is disconnected (r or ? → H reconnects)")
+                });
+            } else {
+                self.backoff_ms = 0;
+                self.reconnect_at_ns = 0;
+                self.opener = Opener::default();
+                self.want_connect = true;
+            }
+        }
+        let save_note = match self.persist_cfg.as_ref() {
+            Some(path) => match crate::config::save_host_disconnected(path, &raw_name, disc) {
+                Ok(true) => " (saved)",
+                Ok(false) => " (session only)",
+                Err(e) => {
+                    let msg = format!("{} {disp_name}; save failed: {e}", if disc { "disconnected" } else { "reconnecting" });
+                    self.hosts_view.msg = msg.clone();
+                    self.set_status(format_args!("{msg}"));
+                    return;
+                }
+            },
+            None => "",
+        };
+        let msg = if disc { format!("disconnected {disp_name}{save_note}") } else { format!("reconnecting {disp_name}{save_note}") };
+        self.hosts_view.msg = msg.clone();
+        self.set_status(format_args!("{msg}"));
+    }
 }

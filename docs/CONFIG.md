@@ -173,14 +173,22 @@ An address without a port gets 7777; a path is a Unix socket.
 [hosts]
 gpu-box = "100.64.0.2:7777"   # no token
 nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/bedside/keys/nas" }
+minipc = { addr = "100.64.0.4:7777", token = "file:~/.config/bedside/keys/fleet", machine = "gpu-box" }
+lin-big = { addr = "100.64.0.5:7777", token = "file:~/.config/bedside/keys/fleet", machine = "gpu-box" }
+spare = { addr = "100.64.0.6:7777", disconnected = true }
 ```
 
 `token` is `"file:PATH"` (a file holding `NAME SECRET`, readable only by
 you) or `"env:VAR"`. A host with a token is read over an encrypted
 session, and refused if its daemon asks for no token (it would serve the
-token's holder in the clear). The collector uses a host's `[hosts]`
-setting. An entry that is this machine is skipped. See
-docs/FLEET.md and docs/SECURITY.md.
+token's holder in the clear). `machine` groups dual-boot OS profiles of
+the same physical computer: while one sibling is live in the fleet view,
+the offline sibling folds quietly into the offline strip with a slow
+background check instead of showing as broken. `disconnected` (`true`
+or `false`) keeps bedside from connecting or auto-reconnecting to a host
+until you manually reconnect it (toggled and auto-saved from `H` hosts
+settings in the TUI). The collector uses a host's `[hosts]` setting. An entry that
+is this machine is skipped. See docs/FLEET.md and docs/SECURITY.md.
 
 ## `[cache]`
 

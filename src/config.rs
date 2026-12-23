@@ -21,11 +21,19 @@ pub struct Host {
     /// the client token to authenticate with: "file:PATH" or "env:VAR"
     /// ("" = none); see bedside_client::auth::TokenSpec
     pub token: String,
+    /// Optional physical-machine group name for dual-boot siblings (e.g.
+    /// `machine = "gpu-box"` on both `minipc` and `lin-big-omarchy`). When
+    /// another host with the same `machine` is live in the fleet view, an
+    /// offline sibling is folded away quietly instead of shown as broken.
+    pub machine: String,
+    /// Manually disconnected in settings (`disconnected = true`): bedside
+    /// does not connect or auto-reconnect until manually reconnected.
+    pub disconnected: bool,
 }
 
 impl Host {
     pub fn new(name: &str, addr: &str) -> Host {
-        Host { name: name.into(), addr: addr.into(), token: String::new() }
+        Host { name: name.into(), addr: addr.into(), token: String::new(), machine: String::new(), disconnected: false }
     }
 }
 
@@ -410,12 +418,14 @@ fn parse_host(name: &str, val_raw: &str) -> Result<(Host, String), String> {
     };
     let items = items.map_err(|_| format!("host {name}: expected key = value in {{ }}"))?;
     let (mut h, mut unknown) = (Host::new(name, ""), Vec::<&str>::new());
-    for (k, val) in items {
-        let val = toml::string(val);
+    for (k, raw_val) in items {
+        let val = toml::string(raw_val);
         match k {
             "addr" => h.addr = val.into_owned(),
             "encrypt" => return Err(format!("host {name}: {ENCRYPT_REMOVED}")),
             "token" => h.token = token(&val),
+            "machine" => h.machine = val.trim().to_string(),
+            "disconnected" => h.disconnected = flag(&format!("host {name}: disconnected"), raw_val.trim())?,
             _ => unknown.push(k),
         }
     }
@@ -1065,6 +1075,78 @@ pub fn load_storage(path: &std::path::Path) -> io::Result<(Storage, StorageAuto)
     Ok((Storage::of(&cfg), cfg.storage_auto))
 }
 
+/// Rewrite one `[hosts]` entry in `text` to set or clear `disconnected = true`,
+/// keeping every other key, comment and section as written. Returns the new
+/// text and whether a matching `[hosts]` entry was found.
+pub fn set_host_disconnected_text(text: &str, host: &str, disconnected: bool) -> (String, bool) {
+    let mut out: Vec<String> = Vec::new();
+    let mut found = false;
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    for l in toml::lines(body).filter(|_| !text.is_empty()) {
+        if l.section == "hosts"
+            && let toml::Kind::Pair(k, v) = l.kind
+            && k == host
+        {
+            found = true;
+            let comment = &l.text[l.code.len()..];
+            let eq = l.code.find('=').unwrap_or(l.code.len());
+            let lhs = l.code[..eq].trim_end();
+            let new_val = if let Some(Ok(items)) = toml::inline_table(v) {
+                let mut pairs: Vec<String> = Vec::new();
+                let mut had_disc = false;
+                for (ik, iv) in items {
+                    if ik == "disconnected" {
+                        had_disc = true;
+                        if disconnected {
+                            pairs.push("disconnected = true".into());
+                        }
+                    } else {
+                        pairs.push(format!("{ik} = {iv}"));
+                    }
+                }
+                if disconnected && !had_disc {
+                    pairs.push("disconnected = true".into());
+                }
+                format!("{{ {} }}", pairs.join(", "))
+            } else if disconnected {
+                format!("{{ addr = {}, disconnected = true }}", v.trim())
+            } else {
+                v.trim().to_string()
+            };
+            let mut new_line = format!("{lhs} = {new_val}");
+            if !comment.is_empty() {
+                let pad = l.code.len().max(new_line.len() + 1);
+                while new_line.len() < pad {
+                    new_line.push(' ');
+                }
+                new_line.push_str(comment);
+            }
+            out.push(new_line);
+            continue;
+        }
+        out.push(l.text.to_string());
+    }
+    let mut result = out.join("\n");
+    if !result.is_empty() {
+        result.push('\n');
+    }
+    (result, found)
+}
+
+/// Persist `disconnected` for `[hosts]` entry `host` in `path`, keeping
+/// comments, formatting and all other host keys intact. Returns `Ok(true)` if
+/// a matching `[hosts]` entry was found in `path`, or `Ok(false)` when the
+/// host is ad-hoc (not listed in `[hosts]`, so the change is session-only).
+pub fn save_host_disconnected(path: &std::path::Path, host: &str, disconnected: bool) -> io::Result<bool> {
+    let mut found = false;
+    edit_file(path, |text| {
+        let (new, hit) = set_host_disconnected_text(text, host, disconnected);
+        found = hit;
+        new
+    })?;
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     /// bedside-client finds the local daemon where `connect --stdio` and
@@ -1550,5 +1632,51 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
             let mut tmp = Config::default();
             assert!(apply(&mut tmp, bad).is_err(), "{bad}");
         }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn hosts_machine_and_disconnected_parse_and_round_trip() {
+        let raw = r#"# fleet config
+[hosts]
+minipc = { addr = "100.77.201.81:7777", token = "file:~/.config/bedside/keys/fleet", machine = "gpu-box" }  # win
+lin-big = { addr = "100.86.204.19:7777", token = "file:~/.config/bedside/keys/fleet", machine = "gpu-box", disconnected = true }
+nas = "100.64.0.2:7777"  # simple
+"#;
+        let mut c = Config::default();
+        apply(&mut c, raw).unwrap();
+        assert_eq!(c.hosts.len(), 3);
+        assert_eq!((c.hosts[0].machine.as_str(), c.hosts[0].disconnected), ("gpu-box", false));
+        assert_eq!((c.hosts[1].machine.as_str(), c.hosts[1].disconnected), ("gpu-box", true));
+        assert_eq!((c.hosts[2].machine.as_str(), c.hosts[2].disconnected), ("", false));
+
+        // non-boolean disconnected values are rejected
+        assert!(apply(&mut Config::default(), "[hosts]\nx = { addr = \"1.2.3.4:7777\", disconnected = \"true\" }\n").is_err());
+        assert!(apply(&mut Config::default(), "[hosts]\nx = { addr = \"1.2.3.4:7777\", disconnected = yes }\n").is_err());
+
+        // set_host_disconnected_text toggles both inline-table and string hosts without losing comments/keys
+        let (t1, found1) = set_host_disconnected_text(raw, "minipc", true);
+        assert!(found1 && t1.contains("machine = \"gpu-box\", disconnected = true }") && t1.contains("# win"), "{t1}");
+        let (t2, found2) = set_host_disconnected_text(&t1, "lin-big", false);
+        assert!(
+            found2 && t2.contains("lin-big = { addr = \"100.86.204.19:7777\", token = \"file:~/.config/bedside/keys/fleet\", machine = \"gpu-box\" }"),
+            "{t2}"
+        );
+        let (t3, found3) = set_host_disconnected_text(&t2, "nas", true);
+        assert!(found3 && t3.contains("nas = { addr = \"100.64.0.2:7777\", disconnected = true }") && t3.contains("# simple"), "{t3}");
+        let (_, found_missing) = set_host_disconnected_text(&t3, "ad-hoc:7777", true);
+        assert!(!found_missing);
+
+        // save_host_disconnected persists atomically to disk and re-parses cleanly
+        let td = crate::store::TmpDir::new("host-disc");
+        let path = td.0.join("config.toml");
+        std::fs::write(&path, raw).unwrap();
+        assert!(save_host_disconnected(&path, "nas", true).unwrap());
+        let loaded = load(Some(path.to_str().unwrap())).unwrap();
+        assert!(loaded.hosts.iter().find(|h| h.name == "nas").unwrap().disconnected);
+        assert!(save_host_disconnected(&path, "nas", false).unwrap());
+        let loaded2 = load(Some(path.to_str().unwrap())).unwrap();
+        assert!(!loaded2.hosts.iter().find(|h| h.name == "nas").unwrap().disconnected);
+        assert!(!save_host_disconnected(&path, "ad-hoc:7777", true).unwrap());
     }
 }

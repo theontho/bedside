@@ -45,13 +45,15 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
             ("g l u", "sort: GPU · load · uptime"),
             ("<  >  click", "sort by the previous · next column · a heading"),
             ("/  Esc", "filter hosts by name · clear the filter"),
-            ("e", "energy and cost per host over a period"),
+            ("o  H  D", "offline hosts · manage hosts · disconnect/reconnect"),
+            ("e  r", "energy/cost over a period · retry offline hosts"),
             ("f  Tab", "host view · next host"),
             ("PgUp/Dn", "scroll the hosts"),
         ]
     } else {
         vec![
             ("1-8", "toggle boxes (cpu mem disk net pwr proc sens gpu)"),
+            ("M  [ ]  click", "full-screen one panel (scroll/filter sensors, proc…) · Esc back"),
             ("+/-  h/l", "zoom history + recorded top procs · scroll · L live"),
             ("@", "go to a date or time in the history"),
             ("hover", "inspect any graph; zoomed: click, Enter, + zoom in there"),
@@ -433,12 +435,13 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
     // Bottom presets & actions row (every item clickable)
     let fy = in_.r.h - 1;
     let mut x = 0;
-    let items: [(&str, &str, Act); 6] = if in_.r.w >= 66 {
+    let items: [(&str, &str, Act); 7] = if in_.r.w >= 72 {
         [
             ("0", " def  ", Act::Key(b'0')),
             ("1", " cpu+proc  ", Act::Key(b'1')),
             ("2", " sys  ", Act::Key(b'2')),
             ("p", " priv  ", Act::Key(b'p')),
+            ("H", " hosts  ", Act::Key(b'H')),
             ("S", " storage  ", Act::Key(b'S')),
             ("q", " quit", Act::Quit),
         ]
@@ -448,13 +451,17 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
             ("1", "c+p ", Act::Key(b'1')),
             ("2", "sys ", Act::Key(b'2')),
             ("", "priv ", Act::Key(b'p')),
+            ("H", "hosts ", Act::Key(b'H')),
             ("S", "disk ", Act::Key(b'S')),
             ("", "quit", Act::Quit),
         ]
     };
     for &(k, lbl, act) in &items {
-        // the storage page needs the storage feature
+        // the storage page needs the storage feature; hosts needs remote hosts
         if !cfg!(feature = "storage") && act == Act::Key(b'S') {
+            continue;
+        }
+        if (!cfg!(feature = "net") || st.hosts.len() <= 1) && act == Act::Key(b'H') {
             continue;
         }
         let tw = ulen(k) + ulen(lbl);

@@ -473,6 +473,12 @@ impl Power<'_> {
     fn add(&mut self, label: &'static str, w: Option<f64>, limit: Option<f64>) {
         self.parts.push(PowerPart { label, w, limit });
     }
+
+    /// True when only discrete GPU board power is measured (no system,
+    /// module, APU, CPU or package power rail).
+    pub(crate) fn is_gpu_only(&self) -> bool {
+        self.label == "GPU only"
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -698,9 +704,13 @@ pub(crate) fn power_of<'a>(info: &'a Info, look: Look) -> Power<'a> {
 }
 
 /// Compact corner power badge: `↯6.4W` for measured draw, `↯≈5.5W` for
-/// estimated draw, `↯+12W` for battery charge.
+/// estimated draw, `↯+12W` for battery charge, `↯GPU 29W` when only GPU
+/// board power is measured (never presented as whole-host draw).
 pub(super) fn power_badge(pw: &Power) -> Option<SBuf<24>> {
     let w = pw.total?;
+    if pw.is_gpu_only() {
+        return Some(sf!(24, "↯GPU {}", watts_str(w)));
+    }
     let prefix = if pw.estimated {
         "≈"
     } else if pw.label == "charging" {
@@ -941,6 +951,13 @@ fn battery_power_fallback_and_adreno_tracks() {
     assert_eq!(power_badge(&chg).as_deref(), Some("↯+24W"));
     assert_eq!(power_badge(&dis).as_deref(), Some("↯6.4W"));
     assert!(chg.note.starts_with("on AC"), "{}", chg.note);
+
+    // GPU-only power (no CPU/system rail): qualified so fleet cards never present GPU board draw as host power (#311).
+    let mut gpu_info = Info::default();
+    gpu_info.set(b"os=windows\ngpu.g0=RTX 3090\n");
+    let gpu_only = power_of(&gpu_info, &|n| (n == "g0.pw").then_some(29.0));
+    assert!(gpu_only.is_gpu_only());
+    assert_eq!(power_badge(&gpu_only).as_deref(), Some("↯GPU 29W"));
 
     // Full on AC: no total, AC note.
     let full = power_of(&info, &|n| (n == "batt.w").then_some(0.0));

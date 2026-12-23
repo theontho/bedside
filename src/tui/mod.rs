@@ -29,6 +29,7 @@ mod draw;
 #[cfg(test)]
 mod fixtures;
 mod fmt;
+mod hostsview;
 mod keys;
 mod model;
 mod opener;
@@ -148,6 +149,8 @@ pub(crate) enum Overlay {
     Help,
     /// the storage page (`S` in the help)
     Storage,
+    /// the hosts settings page (`H` in the help or fleet view): disconnect/reconnect
+    Hosts,
     /// the full-screen big-button touch menu (`≡ MENU` on a phone)
     Menu,
     /// `O`: threads, files and environment of a process (`State::proc_page`)
@@ -229,6 +232,7 @@ pub(crate) struct State<'c> {
     /// keys where they scroll
     help_rows: usize,
     storage: storageview::View,
+    hosts_view: hostsview::View,
     /// while `Overlay::Proc` shows it, and not after
     proc_page: Option<procpage::View>,
     menu_scroll: usize,
@@ -317,6 +321,12 @@ pub(crate) struct State<'c> {
     /// `1`–`8`: the boxes the user turned on or off (None: the default),
     /// kept as `panels` in `[btop]`; the size never changes them
     panel_show: [Option<bool>; btop::BOX_COUNT],
+    /// Full-screen solo panel focus (`M`, `[`/`]`, or clicking a box title):
+    /// `Some(BOX_*)` gives that single panel the whole viewport without
+    /// changing the saved `panel_show` toggles.
+    pub(crate) focus_panel: Option<usize>,
+    /// Last focused panel index so `M` toggles back into it.
+    pub(crate) last_focus_panel: usize,
     /// clickable areas of the last frame
     hits: Hits,
     /// graph areas of the last frame (for mouse-hover crosshair & readout)
@@ -419,6 +429,7 @@ impl<'c> State<'c> {
             help_sel: 0,
             help_rows: btop::HELP_OPT_COUNT,
             storage: storageview::View::default(),
+            hosts_view: hostsview::View::default(),
             proc_page: None,
             menu_scroll: 0,
             menu_vmax: 0,
@@ -458,6 +469,8 @@ impl<'c> State<'c> {
             await_live: false,
             pv: panels::PanelState::new(),
             panel_show: [None; btop::BOX_COUNT],
+            focus_panel: None,
+            last_focus_panel: btop::BOX_PROCS,
             hits: Hits::default(),
             graphs: GraphZones::default(),
             hover: None,
@@ -625,6 +638,86 @@ impl<'c> State<'c> {
             && (self.connecting || self.conn.is_some())
             && !self.have_data
             && self.info.get("host").is_none()
+    }
+
+    /// Active full-screen solo panel if one is set and available on this host.
+    pub(crate) fn active_focus_panel(&self, has_power: bool) -> Option<usize> {
+        let idx = self.focus_panel?;
+        if idx >= btop::BOX_COUNT {
+            return None;
+        }
+        let o = self.box_opts(has_power);
+        o.avail()[idx].then_some(idx)
+    }
+
+    /// Focus (or unfocus if already focused) panel `idx` in full-screen solo mode.
+    fn focus_or_unfocus_panel(&mut self, idx: usize) -> bool {
+        if idx >= btop::BOX_COUNT || self.view != View::Host {
+            return false;
+        }
+        if self.focus_panel == Some(idx) {
+            self.focus_panel = None;
+            self.hover = None;
+            self.vscroll = 0;
+            return true;
+        }
+        let o = self.box_opts(self.has_power());
+        if !o.avail()[idx] {
+            return false;
+        }
+        self.focus_panel = Some(idx);
+        self.last_focus_panel = idx;
+        self.hover = None;
+        self.vscroll = 0;
+        true
+    }
+
+    /// `M`: toggle full-screen solo mode on the last focused panel (or `proc`
+    /// if available, else `cpu`).
+    fn toggle_focus_panel(&mut self) -> bool {
+        if self.view != View::Host {
+            return false;
+        }
+        if self.active_focus_panel(self.has_power()).is_some() {
+            self.focus_panel = None;
+            self.hover = None;
+            self.vscroll = 0;
+            return true;
+        }
+        let avail = self.box_opts(self.has_power()).avail();
+        let target = if self.last_focus_panel < btop::BOX_COUNT && avail[self.last_focus_panel] {
+            self.last_focus_panel
+        } else if avail[btop::BOX_PROCS] {
+            btop::BOX_PROCS
+        } else {
+            btop::BOX_CPU
+        };
+        self.focus_or_unfocus_panel(target)
+    }
+
+    /// `[` / `]`: step through available panels in full-screen solo mode.
+    /// From the dashboard, `]` enters the first available panel (`cpu`) and
+    /// `[` enters the last available panel (e.g. `sensors` or `gpu`).
+    fn step_focus_panel(&mut self, dir: isize) -> bool {
+        if self.view != View::Host {
+            return false;
+        }
+        let avail = self.box_opts(self.has_power()).avail();
+        let list: Vec<usize> = (0..btop::BOX_COUNT).filter(|&i| avail[i]).collect();
+        if list.is_empty() {
+            return false;
+        }
+        let cur = self.active_focus_panel(self.has_power());
+        let next = match cur.and_then(|c| list.iter().position(|&i| i == c)) {
+            Some(pos) => list[(pos as isize + dir).rem_euclid(list.len() as isize) as usize],
+            None if dir < 0 => *list.last().unwrap(),
+            None => list[0],
+        };
+        self.focus_panel = Some(next);
+        self.last_focus_panel = next;
+        self.hover = None;
+        self.vscroll = 0;
+        true
     }
 
     /// Toggle one of the 8 numbered btop boxes (`1`–`8`), keeping at least

@@ -153,8 +153,8 @@ impl State<'_> {
         // `?` over whichever view is shown (not over the touch menu, nor a
         // window too small for any view)
         let full = self.draw_view(cx, s);
-        // the storage page captures keys, so it shows even over "too small"
-        if (full && self.overlay == Overlay::Help) || matches!(self.overlay, Overlay::Storage | Overlay::Proc) {
+        // the storage, hosts and proc overlays capture keys, so show even over "too small"
+        if (full && self.overlay == Overlay::Help) || matches!(self.overlay, Overlay::Storage | Overlay::Hosts | Overlay::Proc) {
             self.draw_overlays(cx, s);
         }
         if let Some(text) = self.goto.as_deref() {
@@ -246,6 +246,9 @@ impl State<'_> {
             }
             let figs = storageview::from_info(|k| self.info.get(k).map(str::to_string));
             storageview::draw(&self.storage, cx, s, &mut hits, &self.host_name(), figs, sys::now());
+        } else if self.overlay == Overlay::Hosts {
+            let rows = self.hosts_rows(cx.privacy);
+            hostsview::draw(&self.hosts_view, &rows, cx, s, &mut hits);
         } else if self.overlay == Overlay::Help {
             self.help_rows = btop::draw_help_overlay(self, cx, s, &mut hits);
         } else if let Some(p) = self.proc_page.as_ref().filter(|_| cx.privacy == 0) {
@@ -256,6 +259,15 @@ impl State<'_> {
 
     pub(super) fn footer(&mut self, cx: &btop::Ctx, s: &mut Screen, y: usize, w: usize) {
         if y >= s.h {
+            return;
+        }
+        let active_focus = self.active_focus_panel(self.has_power());
+        // Keep the live solo-sensors filter prompt visible even on narrow phone
+        // screens where the 3-row touch dock normally replaces the footer.
+        if active_focus == Some(btop::BOX_SENSORS) && self.pv.sensor_filter_edit {
+            let fl = sf!(96, "/{}▏ Enter keeps · Esc clears", self.pv.sensor_filter);
+            let segs = [Hint::new(&fl).styled(cx.hi_st())];
+            input::hint_line(s, y, w, &segs, 0, Some(&mut self.hits));
             return;
         }
         // Narrow mobile screens with a 3-row dock reserved get giant thumb buttons
@@ -277,6 +289,45 @@ impl State<'_> {
             let status = cx.scrub(&self.status);
             let segs = [Hint::new(&status).styled(Style::fg(Color::Yellow)), Hint::act(&up, Act::Nav(Nav::PageUp)), Hint::act(&down, Act::Nav(Nav::PageDown))];
             input::hint_line(s, y, w, &segs, 1, Some(&mut self.hits));
+            return;
+        }
+        // Full-screen solo panel footer (`M`, `[`/`]`, or clicking a box title)
+        if let Some(focus) = active_focus {
+            let pname = btop::BOX_NAMES[focus];
+            let badge = sf!(24, "solo: {pname}");
+            let extra1 = match focus {
+                btop::BOX_SENSORS => Hint::act("/ filter", Act::Key(b'/')),
+                btop::BOX_NET => Hint::act(if self.net_sync { "s unsync" } else { "s sync" }, Act::Key(b's')),
+                btop::BOX_DISKS => Hint::act("I io", Act::Key(b'I')),
+                btop::BOX_PROCS => Hint::act("/ filter", Act::Key(b'/')),
+                _ => Hint::act("+", Act::Key(b'+')),
+            };
+            let extra2 = match focus {
+                btop::BOX_SENSORS => Hint::act("s sort", Act::Key(b's')),
+                btop::BOX_NET => Hint::act("i iface", Act::Key(b'i')),
+                btop::BOX_PROCS => Hint::act("t tree", Act::Key(b't')),
+                btop::BOX_DISKS => Hint::new(""),
+                _ => Hint::act("- zoom", Act::Key(b'-')),
+            };
+            let extra3 = match focus {
+                btop::BOX_SENSORS => Hint::new("↑↓ scroll"),
+                btop::BOX_PROCS => Hint::act("G group", Act::Key(b'G')),
+                _ => Hint::new(""),
+            };
+            let segs = [
+                Hint::act("Esc back", Act::UnfocusPanel).styled(cx.hi_st()),
+                Hint::new(&badge),
+                Hint::act("[", Act::Key(b'[')),
+                Hint::new("/").joined(),
+                Hint::act("]", Act::Key(b']')).joined(),
+                Hint::new(" panel").joined(),
+                Hint::new("1-8 switch"),
+                extra1,
+                extra2,
+                extra3,
+                Hint::act("? help", Act::Key(b'?')),
+            ];
+            input::hint_line(s, y, w, &segs, 0, Some(&mut self.hits));
             return;
         }
         if w < 72 {
@@ -323,6 +374,7 @@ impl State<'_> {
             Hint::act(if self.mode != Mode::Live { "@ go to" } else { "" }, Act::Key(b'@')),
             Hint::act(sync, Act::Key(b's')),
             Hint::new(panels_hint),
+            Hint::act("M solo", Act::Key(b'M')),
             Hint::act(if self.hosts.len() > 1 { "tab host" } else { "" }, Act::Key(b'\t')),
             Hint::act(if self.hosts.len() > 1 { "f fleet" } else { "" }, Act::Key(b'f')),
             Hint::act("b ports", Act::Key(b'b')),

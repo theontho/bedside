@@ -37,7 +37,7 @@ impl<'c> State<'c> {
                 self.storage.confirm = false;
                 return true;
             }
-            Overlay::Storage | Overlay::Help | Overlay::Menu | Overlay::Proc => {
+            Overlay::Storage | Overlay::Hosts | Overlay::Help | Overlay::Menu | Overlay::Proc => {
                 self.overlay = Overlay::None;
                 self.proc_page = None;
                 return true;
@@ -68,7 +68,16 @@ impl<'c> State<'c> {
             }
             return true;
         }
+        let active_focus = self.active_focus_panel(self.has_power());
+        if self.view == View::Host && active_focus == Some(btop::BOX_SENSORS) && self.pv.on_sensor_esc() {
+            return true;
+        }
         if self.clear_hover() {
+            return true;
+        }
+        if self.view == View::Host && active_focus.is_some() {
+            self.focus_panel = None;
+            self.vscroll = 0;
             return true;
         }
         self.clear_notice()
@@ -202,6 +211,10 @@ impl<'c> State<'c> {
                     changed |= self.storage_key(k);
                     continue;
                 }
+                Overlay::Hosts => {
+                    changed |= self.hosts_key(k);
+                    continue;
+                }
                 Overlay::Help => {
                     changed |= self.help_key(k);
                     continue;
@@ -210,14 +223,29 @@ impl<'c> State<'c> {
                 Overlay::Menu | Overlay::None => {}
             }
             // the fleet's cards, table and period view: sort keys, `/`
-            // filter, `v` cards or table, `e` periods, `d` period
-            if self.fleet_keys()
-                && let Some(f) = self.fleet.as_mut()
-                && f.on_key(k)
-            {
-                self.hover = None;
-                changed = true;
-                continue;
+            // filter, `v` cards or table, `o` offline toggle, `e` periods, `d` period
+            if self.fleet_keys() {
+                let filtering = self.fleet.as_ref().is_some_and(|f| f.filter_edit);
+                if !filtering && k == b'H' {
+                    self.open_hosts();
+                    changed = true;
+                    continue;
+                }
+                if !filtering
+                    && k == b'D'
+                    && let Some(idx) = self.fleet.as_ref().and_then(|f| f.picked())
+                {
+                    self.toggle_host_disconnected(idx);
+                    changed = true;
+                    continue;
+                }
+                if let Some(f) = self.fleet.as_mut()
+                    && f.on_key(k)
+                {
+                    self.hover = None;
+                    changed = true;
+                    continue;
+                }
             }
             // the host picked with the arrows
             if matches!(k, b'\r' | b'\n') && self.fleet_keys() {
@@ -229,6 +257,17 @@ impl<'c> State<'c> {
             // the ports view: sort keys, and the filter takes every key
             // while it is typed
             if self.view == View::Ports && self.ports.on_key(k) {
+                changed = true;
+                continue;
+            }
+            // full-screen solo `⁷sensors`: `/` filter, `s` sort, `j`/`k` scroll
+            // (only when no overlay/menu lies over it, and only when sensors are active on this host)
+            if self.overlay == Overlay::None
+                && self.view == View::Host
+                && self.active_focus_panel(self.has_power()) == Some(btop::BOX_SENSORS)
+                && self.pv.on_sensor_key(k)
+            {
+                self.hover = None;
                 changed = true;
                 continue;
             }
@@ -372,10 +411,23 @@ impl<'c> State<'c> {
                     self.ports.last_req_ns = 0;
                 }
                 b'r' => {
-                    self.backoff_ms = 0;
-                    self.reconnect_at_ns = 0;
-                    self.opener = Opener::default(); // not one that hangs
-                    self.want_connect = true;
+                    if self.view == View::Fleet {
+                        if let Some(f) = self.fleet.as_mut() {
+                            let n = f.retry_now();
+                            if n > 0 {
+                                self.set_status(format_args!("retrying {n} offline host{}", if n == 1 { "" } else { "s" }));
+                            } else {
+                                self.set_status(format_args!("no offline hosts to retry (disconnected hosts stay off)"));
+                            }
+                        }
+                    } else if self.host_i > 0 && self.hosts[self.host_i].disconnected {
+                        self.set_host_disconnected(self.host_i, false);
+                    } else {
+                        self.backoff_ms = 0;
+                        self.reconnect_at_ns = 0;
+                        self.opener = Opener::default(); // not one that hangs
+                        self.want_connect = true;
+                    }
                 }
                 b's' | b'S' => {
                     self.net_sync = !self.net_sync;
@@ -393,6 +445,21 @@ impl<'c> State<'c> {
                     self.persist_btop_opts();
                 }
                 b'f' | b'F' => self.toggle_fleet(),
+                b'M' if self.view == View::Host => {
+                    if !self.toggle_focus_panel() {
+                        continue;
+                    }
+                }
+                b'[' if self.view == View::Host => {
+                    if !self.step_focus_panel(-1) {
+                        continue;
+                    }
+                }
+                b']' if self.view == View::Host => {
+                    if !self.step_focus_panel(1) {
+                        continue;
+                    }
+                }
                 b'p' | b'P' => self.cycle_privacy(),
                 b'0' if self.overlay == Overlay::Menu => self.apply_preset(0),
                 b'1'..=b'9' => {
@@ -404,6 +471,10 @@ impl<'c> State<'c> {
                                 self.switch_host(idx);
                             }
                         } else {
+                            continue;
+                        }
+                    } else if self.active_focus_panel(self.has_power()).is_some() {
+                        if !self.focus_or_unfocus_panel(idx) {
                             continue;
                         }
                     } else if !self.toggle_panel(idx) {
@@ -468,6 +539,48 @@ impl<'c> State<'c> {
         true
     }
 
+    /// A key in the `H` Hosts settings overlay.
+    fn hosts_key(&mut self, k: u8) -> bool {
+        let len = self.hosts.len();
+        match k {
+            b'q' | b'Q' | b'H' => self.overlay = Overlay::None,
+            3 => self.quit = true,
+            b'j' => self.hosts_view.select(1, len),
+            b'k' => self.hosts_view.select(-1, len),
+            b'\r' | b'\n' | b' ' => {
+                let idx = self.hosts_view.sel;
+                self.toggle_host_disconnected(idx);
+            }
+            b'd' | b'D' => {
+                let idx = self.hosts_view.sel;
+                self.set_host_disconnected(idx, true);
+            }
+            b'c' | b'C' => {
+                let idx = self.hosts_view.sel;
+                self.set_host_disconnected(idx, false);
+            }
+            b'r' | b'R' => {
+                if self.view == View::Fleet
+                    && let Some(f) = self.fleet.as_mut()
+                {
+                    let n = f.retry_now();
+                    self.hosts_view.msg =
+                        if n > 0 { format!("retrying {n} offline host{}", if n == 1 { "" } else { "s" }) } else { "no offline hosts to retry".into() };
+                } else if self.host_i > 0 && !self.hosts[self.host_i].disconnected {
+                    self.backoff_ms = 0;
+                    self.reconnect_at_ns = 0;
+                    self.opener = Opener::default();
+                    self.want_connect = true;
+                    self.hosts_view.msg = "retrying current host…".into();
+                } else {
+                    self.hosts_view.msg = "no offline hosts to retry".into();
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// A key in the `?` help and options.
     fn help_key(&mut self, k: u8) -> bool {
         match k {
@@ -480,6 +593,7 @@ impl<'c> State<'c> {
             b'1' => self.apply_preset(1),
             b'2' => self.apply_preset(2),
             b'p' | b'P' => self.cycle_privacy(),
+            b'H' if cfg!(feature = "net") && self.hosts.len() > 1 => self.open_hosts(),
             b'S' if cfg!(feature = "storage") => self.open_storage(),
             _ => return false,
         }
@@ -504,6 +618,9 @@ impl<'c> State<'c> {
         }
         if self.view == View::Ports {
             return self.ports.filter_edit && self.ports.on_key(b);
+        }
+        if self.view == View::Host && self.active_focus_panel(self.has_power()) == Some(btop::BOX_SENSORS) && self.pv.sensor_filter_edit {
+            return self.pv.on_sensor_filter_key(b);
         }
         self.pv.want_procs && self.pv.on_filter_key(b)
     }
@@ -533,6 +650,21 @@ impl<'c> State<'c> {
                     b'C' => self.storage_step(1),
                     b'D' => self.storage_step(-1),
                     b'Z' if csi => self.storage.toggle_col(),
+                    _ => return false,
+                }
+                return true;
+            }
+            if self.overlay == Overlay::Hosts {
+                let len = self.hosts.len();
+                match a {
+                    b'A' => self.hosts_view.select(-1, len),
+                    b'B' => self.hosts_view.select(1, len),
+                    b'H' => {
+                        self.hosts_view.nav(Nav::Home, len);
+                    }
+                    b'F' => {
+                        self.hosts_view.nav(Nav::End, len);
+                    }
                     _ => return false,
                 }
                 return true;
@@ -612,6 +744,9 @@ impl<'c> State<'c> {
             };
             return self.menu_scroll != old;
         }
+        if self.overlay == Overlay::Hosts {
+            return self.hosts_view.nav(n, self.hosts.len());
+        }
         if self.overlay == Overlay::Proc {
             return self.proc_page.as_mut().is_some_and(|p| p.nav(n));
         }
@@ -625,6 +760,9 @@ impl<'c> State<'c> {
                 return true;
             }
             return false;
+        }
+        if self.view == View::Host && self.active_focus_panel(self.has_power()) == Some(btop::BOX_SENSORS) {
+            return self.pv.sensor_nav(n);
         }
         if !page && self.pv.want_procs && self.procs_on_screen && n != Nav::Home && n != Nav::End {
             let before = self.pv.scroll;
@@ -667,6 +805,10 @@ impl<'c> State<'c> {
                 let up = m.ev == Ev::WheelUp;
                 if self.overlay == Overlay::Storage {
                     self.storage.select(if up { -1 } else { 1 });
+                    return true;
+                }
+                if self.overlay == Overlay::Hosts {
+                    self.hosts_view.select(if up { -1 } else { 1 }, self.hosts.len());
                     return true;
                 }
                 if self.overlay == Overlay::Help {
@@ -796,6 +938,25 @@ impl<'c> State<'c> {
                     false
                 }
             }
+            Act::HostToggle(idx) => {
+                if self.overlay == Overlay::Hosts && idx < self.hosts.len() {
+                    self.hosts_view.sel = idx;
+                    self.toggle_host_disconnected(idx);
+                    true
+                } else {
+                    false
+                }
+            }
+            Act::FocusPanel(idx) => self.focus_or_unfocus_panel(idx),
+            Act::UnfocusPanel => {
+                if self.focus_panel.take().is_some() {
+                    self.hover = None;
+                    self.vscroll = 0;
+                    true
+                } else {
+                    false
+                }
+            }
             Act::Procs => false,
             Act::ProcRow(pid) => {
                 self.pv.select_pid(pid);
@@ -845,6 +1006,10 @@ impl<'c> State<'c> {
             }
             Act::MenuDo(k) => {
                 self.overlay = Overlay::None;
+                if k == b'H' {
+                    self.open_hosts();
+                    return true;
+                }
                 if matches!(k, b'\t' | b'?') && self.view == View::Fleet {
                     self.toggle_fleet();
                 }
@@ -890,16 +1055,34 @@ impl<'c> State<'c> {
     }
 
     fn next_host(&mut self) {
-        if self.hosts.len() >= 2 {
-            let idx = (self.host_i + 1) % self.hosts.len();
-            self.switch_host(idx);
+        let n = self.hosts.len();
+        if n >= 2 {
+            // Skip manually disconnected hosts when cycling via Tab, unless
+            // every other host is disconnected.
+            for step in 1..=n {
+                let idx = (self.host_i + step) % n;
+                if idx == 0 || !self.hosts[idx].disconnected || step == n {
+                    if idx != self.host_i {
+                        self.switch_host(idx);
+                    }
+                    return;
+                }
+            }
         }
     }
 
     fn prev_host(&mut self) {
-        if self.hosts.len() >= 2 {
-            let idx = (self.host_i + self.hosts.len() - 1) % self.hosts.len();
-            self.switch_host(idx);
+        let n = self.hosts.len();
+        if n >= 2 {
+            for step in 1..=n {
+                let idx = (self.host_i + n - step) % n;
+                if idx == 0 || !self.hosts[idx].disconnected || step == n {
+                    if idx != self.host_i {
+                        self.switch_host(idx);
+                    }
+                    return;
+                }
+            }
         }
     }
 }

@@ -664,7 +664,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     // from the resolved options: btop.conf's when following it
     st.sync_btop_opts();
     st.privacy = opts.privacy.min(2);
-    st.hosts.push(Host { name: "local".into(), addr: cfg.socket.clone(), token: String::new() });
+    st.hosts.push(Host::new("local", &cfg.socket));
     // a hosts entry for this machine (its tailnet address) would be a second
     // tab of the same host: the local socket already is it
     let mut self_name = None;
@@ -684,7 +684,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
         match st.hosts.iter().position(|x| x.name == h) {
             Some(i) => st.host_i = i,
             None => {
-                st.hosts.push(Host { name: h.into(), addr: h.into(), token: String::new() });
+                st.hosts.push(Host::new(h, h));
                 st.host_i = st.hosts.len() - 1;
             }
         }
