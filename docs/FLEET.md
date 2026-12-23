@@ -13,14 +13,31 @@ daemon can also keep a copy of every host's history.
 [hosts]                       # for the TUI (tab / fleet) and --host; port 7777 if none
 gpu-box = "100.64.0.2:7777"   # no token
 nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/bedside/keys/nas" }
+minipc = { addr = "100.64.0.4:7777", token = "file:~/.config/bedside/keys/fleet", machine = "gpu-box" }
+lin-big = { addr = "100.64.0.5:7777", token = "file:~/.config/bedside/keys/fleet", machine = "gpu-box" }
+spare = { addr = "100.64.0.6:7777", disconnected = true }
 ```
 
 On each of those machines the daemon listens on TCP (`[api] listen`) and
 holds a token for this client: `bedside token add laptop` there prints the
 line to save in the key file here ([SECURITY.md](SECURITY.md#api-tokens)
-has the steps). `tab` and `shift-tab` step through the hosts in the TUI,
-`--host NAME` opens one, and every report command (`summary`, `export`,
-`ports`, `show`, `tail`) takes `--host` too.
+has the steps). `tab` and `shift-tab` step through the hosts in the TUI
+(skipping manually disconnected ones), `--host NAME` opens one, and every
+report command (`summary`, `export`, `ports`, `show`, `tail`) takes
+`--host` too.
+
+Two optional inline-table keys help with powered-off and dual-boot
+machines ([CONFIG.md](CONFIG.md#hosts)):
+
+- `machine = "NAME"` groups dual-boot OS profiles of the same physical
+  computer (such as Windows and Linux entries for one box). While one
+  sibling is live in the fleet view, any offline sibling is shown as
+  standby rather than broken and checked calmly every 5 minutes.
+- `disconnected = true` stops the TUI from connecting or auto-reconnecting
+  to a host until you reconnect it manually (via `H` hosts settings, `D`
+  on a picked host in fleet view, or `r` while viewing that host). Toggling
+  it in the TUI saves the change to `config.toml` across restarts without
+  disturbing comments or other keys.
 
 A host entry with a token is always encrypted, keyed by the token: its
 connections from the TUI, the fleet view, `--host` and the collector. A
@@ -47,19 +64,39 @@ right of the bottom border, replaced while hovering), and a
 line with network, busiest disk, hottest sensor, load and the busiest
 process. The arrow keys pick a host (`▶`, in the cards, the table and the
 period view) and `Enter` opens it; `Enter` also opens the only host a
-filter leaves. The view keeps its own connections with the same backoff
-plus up to a quarter (so hosts lost together do not come back at once),
-connects on a thread (one per host at a time), tries every address and
-fills the graphs with the last few minutes on connect. A host listed twice is shown once. In short
-panes the hosts sit side by side. Cards keep at least 5 rows; with more
-hosts than fit the view scrolls by card rows and the footer counts the
-hosts above and below. Up to 256 hosts are shown; more are counted.
+filter leaves. The view keeps its own connections with backoff from 2 s doubling up to
+5 minutes plus up to a quarter jitter (so hosts lost together do not come
+back at once, and powered-off machines are not hammered every few
+seconds), and checks offline dual-boot siblings (`machine`) every 5
+minutes while a sibling is live. It connects on a thread (one per host at
+a time), tries every address and fills the graphs with the last few
+minutes on connect. A host listed twice is shown once. In short panes the
+hosts sit side by side. Cards keep at least 5 rows; with more hosts than
+fit the view scrolls by card rows and the footer counts the hosts above
+and below. Up to 256 hosts are shown; more are counted.
+
+Long-offline hosts (past the first few retries, at 16 s backoff), offline
+dual-boot siblings with a live `machine` partner, and manually disconnected
+hosts fold into a 1-row compact offline strip above the footer (for
+example, `offline (2): lin-big (minipc on) · spare (disconnected)`) unless
+a collector copy is shown, a `/` filter is active (filters still match
+folded hosts), or folding would leave no visible hosts. Press `o` (or
+click the strip) to expand or fold them inline, and `r` to retry every
+non-disconnected offline host immediately (manually disconnected hosts
+stay off). Press `H` (also available from `?` help and the mobile touch
+menu) to open the Hosts settings overlay, inspect every host's status, and
+disconnect or reconnect remote hosts (`Enter`/`Space` toggles, `d`
+disconnects, `c` reconnects, `r` retries offline, or click/tap a row);
+`D` toggles disconnect/reconnect directly for the picked host (`▶`).
 
 When the cards do not fit, the view shows a table instead, one line per
 host: a state dot, its number (`1`-`9` open it), state (showing `!ZFS`,
 `!RAID`, `!SMRT`, `!UV` or `!THRM` in warning colour when a live host reports
-an alert, and sorting alerting hosts above healthy ones under state sort `s`),
-CPU, memory, power,
+an alert, `other` for a dual-boot standby sibling, `disc` for a manually
+disconnected host, and sorting alerting hosts above healthy ones under state sort `s`),
+CPU, memory, power (showing `GPU 29W` in the table and `↯GPU 29W` on cards
+when only discrete GPU board power is measured, never presenting GPU-only
+watts as whole-host draw),
 busiest GPU, load, uptime and, on wide screens, a CPU history (showing
 its timespan in the column header when every host shares the same
 interval); columns drop out as the window narrows, and a value too wide
@@ -74,7 +111,10 @@ nothing the cards do not.
 days, `n` `w` `c` sort by name, kWh and cost): per host the energy at the wall (kWh, average watts and the hours
 with samples, by the same rules as `summary`) and its cost at that host's
 `price_per_kwh`, over today or the last 7 or 30 days (calendar days,
-today included), with the fleet's totals below. It is built from the power
+today included), with the fleet's totals below. Hosts with GPU-only power
+show true GPU board energy (`GPU 0.05` kWh, `GPU 50W`, `-` cost) without
+desktop baseline inflation and are excluded from the fleet's whole-host
+`Σ` totals (`Σ N/M hosts`). It is built from the power
 series' rollups that every daemon already keeps, asked for once a minute.
 
 ## The history collector

@@ -178,17 +178,16 @@ lin-big = { addr = "100.64.0.5:7777", token = "file:~/.config/bedside/keys/fleet
 spare = { addr = "100.64.0.6:7777", disconnected = true }
 ```
 
-`token` is `"file:PATH"` (a file holding `NAME SECRET`, readable only by
-you) or `"env:VAR"`. A host with a token is read over an encrypted
-session, and refused if its daemon asks for no token (it would serve the
-token's holder in the clear). `machine` groups dual-boot OS profiles of
-the same physical computer: while one sibling is live in the fleet view,
-the offline sibling folds quietly into the offline strip with a slow
-background check instead of showing as broken. `disconnected` (`true`
-or `false`) keeps bedside from connecting or auto-reconnecting to a host
-until you manually reconnect it (toggled and auto-saved from `H` hosts
-settings in the TUI). The collector uses a host's `[hosts]` setting. An entry that
-is this machine is skipped. See docs/FLEET.md and docs/SECURITY.md.
+| Key | Default | Meaning |
+|---|---|---|
+| `addr` | required (in an inline table) | TCP `host[:port]` (port `7777` if omitted) or Unix socket path; a bare string value sets `addr` alone |
+| `token` | unset | `"file:PATH"` (a file holding `NAME SECRET`, readable only by you) or `"env:VAR"`; a host with a token is always read over an encrypted session, and refused if its daemon asks for no token (it would serve the token's holder in the clear) |
+| `machine` | unset | Physical-machine group name for dual-boot OS profiles sharing hardware (e.g. `"gpu-box"` on both Windows and Linux entries). While another host with the same `machine` is live in the fleet view, an offline sibling is treated as standby (checked every 5 minutes) and folds quietly into the compact offline strip (`o` toggles) instead of showing as broken |
+| `disconnected` | `false` | `true` or `false`; keeps the TUI from connecting or auto-reconnecting to the host (in both fleet and single-host views) and skips it on `tab`/`shift-tab` until you manually reconnect it (from `H` hosts settings, `D` on a picked fleet host, or `r` while viewing that host). Toggling in the TUI rewrites only that `[hosts]` entry in `config.toml` (keeping comments and other keys; a bare string becomes an inline table when disconnected, and reconnecting drops `disconnected = true`) |
+
+The collector and CLI `--host` commands still use a host's `[hosts]`
+address and token even when `disconnected = true`. An entry that is this
+machine is skipped. See docs/FLEET.md and docs/SECURITY.md.
 
 ## `[cache]`
 

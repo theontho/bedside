@@ -120,7 +120,11 @@ nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/bedside/keys/n
 
 On each host, `[api] listen` opens the TCP API and `bedside token add
 laptop` makes a token for your machine; a listener reachable from the
-network needs tokens unless you write `auth = "off"`. The history
+network needs tokens unless you write `auth = "off"`. Dual-boot OS profiles
+can share a `machine = "..."` group so the inactive OS folds quietly into
+the fleet's offline strip (`o` toggles), and remote hosts can be
+disconnected or reconnected from `H` hosts settings (`disconnected = true`).
+The history
 collector and programs built on bedside-client can also use `ssh HOST
 bedside connect --stdio`, which needs no TCP listener. One daemon can keep
 a copy of every host's history (`[collector]`). TCP connections with a
