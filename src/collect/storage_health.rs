@@ -16,8 +16,8 @@ use std::path::Path;
 
 const MAX_ITEMS: usize = 32;
 const ARRAY_REFRESH_NS: u64 = 60_000_000_000;
-const SMART_REFRESH_NS: u64 = 300_000_000_000;
-const ROT_SMART_REFRESH_NS: u64 = 1_800_000_000_000;
+pub(crate) const SMART_REFRESH_NS: u64 = 300_000_000_000;
+pub(crate) const ROT_SMART_REFRESH_NS: u64 = 1_800_000_000_000;
 
 /// ZFS pool state read from `/proc/spl/kstat/zfs/<pool>/state`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -419,9 +419,22 @@ impl StorageHealth {
         }
     }
 
+    /// Replace cached SMART entries (used when a platform collector merges
+    /// synchronous NVMe reads with an asynchronous SATA background poller).
+    #[cfg(any(windows, test))]
+    pub fn set_smart(&mut self, reg: &mut Registry, items: Vec<(SmartHealth, bool)>, keep_rotational: bool) {
+        self.update_smart(reg, items, keep_rotational);
+    }
+
+    /// Emit all cached storage-health series into `s`.
+    #[cfg(any(windows, test))]
+    pub fn record_sample(&self, s: &mut Sample) {
+        self.write_sample(s);
+    }
+
     /// Refresh due arrays/SMART via `read_smart(include_rotational)` and write
     /// all cached series into `s`.
-    #[cfg(any(not(target_os = "linux"), test))]
+    #[cfg(any(target_os = "macos", test))]
     pub fn sample_with(&mut self, reg: &mut Registry, s: &mut Sample, now_ns: u64, read_smart: impl FnOnce(bool) -> Vec<(SmartHealth, bool)>) {
         if self.last_smart_ns == 0 || now_ns.saturating_sub(self.last_smart_ns) >= SMART_REFRESH_NS {
             self.last_smart_ns = now_ns.max(1);

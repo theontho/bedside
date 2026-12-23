@@ -101,6 +101,14 @@ pub(crate) fn parse_seek_penalty(bytes: &[u8]) -> Option<bool> {
     Some(bytes[8] != 0)
 }
 
+/// Classify whether a SATA/ATA drive should be treated as rotational from an
+/// optional `StorageDeviceSeekPenaltyProperty` reply. Defaults conservatively to
+/// `true` when unknown/unsupported so sleeping spinning HDDs are never polled at
+/// the 60 s / 5 min SSD cadence.
+pub(crate) fn sata_rotational_from_seek_penalty(bytes: Option<&[u8]>) -> bool {
+    bytes.and_then(parse_seek_penalty).unwrap_or(true)
+}
+
 /// The kind (`if.<name>`) of a Windows interface other than Tailscale's:
 /// physical adapters, and the tunnels of VPN programs once used. Filter
 /// drivers, virtual switches and other software adapters are None.
@@ -265,6 +273,7 @@ pub(crate) fn parse_nvme_protocol_descriptor(dev: &str, bytes: &[u8]) -> Option<
 }
 
 /// `IDEREGS` from `ntdddisk.h` (`#pragma pack(push, 1)`).
+#[allow(dead_code)]
 #[repr(C, packed)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct IdeRegs {
@@ -279,6 +288,7 @@ pub(crate) struct IdeRegs {
 }
 
 /// `SENDCMDINPARAMS` from `ntdddisk.h` (`#pragma pack(push, 1)`).
+#[allow(dead_code)]
 #[repr(C, packed)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SendCmdInParams {
@@ -291,6 +301,7 @@ pub(crate) struct SendCmdInParams {
 }
 
 /// `DRIVERSTATUS` from `ntdddisk.h` (`#pragma pack(push, 1)`).
+#[allow(dead_code)]
 #[repr(C, packed)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DriverStatus {
@@ -301,6 +312,7 @@ pub(crate) struct DriverStatus {
 }
 
 /// Fixed header of `SENDCMDOUTPARAMS` before `bBuffer` (`ntdddisk.h`, packed).
+#[allow(dead_code)]
 #[repr(C, packed)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SendCmdOutParamsHeader {
@@ -309,6 +321,7 @@ pub(crate) struct SendCmdOutParamsHeader {
 }
 
 /// `STORAGE_PREDICT_FAILURE` from `winioctl.h`.
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct StoragePredictFailure {
@@ -422,8 +435,9 @@ pub(crate) fn parse_storage_predict_failure(bytes: &[u8]) -> Option<(bool, Optio
 ///
 /// Prefers the 512-byte attribute page from `SMART_RCV_DRIVE_DATA(READ_ATTRIBUTES)`
 /// and falls back to `IOCTL_STORAGE_PREDICT_FAILURE`'s `VendorSpecific` page.
-/// Health fails conservatively if `RETURN_SMART_STATUS`, `IOCTL_STORAGE_PREDICT_FAILURE`,
-/// or a pre-fail attribute threshold indicates failure.
+/// Requires at least one genuine health assessment (`RETURN_SMART_STATUS`,
+/// `IOCTL_STORAGE_PREDICT_FAILURE`, or a non-empty `READ_THRESHOLDS` table) so
+/// unreadable health status is never fabricated as `ok`.
 pub(crate) fn combine_win_sata_smart(
     dev: &str,
     attrs: Option<&[u8; 512]>,
@@ -431,6 +445,10 @@ pub(crate) fn combine_win_sata_smart(
     return_status_ok: Option<bool>,
     predict_failure: Option<(bool, Option<&[u8; 512]>)>,
 ) -> Option<super::smart_raw::SmartHealth> {
+    let has_threshold_check = thresh.is_some_and(|t| super::smart_raw::parse_ata_smart_thresholds(t).iter().any(|&v| v > 0));
+    if return_status_ok.is_none() && predict_failure.is_none() && !has_threshold_check {
+        return None;
+    }
     let predict_ok = predict_failure.map(|(ok, _)| ok);
     let smart_ok = return_status_ok.unwrap_or(true) && predict_ok.unwrap_or(true);
     let thresh_slice = thresh.map(|t| t.as_slice());
@@ -448,6 +466,35 @@ pub(crate) fn combine_win_sata_smart(
         return Some(super::smart_raw::SmartHealth { dev: dev.to_string(), healthy: smart_ok, critical_warning: u8::from(!smart_ok), ..Default::default() });
     }
     None
+}
+
+/// Merge `win-helper` SATA SMART entries with direct `Partial` health-only
+/// results (from `IOCTL_STORAGE_PREDICT_FAILURE` after `GENERIC_READ|GENERIC_WRITE`
+/// got `ERROR_ACCESS_DENIED`), keeping the helper's richer attributes while
+/// preserving any failing direct health status and warning bits so an older
+/// cached helper entry cannot mask a newly observed failure.
+pub(crate) fn merge_sata_partial_and_helper(
+    out: &mut Vec<(super::smart_raw::SmartHealth, bool)>,
+    partial: Vec<(super::smart_raw::SmartHealth, bool)>,
+    helper_items: Option<Vec<(super::smart_raw::SmartHealth, bool)>>,
+) {
+    if let Some(items) = helper_items {
+        for (mut sh, rot) in items {
+            if out.iter().any(|(existing, _)| existing.dev == sh.dev) {
+                continue;
+            }
+            if let Some((p, _)) = partial.iter().find(|(p, _)| p.dev == sh.dev) {
+                sh.healthy = sh.healthy && p.healthy;
+                sh.critical_warning |= p.critical_warning;
+            }
+            out.push((sh, rot));
+        }
+    }
+    for (sh, rot) in partial {
+        if !out.iter().any(|(existing, _)| existing.dev == sh.dev) {
+            out.push((sh, rot));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2109,11 +2156,13 @@ mod imp {
         let desc = &buf[..(ret as usize).min(buf.len())];
         let removable = unpluggable(desc);
         let is_sata = !removable && is_fixed_sata_descriptor(desc);
-        let rotational = if is_sata { query_seek_penalty(h).unwrap_or(false) } else { false };
+        // Treat unknown seek penalty conservatively as rotational so sleeping
+        // HDDs on controllers omitting the property stay on the 30 min cadence.
+        let rotational = if is_sata { query_sata_rotational(h) } else { false };
         DiskBusInfo { removable, is_sata, rotational }
     }
 
-    fn query_seek_penalty(h: HANDLE) -> Option<bool> {
+    fn query_sata_rotational(h: HANDLE) -> bool {
         let mut query =
             StoragePropertyQuery { property_id: STORAGE_DEVICE_SEEK_PENALTY_PROPERTY, query_type: STORAGE_PROPERTY_STANDARD_QUERY, additional_parameters: [0] };
         let mut out = DeviceSeekPenaltyDescriptor::default();
@@ -2132,12 +2181,12 @@ mod imp {
             )
         };
         if ok == 0 {
-            return None;
+            return sata_rotational_from_seek_penalty(None);
         }
         let n = (ret as usize).min(std::mem::size_of::<DeviceSeekPenaltyDescriptor>());
         // SAFETY: out holds initialized POD bytes.
         let bytes = unsafe { std::slice::from_raw_parts((&out as *const DeviceSeekPenaltyDescriptor).cast::<u8>(), n) };
-        parse_seek_penalty(bytes)
+        sata_rotational_from_seek_penalty(Some(bytes))
     }
 
     fn ioctl_smart_rcv(h: HANDLE, drive_num: u8, cmd: SmartReadCmd, denied: &mut bool) -> Option<[u8; 512]> {
@@ -3483,9 +3532,14 @@ mod tests {
         sp[4..8].copy_from_slice(&12u32.to_le_bytes());
         sp[8] = 0;
         assert_eq!(parse_seek_penalty(&sp), Some(false));
+        assert!(!sata_rotational_from_seek_penalty(Some(&sp)));
         sp[8] = 1;
         assert_eq!(parse_seek_penalty(&sp), Some(true));
+        assert!(sata_rotational_from_seek_penalty(Some(&sp)));
         assert_eq!(parse_seek_penalty(&sp[..8]), None);
+        // Unknown / truncated seek penalty defaults conservatively to rotational
+        assert!(sata_rotational_from_seek_penalty(None));
+        assert!(sata_rotational_from_seek_penalty(Some(&sp[..8])));
     }
 
     #[test]
@@ -3597,8 +3651,47 @@ mod tests {
         assert_eq!(sh_min.critical_warning, 1);
         assert_eq!(sh_min.temp_c, None);
 
+        // Combine: threshold-only health check (no RETURN_SMART_STATUS / PREDICT_FAILURE)
+        let mut th_pass = [0u8; 512];
+        th_pass[2] = 5;
+        th_pass[3] = 10; // cur 95 > thresh 10 -> passing
+        let sh_th_pass = combine_win_sata_smart("disk1", Some(attrs), Some(&th_pass), None, None).unwrap();
+        assert!(sh_th_pass.healthy);
+        assert_eq!(sh_th_pass.temp_c, Some(37));
+
+        // Combine: bare attribute page with zero health assessment (no status, no predict, no thresholds) -> None
+        assert_eq!(combine_win_sata_smart("disk1", Some(attrs), None, None, None), None);
+        assert_eq!(combine_win_sata_smart("disk1", Some(attrs), Some(&[0u8; 512]), None, None), None);
+
         // Combine: nothing succeeded -> None
         assert_eq!(combine_win_sata_smart("disk1", None, None, None, None), None);
+
+        // Merge: direct Partial failing PredictFailure must not be masked by a cached healthy helper entry
+        let direct_fail = crate::collect::smart_raw::SmartHealth { dev: "disk1".into(), healthy: false, critical_warning: 1, ..Default::default() };
+        let helper_cached_ok = crate::collect::smart_raw::SmartHealth {
+            dev: "disk1".into(),
+            healthy: true,
+            critical_warning: 0,
+            temp_c: Some(37),
+            wear_pct: Some(6),
+            avail_spare: None,
+            power_on_hours: Some(5000),
+            media_errors: Some(3),
+        };
+        let mut merged = Vec::new();
+        merge_sata_partial_and_helper(&mut merged, vec![(direct_fail.clone(), false)], Some(vec![(helper_cached_ok, false)]));
+        assert_eq!(merged.len(), 1);
+        assert!(!merged[0].0.healthy);
+        assert_eq!(merged[0].0.critical_warning, 1);
+        assert_eq!(merged[0].0.temp_c, Some(37));
+        assert_eq!(merged[0].0.media_errors, Some(3));
+
+        // Merge: when helper is unavailable, Partial result is preserved as fallback
+        let mut fallback = Vec::new();
+        merge_sata_partial_and_helper(&mut fallback, vec![(direct_fail, false)], None);
+        assert_eq!(fallback.len(), 1);
+        assert!(!fallback[0].0.healthy);
+        assert_eq!(fallback[0].0.critical_warning, 1);
     }
 
     #[test]
