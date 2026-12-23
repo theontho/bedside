@@ -73,6 +73,12 @@ pub struct Target {
     /// seconds of each tier kept (0: not pulled)
     pub m1_retention: i64,
     pub m15_retention: i64,
+    /// Optional physical-machine group name from `[hosts]` (`machine = "..."`)
+    /// for multi-boot siblings. Completely separate from `State::machine` (the
+    /// daemon's `machine_id` used for copy safety).
+    pub machine_group: String,
+    /// Manually disconnected in `[hosts]` (`disconnected = true`): never dialed.
+    pub disconnected: bool,
 }
 
 /// The collector's settings and hosts, from the config.
@@ -156,6 +162,8 @@ pub fn targets(cfg: &Config) -> Vec<Target> {
             via,
             m1_retention: over.and_then(|o| o.m1_retention).unwrap_or(c.m1_retention),
             m15_retention: over.and_then(|o| o.m15_retention).unwrap_or(c.m15_retention),
+            machine_group: entry.map(|h| h.machine.clone()).or_else(|| over.map(|o| o.host_machine.clone())).unwrap_or_default(),
+            disconnected: entry.map(|h| h.disconnected).or_else(|| over.map(|o| o.host_disconnected)).unwrap_or(false),
         });
     }
     out
@@ -259,6 +267,9 @@ pub struct Pulled {
 #[derive(Default)]
 pub struct Rounds {
     hosts: Mutex<HashMap<String, Health>>,
+    /// Per non-empty `machine_group` (with >= 2 members): name of the sibling
+    /// that was last successfully pulled. Cleared when that sibling fails.
+    active_sibling: Mutex<HashMap<String, String>>,
 }
 
 /// How a host's last attempts went.
@@ -272,6 +283,15 @@ struct Health {
     tried_ns: u64,
 }
 
+/// One schedulable unit in a round: either a standalone target or an entire
+/// multi-boot `machine_group` (>= 2 targets sharing a non-empty `machine`
+/// key). Keeping a multi-boot group in one unit avoids concurrent races
+/// between siblings while independent hosts and groups still run in parallel.
+enum WorkItem {
+    Single(usize),
+    MultiBoot { group: String, members: Vec<usize> },
+}
+
 /// How long after the last attempt a host is tried again when `fails`
 /// attempts in a row have failed: the next round after the first, then
 /// twice as long each time, up to [`MAX_BACKOFF`].
@@ -283,22 +303,64 @@ fn backoff(every: i64, fails: u32) -> i64 {
 }
 
 impl Rounds {
+    /// Partition targets into standalone targets and multi-boot groups (>= 2
+    /// targets sharing a non-empty `machine_group`), preserving config order.
+    fn work_items(targets: &[Target]) -> Vec<WorkItem> {
+        let mut group_counts: HashMap<&str, usize> = HashMap::new();
+        for t in targets {
+            if !t.machine_group.is_empty() {
+                *group_counts.entry(t.machine_group.as_str()).or_insert(0) += 1;
+            }
+        }
+        let mut work: Vec<WorkItem> = Vec::new();
+        let mut group_slot: HashMap<&str, usize> = HashMap::new();
+        for (i, t) in targets.iter().enumerate() {
+            if !t.machine_group.is_empty() && group_counts.get(t.machine_group.as_str()).copied().unwrap_or(0) >= 2 {
+                if let Some(&slot) = group_slot.get(t.machine_group.as_str()) {
+                    if let WorkItem::MultiBoot { members, .. } = &mut work[slot] {
+                        members.push(i);
+                    }
+                } else {
+                    let slot = work.len();
+                    group_slot.insert(t.machine_group.as_str(), slot);
+                    work.push(WorkItem::MultiBoot { group: t.machine_group.clone(), members: vec![i] });
+                }
+            } else {
+                work.push(WorkItem::Single(i));
+            }
+        }
+        work
+    }
+
     /// One round: every target that is due, at most `concurrency` at once.
     pub fn round(&self, opts: &Opts, stop: fn() -> bool) -> Vec<Result<Pulled, String>> {
+        let work = Self::work_items(&opts.targets);
         let next = AtomicUsize::new(0);
         let results: Mutex<Vec<Option<Result<Pulled, String>>>> = Mutex::new(vec![None; opts.targets.len()]);
-        let workers = opts.concurrency.min(opts.targets.len()).max(1);
+        let workers = opts.concurrency.min(work.len()).max(1);
         std::thread::scope(|s| {
             for _ in 0..workers {
                 s.spawn(|| {
                     loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= opts.targets.len() || stop() {
+                        let wi = next.fetch_add(1, Ordering::Relaxed);
+                        if wi >= work.len() || stop() {
                             break;
                         }
-                        let r = self.host(opts, &opts.targets[i], stop);
-                        if let Ok(mut v) = results.lock() {
-                            v[i] = Some(r);
+                        match &work[wi] {
+                            &WorkItem::Single(i) => {
+                                let r = self.host(opts, &opts.targets[i], stop);
+                                if let Ok(mut v) = results.lock() {
+                                    v[i] = Some(r);
+                                }
+                            }
+                            WorkItem::MultiBoot { group, members } => {
+                                let group_res = self.pull_group(opts, group, members, stop);
+                                if let Ok(mut v) = results.lock() {
+                                    for (i, r) in group_res {
+                                        v[i] = Some(r);
+                                    }
+                                }
+                            }
                         }
                     }
                 });
@@ -307,21 +369,22 @@ impl Rounds {
         results.into_inner().unwrap_or_default().into_iter().map(|r| r.unwrap_or_else(|| Err("not pulled (stopping)".into()))).collect()
     }
 
-    /// Pull one host if it is due, and note how it went.
-    fn host(&self, opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, String> {
-        let lock = || self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+    fn load_health(&self, opts: &Opts, t: &Target) -> Health {
+        let lock = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         // (the last run's error is in the state file: not news either)
-        let mut h = lock().get(&t.name).cloned().unwrap_or_else(|| Health { err: State::load(&host_dir(opts, t)).err, ..Health::default() });
-        let now = sys::mono_ns();
+        lock.get(&t.name).cloned().unwrap_or_else(|| Health { err: State::load(&host_dir(opts, t)).err, ..Health::default() })
+    }
+
+    fn is_due(opts: &Opts, h: &Health, now: u64) -> bool {
         // half a round of slack: rounds do not start to the second
         let since = (now.saturating_sub(h.tried_ns) / 1_000_000_000) as i64 + opts.every / 2;
-        if since < backoff(opts.every, h.fails) {
-            return Err(h.err);
-        }
-        h.tried_ns = now;
-        let r = pull_host(opts, t, stop);
-        record(opts, t, &r);
-        match &r {
+        since >= backoff(opts.every, h.fails)
+    }
+
+    fn record_outcome(&self, opts: &Opts, t: &Target, mut h: Health, tried_ns: u64, r: &Result<Pulled, String>) {
+        h.tried_ns = tried_ns;
+        record(opts, t, r);
+        match r {
             Ok(_) => {
                 h.fails = 0;
                 h.err.clear();
@@ -335,8 +398,187 @@ impl Rounds {
                 }
             }
         }
-        lock().insert(t.name.clone(), h);
+        let mut lock = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        lock.insert(t.name.clone(), h);
+    }
+
+    fn clear_standby_backoff(&self, name: &str) {
+        let mut lock = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = lock.get_mut(name) {
+            h.fails = 0;
+        }
+    }
+
+    /// Pull one standalone host if it is due and not disconnected, and note how it went.
+    fn host(&self, opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, String> {
+        if t.disconnected {
+            return Err("disconnected".into());
+        }
+        let h = self.load_health(opts, t);
+        let now = sys::mono_ns();
+        if !Self::is_due(opts, &h, now) {
+            return Err(h.err);
+        }
+        let r = pull_host(opts, t, stop);
+        self.record_outcome(opts, t, h, now, &r);
         r
+    }
+
+    /// Pull one multi-boot `machine_group` (`members.len() >= 2`).
+    ///
+    /// - `disconnected` members are never dialed.
+    /// - When a sibling was live in the previous round, try it first; if it
+    ///   succeeds, skip every other sibling (0 dials, no error or log spam).
+    /// - If the active sibling fails to connect, immediately probe all other
+    ///   non-disconnected siblings in this round (bypassing prior backoff) so
+    ///   OS switches fail over without missing a round.
+    /// - If a sibling answers the handshake (`connected == true`) and then
+    ///   fails (e.g. `machine_id` copy-safety mismatch, clock skew, tier error),
+    ///   record and surface its error immediately without hiding it as standby.
+    fn pull_group(&self, opts: &Opts, group: &str, members: &[usize], stop: fn() -> bool) -> Vec<(usize, Result<Pulled, String>)> {
+        let mut out: Vec<(usize, Result<Pulled, String>)> = Vec::with_capacity(members.len());
+        let mut eligible: Vec<usize> = Vec::with_capacity(members.len());
+        for &idx in members {
+            if opts.targets[idx].disconnected {
+                out.push((idx, Err("disconnected".into())));
+            } else {
+                eligible.push(idx);
+            }
+        }
+        if eligible.is_empty() {
+            self.active_sibling.lock().unwrap_or_else(|e| e.into_inner()).remove(group);
+            return out;
+        }
+
+        let prev_active = self.active_sibling.lock().unwrap_or_else(|e| e.into_inner()).get(group).cloned();
+        let active_pos = prev_active.as_deref().and_then(|name| eligible.iter().position(|&idx| opts.targets[idx].name == name));
+
+        // Probe order:
+        // - Known active sibling first; on failover probe remaining siblings immediately.
+        // - On cold start, try the most recently pulled sibling from disk first
+        //   (config order tie-break) so even round 1 after restart hits the live OS first.
+        let (probe_order, is_failover_after_first) = if let Some(pos) = active_pos {
+            let mut order = Vec::with_capacity(eligible.len());
+            order.push(eligible[pos]);
+            for (k, &idx) in eligible.iter().enumerate() {
+                if k != pos {
+                    order.push(idx);
+                }
+            }
+            (order, true)
+        } else {
+            let mut ranked: Vec<(usize, i64, usize)> =
+                eligible.iter().enumerate().map(|(pos, &idx)| (idx, State::load(&host_dir(opts, &opts.targets[idx])).ok, pos)).collect();
+            ranked.sort_by_key(|&(_, ok, pos)| (std::cmp::Reverse(ok), pos));
+            (ranked.into_iter().map(|(idx, _, _)| idx).collect(), false)
+        };
+
+        let mut new_active: Option<String> = None;
+        let mut live_err_host: Option<String> = None;
+        let mut stopped = false;
+        let mut deferred_connect_fails: Vec<(usize, Health, u64, String)> = Vec::new();
+        let mut backoff_skips: Vec<(usize, String)> = Vec::new();
+
+        for (step, &idx) in probe_order.iter().enumerate() {
+            if stop() {
+                stopped = true;
+                out.push((idx, Err("not pulled (stopping)".into())));
+                continue;
+            }
+            if let Some(ref active) = new_active {
+                self.clear_standby_backoff(&opts.targets[idx].name);
+                out.push((idx, Err(format!("standby ({active})"))));
+                continue;
+            }
+            if let Some(ref live) = live_err_host {
+                self.clear_standby_backoff(&opts.targets[idx].name);
+                out.push((idx, Err(format!("standby ({live})"))));
+                continue;
+            }
+
+            let t = &opts.targets[idx];
+            let h = self.load_health(opts, t);
+            let now = sys::mono_ns();
+            let bypass_backoff = is_failover_after_first && step > 0;
+            if !bypass_backoff && !Self::is_due(opts, &h, now) {
+                if is_failover_after_first && step == 0 {
+                    // The known booted sibling is in backoff for a post-connect error
+                    // (not unreachable): keep remaining siblings paused in standby
+                    // until it is due again rather than dialing offline OSes.
+                    live_err_host = Some(t.name.clone());
+                    out.push((idx, Err(h.err)));
+                } else {
+                    backoff_skips.push((idx, h.err));
+                }
+                continue;
+            }
+
+            match pull_host_inner(opts, t, stop) {
+                Ok(pulled) => {
+                    let ok_res = Ok(pulled);
+                    self.record_outcome(opts, t, h, now, &ok_res);
+                    new_active = Some(t.name.clone());
+                    out.push((idx, ok_res));
+                }
+                Err(pe) if pe.connected => {
+                    let err_res = Err(pe.msg);
+                    self.record_outcome(opts, t, h, now, &err_res);
+                    live_err_host = Some(t.name.clone());
+                    out.push((idx, err_res));
+                }
+                Err(pe) => {
+                    if stop() {
+                        stopped = true;
+                    }
+                    deferred_connect_fails.push((idx, h, now, pe.msg));
+                }
+            }
+        }
+
+        if let Some(active) = new_active {
+            self.active_sibling.lock().unwrap_or_else(|e| e.into_inner()).insert(group.to_string(), active.clone());
+            for (idx, _, _, _) in deferred_connect_fails {
+                self.clear_standby_backoff(&opts.targets[idx].name);
+                out.push((idx, Err(format!("standby ({active})"))));
+            }
+            for (idx, _) in backoff_skips {
+                self.clear_standby_backoff(&opts.targets[idx].name);
+                out.push((idx, Err(format!("standby ({active})"))));
+            }
+        } else if let Some(live) = live_err_host {
+            // Keep `live` as the active sibling while it is the booted OS (even when
+            // failing post-connect or backing off) so offline siblings stay quiet standby.
+            self.active_sibling.lock().unwrap_or_else(|e| e.into_inner()).insert(group.to_string(), live.clone());
+            for (idx, _, _, _) in deferred_connect_fails {
+                self.clear_standby_backoff(&opts.targets[idx].name);
+                out.push((idx, Err(format!("standby ({live})"))));
+            }
+            for (idx, _) in backoff_skips {
+                self.clear_standby_backoff(&opts.targets[idx].name);
+                out.push((idx, Err(format!("standby ({live})"))));
+            }
+        } else if stopped {
+            // Shutdown cut probing/failover short: do not pollute deferred siblings'
+            // state files or logs with unfinished connect failures.
+            for (idx, _, _, _) in deferred_connect_fails {
+                out.push((idx, Err("not pulled (stopping)".into())));
+            }
+            for (idx, err) in backoff_skips {
+                out.push((idx, Err(err)));
+            }
+        } else {
+            self.active_sibling.lock().unwrap_or_else(|e| e.into_inner()).remove(group);
+            for (idx, h, tried_ns, msg) in deferred_connect_fails {
+                let err_res = Err(msg);
+                self.record_outcome(opts, &opts.targets[idx], h, tried_ns, &err_res);
+                out.push((idx, err_res));
+            }
+            for (idx, err) in backoff_skips {
+                out.push((idx, Err(err)));
+            }
+        }
+
+        out
     }
 }
 
@@ -439,13 +681,29 @@ fn why(e: &ConnError) -> String {
     crate::proto::conn_why(e)
 }
 
+/// Internal error from [`pull_host_inner`], distinguishing an unreachable host
+/// (`connected == false`) from an error after the daemon answered the handshake
+/// (`connected == true`, e.g. `machine_id` copy-safety mismatch or clock skew).
+struct PullErr {
+    msg: String,
+    connected: bool,
+}
+
 /// Pull one host: everything that ended since its last pull, at most the
 /// catch-up of each tier. What a tier got before an error stays, and the
 /// other tier is pulled all the same.
 pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, String> {
+    pull_host_inner(opts, t, stop).map_err(|e| e.msg)
+}
+
+fn pull_host_inner(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, PullErr> {
     let dir = host_dir(opts, t);
     let mut st = State::load(&dir);
-    let mut c = connect(t).map_err(|e| why(&e))?;
+    let c = connect(t).map_err(|e| PullErr { msg: why(&e), connected: false })?;
+    pull_connected(opts, t, &dir, &mut st, c, stop).map_err(|msg| PullErr { msg, connected: true })
+}
+
+fn pull_connected(opts: &Opts, t: &Target, dir: &Path, st: &mut State, mut c: Client, stop: fn() -> bool) -> Result<Pulled, String> {
     c.set_timeout(Some(REQ_TIMEOUT));
     let mut b = Vec::with_capacity(8);
     crate::proto::empty_frame(&mut b, crate::proto::req::INFO);
@@ -486,9 +744,9 @@ pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, 
     check_clock(host_now, sys::now(), opts.max_skew.saturating_add(2 * interval))?;
     // (an older daemon may still list the series of removed features)
     let names: Vec<String> = sub.directory().series.iter().map(|(n, _)| n.clone()).filter(|n| !crate::series::removed(n)).collect();
-    sys::mkdirp(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    sys::mkdirp(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if crate::sys::read_file(dir.join("info"), 1 << 20).ok().as_deref() != Some(info_raw.as_slice()) {
-        let _ = sys::write_atomic(&dir, "info", &info_raw);
+        let _ = sys::write_atomic(dir, "info", &info_raw);
     }
     st.host = reported;
     let mut p = Pulled { series: names.len(), ..Pulled::default() };
@@ -522,11 +780,11 @@ pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, 
             let cstart = tier.chunk_start(from);
             let to = (cstart + tier.chunk_secs as i64).min(done_to).min(limit.div_euclid(iv) * iv).max(from + iv);
             let before = p.bytes;
-            pull_span(&mut sub, &dir, tier, &names, from, to, opts.pause_ms, &mut scratch, &mut p)?;
+            pull_span(&mut sub, dir, tier, &names, from, to, opts.pause_ms, &mut scratch, &mut p)?;
             from = to;
             st.next[k] = to;
             st.bytes = st.bytes.saturating_add(p.bytes - before);
-            st.save(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            st.save(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         p.behind |= from < done_to;
         Ok(())
@@ -556,7 +814,7 @@ pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, 
                     p.bytes = p.bytes.saturating_add(raw.len() as u64);
                     match crate::proto::marks::parse(&raw) {
                         Ok(got) => {
-                            if let Err(e) = crate::marks::merge_to_dir(&dir, &got.marks, floor) {
+                            if let Err(e) = crate::marks::merge_to_dir(dir, &got.marks, floor) {
                                 errs.push(format!("marks: {e}"));
                             }
                         }
@@ -617,7 +875,7 @@ pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, 
             }
         }
     }
-    st.save(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    st.save(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if errs.is_empty() { Ok(p) } else { Err(errs.join("; ")) }
 }
 

@@ -72,6 +72,7 @@ struct Source {
     sock: String,
     now: Arc<AtomicI64>,
     up: Arc<AtomicBool>,
+    dials: Arc<AtomicU64>,
     queries: Arc<AtomicU64>,
     /// one of the faults above (0: none)
     fault: Arc<AtomicU64>,
@@ -81,7 +82,11 @@ struct Source {
 
 impl Source {
     fn start(dir: &Path, now: i64) -> Source {
-        let root = dir.join("src-data");
+        Self::start_named(dir, "src-data", now)
+    }
+
+    fn start_named(dir: &Path, sub: &str, now: i64) -> Source {
+        let root = dir.join(sub);
         // short: a Unix socket path has a length limit
         static N: AtomicU64 = AtomicU64::new(0);
         let sock = format!("/tmp/bsc-{}-{}.sock", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
@@ -90,6 +95,7 @@ impl Source {
             sock,
             now: Arc::new(AtomicI64::new(now)),
             up: Arc::new(AtomicBool::new(false)),
+            dials: Arc::default(),
             queries: Arc::default(),
             fault: Arc::default(),
             machine: Arc::default(),
@@ -103,12 +109,14 @@ impl Source {
         let l = crate::sys::LocalListener::bind(&self.sock).unwrap();
         l.set_nonblocking(true).unwrap();
         self.up.store(true, Ordering::SeqCst);
-        let (root, now, up, queries, sock) = (self.root.clone(), self.now.clone(), self.up.clone(), self.queries.clone(), self.sock.clone());
+        let (root, now, up, dials, queries, sock) =
+            (self.root.clone(), self.now.clone(), self.up.clone(), self.dials.clone(), self.queries.clone(), self.sock.clone());
         let (fault, machine) = (self.fault.clone(), self.machine.clone());
         std::thread::spawn(move || {
             while up.load(Ordering::SeqCst) {
                 match l.accept() {
                     Ok((c, _)) => {
+                        dials.fetch_add(1, Ordering::SeqCst);
                         let (root, now, queries) = (root.clone(), now.clone(), queries.clone());
                         let (fault, machine) = (fault.load(Ordering::SeqCst), machine.load(Ordering::SeqCst));
                         std::thread::spawn(move || serve(c, &root, &now, &queries, fault, machine));
@@ -219,17 +227,23 @@ fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: 
     }
 }
 
-fn opts(dir: &Path, src: &Source) -> Opts {
+fn target(name: &str, src: &Source, machine_group: &str, disconnected: bool) -> Target {
+    Target {
+        name: name.into(),
+        via: Via::Addr { addr: format!("unix:{}", src.sock), token: String::new() },
+        m1_retention: 30 * 86400,
+        m15_retention: 365 * 86400,
+        machine_group: machine_group.into(),
+        disconnected,
+    }
+}
+
+fn opts_for(dir: &Path, targets: Vec<Target>, concurrency: usize) -> Opts {
     Opts {
         dir: dir.join("collector"),
-        targets: vec![Target {
-            name: "src".into(),
-            via: Via::Addr { addr: format!("unix:{}", src.sock), token: String::new() },
-            m1_retention: 30 * 86400,
-            m15_retention: 365 * 86400,
-        }],
+        targets,
         every: 60,
-        concurrency: 2,
+        concurrency,
         budget: None,
         catchup: 7 * 86400,
         pause_ms: 0,
@@ -238,6 +252,10 @@ fn opts(dir: &Path, src: &Source) -> Opts {
         // the sources' clocks are the tests'
         max_skew: i64::MAX,
     }
+}
+
+fn opts(dir: &Path, src: &Source) -> Opts {
+    opts_for(dir, vec![target("src", src, "", false)], 2)
 }
 
 fn state(o: &Opts) -> State {
@@ -738,4 +756,378 @@ fn a_copy_without_a_tier_is_read_from_the_other() {
     assert_eq!(t.interval, 900);
     let r = c15.query(&["cpu"], now - 7 * 86400, now, 60, now);
     assert_eq!(r.series[0].aggs.iter().map(|a| a.n).sum::<i64>(), 2 * 86400);
+}
+
+#[test]
+fn targets_carry_machine_group_and_disconnected_from_hosts() {
+    let mut cfg = crate::config::Config::default();
+    let text = "[hosts]\n\
+                win = { addr = \"unix:/tmp/win.sock\", machine = \"minipc\" }\n\
+                lin = { addr = \"unix:/tmp/lin.sock\", machine = \"minipc\" }\n\
+                old = { addr = \"unix:/tmp/old.sock\", machine = \"minipc\", disconnected = true }\n\
+                solo = { addr = \"unix:/tmp/solo.sock\", machine = \"only\" }\n\
+                tcp-win = { addr = \"10.0.0.10:7777\", machine = \"desk\" }\n\
+                tcp-lin = { addr = \"10.0.0.11:7777\", machine = \"desk\", disconnected = true }\n\
+                [collector]\n\
+                enabled = true\n\
+                [collector.host.lin]\n\
+                ssh = \"lin.lan\"\n\
+                [collector.host.tcp-win]\n\
+                ssh = \"tcp-win.lan\"\n\
+                [collector.host.tcp-lin]\n\
+                ssh = \"tcp-lin.lan\"\n";
+    crate::config::apply(&mut cfg, text).unwrap();
+    crate::config::finish(&mut cfg);
+    let ts = targets(&cfg);
+    let by = |n: &str| ts.iter().find(|t| t.name == n).unwrap();
+    assert_eq!((by("win").machine_group.as_str(), by("win").disconnected), ("minipc", false));
+    assert_eq!((by("lin").machine_group.as_str(), by("lin").disconnected), ("minipc", false));
+    assert_eq!(by("lin").via, Via::Ssh { host: "lin.lan".into(), shell: None, bin: String::new() });
+    assert_eq!((by("old").machine_group.as_str(), by("old").disconnected), ("minipc", true));
+    assert_eq!((by("solo").machine_group.as_str(), by("solo").disconnected), ("only", false));
+    // TCP [hosts] entries with SSH overrides keep machine_group & disconnected
+    // even in `--no-default-features --features collector` builds (no `net`).
+    assert_eq!((by("tcp-win").machine_group.as_str(), by("tcp-win").disconnected), ("desk", false));
+    assert_eq!(by("tcp-win").via, Via::Ssh { host: "tcp-win.lan".into(), shell: None, bin: String::new() });
+    assert_eq!((by("tcp-lin").machine_group.as_str(), by("tcp-lin").disconnected), ("desk", true));
+    assert_eq!(by("tcp-lin").via, Via::Ssh { host: "tcp-lin.lan".into(), shell: None, bin: String::new() });
+}
+
+#[test]
+fn multiboot_2boot_pauses_offline_sibling_and_fails_over_instantly() {
+    let td = TmpDir::new("coll-mb2");
+    let win = Source::start_named(&td.0, "win-data", T0 + 86400);
+    let lin = Source::start_named(&td.0, "lin-data", T0 + 86400);
+    seed(&win.root, T0, T0 + 86400);
+    seed(&lin.root, T0, T0 + 86400);
+    // Keep lin listening as a dial-catching trap while win is live:
+    // if collector ever races or dials a paused standby sibling, lin.dials > 0.
+    let o = opts_for(&td.0, vec![target("win-box", &win, "box", false), target("lin-box", &lin, "box", false)], 4);
+    let rounds = Rounds::default();
+
+    // Round 1: win-box is live -> lin-box is skipped with 0 dials.
+    let r1 = rounds.round(&o, never);
+    assert!(r1[0].is_ok(), "{r1:?}");
+    assert_eq!(r1[1].as_ref().unwrap_err(), "standby (win-box)");
+    assert_eq!((win.dials.load(Ordering::SeqCst), lin.dials.load(Ordering::SeqCst)), (1, 0));
+    assert!(!o.dir.join("lin-box").exists());
+
+    // Rounds 2 & 3: steady state while win-box remains live -> 0 dials to lin-box.
+    for round_n in 2..=3 {
+        win.set_now(T0 + 86400 + round_n * 300);
+        let r = rounds.round(&o, never);
+        assert!(r[0].is_ok(), "round {round_n}: {r:?}");
+        assert_eq!(r[1].as_ref().unwrap_err(), "standby (win-box)");
+        assert_eq!(lin.dials.load(Ordering::SeqCst), 0, "round {round_n}: standby sibling must not be dialed");
+    }
+    assert_eq!(win.dials.load(Ordering::SeqCst), 3);
+
+    // Simulate stale backoff on lin-box from an earlier outage to verify failover bypasses backoff.
+    rounds.hosts.lock().unwrap().insert("lin-box".into(), Health { err: "old outage".into(), fails: 5, tried_ns: sys::mono_ns() });
+
+    // Reboot Windows -> Linux: win goes down, lin has new history.
+    win.down();
+    seed(&lin.root, T0 + 86400, T0 + 2 * 86400);
+    lin.set_now(T0 + 2 * 86400);
+
+    // Round 4: win-box fails to connect -> immediately probes lin-box in the same round!
+    let r4 = rounds.round(&o, never);
+    assert_eq!(r4[0].as_ref().unwrap_err(), "standby (lin-box)");
+    assert!(r4[1].is_ok(), "instant failover must collect lin-box without missing a round: {r4:?}");
+    assert_eq!(lin.dials.load(Ordering::SeqCst), 1);
+    assert!(copy::open(&o.dir, "lin-box").is_some());
+    // Clean OS handover leaves win-box's state file free of stale connection errors.
+    let win_st = State::load(&o.dir.join("win-box"));
+    assert!(win_st.ok > 0 && win_st.err.is_empty(), "{win_st:?}");
+
+    // Bring win's socket back up as a trap while lin stays live: round 5 must not dial win!
+    win.listen();
+    let win_dials_before = win.dials.load(Ordering::SeqCst);
+    let r5 = rounds.round(&o, never);
+    assert_eq!(r5[0].as_ref().unwrap_err(), "standby (lin-box)");
+    assert!(r5[1].is_ok(), "{r5:?}");
+    assert_eq!(win.dials.load(Ordering::SeqCst), win_dials_before, "win-box is now paused standby");
+    assert_eq!(lin.dials.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn multiboot_3boot_pauses_siblings_and_fails_over_across_all_boots() {
+    let td = TmpDir::new("coll-mb3");
+    let lin = Source::start_named(&td.0, "lin-data", T0 + 86400);
+    let win = Source::start_named(&td.0, "win-data", T0 + 86400);
+    let arch = Source::start_named(&td.0, "arch-data", T0 + 86400);
+    for s in [&lin, &win, &arch] {
+        seed(&s.root, T0, T0 + 86400);
+    }
+    let o = opts_for(&td.0, vec![target("lin-box", &lin, "tri", false), target("win-box", &win, "tri", false), target("arch-box", &arch, "tri", false)], 8);
+    let rounds = Rounds::default();
+
+    // Round 1 (cold start): lin is down, win is up, arch is a trap listener.
+    lin.down();
+    let r1 = rounds.round(&o, never);
+    assert_eq!(r1[0].as_ref().unwrap_err(), "standby (win-box)");
+    assert!(r1[1].is_ok(), "{r1:?}");
+    assert_eq!(r1[2].as_ref().unwrap_err(), "standby (win-box)");
+    assert_eq!((lin.dials.load(Ordering::SeqCst), win.dials.load(Ordering::SeqCst), arch.dials.load(Ordering::SeqCst)), (0, 1, 0));
+
+    // Round 2: bring lin up as a trap too -> ONLY win-box is dialed.
+    lin.listen();
+    let r2 = rounds.round(&o, never);
+    assert_eq!(r2[0].as_ref().unwrap_err(), "standby (win-box)");
+    assert!(r2[1].is_ok(), "{r2:?}");
+    assert_eq!(r2[2].as_ref().unwrap_err(), "standby (win-box)");
+    assert_eq!((lin.dials.load(Ordering::SeqCst), win.dials.load(Ordering::SeqCst), arch.dials.load(Ordering::SeqCst)), (0, 2, 0));
+
+    // Round 3: reboot win -> arch (win and lin down, arch up) -> instant failover to 3rd OS!
+    win.down();
+    lin.down();
+    let r3 = rounds.round(&o, never);
+    assert_eq!(r3[0].as_ref().unwrap_err(), "standby (arch-box)");
+    assert_eq!(r3[1].as_ref().unwrap_err(), "standby (arch-box)");
+    assert!(r3[2].is_ok(), "{r3:?}");
+    assert_eq!(arch.dials.load(Ordering::SeqCst), 1);
+
+    // Round 4: bring both win and lin up as traps -> ONLY arch-box is dialed.
+    win.listen();
+    lin.listen();
+    let r4 = rounds.round(&o, never);
+    assert_eq!(r4[0].as_ref().unwrap_err(), "standby (arch-box)");
+    assert_eq!(r4[1].as_ref().unwrap_err(), "standby (arch-box)");
+    assert!(r4[2].is_ok(), "{r4:?}");
+    assert_eq!((lin.dials.load(Ordering::SeqCst), win.dials.load(Ordering::SeqCst), arch.dials.load(Ordering::SeqCst)), (0, 2, 2));
+
+    // Fresh daemon restart (`Rounds::default()`): most recently pulled OS (arch-box) is probed first!
+    let mut win_st = State::load(&o.dir.join("win-box"));
+    let mut arch_st = State::load(&o.dir.join("arch-box"));
+    win_st.ok = 1000;
+    arch_st.ok = 2000;
+    win_st.save(&o.dir.join("win-box")).unwrap();
+    arch_st.save(&o.dir.join("arch-box")).unwrap();
+    let restarted = Rounds::default();
+    let r_restart = restarted.round(&o, never);
+    assert_eq!(r_restart[0].as_ref().unwrap_err(), "standby (arch-box)");
+    assert_eq!(r_restart[1].as_ref().unwrap_err(), "standby (arch-box)");
+    assert!(r_restart[2].is_ok(), "{r_restart:?}");
+    assert_eq!((lin.dials.load(Ordering::SeqCst), win.dials.load(Ordering::SeqCst), arch.dials.load(Ordering::SeqCst)), (0, 2, 3));
+
+    // Whole physical machine powered off: all 3 fail and errors are recorded with normal backoff.
+    lin.down();
+    win.down();
+    arch.down();
+    let r_off1 = restarted.round(&o, never);
+    assert!(r_off1.iter().all(|r| r.is_err() && !r.as_ref().unwrap_err().starts_with("standby")), "{r_off1:?}");
+    let r_off2 = restarted.round(&o, never);
+    assert!(r_off2.iter().all(Result::is_err));
+    {
+        let h = restarted.hosts.lock().unwrap();
+        assert_eq!((h["lin-box"].fails, h["win-box"].fails, h["arch-box"].fails), (2, 2, 2));
+    }
+    // Round while in backoff: even if lin comes back, backoff holds until due.
+    lin.listen();
+    let r_backoff = restarted.round(&o, never);
+    assert!(r_backoff.iter().all(Result::is_err));
+    assert_eq!(lin.dials.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn disconnected_hosts_and_single_host_machine_group_edge_cases() {
+    let td = TmpDir::new("coll-disc");
+    let solo = Source::start_named(&td.0, "solo-data", T0 + 86400);
+    let disc = Source::start_named(&td.0, "disc-data", T0 + 86400);
+    let win = Source::start_named(&td.0, "win-data", T0 + 86400);
+    let lin = Source::start_named(&td.0, "lin-data", T0 + 86400);
+    let arch = Source::start_named(&td.0, "arch-data", T0 + 86400);
+    for s in [&solo, &disc, &win, &lin, &arch] {
+        seed(&s.root, T0, T0 + 86400);
+    }
+
+    let o = opts_for(
+        &td.0,
+        vec![
+            target("solo", &solo, "only-one", false),
+            target("disc", &disc, "", true),
+            target("win", &win, "box", false),
+            target("lin", &lin, "box", false),
+            target("arch", &arch, "box", true),
+        ],
+        8,
+    );
+    let rounds = Rounds::default();
+
+    // Round 1: solo (single-host machine group) and win pull normally; disc and arch get 0 dials.
+    let r1 = rounds.round(&o, never);
+    assert!(r1[0].is_ok(), "{r1:?}");
+    assert_eq!(r1[1].as_ref().unwrap_err(), "disconnected");
+    assert!(r1[2].is_ok(), "{r1:?}");
+    assert_eq!(r1[3].as_ref().unwrap_err(), "standby (win)");
+    assert_eq!(r1[4].as_ref().unwrap_err(), "disconnected");
+    assert_eq!(
+        (
+            solo.dials.load(Ordering::SeqCst),
+            disc.dials.load(Ordering::SeqCst),
+            win.dials.load(Ordering::SeqCst),
+            lin.dials.load(Ordering::SeqCst),
+            arch.dials.load(Ordering::SeqCst),
+        ),
+        (1, 0, 1, 0, 0)
+    );
+    assert!(!o.dir.join("disc").exists());
+    assert!(!o.dir.join("arch").exists());
+
+    // Failover when win and lin are BOTH down while disconnected arch IS listening:
+    // arch must STILL never be dialed; solo failing records error and backs off normally.
+    solo.down();
+    win.down();
+    lin.down();
+    let r2 = rounds.round(&o, never);
+    assert!(r2[0].is_err() && !r2[0].as_ref().unwrap_err().starts_with("standby"));
+    assert_eq!(r2[1].as_ref().unwrap_err(), "disconnected");
+    assert!(r2[2].is_err() && !r2[2].as_ref().unwrap_err().starts_with("standby"));
+    assert!(r2[3].is_err() && !r2[3].as_ref().unwrap_err().starts_with("standby"));
+    assert_eq!(r2[4].as_ref().unwrap_err(), "disconnected");
+    assert_eq!((disc.dials.load(Ordering::SeqCst), arch.dials.load(Ordering::SeqCst)), (0, 0));
+    assert!(!State::load(&o.dir.join("solo")).err.is_empty());
+}
+
+#[test]
+fn multiboot_keeps_machine_id_copy_safety_intact() {
+    let td = TmpDir::new("coll-mb-mid");
+    let win = Source::start_named(&td.0, "win-data", T0 + 86400);
+    let lin = Source::start_named(&td.0, "lin-data", T0 + 86400);
+    seed(&win.root, T0, T0 + 2 * 86400);
+    seed(&lin.root, T0, T0 + 2 * 86400);
+    win.machine.store(1, Ordering::SeqCst);
+    lin.machine.store(2, Ordering::SeqCst);
+    let o = opts_for(&td.0, vec![target("win-box", &win, "box", false), target("lin-box", &lin, "box", false)], 4);
+    let rounds = Rounds::default();
+
+    // Round 1: win-box pulled with machine_id = m-1.
+    lin.down();
+    assert!(rounds.round(&o, never)[0].is_ok());
+    let win_before = State::load(&o.dir.join("win-box"));
+    assert_eq!(win_before.machine, "m-1");
+
+    // Round 2: switch to lin-box (machine_id = m-2) -> distinct copy dir, no conflict.
+    win.down();
+    lin.listen();
+    let r2 = rounds.round(&o, never);
+    assert_eq!(r2[0].as_ref().unwrap_err(), "standby (lin-box)");
+    assert!(r2[1].is_ok(), "{r2:?}");
+    assert_eq!(State::load(&o.dir.join("lin-box")).machine, "m-2");
+
+    // Round 3: reboot back to win-box, but its daemon now reports a different machine_id (m-99).
+    // Copy-safety error must be surfaced and recorded (never hidden as standby).
+    lin.down();
+    win.machine.store(99, Ordering::SeqCst);
+    win.set_now(T0 + 2 * 86400);
+    win.listen();
+    let r3 = rounds.round(&o, never);
+    let e = r3[0].as_ref().unwrap_err();
+    assert!(e.contains("another machine") && e.contains("m-99, not m-1"), "{e}");
+    let win_after = State::load(&o.dir.join("win-box"));
+    assert_eq!((win_after.next, win_after.machine.as_str(), &win_after.err), (win_before.next, "m-1", e));
+}
+
+#[test]
+fn multiboot_post_connect_error_backoff_keeps_offline_sibling_quiet() {
+    let td = TmpDir::new("coll-mb-err");
+    let win = Source::start_named(&td.0, "win-data", T0 + 86400);
+    let lin = Source::start_named(&td.0, "lin-data", T0 + 86400);
+    seed(&win.root, T0, T0 + 86400);
+    seed(&lin.root, T0, T0 + 86400);
+    let o = opts_for(&td.0, vec![target("win-box", &win, "box", false), target("lin-box", &lin, "box", false)], 4);
+    let rounds = Rounds::default();
+
+    // First pull lin-box so it has an existing clean state file (ok > 0, err == "").
+    win.down();
+    assert!(rounds.round(&o, never)[1].is_ok());
+    let lin_clean = State::load(&o.dir.join("lin-box"));
+    assert!(lin_clean.ok > 0 && lin_clean.err.is_empty(), "{lin_clean:?}");
+
+    // Reboot into a fresh win-box (st.ok == 0) that fails post-connect (NO_1M).
+    lin.down();
+    win.fault.store(NO_1M, Ordering::SeqCst);
+    win.listen();
+
+    // Round 1 (failover): win-box answers handshake and fails 1m tier (fails = 1);
+    // lin-box stays quiet standby with clean state.
+    let r1 = rounds.round(&o, never);
+    let e = r1[0].as_ref().unwrap_err().clone();
+    assert!(e.starts_with("1m history: "), "{e}");
+    assert_eq!(r1[1].as_ref().unwrap_err(), "standby (win-box)");
+    assert!(State::load(&o.dir.join("lin-box")).err.is_empty());
+
+    // Bring lin up as a trap listener while win-box keeps failing post-connect.
+    lin.listen();
+    let lin_dials_before = lin.dials.load(Ordering::SeqCst);
+
+    // Round 2: win-box is still remembered as active (despite st.ok == 0) -> probed
+    // first, fails again (fails = 2 -> enters backoff), lin-box gets 0 dials.
+    let r2 = rounds.round(&o, never);
+    assert_eq!(r2[0].as_ref().unwrap_err(), &e);
+    assert_eq!(r2[1].as_ref().unwrap_err(), "standby (win-box)");
+    assert_eq!(lin.dials.load(Ordering::SeqCst), lin_dials_before);
+    assert_eq!(rounds.hosts.lock().unwrap()["win-box"].fails, 2);
+
+    // Round 3: win-box is now in backoff (!is_due) -> returns its post-connect error,
+    // and lin-box STILL gets 0 dials and clean state!
+    let win_dials_before = win.dials.load(Ordering::SeqCst);
+    let r3 = rounds.round(&o, never);
+    assert_eq!(r3[0].as_ref().unwrap_err(), &e);
+    assert_eq!(r3[1].as_ref().unwrap_err(), "standby (win-box)");
+    assert_eq!(win.dials.load(Ordering::SeqCst), win_dials_before);
+    assert_eq!(lin.dials.load(Ordering::SeqCst), lin_dials_before);
+    assert!(State::load(&o.dir.join("lin-box")).err.is_empty());
+
+    // Once win-box's backoff expires and the machine reboots to lin-box, failover works!
+    win.down();
+    rounds.hosts.lock().unwrap().get_mut("win-box").unwrap().tried_ns = 0;
+    if sys::mono_ns() > 120_000_000_000 {
+        let r4 = rounds.round(&o, never);
+        assert_eq!(r4[0].as_ref().unwrap_err(), "standby (lin-box)");
+        assert!(r4[1].is_ok(), "{r4:?}");
+        assert_eq!(lin.dials.load(Ordering::SeqCst), lin_dials_before + 1);
+    }
+}
+
+#[test]
+fn multiboot_stop_mid_failover_does_not_pollute_state() {
+    static STOP_NOW: AtomicBool = AtomicBool::new(false);
+    fn stop_now() -> bool {
+        STOP_NOW.load(Ordering::SeqCst)
+    }
+
+    let td = TmpDir::new("coll-mb-stop");
+    let win = Source::start_named(&td.0, "win-data", T0 + 86400);
+    let lin = Source::start_named(&td.0, "lin-data", T0 + 86400);
+    seed(&win.root, T0, T0 + 86400);
+    seed(&lin.root, T0, T0 + 86400);
+    let o = opts_for(&td.0, vec![target("win-box", &win, "box", false), target("lin-box", &lin, "box", false)], 4);
+    let rounds = Rounds::default();
+
+    // Round 1: establish win-box as active with clean state.
+    assert!(rounds.round(&o, never)[0].is_ok());
+    assert!(State::load(&o.dir.join("win-box")).err.is_empty());
+
+    // Replace win's listener with one that accepts and immediately drops the socket
+    // (failing HELLO handshake -> connected == false) while flipping STOP_NOW = true
+    // to deterministically simulate daemon shutdown mid-failover.
+    win.down();
+    STOP_NOW.store(false, Ordering::SeqCst);
+    let l = crate::sys::LocalListener::bind(&win.sock).unwrap();
+    let stopper = std::thread::spawn(move || {
+        if let Ok((conn, _)) = l.accept() {
+            STOP_NOW.store(true, Ordering::SeqCst);
+            drop(conn);
+        }
+    });
+
+    let r2 = rounds.round(&o, stop_now);
+    stopper.join().unwrap();
+    let _ = std::fs::remove_file(&win.sock);
+
+    assert_eq!(r2[0].as_ref().unwrap_err(), "not pulled (stopping)");
+    assert_eq!(r2[1].as_ref().unwrap_err(), "not pulled (stopping)");
+    assert_eq!(lin.dials.load(Ordering::SeqCst), 0);
+    assert!(State::load(&o.dir.join("win-box")).err.is_empty(), "shutdown mid-failover must not write a connect error into win-box/state");
 }
