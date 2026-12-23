@@ -92,8 +92,9 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<()> {
     std::thread::Builder::new().name(name.into()).stack_size(64 << 10).spawn(f).map(|_| ())
 }
 
-/// One overlapped ReadFile or WriteFile on `pipe`, waited for; when `stop`
-/// is set first the operation is cancelled (ERROR_OPERATION_ABORTED).
+/// Closing the socket cancels a pending pipe read. A write, however, may
+/// carry the last reply after the other direction has ended; it gets its
+/// own deadline, never an unbounded FlushFileBuffers.
 fn pipe_io(pipe: &Handle, ev: &Handle, stop: &Handle, read: bool, buf: *mut u8, len: usize, timeout_ms: u32) -> io::Result<usize> {
     let mut ov = OVERLAPPED { Internal: 0, InternalHigh: 0, Offset: 0, OffsetHigh: 0, hEvent: ev.0 };
     let len = len.min(u32::MAX as usize) as u32;
@@ -107,8 +108,8 @@ fn pipe_io(pipe: &Handle, ev: &Handle, stop: &Handle, read: bool, buf: *mut u8, 
             return Err(os_err(e));
         }
         let hs = [ev.0, stop.0];
-        // SAFETY: two valid event handles.
-        if unsafe { WaitForMultipleObjects(2, hs.as_ptr(), 0, timeout_ms) } != WAIT_OBJECT_0 {
+        // SAFETY: the first handle (writes) or both handles (reads) are valid.
+        if unsafe { WaitForMultipleObjects(if read { 2 } else { 1 }, hs.as_ptr(), 0, timeout_ms) } != WAIT_OBJECT_0 {
             // SAFETY: cancels this operation only.
             unsafe { CancelIoEx(pipe.0, &mut ov) };
         }
@@ -121,9 +122,65 @@ fn pipe_io(pipe: &Handle, ev: &Handle, stop: &Handle, read: bool, buf: *mut u8, 
     Ok(n as usize)
 }
 
-/// Copy between `pipe` and `sock` in both directions. When either side
-/// ends, the other direction is stopped too, the socket is shut down (its
-/// user reads EOF after what was copied) and the pipe is closed.
+fn pipe_in(pipe: &Handle, stop: &Handle, mut up: &TcpStream) {
+    if let Ok(ev) = event() {
+        let mut buf = vec![0u8; BUF];
+        while let Ok(n) = pipe_io(pipe, &ev, stop, true, buf.as_mut_ptr(), buf.len(), INFINITE) {
+            if n == 0 || signalled(stop) || up.write_all(&buf[..n]).is_err() {
+                break;
+            }
+        }
+    }
+    // Only the pipe reader owns the socket's write half. Deliver FIN after
+    // the last byte, even when the other worker already failed its write.
+    let _ = up.shutdown(Shutdown::Write);
+    // SAFETY: a valid event.
+    unsafe { SetEvent(stop.0) };
+}
+
+fn pipe_out(pipe: &Handle, stop: &Handle, mut sock: &TcpStream) {
+    if let Ok(ev) = event() {
+        let mut buf = vec![0u8; BUF];
+        let mut draining = None;
+        'copy: loop {
+            // If socket writes failed but the application keeps sending,
+            // bound the remaining copy as well as each individual write.
+            if signalled(stop) && draining.get_or_insert_with(std::time::Instant::now).elapsed() >= Duration::from_secs(10) {
+                break;
+            }
+            let n = match sock.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
+                    if signalled(stop) {
+                        break;
+                    }
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let mut off = 0;
+            while off < n {
+                match pipe_io(pipe, &ev, stop, false, buf[off..].as_mut_ptr(), n - off, 10_000) {
+                    Ok(k) if k > 0 => off += k,
+                    // The peer closed its handle. A late hello can fail here
+                    // while Full is still queued in the other direction.
+                    // ReadFile drains those bytes, then gets broken pipe;
+                    // don't cancel it or shut down its socket underneath it.
+                    Err(e) if matches!(e.raw_os_error().map(|n| n as u32), Some(ERROR_NO_DATA | ERROR_BROKEN_PIPE)) => return,
+                    _ => break 'copy,
+                }
+            }
+        }
+    }
+    // Socket EOF or a failed/timed-out copy: wake an idle pipe read.
+    // SAFETY: a valid event.
+    unsafe { SetEvent(stop.0) };
+}
+
+/// Copy between `pipe` and `sock`. Named pipes have no half-close: after
+/// socket EOF, closing the last handle delivers the queued pipe writes
+/// followed by EOF. Never DisconnectNamedPipe (it discards unread data).
 fn bridge(pipe: Handle, sock: TcpStream, slot: Option<Arc<Slot>>) -> io::Result<()> {
     let pipe = Arc::new(pipe);
     let stop = Arc::new(event()?);
@@ -135,48 +192,13 @@ fn bridge(pipe: Handle, sock: TcpStream, slot: Option<Arc<Slot>>) -> io::Result<
     // pipe -> socket
     spawn("bedside pipe in", move || {
         let _slot = input_slot;
-        if let Ok(ev) = event() {
-            let mut buf = vec![0u8; BUF];
-            while let Ok(n) = pipe_io(&pipe2, &ev, &stop2, true, buf.as_mut_ptr(), buf.len(), INFINITE) {
-                if n == 0 || (&up).write_all(&buf[..n]).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = up.shutdown(Shutdown::Write);
-        // SAFETY: a valid event.
-        unsafe { SetEvent(stop2.0) };
+        pipe_in(&pipe2, &stop2, &up);
     })?;
     // socket -> pipe
     let cancel = stop.clone();
     let result = spawn("bedside pipe out", move || {
         let _slot = slot;
-        if let Ok(ev) = event() {
-            let mut buf = vec![0u8; BUF];
-            'copy: loop {
-                let n = match (&sock).read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
-                        if signalled(&stop) {
-                            break;
-                        }
-                        continue;
-                    }
-                    Err(_) => break,
-                };
-                let mut off = 0;
-                while off < n {
-                    match pipe_io(&pipe, &ev, &stop, false, buf[off..].as_mut_ptr(), n - off, 10_000) {
-                        Ok(k) if k > 0 => off += k,
-                        _ => break 'copy,
-                    }
-                }
-            }
-        }
-        // SAFETY: a valid event; stops the other direction.
-        unsafe { SetEvent(stop.0) };
-        let _ = sock.shutdown(Shutdown::Both);
+        pipe_out(&pipe, &stop, &sock);
     });
     if result.is_err() {
         // SAFETY: also cancel the first thread if spawning its peer failed.
@@ -1051,6 +1073,62 @@ mod tests {
             }
             assert!(matches!(cn.request(&b, resp::INFO, timeout), Err(crate::ConnError::Server(e)) if e.name() == "AdminRequired"), "{ty}");
         }
+    }
+
+    /// The server can refuse at accept before the client bridge has copied
+    /// the hello. Run the outgoing worker first to force the losing order.
+    #[test]
+    fn late_hello_does_not_discard_the_final_reply() {
+        let name = format!(r"\\.\pipe\bedside-final-{}", std::process::id());
+        let sd = Sd::for_listener(false).unwrap();
+        let server = create_instance(&name, &sd, true).unwrap();
+        let client = LocalStream::open_handle(&name).unwrap();
+        let stop = event().unwrap();
+        refuse_full(&server, &stop);
+        drop(server);
+        let (mut app, sock) = tcp_pair().unwrap();
+        let timeout = Some(Duration::from_secs(3));
+        app.set_read_timeout(timeout).unwrap();
+        sock.set_read_timeout(timeout).unwrap();
+        let mut hello = Vec::new();
+        bedside_proto::auth::hello_frame(&mut hello);
+        app.write_all(&hello).unwrap();
+        pipe_out(&client, &stop, &sock);
+        pipe_in(&client, &stop, &sock);
+        let mut reply = Vec::new();
+        app.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"\x05\0\0\0EFull");
+    }
+
+    /// Exercise the actual server bridge too: its socket half-close must
+    /// deliver all pipe data even when the peer hasn't started reading yet.
+    #[test]
+    fn final_frames_survive_server_half_close_before_client_reads() {
+        use bedside_proto::{auth, frame, resp};
+        let name = format!(r"\\.\pipe\bedside-half-close-{}", std::process::id());
+        let listener = LocalListener::bind(&name).unwrap();
+        let timeout = Some(Duration::from_secs(5));
+        listener.notify.set_read_timeout(timeout).unwrap();
+        let mut expected = Vec::new();
+        frame(&mut expected, resp::INFO, &vec![b'x'; BUF + 1]);
+        for error in [auth::err::CLIENT_TOO_OLD, auth::err::FAILED, "AdminRequired"] {
+            frame(&mut expected, resp::ERR, error.as_bytes());
+        }
+        let client = LocalStream::open_handle(&name).unwrap();
+        let (mut server, ()) = listener.accept().unwrap();
+        server.set_read_timeout(timeout).unwrap();
+        server.set_write_timeout(timeout).unwrap();
+        server.write_all(&expected).unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+        drop(server);
+        let (mut app, sock) = tcp_pair().unwrap();
+        app.set_read_timeout(timeout).unwrap();
+        bridge(client, sock, None).unwrap();
+        let mut reply = Vec::new();
+        app.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply.len(), expected.len());
+        assert!(reply == expected);
     }
 
     #[test]
