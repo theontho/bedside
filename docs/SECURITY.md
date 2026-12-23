@@ -42,8 +42,12 @@ subscriber is dropped at a sampling tick only above 17 MiB of backlog. Storage
 settings, marks and reloads never automatically switch to the service.
 
 The optional `bedside-helper` Windows Service
-(`bedside win-helper`) exposes PerfLib V2 counters and the active service PID map
-over `\\.\pipe\bedside-win-helper` to local authenticated users
+(`bedside win-helper`) exposes PerfLib V2 counters, the active service PID map,
+and cached read-only SATA SMART health/temperatures (`d\n`/`D\n`, discovering
+fixed ATA/SATA physical drives internally with zero client-supplied paths and
+strictly read-only ATA commands `0xD0`/`0xD1`/`0xDA` plus
+`IOCTL_STORAGE_PREDICT_FAILURE`, cached 60 s for SSDs and 30 min for rotational
+HDDs) over `\\.\pipe\bedside-win-helper` to local authenticated users
 (`PIPE_REJECT_REMOTE_CLIENTS`; clients verify SYSTEM/Administrators
 ownership before sending anything). With the separate administrator opt-in
 `--helper --pawnio` on x64, these same readers also get cached CPU watts.

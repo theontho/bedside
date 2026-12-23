@@ -15,11 +15,20 @@ use crate::sensors::{self, Battery};
 
 /// `CTL_CODE(FILE_DEVICE_MASS_STORAGE = 0x2d, 0x0500, METHOD_BUFFERED = 0, FILE_ANY_ACCESS = 0)`.
 pub(crate) const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+/// `CTL_CODE(FILE_DEVICE_MASS_STORAGE = 0x2d, 0x0440, METHOD_BUFFERED = 0, FILE_ANY_ACCESS = 0)`.
+pub(crate) const IOCTL_STORAGE_PREDICT_FAILURE: u32 = 0x002D_1100;
+/// `CTL_CODE(IOCTL_DISK_BASE = 0x07, 0x0021, METHOD_BUFFERED = 0, FILE_READ_ACCESS | FILE_WRITE_ACCESS = 3)`.
+pub(crate) const SMART_SEND_DRIVE_COMMAND: u32 = 0x0007_C084;
+/// `CTL_CODE(IOCTL_DISK_BASE = 0x07, 0x0022, METHOD_BUFFERED = 0, FILE_READ_ACCESS | FILE_WRITE_ACCESS = 3)`.
+pub(crate) const SMART_RCV_DRIVE_DATA: u32 = 0x0007_C088;
 /// `STORAGE_QUERY_TYPE::PropertyStandardQuery`.
 pub(crate) const STORAGE_PROPERTY_STANDARD_QUERY: u32 = 0;
 /// `STORAGE_PROPERTY_ID::StorageDeviceProperty`.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const STORAGE_DEVICE_PROPERTY: u32 = 0;
+/// `STORAGE_PROPERTY_ID::StorageDeviceSeekPenaltyProperty` (7 in `winioctl.h`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
 /// `STORAGE_PROPERTY_ID::StorageAdapterProtocolSpecificProperty` (49 in `winioctl.h`).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY: u32 = 49;
@@ -28,6 +37,21 @@ pub(crate) const STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY: u32 = 49;
 pub(crate) const STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY: u32 = 50;
 /// `STORAGE_PROPERTY_ID::StorageDeviceTemperatureProperty` (52 in `winioctl.h`).
 pub(crate) const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = 52;
+/// `STORAGE_BUS_TYPE` constants (`winioctl.h`).
+pub(crate) const BUS_TYPE_ATA: u32 = 3;
+pub(crate) const BUS_TYPE_SATA: u32 = 11;
+#[cfg(test)]
+pub(crate) const BUS_TYPE_NVME: u32 = 17;
+/// ATA SMART register constants (`ntdddisk.h`).
+pub(crate) const SMART_CMD: u8 = 0xB0;
+pub(crate) const SMART_CYL_LOW: u8 = 0x4F;
+pub(crate) const SMART_CYL_HI: u8 = 0xC2;
+pub(crate) const SMART_READ_ATTRIBUTES: u8 = 0xD0;
+pub(crate) const SMART_READ_THRESHOLDS: u8 = 0xD1;
+pub(crate) const SMART_RETURN_STATUS: u8 = 0xDA;
+pub(crate) const SMART_ATTR_BUF_SIZE: usize = 512;
+pub(crate) const SEND_CMD_IN_PARAMS_SIZE: usize = 33;
+pub(crate) const SEND_CMD_OUT_HDR_SIZE: usize = 16;
 /// `STORAGE_PROTOCOL_TYPE::ProtocolTypeNvme` (3 in `winioctl.h`).
 pub(crate) const STORAGE_PROTOCOL_TYPE_NVME: u32 = 3;
 /// `STORAGE_PROTOCOL_NVME_DATA_TYPE::NVMeDataTypeLogPage` (2 in `winioctl.h`).
@@ -49,11 +73,40 @@ pub(crate) struct StoragePropertyQuery {
     pub additional_parameters: [u8; 1],
 }
 
+/// `STORAGE_BUS_TYPE` at offset 28 of `STORAGE_DEVICE_DESCRIPTOR`.
+pub(crate) fn storage_bus_type(bytes: &[u8]) -> Option<u32> {
+    let b = bytes.get(28..32)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
 /// Whether the `STORAGE_DEVICE_DESCRIPTOR` in `bytes` is of a disk people
 /// unplug: on USB, IEEE 1394, SD or MMC (`STORAGE_BUS_TYPE`, at offset 28).
 pub(crate) fn unpluggable(bytes: &[u8]) -> bool {
-    let bus = bytes.get(28..32).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    matches!(bus, Some(4 | 7 | 12 | 13))
+    matches!(storage_bus_type(bytes), Some(4 | 7 | 12 | 13))
+}
+
+/// Whether the `STORAGE_DEVICE_DESCRIPTOR` in `bytes` describes a fixed
+/// (non-removable) ATA or SATA drive (excluding NVMe, USB, virtual, spaces, etc.).
+pub(crate) fn is_fixed_sata_descriptor(bytes: &[u8]) -> bool {
+    let removable = bytes.get(10).copied().unwrap_or(1) != 0;
+    !removable && matches!(storage_bus_type(bytes), Some(BUS_TYPE_ATA | BUS_TYPE_SATA))
+}
+
+/// Parse `DEVICE_SEEK_PENALTY_DESCRIPTOR` (`StorageDeviceSeekPenaltyProperty`):
+/// returns `Some(true)` for spinning/rotational media, `Some(false)` for SSDs.
+pub(crate) fn parse_seek_penalty(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < 9 || le_u32(bytes, 4) < 9 {
+        return None;
+    }
+    Some(bytes[8] != 0)
+}
+
+/// Classify whether a SATA/ATA drive should be treated as rotational from an
+/// optional `StorageDeviceSeekPenaltyProperty` reply. Defaults conservatively to
+/// `true` when unknown/unsupported so sleeping spinning HDDs are never polled at
+/// the 60 s / 5 min SSD cadence.
+pub(crate) fn sata_rotational_from_seek_penalty(bytes: Option<&[u8]>) -> bool {
+    bytes.and_then(parse_seek_penalty).unwrap_or(true)
 }
 
 /// The kind (`if.<name>`) of a Windows interface other than Tailscale's:
@@ -217,6 +270,231 @@ pub(crate) fn parse_nvme_protocol_descriptor(dev: &str, bytes: &[u8]) -> Option<
     let end = start.checked_add(512)?;
     let payload: &[u8; 512] = bytes.get(start..end)?.try_into().ok()?;
     Some(super::smart_raw::parse_nvme_smart_log(dev, payload))
+}
+
+/// `IDEREGS` from `ntdddisk.h` (`#pragma pack(push, 1)`).
+#[allow(dead_code)]
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct IdeRegs {
+    pub features: u8,
+    pub sector_count: u8,
+    pub sector_number: u8,
+    pub cyl_low: u8,
+    pub cyl_high: u8,
+    pub drive_head: u8,
+    pub command: u8,
+    pub reserved: u8,
+}
+
+/// `SENDCMDINPARAMS` from `ntdddisk.h` (`#pragma pack(push, 1)`).
+#[allow(dead_code)]
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SendCmdInParams {
+    pub buffer_size: u32,
+    pub drive_regs: IdeRegs,
+    pub drive_number: u8,
+    pub reserved: [u8; 3],
+    pub reserved2: [u32; 4],
+    pub buffer: [u8; 1],
+}
+
+/// `DRIVERSTATUS` from `ntdddisk.h` (`#pragma pack(push, 1)`).
+#[allow(dead_code)]
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DriverStatus {
+    pub driver_error: u8,
+    pub ide_error: u8,
+    pub reserved: [u8; 2],
+    pub reserved2: [u32; 2],
+}
+
+/// Fixed header of `SENDCMDOUTPARAMS` before `bBuffer` (`ntdddisk.h`, packed).
+#[allow(dead_code)]
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SendCmdOutParamsHeader {
+    pub buffer_size: u32,
+    pub driver_status: DriverStatus,
+}
+
+/// `STORAGE_PREDICT_FAILURE` from `winioctl.h`.
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct StoragePredictFailure {
+    pub predict_failure: u32,
+    pub vendor_specific: [u8; 512],
+}
+
+/// `DEVICE_SEEK_PENALTY_DESCRIPTOR` from `winioctl.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DeviceSeekPenaltyDescriptor {
+    pub version: u32,
+    pub size: u32,
+    pub incurs_seek_penalty: u8,
+    pub reserved: [u8; 3],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<IdeRegs>() == 8);
+    assert!(std::mem::size_of::<SendCmdInParams>() == SEND_CMD_IN_PARAMS_SIZE);
+    assert!(std::mem::offset_of!(SendCmdInParams, drive_regs) == 4);
+    assert!(std::mem::offset_of!(SendCmdInParams, drive_number) == 12);
+    assert!(std::mem::offset_of!(SendCmdInParams, buffer) == 32);
+    assert!(std::mem::size_of::<DriverStatus>() == 12);
+    assert!(std::mem::size_of::<SendCmdOutParamsHeader>() == SEND_CMD_OUT_HDR_SIZE);
+    assert!(std::mem::offset_of!(SendCmdOutParamsHeader, driver_status) == 4);
+    assert!(std::mem::size_of::<StoragePredictFailure>() == 516);
+    assert!(std::mem::offset_of!(StoragePredictFailure, predict_failure) == 0);
+    assert!(std::mem::offset_of!(StoragePredictFailure, vendor_specific) == 4);
+    assert!(std::mem::size_of::<DeviceSeekPenaltyDescriptor>() == 12);
+    assert!(std::mem::offset_of!(DeviceSeekPenaltyDescriptor, incurs_seek_penalty) == 8);
+};
+
+/// Closed set of strictly read-only ATA SMART commands issued by Windows SATA
+/// SMART collection. No enable/disable/self-test/write commands exist here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SmartReadCmd {
+    ReadAttributes,
+    ReadThresholds,
+    ReturnStatus,
+}
+
+/// Build a packed 33-byte `SENDCMDINPARAMS` payload for a strictly read-only
+/// ATA SMART command (`0xD0`, `0xD1`, or `0xDA`).
+pub(crate) fn build_smart_cmd_in_params(drive_num: u8, cmd: SmartReadCmd) -> [u8; SEND_CMD_IN_PARAMS_SIZE] {
+    let (features, buf_size): (u8, u32) = match cmd {
+        SmartReadCmd::ReadAttributes => (SMART_READ_ATTRIBUTES, SMART_ATTR_BUF_SIZE as u32),
+        SmartReadCmd::ReadThresholds => (SMART_READ_THRESHOLDS, SMART_ATTR_BUF_SIZE as u32),
+        SmartReadCmd::ReturnStatus => (SMART_RETURN_STATUS, 0),
+    };
+    let mut out = [0u8; SEND_CMD_IN_PARAMS_SIZE];
+    out[0..4].copy_from_slice(&buf_size.to_le_bytes());
+    out[4] = features; // irDriveRegs.bFeaturesReg
+    out[5] = 1; // irDriveRegs.bSectorCountReg
+    out[6] = 1; // irDriveRegs.bSectorNumberReg
+    out[7] = SMART_CYL_LOW; // irDriveRegs.bCylLowReg
+    out[8] = SMART_CYL_HI; // irDriveRegs.bCylHighReg
+    out[9] = 0xA0; // irDriveRegs.bDriveHeadReg
+    out[10] = SMART_CMD; // irDriveRegs.bCommandReg
+    out[12] = drive_num; // bDriveNumber
+    out
+}
+
+/// Parse a `SENDCMDOUTPARAMS` buffer from `SMART_RCV_DRIVE_DATA` (`READ_ATTRIBUTES`
+/// or `READ_THRESHOLDS`), returning the 512-byte ATA SMART payload when valid.
+pub(crate) fn parse_smart_rcv_drive_data(bytes: &[u8]) -> Option<&[u8; 512]> {
+    if bytes.len() < SEND_CMD_OUT_HDR_SIZE + SMART_ATTR_BUF_SIZE {
+        return None;
+    }
+    let buf_size = le_u32(bytes, 0) as usize;
+    let driver_err = bytes[4];
+    if driver_err != 0 || buf_size < SMART_ATTR_BUF_SIZE {
+        return None;
+    }
+    bytes[SEND_CMD_OUT_HDR_SIZE..SEND_CMD_OUT_HDR_SIZE + SMART_ATTR_BUF_SIZE].try_into().ok()
+}
+
+/// Parse a `SENDCMDOUTPARAMS` buffer from `SMART_SEND_DRIVE_COMMAND`
+/// (`RETURN_SMART_STATUS = 0xDA`), where `bBuffer` holds an 8-byte `IDEREGS`.
+/// Returns `Some(true)` on `(0x4F, 0xC2)` (healthy), `Some(false)` on
+/// `(0xF4, 0x2C)` (threshold exceeded / failing), or `None` otherwise.
+pub(crate) fn parse_smart_return_status(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < SEND_CMD_OUT_HDR_SIZE + 8 {
+        return None;
+    }
+    if bytes[4] != 0 {
+        return None;
+    }
+    let cyl_low = bytes[SEND_CMD_OUT_HDR_SIZE + 3];
+    let cyl_high = bytes[SEND_CMD_OUT_HDR_SIZE + 4];
+    match (cyl_low, cyl_high) {
+        (0x4F, 0xC2) => Some(true),
+        (0xF4, 0x2C) => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse a `STORAGE_PREDICT_FAILURE` output buffer from `IOCTL_STORAGE_PREDICT_FAILURE`.
+/// Returns `(predict_ok, optional_vendor_512)` where `predict_ok` is `true` when
+/// `PredictFailure == 0`.
+pub(crate) fn parse_storage_predict_failure(bytes: &[u8]) -> Option<(bool, Option<&[u8; 512]>)> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let predict_ok = le_u32(bytes, 0) == 0;
+    let vendor: Option<&[u8; 512]> = bytes.get(4..516).and_then(|s| s.try_into().ok());
+    Some((predict_ok, vendor))
+}
+
+/// Combine outputs of read-only Windows SATA SMART IOCTLs into a [`SmartHealth`].
+///
+/// Prefers the 512-byte attribute page from `SMART_RCV_DRIVE_DATA(READ_ATTRIBUTES)`
+/// and falls back to `IOCTL_STORAGE_PREDICT_FAILURE`'s `VendorSpecific` page.
+/// Requires at least one genuine health assessment (`RETURN_SMART_STATUS`,
+/// `IOCTL_STORAGE_PREDICT_FAILURE`, or a non-empty `READ_THRESHOLDS` table) so
+/// unreadable health status is never fabricated as `ok`.
+pub(crate) fn combine_win_sata_smart(
+    dev: &str,
+    attrs: Option<&[u8; 512]>,
+    thresh: Option<&[u8; 512]>,
+    return_status_ok: Option<bool>,
+    predict_failure: Option<(bool, Option<&[u8; 512]>)>,
+) -> Option<super::smart_raw::SmartHealth> {
+    let has_threshold_check = thresh.is_some_and(|t| super::smart_raw::parse_ata_smart_thresholds(t).iter().any(|&v| v > 0));
+    if return_status_ok.is_none() && predict_failure.is_none() && !has_threshold_check {
+        return None;
+    }
+    let predict_ok = predict_failure.map(|(ok, _)| ok);
+    let smart_ok = return_status_ok.unwrap_or(true) && predict_ok.unwrap_or(true);
+    let thresh_slice = thresh.map(|t| t.as_slice());
+    if let Some(a) = attrs
+        && let Some(sh) = super::smart_raw::parse_ata_smart_page(dev, smart_ok, a, thresh_slice)
+    {
+        return Some(sh);
+    }
+    if let Some((_, Some(vendor))) = predict_failure
+        && let Some(sh) = super::smart_raw::parse_ata_smart_page(dev, smart_ok, vendor, thresh_slice)
+    {
+        return Some(sh);
+    }
+    if return_status_ok.is_some() || predict_failure.is_some() {
+        return Some(super::smart_raw::SmartHealth { dev: dev.to_string(), healthy: smart_ok, critical_warning: u8::from(!smart_ok), ..Default::default() });
+    }
+    None
+}
+
+/// Merge `win-helper` SATA SMART entries with direct `Partial` health-only
+/// results (from `IOCTL_STORAGE_PREDICT_FAILURE` after `GENERIC_READ|GENERIC_WRITE`
+/// got `ERROR_ACCESS_DENIED`), keeping the helper's richer attributes while
+/// preserving any failing direct health status and warning bits so an older
+/// cached helper entry cannot mask a newly observed failure.
+pub(crate) fn merge_sata_partial_and_helper(
+    out: &mut Vec<(super::smart_raw::SmartHealth, bool)>,
+    partial: Vec<(super::smart_raw::SmartHealth, bool)>,
+    helper_items: Option<Vec<(super::smart_raw::SmartHealth, bool)>>,
+) {
+    if let Some(items) = helper_items {
+        for (mut sh, rot) in items {
+            if out.iter().any(|(existing, _)| existing.dev == sh.dev) {
+                continue;
+            }
+            if let Some((p, _)) = partial.iter().find(|(p, _)| p.dev == sh.dev) {
+                sh.healthy = sh.healthy && p.healthy;
+                sh.critical_warning |= p.critical_warning;
+            }
+            out.push((sh, rot));
+        }
+    }
+    for (sh, rot) in partial {
+        if !out.iter().any(|(existing, _)| existing.dev == sh.dev) {
+            out.push((sh, rot));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1698,8 +1976,8 @@ mod imp {
     use crate::sys::dlsym as sym;
     use crate::win::Handle;
     use crate::win::ffi::{
-        BOOL, CreateFileW, DeviceIoControl, FILE_SHARE_READ, FILE_SHARE_WRITE, FreeLibrary, GENERIC_READ, GetSystemCpuSetInformation, HANDLE, HMODULE,
-        INVALID_HANDLE_VALUE, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, NtQuerySystemInformation, OPEN_EXISTING, STATUS_INFO_LENGTH_MISMATCH,
+        BOOL, CreateFileW, DeviceIoControl, FILE_SHARE_READ, FILE_SHARE_WRITE, FreeLibrary, GENERIC_READ, GetLastError, GetSystemCpuSetInformation, HANDLE,
+        HMODULE, INVALID_HANDLE_VALUE, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, NtQuerySystemInformation, OPEN_EXISTING, STATUS_INFO_LENGTH_MISMATCH,
         SystemPerformanceInformation,
     };
     use std::ffi::c_void;
@@ -1824,8 +2102,38 @@ mod imp {
         None
     }
 
-    /// Whether the disk behind `h` is one people unplug (`unpluggable`).
-    pub(crate) fn on_removable_bus(h: HANDLE) -> bool {
+    /// Physical disk bus classification queried unprivileged (`dwDesiredAccess = 0`).
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct DiskBusInfo {
+        pub removable: bool,
+        pub is_sata: bool,
+        pub rotational: bool,
+    }
+
+    /// Filter for [`scan_sata_smart`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum SataScanFilter {
+        NonRotational,
+        Rotational,
+    }
+
+    /// Outcome of a direct SATA SMART query on a physical drive.
+    pub(crate) enum SataSmartResult {
+        Ok(crate::collect::smart_raw::SmartHealth),
+        /// Only bare health (`IOCTL_STORAGE_PREDICT_FAILURE` without ATA attributes)
+        /// was readable after `GENERIC_READ | GENERIC_WRITE` returned `ERROR_ACCESS_DENIED`;
+        /// prefer `win-helper` for full attributes/temperature when available.
+        Partial(crate::collect::smart_raw::SmartHealth),
+        AccessDenied,
+        Unsupported,
+    }
+
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+
+    /// Query `StorageDeviceProperty` (and `StorageDeviceSeekPenaltyProperty` for
+    /// fixed SATA/ATA drives) on an already-open unprivileged drive handle.
+    pub(crate) fn query_disk_bus_info(h: HANDLE) -> DiskBusInfo {
         let mut query = StoragePropertyQuery { property_id: STORAGE_DEVICE_PROPERTY, query_type: STORAGE_PROPERTY_STANDARD_QUERY, additional_parameters: [0] };
         let mut buf = [0u8; 1024];
         let mut ret = 0u32;
@@ -1842,7 +2150,240 @@ mod imp {
                 std::ptr::null_mut(),
             )
         };
-        ok != 0 && unpluggable(&buf[..(ret as usize).min(buf.len())])
+        if ok == 0 {
+            return DiskBusInfo::default();
+        }
+        let desc = &buf[..(ret as usize).min(buf.len())];
+        let removable = unpluggable(desc);
+        let is_sata = !removable && is_fixed_sata_descriptor(desc);
+        // Treat unknown seek penalty conservatively as rotational so sleeping
+        // HDDs on controllers omitting the property stay on the 30 min cadence.
+        let rotational = if is_sata { query_sata_rotational(h) } else { false };
+        DiskBusInfo { removable, is_sata, rotational }
+    }
+
+    fn query_sata_rotational(h: HANDLE) -> bool {
+        let mut query =
+            StoragePropertyQuery { property_id: STORAGE_DEVICE_SEEK_PENALTY_PROPERTY, query_type: STORAGE_PROPERTY_STANDARD_QUERY, additional_parameters: [0] };
+        let mut out = DeviceSeekPenaltyDescriptor::default();
+        let mut ret = 0u32;
+        // SAFETY: query and out are valid properly aligned structs.
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                (&mut query as *mut StoragePropertyQuery).cast(),
+                std::mem::size_of::<StoragePropertyQuery>() as u32,
+                (&mut out as *mut DeviceSeekPenaltyDescriptor).cast(),
+                std::mem::size_of::<DeviceSeekPenaltyDescriptor>() as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return sata_rotational_from_seek_penalty(None);
+        }
+        let n = (ret as usize).min(std::mem::size_of::<DeviceSeekPenaltyDescriptor>());
+        // SAFETY: out holds initialized POD bytes.
+        let bytes = unsafe { std::slice::from_raw_parts((&out as *const DeviceSeekPenaltyDescriptor).cast::<u8>(), n) };
+        sata_rotational_from_seek_penalty(Some(bytes))
+    }
+
+    fn ioctl_smart_rcv(h: HANDLE, drive_num: u8, cmd: SmartReadCmd, denied: &mut bool) -> Option<[u8; 512]> {
+        let mut in_buf = build_smart_cmd_in_params(drive_num, cmd);
+        // 16-byte SENDCMDOUTPARAMS header + 512-byte ATA SMART payload (528 bytes, 4-byte aligned).
+        let mut out_buf = [0u32; (SEND_CMD_OUT_HDR_SIZE + SMART_ATTR_BUF_SIZE) / 4];
+        let mut ret = 0u32;
+        // SAFETY: in_buf and out_buf are valid stack buffers of the passed sizes.
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                SMART_RCV_DRIVE_DATA,
+                in_buf.as_mut_ptr().cast(),
+                in_buf.len() as u32,
+                out_buf.as_mut_ptr().cast(),
+                (out_buf.len() * 4) as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: no arguments.
+            if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+                *denied = true;
+            }
+            return None;
+        }
+        let n = (ret as usize).min(out_buf.len() * 4);
+        // SAFETY: out_buf holds initialized bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(out_buf.as_ptr().cast::<u8>(), n) };
+        parse_smart_rcv_drive_data(bytes).copied()
+    }
+
+    fn ioctl_smart_return_status(h: HANDLE, drive_num: u8, denied: &mut bool) -> Option<bool> {
+        let mut in_buf = build_smart_cmd_in_params(drive_num, SmartReadCmd::ReturnStatus);
+        // 16-byte SENDCMDOUTPARAMS header + 8-byte IDEREGS (rounded up to 32 bytes, 4-byte aligned).
+        let mut out_buf = [0u32; 8];
+        let mut ret = 0u32;
+        // SAFETY: in_buf and out_buf are valid stack buffers of the passed sizes.
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                SMART_SEND_DRIVE_COMMAND,
+                in_buf.as_mut_ptr().cast(),
+                in_buf.len() as u32,
+                out_buf.as_mut_ptr().cast(),
+                (out_buf.len() * 4) as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: no arguments.
+            if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+                *denied = true;
+            }
+            return None;
+        }
+        let n = (ret as usize).min(out_buf.len() * 4);
+        // SAFETY: out_buf holds initialized bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(out_buf.as_ptr().cast::<u8>(), n) };
+        parse_smart_return_status(bytes)
+    }
+
+    fn ioctl_predict_failure(h: HANDLE, denied: &mut bool) -> Option<(bool, Option<[u8; 512]>)> {
+        // 4-byte PredictFailure + 512-byte VendorSpecific = 516 bytes (4-byte aligned).
+        let mut out_buf = [0u32; 516 / 4];
+        let mut ret = 0u32;
+        // SAFETY: out_buf is a valid 516-byte buffer.
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_STORAGE_PREDICT_FAILURE,
+                std::ptr::null_mut(),
+                0,
+                out_buf.as_mut_ptr().cast(),
+                (out_buf.len() * 4) as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: no arguments.
+            if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+                *denied = true;
+            }
+            return None;
+        }
+        let n = (ret as usize).min(out_buf.len() * 4);
+        // SAFETY: out_buf holds initialized bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(out_buf.as_ptr().cast::<u8>(), n) };
+        parse_storage_predict_failure(bytes).map(|(predict_ok, vendor)| (predict_ok, vendor.copied()))
+    }
+
+    /// Query read-only SATA SMART health & attributes on `\\.\PhysicalDrive{drive_num}`.
+    ///
+    /// Opens with `GENERIC_READ | GENERIC_WRITE` (required by `SMART_RCV_DRIVE_DATA`'s
+    /// IOCTL access bits, issuing only read-only ATA commands `0xD0`, `0xD1`, `0xDA`
+    /// plus `IOCTL_STORAGE_PREDICT_FAILURE`), falling back to `GENERIC_READ` alone
+    /// for `IOCTL_STORAGE_PREDICT_FAILURE` when write access is denied.
+    pub(crate) fn query_sata_smart(drive_num: usize, dev: &str) -> SataSmartResult {
+        let Ok(drive_u8) = u8::try_from(drive_num) else {
+            return SataSmartResult::Unsupported;
+        };
+        let (path, _) = physical_drive_wide(drive_num);
+        // SAFETY: path is NUL-terminated.
+        let rw = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if rw == INVALID_HANDLE_VALUE {
+            // SAFETY: no arguments.
+            if unsafe { GetLastError() } != ERROR_ACCESS_DENIED {
+                return SataSmartResult::Unsupported;
+            }
+            // Fallback: try GENERIC_READ only for IOCTL_STORAGE_PREDICT_FAILURE.
+            // SAFETY: path is NUL-terminated.
+            let ro = unsafe {
+                CreateFileW(path.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null_mut(), OPEN_EXISTING, 0, std::ptr::null_mut())
+            };
+            if ro == INVALID_HANDLE_VALUE {
+                // SAFETY: no arguments.
+                return if unsafe { GetLastError() } == ERROR_ACCESS_DENIED { SataSmartResult::AccessDenied } else { SataSmartResult::Unsupported };
+            }
+            let h = Handle(ro);
+            let mut denied = false;
+            let predict = ioctl_predict_failure(h.0, &mut denied);
+            let predict_ref = predict.as_ref().map(|(ok, v)| (*ok, v.as_ref()));
+            return match combine_win_sata_smart(dev, None, None, None, predict_ref) {
+                Some(sh) if sh.temp_c.is_some() || sh.wear_pct.is_some() || sh.power_on_hours.is_some() || sh.media_errors.is_some() => SataSmartResult::Ok(sh),
+                Some(sh) => SataSmartResult::Partial(sh),
+                // `CreateFileW(GENERIC_READ | GENERIC_WRITE)` already failed with
+                // `ERROR_ACCESS_DENIED`, so preserve `AccessDenied` for win-helper fallback.
+                None => SataSmartResult::AccessDenied,
+            };
+        }
+        let h = Handle(rw);
+        let mut denied = false;
+        let attrs = ioctl_smart_rcv(h.0, drive_u8, SmartReadCmd::ReadAttributes, &mut denied);
+        let thresh = ioctl_smart_rcv(h.0, drive_u8, SmartReadCmd::ReadThresholds, &mut denied);
+        let ret_ok = ioctl_smart_return_status(h.0, drive_u8, &mut denied);
+        let predict = ioctl_predict_failure(h.0, &mut denied);
+        let predict_ref = predict.as_ref().map(|(ok, v)| (*ok, v.as_ref()));
+        match combine_win_sata_smart(dev, attrs.as_ref(), thresh.as_ref(), ret_ok, predict_ref) {
+            Some(sh) => SataSmartResult::Ok(sh),
+            None if denied => SataSmartResult::AccessDenied,
+            None => SataSmartResult::Unsupported,
+        }
+    }
+
+    /// Discover fixed SATA/ATA physical drives (`\\.\PhysicalDrive0..63`) and
+    /// read their SMART health & temperatures (used by `win-helper`).
+    /// Never takes device paths from untrusted callers; skips NVMe, USB, virtual,
+    /// removable, and unsupported drives cleanly.
+    pub(crate) fn scan_sata_smart(filter: SataScanFilter) -> Vec<(crate::collect::smart_raw::SmartHealth, bool)> {
+        let mut out = Vec::new();
+        for n in 0..64usize {
+            let (path, _) = physical_drive_wide(n);
+            // Probe bus type & seek penalty with dwDesiredAccess = 0 first so we
+            // never open non-SATA or spinning drives unnecessarily.
+            // SAFETY: path is NUL-terminated.
+            let probe =
+                unsafe { CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null_mut(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+            if probe == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            let h = Handle(probe);
+            let info = query_disk_bus_info(h.0);
+            drop(h);
+            if !info.is_sata || info.removable {
+                continue;
+            }
+            match filter {
+                SataScanFilter::NonRotational if info.rotational => continue,
+                SataScanFilter::Rotational if !info.rotational => continue,
+                _ => {}
+            }
+            let dev = format!("disk{n}");
+            match query_sata_smart(n, &dev) {
+                SataSmartResult::Ok(sh) | SataSmartResult::Partial(sh) => out.push((sh, info.rotational)),
+                SataSmartResult::AccessDenied | SataSmartResult::Unsupported => {}
+            }
+        }
+        out
+    }
+
+    /// Whether the disk behind `h` is one people unplug (`unpluggable`).
+    #[allow(dead_code)]
+    pub(crate) fn on_removable_bus(h: HANDLE) -> bool {
+        query_disk_bus_info(h).removable
     }
 
     /// Query `NtQuerySystemInformation(SystemPerformanceInformation)` for
@@ -2490,8 +3031,8 @@ mod imp {
 
 #[cfg(windows)]
 pub(crate) use imp::{
-    WinBatteryReader, WinWifi, on_removable_bus, query_acpi_thermal_zones, query_cpu_clusters, query_drive_temps, query_drive_temps_into, query_nvme_smart,
-    query_power_policy, query_sys_perf_info,
+    SataScanFilter, SataSmartResult, WinBatteryReader, WinWifi, query_acpi_thermal_zones, query_cpu_clusters, query_disk_bus_info, query_drive_temps,
+    query_drive_temps_into, query_nvme_smart, query_power_policy, query_sata_smart, query_sys_perf_info, scan_sata_smart,
 };
 
 // ---------------------------------------------------------------- account names
@@ -2968,6 +3509,282 @@ mod tests {
         wrong_proto[8..12].copy_from_slice(&1u32.to_le_bytes());
         assert_eq!(parse_nvme_protocol_descriptor("disk0", &wrong_proto), None);
         assert_eq!(parse_nvme_protocol_descriptor("disk0", &buf[..100]), None);
+    }
+
+    #[test]
+    fn sata_descriptor_bus_and_seek_penalty_classification() {
+        let make_desc = |removable: u8, bus: u32| {
+            let mut b = [0u8; 40];
+            b[10] = removable;
+            b[28..32].copy_from_slice(&bus.to_le_bytes());
+            b
+        };
+        assert!(is_fixed_sata_descriptor(&make_desc(0, BUS_TYPE_SATA)));
+        assert!(is_fixed_sata_descriptor(&make_desc(0, BUS_TYPE_ATA)));
+        assert!(!is_fixed_sata_descriptor(&make_desc(1, BUS_TYPE_SATA))); // removable SATA media skipped
+        assert!(!is_fixed_sata_descriptor(&make_desc(0, BUS_TYPE_NVME))); // NVMe skipped
+        assert!(!is_fixed_sata_descriptor(&make_desc(0, 7))); // USB skipped
+        assert!(!is_fixed_sata_descriptor(&make_desc(0, 14))); // Virtual skipped
+        assert!(!is_fixed_sata_descriptor(&make_desc(0, 16))); // Storage Spaces skipped
+        assert!(!is_fixed_sata_descriptor(&[0u8; 20])); // truncated
+
+        let mut sp = [0u8; 12];
+        sp[4..8].copy_from_slice(&12u32.to_le_bytes());
+        sp[8] = 0;
+        assert_eq!(parse_seek_penalty(&sp), Some(false));
+        assert!(!sata_rotational_from_seek_penalty(Some(&sp)));
+        sp[8] = 1;
+        assert_eq!(parse_seek_penalty(&sp), Some(true));
+        assert!(sata_rotational_from_seek_penalty(Some(&sp)));
+        assert_eq!(parse_seek_penalty(&sp[..8]), None);
+        // Unknown / truncated seek penalty defaults conservatively to rotational
+        assert!(sata_rotational_from_seek_penalty(None));
+        assert!(sata_rotational_from_seek_penalty(Some(&sp[..8])));
+    }
+
+    #[test]
+    fn sata_ioctl_builders_parsers_and_combine() {
+        // Verify SENDCMDINPARAMS bytes for strictly read-only commands
+        let in_attr = build_smart_cmd_in_params(2, SmartReadCmd::ReadAttributes);
+        assert_eq!(u32::from_le_bytes(in_attr[0..4].try_into().unwrap()), 512);
+        assert_eq!(in_attr[4], SMART_READ_ATTRIBUTES);
+        assert_eq!(in_attr[7], SMART_CYL_LOW);
+        assert_eq!(in_attr[8], SMART_CYL_HI);
+        assert_eq!(in_attr[9], 0xA0);
+        assert_eq!(in_attr[10], SMART_CMD);
+        assert_eq!(in_attr[12], 2);
+
+        let in_th = build_smart_cmd_in_params(1, SmartReadCmd::ReadThresholds);
+        assert_eq!(u32::from_le_bytes(in_th[0..4].try_into().unwrap()), 512);
+        assert_eq!(in_th[4], SMART_READ_THRESHOLDS);
+
+        let in_st = build_smart_cmd_in_params(1, SmartReadCmd::ReturnStatus);
+        assert_eq!(u32::from_le_bytes(in_st[0..4].try_into().unwrap()), 0);
+        assert_eq!(in_st[4], SMART_RETURN_STATUS);
+
+        // Build valid SMART_RCV_DRIVE_DATA response with attributes
+        let mut rcv = vec![0u8; SEND_CMD_OUT_HDR_SIZE + 512];
+        rcv[0..4].copy_from_slice(&512u32.to_le_bytes());
+        rcv[4] = 0; // SMART_NO_ERROR
+        let attr_base = SEND_CMD_OUT_HDR_SIZE + 2;
+        // Slot 0: attr 194 temp = 37 C
+        rcv[attr_base] = 194;
+        rcv[attr_base + 3] = 63;
+        rcv[attr_base + 5] = 37;
+        // Slot 1: attr 5 reallocated = 2 (pre-fail bit 0 set)
+        let s1 = attr_base + 12;
+        rcv[s1] = 5;
+        rcv[s1 + 1] = 0x33;
+        rcv[s1 + 3] = 95;
+        rcv[s1 + 5] = 2;
+        // Slot 2: attr 197 pending = 1
+        let s2 = attr_base + 24;
+        rcv[s2] = 197;
+        rcv[s2 + 3] = 100;
+        rcv[s2 + 5] = 1;
+        // Slot 3: attr 231 SSD life left = 94 (6% wear)
+        let s3 = attr_base + 36;
+        rcv[s3] = 231;
+        rcv[s3 + 3] = 94;
+
+        let attrs = parse_smart_rcv_drive_data(&rcv).unwrap();
+        assert_eq!(attrs[2], 194);
+
+        // Driver error or truncated SMART_RCV_DRIVE_DATA rejected
+        let mut rcv_err = rcv.clone();
+        rcv_err[4] = 3; // driver error
+        assert_eq!(parse_smart_rcv_drive_data(&rcv_err), None);
+        assert_eq!(parse_smart_rcv_drive_data(&rcv[..100]), None);
+
+        // SMART_SEND_DRIVE_COMMAND RETURN_SMART_STATUS responses
+        let mut st_buf = [0u8; 24];
+        st_buf[19] = 0x4F;
+        st_buf[20] = 0xC2;
+        assert_eq!(parse_smart_return_status(&st_buf), Some(true));
+        st_buf[19] = 0xF4;
+        st_buf[20] = 0x2C;
+        assert_eq!(parse_smart_return_status(&st_buf), Some(false));
+        st_buf[4] = 1; // driver error
+        assert_eq!(parse_smart_return_status(&st_buf), None);
+        assert_eq!(parse_smart_return_status(&st_buf[..20]), None);
+
+        // IOCTL_STORAGE_PREDICT_FAILURE response (healthy + vendor page)
+        let mut pf = vec![0u8; 516];
+        pf[0..4].copy_from_slice(&0u32.to_le_bytes()); // PredictFailure = 0
+        pf[4..516].copy_from_slice(attrs);
+        let (pf_ok, pf_vendor) = parse_storage_predict_failure(&pf).unwrap();
+        assert!(pf_ok);
+        assert!(pf_vendor.is_some());
+        assert_eq!(parse_storage_predict_failure(&pf[..3]), None);
+        assert_eq!(parse_storage_predict_failure(&pf[..4]), Some((true, None)));
+
+        // Combine: SMART_RCV_DRIVE_DATA + RETURN_SMART_STATUS + PREDICT_FAILURE
+        let sh = combine_win_sata_smart("disk1", Some(attrs), None, Some(true), Some((true, pf_vendor))).unwrap();
+        assert!(sh.healthy);
+        assert_eq!(sh.critical_warning, 0);
+        assert_eq!(sh.temp_c, Some(37));
+        assert_eq!(sh.wear_pct, Some(6));
+        assert_eq!(sh.media_errors, Some(3));
+
+        // Combine: IOCTL_STORAGE_PREDICT_FAILURE failing overrides passing RETURN_SMART_STATUS
+        let sh_pf_fail = combine_win_sata_smart("disk1", Some(attrs), None, Some(true), Some((false, None))).unwrap();
+        assert!(!sh_pf_fail.healthy);
+        assert_eq!(sh_pf_fail.critical_warning, 1);
+
+        // Combine: SMART_RCV_DRIVE_DATA absent, falls back to IOCTL_STORAGE_PREDICT_FAILURE VendorSpecific
+        let sh_fb = combine_win_sata_smart("disk1", None, None, None, Some((true, pf_vendor))).unwrap();
+        assert!(sh_fb.healthy);
+        assert_eq!(sh_fb.temp_c, Some(37));
+        assert_eq!(sh_fb.media_errors, Some(3));
+
+        // Combine: threshold pre-fail trips health failure
+        let mut th = [0u8; 512];
+        th[2] = 5;
+        th[3] = 95; // attr 5 cur=95 <= thresh=95 with pre-fail bit set
+        let sh_th_fail = combine_win_sata_smart("disk1", Some(attrs), Some(&th), Some(true), Some((true, None))).unwrap();
+        assert!(!sh_th_fail.healthy);
+        assert_eq!(sh_th_fail.critical_warning, 1);
+
+        // Combine: PredictFailure only (empty VendorSpecific) still emits health
+        let sh_min = combine_win_sata_smart("disk1", None, None, None, Some((false, Some(&[0u8; 512])))).unwrap();
+        assert!(!sh_min.healthy);
+        assert_eq!(sh_min.critical_warning, 1);
+        assert_eq!(sh_min.temp_c, None);
+
+        // Combine: threshold-only health check (no RETURN_SMART_STATUS / PREDICT_FAILURE)
+        let mut th_pass = [0u8; 512];
+        th_pass[2] = 5;
+        th_pass[3] = 10; // cur 95 > thresh 10 -> passing
+        let sh_th_pass = combine_win_sata_smart("disk1", Some(attrs), Some(&th_pass), None, None).unwrap();
+        assert!(sh_th_pass.healthy);
+        assert_eq!(sh_th_pass.temp_c, Some(37));
+
+        // Combine: bare attribute page with zero health assessment (no status, no predict, no thresholds) -> None
+        assert_eq!(combine_win_sata_smart("disk1", Some(attrs), None, None, None), None);
+        assert_eq!(combine_win_sata_smart("disk1", Some(attrs), Some(&[0u8; 512]), None, None), None);
+
+        // Combine: nothing succeeded -> None
+        assert_eq!(combine_win_sata_smart("disk1", None, None, None, None), None);
+
+        // Merge: direct Partial failing PredictFailure must not be masked by a cached healthy helper entry
+        let direct_fail = crate::collect::smart_raw::SmartHealth { dev: "disk1".into(), healthy: false, critical_warning: 1, ..Default::default() };
+        let helper_cached_ok = crate::collect::smart_raw::SmartHealth {
+            dev: "disk1".into(),
+            healthy: true,
+            critical_warning: 0,
+            temp_c: Some(37),
+            wear_pct: Some(6),
+            avail_spare: None,
+            power_on_hours: Some(5000),
+            media_errors: Some(3),
+        };
+        let mut merged = Vec::new();
+        merge_sata_partial_and_helper(&mut merged, vec![(direct_fail.clone(), false)], Some(vec![(helper_cached_ok, false)]));
+        assert_eq!(merged.len(), 1);
+        assert!(!merged[0].0.healthy);
+        assert_eq!(merged[0].0.critical_warning, 1);
+        assert_eq!(merged[0].0.temp_c, Some(37));
+        assert_eq!(merged[0].0.media_errors, Some(3));
+
+        // Merge: when helper is unavailable, Partial result is preserved as fallback
+        let mut fallback = Vec::new();
+        merge_sata_partial_and_helper(&mut fallback, vec![(direct_fail, false)], None);
+        assert_eq!(fallback.len(), 1);
+        assert!(!fallback[0].0.healthy);
+        assert_eq!(fallback[0].0.critical_warning, 1);
+    }
+
+    #[test]
+    fn sata_smart_ipc_to_storage_health_daemon_integration() {
+        use crate::collect::storage_health::StorageHealth;
+        use crate::series::{Registry, Sample};
+
+        // Synthesize SATA SSD (disk1, healthy) + rotational SATA HDD (disk2, pre-fail tripped)
+        let mut rcv1 = vec![0u8; SEND_CMD_OUT_HDR_SIZE + 512];
+        rcv1[0..4].copy_from_slice(&512u32.to_le_bytes());
+        let b1 = SEND_CMD_OUT_HDR_SIZE + 2;
+        rcv1[b1] = 194;
+        rcv1[b1 + 3] = 64;
+        rcv1[b1 + 5] = 36; // 36 C
+        rcv1[b1 + 12] = 5;
+        rcv1[b1 + 12 + 3] = 100;
+        rcv1[b1 + 12 + 5] = 0; // 0 reallocated
+        rcv1[b1 + 24] = 9;
+        rcv1[b1 + 24 + 5..b1 + 24 + 7].copy_from_slice(&4000u16.to_le_bytes());
+        rcv1[b1 + 36] = 231;
+        rcv1[b1 + 36 + 3] = 93; // 7% wear
+
+        let mut rcv2 = vec![0u8; SEND_CMD_OUT_HDR_SIZE + 512];
+        rcv2[0..4].copy_from_slice(&512u32.to_le_bytes());
+        let b2 = SEND_CMD_OUT_HDR_SIZE + 2;
+        rcv2[b2] = 190;
+        rcv2[b2 + 3] = 58;
+        rcv2[b2 + 5] = 42; // 42 C via 190 fallback
+        rcv2[b2 + 12] = 5;
+        rcv2[b2 + 12 + 1] = 0x33; // pre-fail
+        rcv2[b2 + 12 + 3] = 8;
+        rcv2[b2 + 12 + 5] = 4; // 4 reallocated
+        rcv2[b2 + 24] = 198;
+        rcv2[b2 + 24 + 3] = 100;
+        rcv2[b2 + 24 + 5] = 2; // 2 offline uncorrectable
+
+        let mut th2 = [0u8; 512];
+        th2[2] = 5;
+        th2[3] = 10; // cur 8 <= thresh 10 -> failing
+
+        let sh1 = combine_win_sata_smart("disk1", parse_smart_rcv_drive_data(&rcv1), None, Some(true), None).unwrap();
+        let sh2 = combine_win_sata_smart("disk2", parse_smart_rcv_drive_data(&rcv2), Some(&th2), Some(true), None).unwrap();
+
+        // Round-trip through win-helper wire codec
+        let mut wire = Vec::new();
+        crate::win_helper::encode_smart(&mut wire, Some(&[(sh1, false), (sh2, true)]));
+        let decoded = crate::win_helper::decode_smart_slice(&wire).unwrap().unwrap();
+        assert_eq!(decoded.len(), 2);
+
+        // Feed into StorageHealth and verify series, INFO, temp fallback, and sensors
+        let mut reg = Registry::new();
+        let mut sample = Sample::new();
+        let mut storage = StorageHealth::default();
+        storage.sample_with(&mut reg, &mut sample, 1_000_000_000, |include_rot| {
+            assert!(include_rot);
+            decoded.clone()
+        });
+
+        let get = |name: &str| reg.find(name).map(|id| sample.get(id));
+        assert_eq!(get("d.disk1.health"), Some(0));
+        assert_eq!(get("d.disk1.wear"), Some(7));
+        assert_eq!(get("d.disk1.err"), Some(0));
+        assert_eq!(storage.smart_temp("disk1"), Some(36));
+
+        assert_eq!(get("d.disk2.health"), Some(1));
+        assert_eq!(get("d.disk2.err"), Some(6));
+        assert_eq!(storage.smart_temp("disk2"), Some(42));
+
+        let mut info = String::new();
+        storage.info(&mut info);
+        assert!(info.contains("smart.disk1=ok\n"), "{info}");
+        assert!(info.contains("smart.disk2=warn(0x01)\n"), "{info}");
+
+        let mut sens = String::new();
+        storage.write_sensors(&mut sens);
+        assert!(sens.contains("drives\tdisk1 health\t\tok"), "{sens}");
+        assert!(sens.contains("drives\tdisk1 temp\tC\t36.00"), "{sens}");
+        assert!(sens.contains("drives\tdisk1 wear\t%\t7\t100"), "{sens}");
+        assert!(sens.contains("drives\tdisk2 health\t\twarn(0x01)"), "{sens}");
+        assert!(sens.contains("drives\tdisk2 temp\tC\t42.00"), "{sens}");
+        assert!(sens.contains("drives\tdisk2 media errors\t\t6"), "{sens}");
+
+        // Next 5-minute refresh (include_rot = false) updates SSD while keeping cached rotational HDD
+        let mut sample2 = Sample::new();
+        storage.sample_with(&mut reg, &mut sample2, 301_000_000_000, |include_rot| {
+            assert!(!include_rot);
+            let mut ssd_only = decoded[0].clone();
+            ssd_only.0.temp_c = Some(38);
+            vec![ssd_only]
+        });
+        assert_eq!(storage.smart_temp("disk1"), Some(38));
+        assert_eq!(storage.smart_temp("disk2"), Some(42));
+        assert_eq!(reg.find("d.disk2.health").map(|id| sample2.get(id)), Some(1));
     }
 
     #[test]

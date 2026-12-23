@@ -16,8 +16,8 @@ use std::path::Path;
 
 const MAX_ITEMS: usize = 32;
 const ARRAY_REFRESH_NS: u64 = 60_000_000_000;
-const SMART_REFRESH_NS: u64 = 300_000_000_000;
-const ROT_SMART_REFRESH_NS: u64 = 1_800_000_000_000;
+pub(crate) const SMART_REFRESH_NS: u64 = 300_000_000_000;
+pub(crate) const ROT_SMART_REFRESH_NS: u64 = 1_800_000_000_000;
 
 /// ZFS pool state read from `/proc/spl/kstat/zfs/<pool>/state`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -419,9 +419,22 @@ impl StorageHealth {
         }
     }
 
+    /// Replace cached SMART entries (used when a platform collector merges
+    /// synchronous NVMe reads with an asynchronous SATA background poller).
+    #[cfg(any(windows, test))]
+    pub fn set_smart(&mut self, reg: &mut Registry, items: Vec<(SmartHealth, bool)>, keep_rotational: bool) {
+        self.update_smart(reg, items, keep_rotational);
+    }
+
+    /// Emit all cached storage-health series into `s`.
+    #[cfg(any(windows, test))]
+    pub fn record_sample(&self, s: &mut Sample) {
+        self.write_sample(s);
+    }
+
     /// Refresh due arrays/SMART via `read_smart(include_rotational)` and write
     /// all cached series into `s`.
-    #[cfg(any(not(target_os = "linux"), test))]
+    #[cfg(any(target_os = "macos", test))]
     pub fn sample_with(&mut self, reg: &mut Registry, s: &mut Sample, now_ns: u64, read_smart: impl FnOnce(bool) -> Vec<(SmartHealth, bool)>) {
         if self.last_smart_ns == 0 || now_ns.saturating_sub(self.last_smart_ns) >= SMART_REFRESH_NS {
             self.last_smart_ns = now_ns.max(1);
@@ -481,6 +494,12 @@ impl StorageHealth {
     #[cfg(not(target_os = "linux"))]
     pub fn has_sensors(&self) -> bool {
         self.zfs.iter().any(|e| e.seen) || self.md.iter().any(|e| e.seen) || self.smart.iter().any(|e| e.seen)
+    }
+
+    /// Cached SMART temperature (°C) for `dev`, when present and currently seen.
+    #[cfg(any(windows, test))]
+    pub fn smart_temp(&self, dev: &str) -> Option<i32> {
+        self.smart.iter().find(|e| e.seen && e.data.dev == dev).and_then(|e| e.data.temp_c)
     }
 
     /// Emit `zfs.<pool>`, `md.<name>`, `smart.<dev>`, and `note.smart` lines.
@@ -768,6 +787,52 @@ unused devices: <none>
         assert_eq!(get("d.nvme0.wear"), Some(12));
         assert_eq!(get("d.nvme0.spare"), Some(95));
         assert_eq!(get("d.nvme0.err"), Some(2));
+        assert_eq!(sh.smart_temp("nvme0"), Some(41));
+        assert_eq!(sh.smart_temp("disk1"), None);
+
+        // Verify direct set_smart + record_sample path used by Windows async SMART poller
+        let mut s2 = Sample::new();
+        sh.set_smart(
+            &mut reg,
+            vec![(
+                SmartHealth {
+                    dev: "disk1".into(),
+                    healthy: true,
+                    critical_warning: 0,
+                    temp_c: Some(36),
+                    wear_pct: Some(5),
+                    avail_spare: None,
+                    power_on_hours: Some(200),
+                    media_errors: Some(0),
+                },
+                false,
+            )],
+            false,
+        );
+        sh.record_sample(&mut s2);
+        assert_eq!(reg.find("d.disk1.health").map(|id| s2.get(id)), Some(0));
+        assert_eq!(reg.find("d.disk1.wear").map(|id| s2.get(id)), Some(5));
+        assert_eq!(reg.find("d.disk1.err").map(|id| s2.get(id)), Some(0));
+        assert_eq!(sh.smart_temp("disk1"), Some(36));
+        assert_eq!(sh.smart_temp("nvme0"), None);
+        // Restore nvme0 entry so assertions below remain unchanged
+        sh.set_smart(
+            &mut reg,
+            vec![(
+                SmartHealth {
+                    dev: "nvme0".into(),
+                    healthy: false,
+                    critical_warning: 0x04,
+                    temp_c: Some(41),
+                    wear_pct: Some(12),
+                    avail_spare: Some(95),
+                    power_on_hours: Some(500),
+                    media_errors: Some(2),
+                },
+                false,
+            )],
+            false,
+        );
 
         let mut info = String::new();
         sh.info(&mut info);

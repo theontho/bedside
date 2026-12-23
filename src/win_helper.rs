@@ -17,6 +17,9 @@
 //! - `Z\n` -> raw PerfLib V2 `ZONES` buffer (ACPI Thermal Zones)
 //! - `S\n` -> active Windows service PID map (`pid\tsvc:Name1,Name2\n`) for
 //!   `svchost.exe` attribution in non-interactive S4U sessions
+//! - `d\n`, `D\n` -> cached read-only SATA SMART health & temperatures for fixed
+//!   ATA/SATA drives (`d\n`: SSDs only, 60 s cache; `D\n`: also rotational
+//!   HDDs, 30 min cache)
 //!
 //! Returning the raw PerfLib V2 buffer keeps the helper stateless across
 //! multiple concurrent clients (daemon, standalone TUI, `bench-sample`): each
@@ -25,6 +28,7 @@
 //! before sending anything, and falls back silently when the helper is absent.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use crate::collect::smart_raw::SmartHealth;
 #[cfg(any(windows, test))]
 use crate::collect::winperf::Counter;
 use std::io;
@@ -38,6 +42,8 @@ pub(crate) use pawnio::check_install;
 pub const DEFAULT_PIPE: &str = r"\\.\pipe\bedside-win-helper";
 pub const HELPER_VERSION: u8 = 3;
 pub const MAX_RESP: usize = 1024 * 1024;
+pub const MAX_SMART_RESP: usize = 64 * 1024;
+const MAX_SMART_DRIVES: usize = 64;
 const MAX_ORDER: usize = 8;
 
 /// Resolve the helper pipe path (`BEDSIDE_WIN_HELPER_PIPE` or [`DEFAULT_PIPE`]).
@@ -178,6 +184,165 @@ pub fn decode_services_body(body: &[u8]) -> std::collections::HashMap<u32, Strin
         }
     }
     out
+}
+
+fn valid_smart_dev(dev: &str) -> bool {
+    !dev.is_empty()
+        && dev.len() <= 32
+        && dev.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && !dev.contains("..")
+        && dev.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Encode a `d`/`D` (SATA SMART) reply into `out`:
+/// `status (u8)`, `len (u32 LE)`, `utf8 ("dev\thealthy\tcrit_hex\ttemp_c\twear\tspare\thours\terrors\trotational\n"...)`.
+pub fn encode_smart(out: &mut Vec<u8>, items: Option<&[(SmartHealth, bool)]>) {
+    use std::fmt::Write as _;
+    out.clear();
+    let Some(items) = items else {
+        out.extend_from_slice(&[1, 0, 0, 0, 0]);
+        return;
+    };
+    let mut text = String::new();
+    let mut written = 0usize;
+    for (sh, rot) in items {
+        if written >= MAX_SMART_DRIVES || !valid_smart_dev(&sh.dev) {
+            continue;
+        }
+        let start = text.len();
+        let ok = u8::from(sh.healthy);
+        let rot_b = u8::from(*rot);
+        let _ = write!(text, "{}\t{ok}\t{:02x}", sh.dev, sh.critical_warning);
+        match sh.temp_c.filter(|&t| t != 0 && (-40..=150).contains(&t)) {
+            Some(t) => {
+                let _ = write!(text, "\t{t}");
+            }
+            None => text.push_str("\t-"),
+        }
+        match sh.wear_pct {
+            Some(v) => {
+                let _ = write!(text, "\t{v}");
+            }
+            None => text.push_str("\t-"),
+        }
+        match sh.avail_spare.map(|v| v.min(100)) {
+            Some(v) => {
+                let _ = write!(text, "\t{v}");
+            }
+            None => text.push_str("\t-"),
+        }
+        match sh.power_on_hours {
+            Some(v) => {
+                let _ = write!(text, "\t{v}");
+            }
+            None => text.push_str("\t-"),
+        }
+        match sh.media_errors {
+            Some(v) => {
+                let _ = write!(text, "\t{v}");
+            }
+            None => text.push_str("\t-"),
+        }
+        let _ = writeln!(text, "\t{rot_b}");
+        if text.len() > MAX_SMART_RESP {
+            text.truncate(start);
+            break;
+        }
+        written += 1;
+    }
+    let bytes = text.as_bytes();
+    out.reserve(5 + bytes.len());
+    out.push(0);
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// Parse the UTF-8 body of a `d`/`D` (SATA SMART) reply.
+/// Returns `None` on malformed UTF-8, invalid fields, or excess entries.
+pub fn decode_smart_body(body: &[u8]) -> Option<Vec<(SmartHealth, bool)>> {
+    if body.len() > MAX_SMART_RESP {
+        return None;
+    }
+    let text = std::str::from_utf8(body).ok()?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if out.len() >= MAX_SMART_DRIVES {
+            return None;
+        }
+        let mut f = line.split('\t');
+        let dev = f.next()?;
+        if !valid_smart_dev(dev) {
+            return None;
+        }
+        let healthy = match f.next()? {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        let crit_s = f.next()?;
+        if !(1..=2).contains(&crit_s.len()) || !crit_s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let critical_warning = u8::from_str_radix(crit_s, 16).ok()?;
+        let temp_s = f.next()?;
+        let temp_c = if temp_s == "-" {
+            None
+        } else {
+            let t = temp_s.parse::<i32>().ok()?;
+            if t == 0 || !(-40..=150).contains(&t) {
+                return None;
+            }
+            Some(t)
+        };
+        let wear_s = f.next()?;
+        let wear_pct = if wear_s == "-" { None } else { Some(wear_s.parse::<u8>().ok()?) };
+        let spare_s = f.next()?;
+        let avail_spare = if spare_s == "-" {
+            None
+        } else {
+            let v = spare_s.parse::<u8>().ok()?;
+            if v > 100 {
+                return None;
+            }
+            Some(v)
+        };
+        let hours_s = f.next()?;
+        let power_on_hours = if hours_s == "-" { None } else { Some(hours_s.parse::<u64>().ok()?) };
+        let err_s = f.next()?;
+        let media_errors = if err_s == "-" { None } else { Some(err_s.parse::<u64>().ok()?) };
+        let rot = match f.next()? {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        if f.next().is_some() {
+            return None;
+        }
+        out.push((SmartHealth { dev: dev.to_string(), healthy, critical_warning, temp_c, wear_pct, avail_spare, power_on_hours, media_errors }, rot));
+    }
+    Some(out)
+}
+
+/// Decode a complete `d`/`D` (SATA SMART) wire reply (`status + len + body`).
+/// Returns `Ok(Some(items))` on success, `Ok(None)` when unavailable
+/// (`status != 0`), or `Err` on malformed framing/payload.
+#[cfg(any(test, fuzzing))]
+pub fn decode_smart_slice(bytes: &[u8]) -> io::Result<Option<Vec<(SmartHealth, bool)>>> {
+    if bytes.len() < 5 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "short win-helper smart reply"));
+    }
+    let status = bytes[0];
+    let dlen = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+    if dlen > MAX_SMART_RESP || bytes.len() != 5 + dlen {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad win-helper smart length"));
+    }
+    if status != 0 {
+        return Ok(None);
+    }
+    decode_smart_body(&bytes[5..]).map(Some).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad win-helper smart body"))
 }
 
 #[cfg(not(windows))]
@@ -433,6 +598,42 @@ mod imp {
     const RATES_CACHE_NS: u64 = 400_000_000;
     const ZONES_CACHE_NS: u64 = 2_000_000_000;
     const SVCS_CACHE_NS: u64 = 5_000_000_000;
+    const SMART_SSD_CACHE_NS: u64 = 60_000_000_000;
+    const SMART_ROT_CACHE_NS: u64 = 1_800_000_000_000;
+
+    #[derive(Default)]
+    struct SmartState {
+        ssd: Vec<(SmartHealth, bool)>,
+        ssd_ns: u64,
+        rot: Vec<(SmartHealth, bool)>,
+        rot_ns: u64,
+    }
+
+    impl SmartState {
+        fn query(&mut self, include_rot: bool, out: &mut Vec<u8>) {
+            use crate::collect::winsensors::{SataScanFilter, scan_sata_smart};
+            let now = crate::sys::mono_ns();
+            if self.ssd_ns == 0 || now.saturating_sub(self.ssd_ns) >= SMART_SSD_CACHE_NS {
+                self.ssd_ns = now.max(1);
+                self.ssd = scan_sata_smart(SataScanFilter::NonRotational);
+            }
+            if include_rot && (self.rot_ns == 0 || now.saturating_sub(self.rot_ns) >= SMART_ROT_CACHE_NS) {
+                self.rot_ns = now.max(1);
+                self.rot = scan_sata_smart(SataScanFilter::Rotational);
+            }
+            if !include_rot {
+                encode_smart(out, Some(&self.ssd));
+                return;
+            }
+            let mut combined = self.ssd.clone();
+            for item in &self.rot {
+                if !combined.iter().any(|(existing, _)| existing.dev == item.0.dev) {
+                    combined.push(item.clone());
+                }
+            }
+            encode_smart(out, Some(&combined));
+        }
+    }
 
     struct PerfState {
         rates: Option<Query>,
@@ -550,6 +751,7 @@ mod imp {
 
     struct HelperState {
         perf: Mutex<PerfState>,
+        smart: Mutex<SmartState>,
         power: Arc<Mutex<power::Cache>>,
     }
 
@@ -619,6 +821,15 @@ mod imp {
                         break;
                     }
                 }
+                b'd' | b'D' => {
+                    {
+                        let mut st = state.smart.lock().unwrap_or_else(|e| e.into_inner());
+                        st.query(req[0] == b'D', &mut reply);
+                    }
+                    if pipe_write_all(&pipe, &ev, Some(&stop), &reply, 5000).is_err() {
+                        break;
+                    }
+                }
                 _ => break,
             }
         }
@@ -639,7 +850,7 @@ mod imp {
 
         let sd = Sd::for_helper(allow_local_users)?;
         let mut cur = create_instance(pipe_name, &sd, true)?;
-        let state = Arc::new(HelperState { perf: Mutex::new(PerfState::new()), power: Arc::default() });
+        let state = Arc::new(HelperState { perf: Mutex::new(PerfState::new()), smart: Mutex::new(SmartState::default()), power: Arc::default() });
         if pawnio {
             #[cfg(target_arch = "x86_64")]
             super::pawnio::start(state.power.clone(), stop.clone());
@@ -957,6 +1168,39 @@ mod imp {
             }
             (status == 0).then(|| decode_services_body(&body))
         }
+
+        pub(crate) fn query_smart(&mut self, include_rotational: bool) -> Option<Vec<(SmartHealth, bool)>> {
+            let (pipe, ev) = self.pipe.as_ref()?;
+            let req = [if include_rotational { b'D' } else { b'd' }, b'\n'];
+            if pipe_write_all(pipe, ev, None, &req, 1000).is_err() {
+                self.pipe = None;
+                return None;
+            }
+            let mut head = [0u8; 5];
+            if pipe_read_exact(pipe, ev, None, &mut head, 5000).is_err() {
+                self.pipe = None;
+                return None;
+            }
+            let status = head[0];
+            let dlen = u32::from_le_bytes(head[1..5].try_into().unwrap()) as usize;
+            if dlen > MAX_SMART_RESP {
+                self.pipe = None;
+                return None;
+            }
+            let mut body = vec![0u8; dlen];
+            if dlen > 0 && pipe_read_exact(pipe, ev, None, &mut body, 5000).is_err() {
+                self.pipe = None;
+                return None;
+            }
+            if status != 0 {
+                return None;
+            }
+            let parsed = decode_smart_body(&body);
+            if parsed.is_none() {
+                self.pipe = None;
+            }
+            parsed
+        }
     }
 
     #[cfg(test)]
@@ -1007,6 +1251,55 @@ mod imp {
                             encode_query(&mut out, &[], &[]);
                             pipe_write_all(&pipe, &ev, Some(&stop_srv), &out, 5000).unwrap();
                         }
+                        b'd' => {
+                            let items = [(
+                                SmartHealth {
+                                    dev: "disk1".into(),
+                                    healthy: true,
+                                    critical_warning: 0,
+                                    temp_c: Some(36),
+                                    wear_pct: Some(7),
+                                    avail_spare: None,
+                                    power_on_hours: Some(4321),
+                                    media_errors: Some(0),
+                                },
+                                false,
+                            )];
+                            encode_smart(&mut out, Some(&items));
+                            pipe_write_all(&pipe, &ev, Some(&stop_srv), &out, 5000).unwrap();
+                        }
+                        b'D' => {
+                            let items = [
+                                (
+                                    SmartHealth {
+                                        dev: "disk1".into(),
+                                        healthy: true,
+                                        critical_warning: 0,
+                                        temp_c: Some(36),
+                                        wear_pct: Some(7),
+                                        avail_spare: None,
+                                        power_on_hours: Some(4321),
+                                        media_errors: Some(0),
+                                    },
+                                    false,
+                                ),
+                                (
+                                    SmartHealth {
+                                        dev: "disk2".into(),
+                                        healthy: false,
+                                        critical_warning: 1,
+                                        temp_c: Some(42),
+                                        wear_pct: None,
+                                        avail_spare: None,
+                                        power_on_hours: Some(20000),
+                                        media_errors: Some(5),
+                                    },
+                                    true,
+                                ),
+                            ];
+                            encode_smart(&mut out, Some(&items));
+                            pipe_write_all(&pipe, &ev, Some(&stop_srv), &out, 5000).unwrap();
+                        }
                         _ => break,
                     }
                 }
@@ -1019,6 +1312,17 @@ mod imp {
             assert_eq!(data, [1, 2, 3, 4, 5, 6, 7, 8]);
             assert!(!client.query(b'Z', &mut order, &mut data));
             assert!(client.connected());
+            let ssd = client.query_smart(false).unwrap();
+            assert_eq!(ssd.len(), 1);
+            assert_eq!(ssd[0].0.dev, "disk1");
+            assert_eq!(ssd[0].0.temp_c, Some(36));
+            assert!(!ssd[0].1);
+            let all_sata = client.query_smart(true).unwrap();
+            assert_eq!(all_sata.len(), 2);
+            assert_eq!(all_sata[1].0.dev, "disk2");
+            assert!(!all_sata[1].0.healthy);
+            assert_eq!(all_sata[1].0.media_errors, Some(5));
+            assert!(all_sata[1].1);
             let (p, ev) = client.pipe.as_ref().unwrap();
             assert_eq!(capabilities(p, ev), Some((power::State::Active, 8)));
             assert_eq!(poll_power(&mut client.pipe).flatten().unwrap().package, Some(123));
@@ -1066,6 +1370,7 @@ mod imp {
             let stop = Arc::new(make_event().unwrap());
             let state = Arc::new(HelperState {
                 power: Arc::default(),
+                smart: Mutex::new(SmartState::default()),
                 perf: Mutex::new(PerfState {
                     rates: None,
                     zones: None,
@@ -1163,5 +1468,63 @@ mod tests {
         assert_eq!(decode_services_body(&buf[5..]), svcs);
         encode_services(&mut buf, None);
         assert_eq!(buf, [1, 0, 0, 0, 0]);
+
+        // SATA SMART IPC codec round-trip and validation
+        let smart_items = vec![
+            (
+                SmartHealth {
+                    dev: "disk1".into(),
+                    healthy: true,
+                    critical_warning: 0,
+                    temp_c: Some(36),
+                    wear_pct: Some(8),
+                    avail_spare: None,
+                    power_on_hours: Some(12345),
+                    media_errors: Some(0),
+                },
+                false,
+            ),
+            (
+                SmartHealth {
+                    dev: "disk2".into(),
+                    healthy: false,
+                    critical_warning: 1,
+                    temp_c: Some(-3),
+                    wear_pct: None,
+                    avail_spare: Some(95),
+                    power_on_hours: None,
+                    media_errors: Some(7),
+                },
+                true,
+            ),
+        ];
+        encode_smart(&mut buf, Some(&smart_items));
+        assert_eq!(decode_smart_slice(&buf).unwrap(), Some(smart_items.clone()));
+
+        // Empty list round-trips as Some(vec![])
+        encode_smart(&mut buf, Some(&[]));
+        assert_eq!(buf, [0, 0, 0, 0, 0]);
+        assert_eq!(decode_smart_slice(&buf).unwrap(), Some(Vec::new()));
+
+        // Unavailable reply round-trips as None
+        encode_smart(&mut buf, None);
+        assert_eq!(buf, [1, 0, 0, 0, 0]);
+        assert_eq!(decode_smart_slice(&buf).unwrap(), None);
+
+        // Reject truncated/malformed SMART frames and bodies
+        assert!(decode_smart_slice(&[0, 1, 0]).is_err());
+        assert!(decode_smart_slice(&[0, 10, 0, 0, 0, b'x']).is_err());
+        assert!(decode_smart_body(b"../evil\t1\t00\t35\t-\t-\t-\t0\t0\n").is_none());
+        assert!(decode_smart_body(b".\t1\t00\t35\t-\t-\t-\t0\t0\n").is_none());
+        assert!(decode_smart_body(b"..\t1\t00\t35\t-\t-\t-\t0\t0\n").is_none());
+        assert!(decode_smart_body(b".disk0\t1\t00\t35\t-\t-\t-\t0\t0\n").is_none());
+        assert!(decode_smart_body(b"-disk0\t1\t00\t35\t-\t-\t-\t0\t0\n").is_none());
+        assert!(decode_smart_body(b"disk..1\t1\t00\t35\t-\t-\t-\t0\t0\n").is_none());
+        assert!(decode_smart_body(b"disk1\t2\t00\t35\t-\t-\t-\t0\t0\n").is_none());
+        assert!(decode_smart_body(b"disk1\t1\t00\t0\t-\t-\t-\t0\t0\n").is_none());
+        assert!(decode_smart_body(b"disk1\t1\t00\t200\t-\t-\t-\t0\t0\n").is_none());
+        assert!(decode_smart_body(b"disk1\t1\t00\t35\t-\t101\t-\t0\t0\n").is_none());
+        assert!(decode_smart_body(b"disk1\t1\t00\t35\t-\t-\t-\t0\t2\n").is_none());
+        assert!(decode_smart_body(b"disk1\t1\t00\t35\t-\t-\t-\t0\t0\textra\n").is_none());
     }
 }

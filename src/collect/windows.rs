@@ -33,6 +33,8 @@
 //!   No general chassis fan reader.
 use super::nvml::{self, Nvml};
 use super::parse::core_summary;
+use super::smart_raw::SmartHealth;
+use super::storage_health::{ROT_SMART_REFRESH_NS, SMART_REFRESH_NS};
 use super::wingpu::{self, WinGpu, WinNpu};
 use super::winperf::{Queries, Readings};
 use super::winsensors::{self, CpuClusters, DriveTemps, SysPerfCounters, SystemPowerFallback, WifiSample, WinBatteryReader, WinWifi};
@@ -44,6 +46,7 @@ use crate::sys;
 use crate::win::Handle;
 use crate::win::ffi::*;
 use std::io;
+use std::sync::{Arc, Condvar, Mutex};
 
 const MAX_CORES: usize = 1024;
 const MAX_DISKS: usize = 64;
@@ -95,12 +98,140 @@ struct Ids {
     mhz: u32,
 }
 
+/// Target SATA/ATA drive descriptor handed to [`SmartPoller`].
+#[derive(Clone)]
+struct SataDiskTarget {
+    num: usize,
+    name: String,
+    rotational: bool,
+}
+
+/// Completed background SATA SMART scan consumed non-blockingly by `Win::sample`.
+struct SataPollResult {
+    items: Vec<(SmartHealth, bool)>,
+    note_smart: &'static str,
+    helper_connected: bool,
+    included_rot: bool,
+}
+
+#[derive(Default)]
+struct SmartPollInner {
+    request: Option<(Vec<SataDiskTarget>, bool)>,
+    latest: Option<SataPollResult>,
+    stop: bool,
+}
+
+/// Background worker for blocking SATA SMART IOCTLs and `win-helper` IPC so
+/// slow drives or an unresponsive helper never stall `Win::sample`.
+/// The worker thread is spawned lazily on the first SATA disk request.
+#[derive(Default)]
+struct SmartPoller {
+    shared: Option<Arc<(Mutex<SmartPollInner>, Condvar)>>,
+}
+
+impl SmartPoller {
+    fn request(&mut self, targets: Vec<SataDiskTarget>, include_rot: bool) {
+        let shared = self.shared.get_or_insert_with(|| {
+            let pair = Arc::new((Mutex::new(SmartPollInner::default()), Condvar::new()));
+            let bg = pair.clone();
+            let _ = std::thread::Builder::new().name("bedside sata smart".into()).spawn(move || {
+                let mut helper = crate::win_helper::Client::default();
+                let (lock, cv) = &*bg;
+                loop {
+                    let req = {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !st.stop && st.request.is_none() {
+                            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if st.stop {
+                            break;
+                        }
+                        st.request.take()
+                    };
+                    let Some((disks, inc_rot)) = req else { continue };
+                    let res = poll_sata_smart(&disks, inc_rot, &mut helper);
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.stop {
+                        break;
+                    }
+                    st.latest = Some(res);
+                }
+            });
+            pair
+        });
+        let (lock, cv) = &**shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.request = Some((targets, include_rot));
+        cv.notify_one();
+    }
+
+    fn take_ready(&self) -> Option<SataPollResult> {
+        let shared = self.shared.as_ref()?;
+        let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.latest.take()
+    }
+}
+
+impl Drop for SmartPoller {
+    fn drop(&mut self) {
+        if let Some(shared) = &self.shared {
+            let (lock, cv) = &**shared;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop = true;
+            cv.notify_one();
+        }
+    }
+}
+
+fn poll_sata_smart(disks: &[SataDiskTarget], include_rot: bool, helper: &mut crate::win_helper::Client) -> SataPollResult {
+    let mut out = Vec::new();
+    let mut partial = Vec::new();
+    let mut denied = false;
+    for d in disks {
+        if d.rotational && !include_rot {
+            continue;
+        }
+        match winsensors::query_sata_smart(d.num, &d.name) {
+            winsensors::SataSmartResult::Ok(sh) => out.push((sh, d.rotational)),
+            winsensors::SataSmartResult::Partial(sh) => {
+                denied = true;
+                partial.push((sh, d.rotational));
+            }
+            winsensors::SataSmartResult::AccessDenied => denied = true,
+            winsensors::SataSmartResult::Unsupported => {}
+        }
+    }
+    let note_smart = if denied {
+        let was_connected = helper.connected();
+        if !was_connected {
+            helper.try_connect();
+        }
+        let mut helper_items = helper.query_smart(include_rot);
+        if helper_items.is_none() && was_connected {
+            // Helper service may have restarted since the previous cycle; reconnect once.
+            helper.try_connect();
+            helper_items = helper.query_smart(include_rot);
+        }
+        let ok = helper_items.is_some();
+        winsensors::merge_sata_partial_and_helper(&mut out, partial, helper_items);
+        if ok { "" } else { "SATA SMART requires Administrator or bedside-helper ('bedside service enable --helper')" }
+    } else {
+        winsensors::merge_sata_partial_and_helper(&mut out, partial, None);
+        ""
+    };
+    SataPollResult { items: out, note_smart, helper_connected: helper.connected(), included_rot: include_rot }
+}
+
 struct Disk {
     num: usize,
     name: String,
     /// None for a disk people unplug: an open handle may keep Windows from
     /// letting it go, so it is opened for each reading
     h: Option<Handle>,
+    /// Fixed ATA/SATA drive (queried via SATA SMART rather than NVMe protocol log)
+    is_sata: bool,
+    /// Rotational HDD (`StorageDeviceSeekPenaltyProperty`), sampled at 30 min SMART cadence
+    rotational: bool,
     ids: [u32; 3],
     /// rio wio await (30 s averages)
     io_ids: [u32; 3],
@@ -234,6 +365,14 @@ pub struct Win {
     /// per-core busy %, kept between samples for its allocation
     busy: Vec<f64>,
     storage_health: super::storage_health::StorageHealth,
+    sata_poller: SmartPoller,
+    nvme_smart: Vec<(SmartHealth, bool)>,
+    sata_smart: Vec<(SmartHealth, bool)>,
+    last_nvme_smart_ns: u64,
+    last_sata_smart_ns: u64,
+    last_sata_rot_ns: u64,
+    sata_helper_connected: bool,
+    smart_info_dirty: bool,
     prof: Prof<6>,
 }
 
@@ -345,6 +484,14 @@ impl Win {
             power_policy_ns: sys::mono_ns(),
             busy: Vec::new(),
             storage_health: super::storage_health::StorageHealth::default(),
+            sata_poller: SmartPoller::default(),
+            nvme_smart: Vec::new(),
+            sata_smart: Vec::new(),
+            last_nvme_smart_ns: 0,
+            last_sata_smart_ns: 0,
+            last_sata_rot_ns: 0,
+            sata_helper_connected: false,
+            smart_info_dirty: false,
             prof: Prof::new(PHASES, sys::mono_ns),
         };
         let r = reg;
@@ -390,6 +537,13 @@ impl Win {
         w.load_gpus(r);
         w.rescan(r);
         w.last_scan = sys::mono_ns();
+        let initial_sata: Vec<SataDiskTarget> =
+            w.disks.iter().filter(|d| d.is_sata).map(|d| SataDiskTarget { num: d.num, name: d.name.clone(), rotational: d.rotational }).collect();
+        if !initial_sata.is_empty() {
+            w.last_sata_smart_ns = w.last_scan.max(1);
+            w.last_sata_rot_ns = w.last_scan.max(1);
+            w.sata_poller.request(initial_sata, true);
+        }
         Ok(w)
     }
 
@@ -470,8 +624,22 @@ impl Win {
             let temps = winsensors::query_drive_temps(h.0);
             let temp_supported = Some(temps.is_some());
             let temp_id = temps.as_ref().map(|_| reg.add(&format!("t.{name}"), 1));
-            let h = (!winsensors::on_removable_bus(h.0)).then_some(h);
-            self.disks.push(Disk { num: n, name, h, ids, io_ids, prev: None, io_prev: None, temp_id, temp_supported, temps });
+            let bus = winsensors::query_disk_bus_info(h.0);
+            let h = (!bus.removable).then_some(h);
+            self.disks.push(Disk {
+                num: n,
+                name,
+                h,
+                is_sata: bus.is_sata,
+                rotational: bus.rotational,
+                ids,
+                io_ids,
+                prev: None,
+                io_prev: None,
+                temp_id,
+                temp_supported,
+                temps,
+            });
         }
     }
 
@@ -532,6 +700,7 @@ impl Win {
         if medium_tick {
             self.last_medium = Some(now_ns);
         }
+        self.sample_storage_health(reg, s, now_ns);
         self.sample_drive_temps(reg, s, medium_tick);
         self.sample_wifi(reg, s, slow_tick);
         self.sample_battery(reg, s, slow_tick, now_ns);
@@ -564,12 +733,72 @@ impl Win {
             }
         }
         self.fs.sample(reg, s, now_ns);
-        let disks = &self.disks;
-        self.storage_health.sample_with(reg, s, now_ns, |_| {
-            disks.iter().filter_map(|d| d.h.as_ref().and_then(|h| winsensors::query_nvme_smart(h.0, &d.name)).map(|sh| (sh, false))).collect()
-        });
         self.prof.mark(5, &mut pt);
         self.prev_ns = now_ns;
+    }
+
+    fn sample_storage_health(&mut self, reg: &mut Registry, s: &mut Sample, now_ns: u64) {
+        let mut dirty = false;
+        if self.last_nvme_smart_ns == 0 || now_ns.saturating_sub(self.last_nvme_smart_ns) >= SMART_REFRESH_NS {
+            self.last_nvme_smart_ns = now_ns.max(1);
+            self.nvme_smart = self
+                .disks
+                .iter()
+                .filter(|d| !d.is_sata)
+                .filter_map(|d| d.h.as_ref().and_then(|h| winsensors::query_nvme_smart(h.0, &d.name)).map(|sh| (sh, false)))
+                .collect();
+            dirty = true;
+        }
+        let sata_targets: Vec<SataDiskTarget> =
+            self.disks.iter().filter(|d| d.is_sata).map(|d| SataDiskTarget { num: d.num, name: d.name.clone(), rotational: d.rotational }).collect();
+        let has_sata = !sata_targets.is_empty();
+        if !has_sata {
+            if !self.sata_smart.is_empty() || !self.storage_health.note_smart.is_empty() || self.sata_helper_connected {
+                self.sata_smart.clear();
+                self.storage_health.note_smart = "";
+                self.sata_helper_connected = false;
+                self.smart_info_dirty = true;
+                dirty = true;
+            }
+        } else if self.last_sata_smart_ns == 0 || now_ns.saturating_sub(self.last_sata_smart_ns) >= SMART_REFRESH_NS {
+            self.last_sata_smart_ns = now_ns.max(1);
+            let include_rot = self.last_sata_rot_ns == 0 || now_ns.saturating_sub(self.last_sata_rot_ns) >= ROT_SMART_REFRESH_NS;
+            if include_rot {
+                self.last_sata_rot_ns = now_ns.max(1);
+            }
+            if sata_targets.iter().any(|t| include_rot || !t.rotational) {
+                self.sata_poller.request(sata_targets, include_rot);
+            }
+        }
+        if let Some(res) = self.sata_poller.take_ready()
+            && has_sata
+        {
+            if res.included_rot {
+                self.sata_smart = res.items;
+            } else {
+                let mut next = res.items;
+                for (sh, rot) in self.sata_smart.drain(..) {
+                    if rot && self.disks.iter().any(|d| d.is_sata && d.name == sh.dev) && !next.iter().any(|(existing, _)| existing.dev == sh.dev) {
+                        next.push((sh, rot));
+                    }
+                }
+                self.sata_smart = next;
+            }
+            self.storage_health.note_smart = res.note_smart;
+            self.sata_helper_connected = res.helper_connected;
+            self.smart_info_dirty = true;
+            dirty = true;
+        }
+        if dirty {
+            let mut combined = self.nvme_smart.clone();
+            for item in &self.sata_smart {
+                if !combined.iter().any(|(existing, _)| existing.dev == item.0.dev) {
+                    combined.push(item.clone());
+                }
+            }
+            self.storage_health.set_smart(reg, combined, false);
+        }
+        self.storage_health.record_sample(s);
     }
 
     /// Read every CPU's times into `cur`; how many there are.
@@ -1149,7 +1378,9 @@ impl Win {
                     }
                 }
             }
-            if let (Some(tid), Some(temp)) = (d.temp_id, d.temps.as_ref().and_then(DriveTemps::primary_temp)) {
+            let temp = d.temps.as_ref().and_then(DriveTemps::primary_temp).or_else(|| self.storage_health.smart_temp(&d.name).map(f64::from));
+            if let Some(temp) = temp {
+                let tid = *d.temp_id.get_or_insert_with(|| reg.add(&format!("t.{}", d.name), 1));
                 s.set_f(tid, 1, temp);
             }
         }
@@ -1264,7 +1495,7 @@ impl Win {
     }
 
     pub fn info_dirty(&mut self) -> bool {
-        false
+        std::mem::take(&mut self.smart_info_dirty)
     }
 
     pub fn info(&self, out: &mut String) {
@@ -1315,7 +1546,7 @@ impl Win {
         if self.has_sensors() {
             out.push_str("sensors=1\n");
         }
-        if self.queries.using_helper() || self.rapl.latest().is_some() {
+        if self.queries.using_helper() || self.rapl.latest().is_some() || self.sata_helper_connected {
             out.push_str("helper=1\n");
         } else if self.queries.access_denied() {
             out.push_str("note.power=PerfLib V2 denied; install helper ('bedside service enable --helper' as Administrator)\n");

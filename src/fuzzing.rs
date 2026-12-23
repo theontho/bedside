@@ -773,6 +773,12 @@ pub fn helper(data: &[u8]) {
         power::encode(snapshot, &mut out);
         assert_eq!(out, data);
     }
+    if let Ok(smart) = crate::win_helper::decode_smart_slice(data) {
+        let mut out = Vec::new();
+        crate::win_helper::encode_smart(&mut out, smart.as_deref());
+        assert_eq!(crate::win_helper::decode_smart_slice(&out).expect("encoded smart parses"), smart);
+    }
+    let _ = crate::collect::smart_raw::parse_ata_smart_page("disk0", true, data, Some(data));
     use crate::macos_helper as h;
     let parsed = |d: &[u8]| String::from_utf8_lossy(d).into_owned();
     written_twice("processes", data, |d| {
