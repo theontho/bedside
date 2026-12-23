@@ -1251,6 +1251,10 @@ impl Win {
         self.storage_health.write_sensors(out);
     }
 
+    pub fn info_dirty(&mut self) -> bool {
+        false
+    }
+
     pub fn info(&self, out: &mut String) {
         use std::fmt::Write as _;
         out.push_str("os=windows\n");

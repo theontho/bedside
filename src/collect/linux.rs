@@ -3024,6 +3024,10 @@ impl Linux {
         }
     }
 
+    pub fn info_dirty(&mut self) -> bool {
+        false
+    }
+
     /// Host description for clients (key=value lines; see docs/PROTOCOL.md).
     pub fn info(&self, out: &mut String) {
         use std::fmt::Write as _;

@@ -1052,8 +1052,12 @@ pub fn smc_describe_for(key: &[u8], chip: SmcChip) -> Option<(&'static str, SmcL
     if key.len() != 4 {
         return None;
     }
-    // Static calibration constants and power-limit caps, not live readings.
+    // Static calibration constants, power-limit caps, and M1 uncalibrated `Ta0<digit>`
+    // ADC channels (`Ta00..06` read 0–10.9 C at room temp), not live sensors.
     if matches!(key, b"TR0Z" | b"PHPB" | b"PHPV" | b"PZT0") {
+        return None;
+    }
+    if chip == SmcChip::M1 && key[0] == b'T' && key[1] == b'a' && key[2] == b'0' && key[3].is_ascii_digit() {
         return None;
     }
     let apple = chip != SmcChip::Intel;
@@ -1806,10 +1810,12 @@ mod tests {
         assert_eq!(smc_describe(b"TX9Z"), Some(("other", Raw)));
         assert_eq!(Raw.as_str(), "");
 
-        // Static calibration constants and power-limit caps are excluded
+        // Static calibration constants, power-limit caps, and M1 dead `Ta0<digit>` ADC keys are excluded
         for ignored in [b"F0Ac", b"TR0Z", b"PHPB", b"PHPV", b"PZT0"] {
             assert!(smc_describe(ignored).is_none(), "should skip {:?}", std::str::from_utf8(ignored));
         }
+        assert!(smc_describe_for(b"Ta05", M1).is_none() && smc_describe_for(b"Ta06", M1).is_none());
+        assert_eq!(smc_describe_for(b"Ta0O", M6), Some(("soc", Family("SoC Sensor"))));
         assert!(smc_describe(b"Tp0").is_none());
 
         // Apple Silicon uppercase `TG*` are battery gas-gauge sensors; Intel `TG*` are GPU diodes

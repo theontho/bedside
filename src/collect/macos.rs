@@ -1400,6 +1400,11 @@ pub struct Mac {
     bk: BattKeys,
     /// Wi-Fi readings from the helper, asked for on a thread (`wdutil` is slow)
     wifi: crate::macos_helper::WifiPoller,
+    /// Last helper availability reported in `info()` and last fallback probe time.
+    /// Lets the daemon refresh cached `INFO` promptly when `bedside-helper`
+    /// starts slightly after `bedside` at boot or service restart.
+    last_helper_active: bool,
+    last_helper_probe_ns: u64,
     /// Unprivileged CoreWLAN fallback (loaded lazily when the helper is absent)
     cw_tried: bool,
     cw: Option<d::CoreWlan>,
@@ -1673,6 +1678,8 @@ impl Mac {
                 temp: d::cfstr("Temperature"),
             },
             wifi: crate::macos_helper::WifiPoller::default_path(),
+            last_helper_active: crate::macos_helper::probe_default(),
+            last_helper_probe_ns: mono_ns(),
             cw_tried: false,
             cw: None,
             wifi_ids: None,
@@ -3311,11 +3318,33 @@ impl Mac {
         if self.smc.is_some() || self.has_batt || !self.bt_batts.is_empty() || self.storage_health.has_sensors() {
             out.push_str("sensors=1\n");
         }
-        if self.wifi.is_active() || self.helper_power.is_active() || crate::macos_helper::probe_default() {
+        if self.last_helper_active || self.wifi.is_active() || self.helper_power.is_active() || crate::macos_helper::probe_default() {
             out.push_str("helper=1\n");
         }
         if self.wifi.is_stale() {
             let _ = writeln!(out, "note.helper=stale (update {})", crate::service::HELPER_BIN);
+        }
+    }
+
+    /// True when helper availability changed since the last check (for example,
+    /// `com.theontho.bedside-helper` bound its socket right after the user
+    /// daemon started), so the daemon should rebuild its cached `INFO`.
+    pub fn info_dirty(&mut self) -> bool {
+        let now = mono_ns();
+        let active = if self.wifi.is_active() || self.helper_power.is_active() {
+            true
+        } else if now.saturating_sub(self.last_helper_probe_ns) >= 5 * SEC {
+            self.last_helper_probe_ns = now;
+            let sock = crate::macos_helper::socket_path();
+            std::path::Path::new(&sock).exists() && crate::macos_helper::probe_path(&sock)
+        } else {
+            self.last_helper_active
+        };
+        if active != self.last_helper_active {
+            self.last_helper_active = active;
+            true
+        } else {
+            false
         }
     }
 
