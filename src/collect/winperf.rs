@@ -193,9 +193,10 @@ pub(super) struct Readings {
     cores: BTreeMap<(u16, u16), Pair>,
     meters: BTreeMap<String, Pair>,
     zones: Vec<ZoneReading>,
-    /// Cached hottest CPU / GPU zone temps, recomputed only on 5 s zone ticks.
+    /// Cached hottest CPU / GPU / NPU zone temps, recomputed only on 5 s zone ticks.
     cpu_temp: Option<f64>,
     gpu_temp: Option<f64>,
+    npu_temp: Option<f64>,
     /// ACPI DSDT/SSDT `_STR` descriptions and constant `_TMP` placeholders.
     acpi: super::winsensors::AcpiThermalZones,
     passive_min: Option<u64>,
@@ -204,6 +205,7 @@ pub(super) struct Readings {
     extra_watts: [Option<f64>; EXTRA_RAILS.len()],
     ids: [Option<u32>; RAILS.len()],
     temp_id: Option<u32>,
+    npu_temp_id: Option<u32>,
     thermal_id: Option<u32>,
 }
 
@@ -216,6 +218,7 @@ impl Readings {
         let mut cpu_max: Option<f64> = None;
         let mut any_max: Option<f64> = None;
         let mut gpu_max: Option<f64> = None;
+        let mut npu_max: Option<f64> = None;
         for z in &self.zones {
             // Without a CPU zone, fall back only to zones seen to change: a
             // desktop board's lone ACPI zone is often a frozen value.
@@ -226,16 +229,26 @@ impl Readings {
                 cpu_max = Some(cpu_max.map_or(z.temp, |m| m.max(z.temp)));
             } else if z.group == "gpu" {
                 gpu_max = Some(gpu_max.map_or(z.temp, |m| m.max(z.temp)));
+            } else if z.group == "npu" {
+                npu_max = Some(npu_max.map_or(z.temp, |m| m.max(z.temp)));
             }
         }
         self.cpu_temp = cpu_max.or(any_max);
         self.gpu_temp = gpu_max;
+        self.npu_temp = npu_max;
     }
 
     /// Hottest active GPU thermal zone (when firmware identifies one via ACPI `_STR`,
     /// e.g. Snapdragon X2 Elite `TZ6` = `"GPU Thermal Zone"`).
     pub(super) fn gpu_temp(&self) -> Option<f64> {
         self.gpu_temp
+    }
+
+    /// Hottest active NPU thermal zone (when firmware identifies one via ACPI `_STR`,
+    /// e.g. Snapdragon X2 Elite `TZ11` = `"NSP Thermal Zone"`).
+    #[cfg(test)]
+    pub(super) fn npu_temp(&self) -> Option<f64> {
+        self.npu_temp
     }
 
     /// Mean actual frequency (MHz) per cluster tier `[E, P, S]` from the latest
@@ -401,6 +414,7 @@ impl Readings {
         self.zones.clear();
         self.cpu_temp = None;
         self.gpu_temp = None;
+        self.npu_temp = None;
         self.passive_min = None;
         self.throttle_reasons = 0;
     }
@@ -408,6 +422,9 @@ impl Readings {
     pub(super) fn record(&mut self, reg: &mut Registry, s: &mut Sample) {
         if let Some(t) = self.cpu_temp {
             s.set_f(*self.temp_id.get_or_insert_with(|| reg.add("t.cpu", 1)), 1, t);
+        }
+        if let Some(t) = self.npu_temp {
+            s.set_f(*self.npu_temp_id.get_or_insert_with(|| reg.add("t.npu", 1)), 1, t);
         }
         if let Some(lvl) = thermal_level(self.passive_min, self.throttle_reasons) {
             s.set(*self.thermal_id.get_or_insert_with(|| reg.add("thermal", 1)), lvl);
@@ -823,7 +840,7 @@ mod tests {
 
     fn recorded(r: &mut Readings) -> (Option<i64>, Option<i64>, String) {
         let (mut reg, mut s) = (Registry::new(), Sample::new());
-        (r.temp_id, r.thermal_id) = (None, None); // series ids of a fresh registry
+        (r.temp_id, r.npu_temp_id, r.thermal_id) = (None, None, None); // series ids of a fresh registry
         r.record(&mut reg, &mut s);
         let mut sensors = String::new();
         r.write_sensors(&mut sensors);
@@ -1115,6 +1132,11 @@ mod tests {
         r.update(FIRST, ORDER, false);
         r.update(SECOND, ORDER, false);
         assert!(r.gpu_temp().is_some(), "expected GPU temp from TZ6");
+        assert!(r.npu_temp().is_some(), "expected NPU temp from TZ11");
+        let (mut zreg, mut zsamp) = (Registry::new(), Sample::new());
+        r.record(&mut zreg, &mut zsamp);
+        let t_npu = zreg.find("t.npu").map(|id| zsamp.get(id));
+        assert!(t_npu.is_some_and(|v| v > 20 && v < 100), "expected plausible t.npu from TZ11: {t_npu:?}");
         let mut sensors = String::new();
         r.write_sensors(&mut sensors);
         assert!(sensors.contains("power\tSoC Total\tW\t"), "expected SoC Total rail in sensors:\n{sensors}");
@@ -1122,7 +1144,7 @@ mod tests {
         assert!(sensors.contains("cpu\tCPU Cluster 0\tC\t"), "expected CPU Cluster 0:\n{sensors}");
         assert!(sensors.contains("cpu\tCPU Die\tC\t"), "expected CPU Die:\n{sensors}");
         assert!(sensors.contains("gpu\tGPU Die\tC\t"), "expected GPU Die:\n{sensors}");
-        assert!(sensors.contains("soc\tNPU\tC\t"), "expected NPU:\n{sensors}");
+        assert!(sensors.contains("npu\tNPU\tC\t"), "expected NPU:\n{sensors}");
         assert!(sensors.contains("soc\tSoC Peak\tC\t"), "expected SoC Peak:\n{sensors}");
 
         // Synthetic PerfLib V2 buffer with ACPI Power Meter only -> falls back to p.sys
@@ -1142,10 +1164,12 @@ mod tests {
         // must stop publishing stale temperatures and throttling levels.
         r.clear_zones();
         assert_eq!(r.gpu_temp(), None);
+        assert_eq!(r.npu_temp(), None);
         let mut reg = Registry::new();
         let mut samp = Sample::new();
         r.record(&mut reg, &mut samp);
         assert_eq!(reg.find("t.cpu"), None);
+        assert_eq!(reg.find("t.npu"), None);
         assert_eq!(reg.find("thermal"), None);
     }
 }

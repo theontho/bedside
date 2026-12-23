@@ -652,7 +652,7 @@ fn npu_line(st: &State, s: &mut Screen, g: Reg, lw: usize, target: HoverTarget, 
     let ttxt = temp.map_or(sf!(16, ""), |c| cx.temp(c));
     let watts = d.get("p.npu").filter(|&v| v > 0.05).map_or(sf!(16, ""), watts_str);
     let lw = lw.max(4).min(w.saturating_sub(5).max(4));
-    let mut lens = [6usize, ulen(&mem), ulen(&ttxt), ulen(&watts)];
+    let mut lens = [5usize, ulen(&mem), ulen(&ttxt), ulen(&watts)];
     let mut right = 5 + lens.iter().filter(|&&l| l > 0).map(|l| 1 + l).sum::<usize>();
     for k in [3, 2, 1, 0] {
         if lw + 8 + right <= w {
@@ -737,10 +737,10 @@ fn has_detail(st: &State, row: &GpuRow) -> bool {
     let pre = &row.prefix;
     let has = |suf: &str| d.has(&sf!(32, "{pre}.{suf}"));
     match row.kind {
-        GpuKind::Nvidia => has("sm") || has("pl"),
-        GpuKind::Amd => has("gttt") || has("pl"),
+        GpuKind::Nvidia => has("sm") || has("pl") || has("enc") || has("dec"),
+        GpuKind::Amd => has("gttt") || has("pl") || has("enc") || has("dec"),
         GpuKind::Apple => has("clk") || has("pl") || d.has("ane.u") || d.has("media.enc") || d.has("media.dec"),
-        GpuKind::Other => has("sm") || has("pl") || d.has("media.enc") || d.has("media.dec"),
+        GpuKind::Other => has("sm") || has("pl") || has("enc") || has("dec") || d.has("media.enc") || d.has("media.dec"),
     }
 }
 
@@ -770,13 +770,13 @@ fn gpu_detail(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) -> bool {
             }
         }
     }
-    if matches!(row.kind, GpuKind::Apple | GpuKind::Other) {
-        match (d.get("media.enc"), d.get("media.dec")) {
-            (Some(e), Some(dc)) => parts.push(sf!(48, "enc {e:.0}% dec {dc:.0}%")),
-            (Some(e), None) => parts.push(sf!(48, "enc {e:.0}%")),
-            (None, Some(dc)) => parts.push(sf!(48, "dec {dc:.0}%")),
-            (None, None) => {}
-        }
+    let enc = k("enc").or_else(|| matches!(row.kind, GpuKind::Apple | GpuKind::Other).then(|| d.get("media.enc")).flatten());
+    let dec = k("dec").or_else(|| matches!(row.kind, GpuKind::Apple | GpuKind::Other).then(|| d.get("media.dec")).flatten());
+    match (enc, dec) {
+        (Some(e), Some(dc)) => parts.push(sf!(48, "enc {e:.0}% dec {dc:.0}%")),
+        (Some(e), None) => parts.push(sf!(48, "enc {e:.0}%")),
+        (None, Some(dc)) => parts.push(sf!(48, "dec {dc:.0}%")),
+        (None, None) => {}
     }
     if let (Some(w), Some(l)) = (row.watts, k("pl"))
         && l > 0.0
@@ -1360,7 +1360,7 @@ fn gpu_line_parts(cx: &Ctx, row: &GpuRow) -> GpuLineParts {
     };
     let temp = row.temp.map_or(sf!(16, ""), |c| cx.temp(c));
     let watts = row.watts.map_or(sf!(16, ""), watts_str);
-    let mut lens = [6, ulen(&mem), 6, ulen(&temp), ulen(&watts)];
+    let mut lens = [5, ulen(&mem), 5, ulen(&temp), ulen(&watts)];
     if row.temp.is_none() {
         lens[2] = 0;
     }
@@ -1388,7 +1388,7 @@ pub(super) fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow, target:
     // a row labelled with its model gives up the histories first
     let order: [usize; 5] = if row.named() { [0, 2, 4, 3, 1] } else { [4, 3, 2, 1, 0] };
     for k in order {
-        if lw + 8 + right <= w {
+        if lw + 6 + right <= w {
             break;
         }
         if lens[k] > 0 {

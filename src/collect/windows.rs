@@ -176,6 +176,8 @@ pub struct Win {
     generic_gpu_ids: Vec<(usize, [u32; 3])>,
     /// optional (gN.enc, gN.dec) series ids per generic GPU with video engines
     generic_gpu_enc_dec: Vec<(Option<u32>, Option<u32>)>,
+    /// optional `gN.sm` (core clock MHz) series id per generic GPU supporting NodePerfData
+    generic_gpu_sm: Vec<Option<u32>>,
     /// optional `g{gi}.t` series id for a lone generic GPU with an ACPI GPU thermal zone
     generic_gpu_temp_id: Option<u32>,
     npu: Option<WinNpu>,
@@ -288,6 +290,7 @@ impl Win {
             generic_gpu: None,
             generic_gpu_ids: Vec::new(),
             generic_gpu_enc_dec: Vec::new(),
+            generic_gpu_sm: Vec::new(),
             generic_gpu_temp_id: None,
             npu: None,
             npu_ids: None,
@@ -402,6 +405,7 @@ impl Win {
         self.nv_mem.clear();
         self.generic_gpu_ids.clear();
         self.generic_gpu_enc_dec.clear();
+        self.generic_gpu_sm.clear();
         self.generic_gpu_temp_id = None;
         self.nv = Nvml::load();
         if let Some(nv) = &mut self.nv {
@@ -423,6 +427,8 @@ impl Win {
                 let enc_id = gg.has_encode(k).then(|| reg.add(&format!("g{gi}.enc"), 1));
                 let dec_id = gg.has_decode(k).then(|| reg.add(&format!("g{gi}.dec"), 1));
                 self.generic_gpu_enc_dec.push((enc_id, dec_id));
+                let sm_id = gg.has_clock(k).then(|| reg.add(&format!("g{gi}.sm"), 1));
+                self.generic_gpu_sm.push(sm_id);
             }
         }
         self.npu = WinNpu::load();
@@ -1106,6 +1112,11 @@ impl Win {
                     if let (Some(id), Some(v)) = (dec_id, st.dec) {
                         s.set(id, i64::from(v));
                     }
+                }
+                if let Some(&Some(id)) = self.generic_gpu_sm.get(k)
+                    && let Some(mhz) = st.sm_mhz
+                {
+                    s.set(id, i64::from(mhz));
                 }
             }
             lost |= gg.lost();

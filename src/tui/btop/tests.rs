@@ -3125,6 +3125,82 @@ npu=Qualcomm Hexagon NPU\n",
 }
 
 #[test]
+fn windows_arm64_x2_parity_shows_gpu_subline_temp_sparkline_and_npu_temp() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.info.set(
+        b"os=windows\nhost=win-zenbook\ncpu=Snapdragon X2 Elite X2E88100\ncores=18\ncores.e=6\ncores.types=EEEEEEPPPPPPPPPPPP\n\
+gpu.g0=Qualcomm Adreno X2-90\ngpu_series.g0=qualcomm,g0.u,g0.mem,g0.memt,p.gpu,g0.t\n\
+npu=Qualcomm Hexagon NPU\n",
+    );
+    let mut series: Vec<(&str, u32, i64)> = vec![
+        ("cpu", 10, 30),
+        ("cpu.e", 1, 7),
+        ("cpu.p", 1, 1),
+        ("cpu.max", 10, 90),
+        ("cpu.mhz", 1, 2200),
+        ("cpu.e.mhz", 1, 2500),
+        ("cpu.p.mhz", 1, 2000),
+        ("load1", 100, 175),
+        ("t.cpu", 1, 48),
+        ("mem.total", 1, 16007),
+        ("mem.used", 1, 10000),
+        ("mem.avail", 1, 6007),
+        ("g0.u", 1, 0),
+        ("g0.mem", 1, 147),
+        ("g0.memt", 1, 8131),
+        ("g0.t", 1, 47),
+        ("g0.sm", 1, 310),
+        ("g0.dec", 1, 0),
+        ("npu.u", 1, 0),
+        ("npu.mem", 1, 591),
+        ("npu.memt", 1, 8003),
+        ("t.npu", 1, 52),
+        ("p.sys", 10, 31),
+        ("p.cpu", 10, 7),
+        ("p.gpu", 10, 0),
+        ("p.npu", 10, 0),
+        ("p.dram", 10, 1),
+    ];
+    let core_names: Vec<String> = (0..18).map(|i| format!("c.{i}")).collect();
+    for (i, cn) in core_names.iter().enumerate() {
+        series.push((cn.as_str(), 1, if i < 6 { 7 } else { 1 }));
+    }
+    st.dir.set_all(series.iter().map(|&(n, sc, _)| (n, sc)));
+    for (i, &(_, _, v)) in series.iter().enumerate() {
+        st.dir.vals[i] = v;
+    }
+    st.tracks.sync(&st.dir.names);
+    for _ in 0..8 {
+        let dir = &st.dir;
+        st.tracks.push(&|n| dir.get(n));
+    }
+
+    let mut s = Screen::default();
+    // Tall 2-column layout (in_r.h >= 16: matches Zenbook terminal where GPU detail subline fits)
+    s.resize(120, 60);
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let txt = screen_lines(&s).join("\n");
+    assert!(txt.contains("Adreno X2-90"), "expected clean Adreno label:\n{txt}");
+    assert!(txt.contains("310 MHz · dec 0%"), "expected GPU clock and video decoder subline:\n{txt}");
+    assert!(txt.contains("47°C"), "expected GPU temp:\n{txt}");
+    assert!(txt.contains("591M/7.8G") && txt.contains("52°C"), "expected NPU memory and temp:\n{txt}");
+    assert!(
+        st.graphs.items.iter().any(|z| z.kind == GraphKind::GpuTempSpark(0)),
+        "expected GPU temp sparkline to fit alongside label, mem, temp and watts:\n{txt}"
+    );
+    // Compact layout also keeps GPU temp sparkline and NPU temp without clipping
+    s.resize(120, 44);
+    s.clear();
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    assert!(st.graphs.items.iter().any(|z| z.kind == GraphKind::GpuTempSpark(0)));
+}
+
+#[test]
 fn hybrid_core_labels_support_ep_eps_and_p_first_layouts() {
     let cfg = Config::default();
 

@@ -1185,7 +1185,7 @@ pub(crate) fn friendly_acpi_zone(raw_path: &str, acpi_str: Option<&str>) -> (&'s
             return ("gpu", "GPU Die".into());
         }
         if lo == "nsp" || lo == "nsp0" || lo == "cdsp" || lo == "npu" {
-            return ("soc", "NPU".into());
+            return ("npu", "NPU".into());
         }
         if let Some(rest) = lo.strip_prefix("qmx")
             && !rest.is_empty()
@@ -1226,7 +1226,10 @@ pub(crate) fn friendly_acpi_zone(raw_path: &str, acpi_str: Option<&str>) -> (&'s
         if lo.contains("gpu") || lo.contains("gfx") || lo.contains("graphics") || lo.contains("adreno") {
             return ("gpu", clean.to_string());
         }
-        if lo.contains("npu") || lo.contains("nsp") || lo.contains("neural") || lo.contains("soc") {
+        if lo.contains("npu") || lo.contains("nsp") || lo.contains("neural") {
+            return ("npu", clean.to_string());
+        }
+        if lo.contains("soc") {
             return ("soc", clean.to_string());
         }
         if lo.contains("ddr") || lo.contains("dram") || lo.contains("dimm") || lo.contains("memory") {
@@ -3155,7 +3158,7 @@ mod tests {
         assert_eq!(friendly_acpi_zone(r"\_SB.TZ37", Some("SOC CPU")), ("cpu", "CPU Die".into()));
         assert_eq!(friendly_acpi_zone(r"\_SB.TZ33", Some("U5000(CPU)")), ("cpu", "CPU Proximity (U5000)".into()));
         assert_eq!(friendly_acpi_zone(r"\_SB.TZ6", Some("GPU Thermal Zone")), ("gpu", "GPU Die".into()));
-        assert_eq!(friendly_acpi_zone(r"\_SB.TZ11", Some("NSP Thermal Zone")), ("soc", "NPU".into()));
+        assert_eq!(friendly_acpi_zone(r"\_SB.TZ11", Some("NSP Thermal Zone")), ("npu", "NPU".into()));
         assert_eq!(friendly_acpi_zone(r"\_SB.TZ3", Some("QMX0 Thermal Zone")), ("soc", "SoC Matrix 0".into()));
         assert_eq!(friendly_acpi_zone(r"\_SB.TZ91", Some("QC_TZ")), ("soc", "SoC Thermal".into()));
         assert_eq!(friendly_acpi_zone(r"\_SB.TZ99", Some("Critical Thermal Zones for All Internal TSENS")), ("soc", "SoC Peak".into()));
