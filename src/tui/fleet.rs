@@ -1747,7 +1747,7 @@ pub(crate) fn health_alert_of(info: &Info, dir: &Dir) -> Option<(&'static str, &
 /// host: `(card_badge, table_state_badge)`. Returns `None` when healthy or
 /// offline.
 pub(super) fn health_alert(h: &FHost) -> Option<(&'static str, &'static str)> {
-    if !h.have || h.copy_shown() {
+    if !h.is_live() {
         return None;
     }
     health_alert_of(&h.info, &h.dir)
@@ -2234,11 +2234,12 @@ fn ram_row(s: &mut Screen, g: Reg, d: &Dir) {
 
 /// "▼ 38K/s ▲ 14K/s · disk 12% · max 76°C · load 11.8", parts that do not
 /// fit are left out. Near-full filesystems (`>= 95%`) surface `fs 96%` and
-/// saturated disk I/O (`>= 95%`) highlights `disk 96%` with `pct_style`.
+/// saturated disk I/O (`>= 95%`) highlights `disk 96%` with `pct_style`,
+/// prioritized ahead of routine stats on narrow cards.
 fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
     let cx = g.cx;
     let d = &h.dir;
-    let mut parts: Vec<(super::SBuf<48>, Style)> = Vec::new();
+    let mut parts: Vec<(super::SBuf<48>, Style, bool)> = Vec::with_capacity(6);
     let mut disk: Option<f64> = None;
     let mut tmax: Option<f64> = None;
     for name in &d.names {
@@ -2255,20 +2256,21 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
     }
     // network: physical interfaces only (as the main view's totals)
     if let Some((rx, tx)) = super::phys_net(&h.info, &d.names, &|n| d.get(n)) {
-        parts.push((sf!(48, "▼{} ▲{}", cx.human(rx, "/s"), cx.human(tx, "/s")), Style::PLAIN));
+        parts.push((sf!(48, "▼{} ▲{}", cx.human(rx, "/s"), cx.human(tx, "/s")), Style::PLAIN, false));
     }
     if let Some(fp) = max_fs_usage_pct(d).filter(|&p| p >= DISK_WARN_PCT) {
-        parts.push((sf!(48, "fs {fp:.0}%"), cx.pct_style(Some(fp))));
+        parts.push((sf!(48, "fs {fp:.0}%"), cx.pct_style(Some(fp)), true));
     }
     if let Some(u) = disk {
-        let st = if u >= DISK_WARN_PCT { cx.pct_style(Some(u)) } else { Style::PLAIN };
-        parts.push((sf!(48, "disk {u:.0}%"), st));
+        let high = u >= DISK_WARN_PCT;
+        let st = if high { cx.pct_style(Some(u)) } else { Style::PLAIN };
+        parts.push((sf!(48, "disk {u:.0}%"), st, high));
     }
     if let Some(c) = tmax {
-        parts.push((sf!(48, "max {c:.0}°C"), Style::PLAIN));
+        parts.push((sf!(48, "max {c:.0}°C"), Style::PLAIN, false));
     }
     if let Some(l) = d.get("load1") {
-        parts.push((sf!(48, "load {l:.1}"), Style::PLAIN));
+        parts.push((sf!(48, "load {l:.1}"), Style::PLAIN, false));
     }
     // the busiest process (its name hidden at privacy 2)
     if !h.top_name.is_empty()
@@ -2281,12 +2283,28 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
                 sf!(48, "top {} {:.0}%", cx.program(&h.top_name, if h.top_home { "~/" } else { "" }), cpu)
             },
             Style::PLAIN,
+            false,
         ));
     }
+    // Keep natural order when everything fits; on narrow cards, reserve room
+    // for high-disk warnings before routine network/sensor/load stats.
+    let mut keep = [false; 6];
+    let mut used = 0;
+    for pass in [true, false] {
+        for (i, (p, _, is_warn)) in parts.iter().enumerate() {
+            if *is_warn != pass {
+                continue;
+            }
+            let need = ulen(p) + if used > 0 { 3 } else { 0 };
+            if used + need <= g.r.w {
+                keep[i] = true;
+                used += need;
+            }
+        }
+    }
     let mut x = 0;
-    for (p, st) in &parts {
-        let sep = if x > 0 { 3 } else { 0 };
-        if x + sep + ulen(p) > g.r.w {
+    for (i, (p, st, _)) in parts.iter().enumerate() {
+        if !keep[i] {
             continue;
         }
         if x > 0 {
@@ -3981,12 +3999,16 @@ pub(crate) mod tests {
         assert_eq!(find_style("disk 96%"), Some(cx.pct_style(Some(96.0))), "disk 96% should use pct_style");
         assert_eq!(find_style("disk 12%"), Some(Style::PLAIN), "normal disk 12% stays plain");
 
-        // Narrow cards: compact `!DSK` fallback at intermediate width and graceful drop on 24-col card preserving power.
+        // Narrow cards: compact `!DSK` fallback at intermediate width and graceful drop on 24-col card preserving power,
+        // while the footer prioritizes `fs 96%` and `disk 96%` ahead of routine network stats so warnings remain visible!
         let mut f1 = Fleet::new(&hosts(&[("full-nas", "127.0.0.1:2")]));
         seed_hover_host(&mut f1, 0, b'g', 1, sys::now(), 25.0, 5.0);
-        f1.hosts[0].info.set(b"host=full-nas\ninterval=1\n");
+        f1.hosts[0].info.set(b"host=full-nas\nif.eno1=ether\ninterval=1\n");
         add_series(&mut f1.hosts[0], "fs.root.size", 1000);
         add_series(&mut f1.hosts[0], "fs.root.used", 960);
+        add_series(&mut f1.hosts[0], "d.nvme0n1.u", 96);
+        add_series(&mut f1.hosts[0], "n.eno1.rx", 1_200_000);
+        add_series(&mut f1.hosts[0], "n.eno1.tx", 1_200_000);
         f1.layout = table::Layout::Cards;
         // Width where ┐!DISK┌ (7 cols) is 1 col too tight after ┐↯57W┌, so it degrades cleanly to ┐!DSK┌.
         s.resize(28, 10);
@@ -4003,7 +4025,24 @@ pub(crate) mod tests {
         draw(&mut f1, &cx, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
         let top24 = screen_line(&s, 0);
+        let card24: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
         assert!(top24.contains("↯57W") && !top24.contains("!D"), "narrow 24-col card preserves power and drops health badge:\n{top24}");
+        assert!(card24.contains("fs 96% · disk 96%"), "narrow 24-col footer prioritizes disk warnings over network stats:\n{card24}");
+
+        // Offline / disconnected / reconnecting hosts with stale `have=true` must NOT show stale `!DISK` card alerts.
+        f1.hosts[0].state = HostState::Down;
+        assert_eq!(health_alert(&f1.hosts[0]), None);
+        f1.hosts[0].state = HostState::Live;
+        f1.hosts[0].live_seen = false;
+        assert_eq!(health_alert(&f1.hosts[0]), None);
+        s.resize(60, 10);
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f1, &cx, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        assert!(!screen_line(&s, 0).contains("!DISK"), "reconnecting card hides stale !DISK:\n{}", screen_line(&s, 0));
+        f1.hosts[0].state = HostState::Disconnected;
+        assert_eq!(health_alert(&f1.hosts[0]), None);
 
         // Fleet table + state sort + privacy 1: `!DSK` appears in warn style, sorts ahead of healthy, masks hostnames.
         f.layout = table::Layout::Table;
