@@ -433,8 +433,12 @@ pub(crate) enum NodeEngineKind {
 
 /// Classify a WDDM engine node using its `DXGK_ENGINE_TYPE` and `FriendlyName`.
 /// Standard drivers use `DXGK_ENGINE_TYPE_VIDEO_DECODE` (2) / `VIDEO_ENCODE` (3);
-/// Qualcomm Adreno WDDM drivers report hardware video codec engines as
-/// `DXGK_ENGINE_TYPE_OTHER` (0) with names like `"Video Engine 1"`.
+/// drivers that expose direction-specific video nodes under
+/// `DXGK_ENGINE_TYPE_OTHER` (0) are matched only when `FriendlyName` explicitly
+/// identifies encode or decode. Ambiguous shared/bidirectional nodes (such as
+/// Qualcomm Adreno's `"Video Engine 1/2/3"`, which schedule both decode and
+/// encode workloads on the same node) are left unclassified so encode work is
+/// never misreported as `gN.dec`.
 pub(crate) fn classify_node_engine(engine_type: u32, friendly_name: &str) -> NodeEngineKind {
     match engine_type {
         DXGK_ENGINE_TYPE_3D => NodeEngineKind::ThreeD,
@@ -442,9 +446,11 @@ pub(crate) fn classify_node_engine(engine_type: u32, friendly_name: &str) -> Nod
         DXGK_ENGINE_TYPE_VIDEO_ENCODE => NodeEngineKind::VideoEncode,
         DXGK_ENGINE_TYPE_OTHER => {
             let lo = friendly_name.trim().to_ascii_lowercase();
-            if lo.contains("video") && lo.contains("encode") && !lo.contains("decode") {
+            let has_enc = lo.contains("encode");
+            let has_dec = lo.contains("decode");
+            if lo.contains("video") && has_enc && !has_dec {
                 NodeEngineKind::VideoEncode
-            } else if (lo.contains("video") && lo.contains("decode")) || lo.starts_with("video engine") || lo.contains("video codec") {
+            } else if lo.contains("video") && has_dec && !has_enc {
                 NodeEngineKind::VideoDecode
             } else {
                 NodeEngineKind::Other
@@ -921,7 +927,11 @@ mod imp {
                             }
                         }
                         NodeEngineKind::Other => {
-                            if three_d_clock.is_none() && fallback_clock.is_none() && self.query_node_perf_mhz(query, h, node).is_some() {
+                            if three_d_clock.is_none()
+                                && fallback_clock.is_none()
+                                && !fname.to_ascii_lowercase().contains("video")
+                                && self.query_node_perf_mhz(query, h, node).is_some()
+                            {
                                 fallback_clock = Some(node);
                             }
                         }
@@ -1848,14 +1858,17 @@ mod tests {
         assert!(cleaned.len() <= 63 && cleaned.is_char_boundary(cleaned.len()));
         assert_eq!(Luid { low_part: 0x0000_1234, high_part: 1 }.as_u64(), 0x0000_0001_0000_1234);
 
-        // WDDM engine classification (standard DXGK types + Qualcomm Adreno named nodes)
+        // WDDM engine classification: standard DXGK types + direction-explicit named nodes;
+        // ambiguous/shared video nodes (e.g. Qualcomm Adreno "Video Engine 1/2/3") stay Other.
         assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_3D, ""), NodeEngineKind::ThreeD);
         assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_VIDEO_DECODE, ""), NodeEngineKind::VideoDecode);
         assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_VIDEO_ENCODE, ""), NodeEngineKind::VideoEncode);
-        assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "Video Engine 1"), NodeEngineKind::VideoDecode);
-        assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "Video Engine 2"), NodeEngineKind::VideoDecode);
         assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "Video Decode 0"), NodeEngineKind::VideoDecode);
         assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "Video Encode 0"), NodeEngineKind::VideoEncode);
+        assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "Video Encode/Decode"), NodeEngineKind::Other);
+        assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "Video Engine 1"), NodeEngineKind::Other);
+        assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "Video Engine 2"), NodeEngineKind::Other);
+        assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "Video Codec"), NodeEngineKind::Other);
         assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "Compute"), NodeEngineKind::Other);
         assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "HW Rotator"), NodeEngineKind::Other);
         assert_eq!(classify_node_engine(DXGK_ENGINE_TYPE_OTHER, "Decryption"), NodeEngineKind::Other);
