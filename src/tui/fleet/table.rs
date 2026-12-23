@@ -214,13 +214,87 @@ fn cmp_keys(a: &Key, b: &Key, rev: bool) -> std::cmp::Ordering {
     }
 }
 
-/// `v` (host indices) sorted by `key`, ties in the hosts table's order.
-fn sort_by_key(v: &mut [usize], key: impl Fn(usize) -> Key, rev: bool) {
-    let keys: Vec<(usize, Key)> = v.iter().map(|&i| (i, key(i))).collect();
-    let mut idx: Vec<usize> = (0..keys.len()).collect();
-    idx.sort_unstable_by(|&a, &b| cmp_keys(&keys[a].1, &keys[b].1, rev).then(keys[a].0.cmp(&keys[b].0)));
-    let out: Vec<usize> = idx.iter().map(|&k| keys[k].0).collect();
-    v.copy_from_slice(&out);
+/// Group visible host indices `v` so multi-boot siblings (2+ visible hosts
+/// sharing the same non-empty `machine`) are always contiguous.
+///
+/// - When `sort` is `None`, each cluster is anchored at its first occurrence in
+///   `v`, with live host(s) first, then standby/other, then disconnected
+///   (preserving original order as tie-breaker).
+/// - When `sort` is `Some((key_fn, rev))`, clusters are sorted as atomic units
+///   by their lead/active member's sort key (preserving primary sort order
+///   while keeping siblings adjacent).
+fn cluster_visible(f: &Fleet, v: Vec<usize>, sort: Option<(&dyn Fn(usize) -> Key, bool)>) -> Vec<usize> {
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for &hi in &v {
+        let m = f.hosts[hi].machine.as_str();
+        if !m.is_empty() {
+            *counts.entry(m).or_insert(0) += 1;
+        }
+    }
+    let prio = |hi: usize| -> u8 {
+        let h = &f.hosts[hi];
+        if h.is_live() {
+            0
+        } else if !h.is_disconnected() {
+            1
+        } else {
+            2
+        }
+    };
+    let mut used = vec![false; v.len()];
+    let mut units: Vec<Vec<usize>> = Vec::with_capacity(v.len());
+    for i in 0..v.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let hi = v[i];
+        let m = f.hosts[hi].machine.as_str();
+        if m.is_empty() || counts.get(m).copied().unwrap_or(0) < 2 {
+            units.push(vec![hi]);
+            continue;
+        }
+        let mut group = vec![hi];
+        for j in (i + 1)..v.len() {
+            if !used[j] && f.hosts[v[j]].machine == m {
+                used[j] = true;
+                group.push(v[j]);
+            }
+        }
+        if let Some((key_fn, rev)) = sort {
+            let keys: Vec<(usize, Key)> = group.iter().map(|&idx| (idx, key_fn(idx))).collect();
+            let mut perm: Vec<usize> = (0..keys.len()).collect();
+            perm.sort_unstable_by(|&a, &b| {
+                prio(keys[a].0).cmp(&prio(keys[b].0)).then_with(|| cmp_keys(&keys[a].1, &keys[b].1, rev)).then(keys[a].0.cmp(&keys[b].0))
+            });
+            group = perm.into_iter().map(|p| keys[p].0).collect();
+        } else {
+            group.sort_unstable_by(|&a, &b| prio(a).cmp(&prio(b)).then(a.cmp(&b)));
+        }
+        units.push(group);
+    }
+    if let Some((key_fn, rev)) = sort {
+        let keyed: Vec<(Vec<usize>, Key, usize)> = units
+            .into_iter()
+            .map(|u| {
+                let rep = key_fn(u[0]);
+                let anchor = u.iter().copied().min().unwrap_or(0);
+                (u, rep, anchor)
+            })
+            .collect();
+        let mut perm: Vec<usize> = (0..keyed.len()).collect();
+        perm.sort_unstable_by(|&a, &b| cmp_keys(&keyed[a].1, &keyed[b].1, rev).then(keyed[a].2.cmp(&keyed[b].2)));
+        let mut out = Vec::with_capacity(v.len());
+        for p in perm {
+            out.extend_from_slice(&keyed[p].0);
+        }
+        return out;
+    }
+    let mut out = Vec::with_capacity(v.len());
+    for u in units {
+        out.extend_from_slice(&u);
+    }
+    out
 }
 
 /// Whether the host's name (as shown at this privacy level; at 0 also the
@@ -237,56 +311,53 @@ fn matches(h: &FHost, needle: &str, privacy: u8) -> bool {
 
 /// The hosts to show: not hidden as duplicates, not folded into the compact
 /// offline strip, matching the filter, in the order picked (the hosts table's
-/// without one).
+/// without one), with multi-boot siblings always kept contiguous.
 pub(crate) fn order(f: &Fleet, privacy: u8) -> Vec<usize> {
     let needle = f.filter.to_lowercase();
     let folded = f.folded_hosts();
-    let mut v: Vec<usize> = (0..f.hosts.len()).filter(|&i| !f.hosts[i].dup && !folded.contains(&i) && matches(&f.hosts[i], &needle, privacy)).collect();
+    let v: Vec<usize> = (0..f.hosts.len()).filter(|&i| !f.hosts[i].dup && !folded.contains(&i) && matches(&f.hosts[i], &needle, privacy)).collect();
     if let Some(c) = f.sort {
         let rows: Vec<Option<RowV>> = f.hosts.iter().enumerate().map(|(i, h)| (!h.dup).then(|| row_v_in(f, i, h))).collect();
-        sort_by_key(
-            &mut v,
-            |i| {
-                let r = rows[i].as_ref().map_or(RowV::default(), |r| *r);
-                match c {
-                    Col::Host => Key::Text(f.hosts[i].label(privacy).into_owned()),
-                    Col::State => Key::Num(Some(r.state as f64)),
-                    Col::Cpu => Key::Num(r.cpu),
-                    Col::Mem => Key::Num(r.mem),
-                    Col::Power => Key::Num(r.watts),
-                    Col::Gpu => Key::Num(r.gpu),
-                    Col::Load => Key::Num(r.load),
-                    Col::Up => Key::Num(r.up),
-                }
-            },
-            f.sort_rev,
-        );
+        let key_fn = |i: usize| {
+            let r = rows[i].as_ref().map_or(RowV::default(), |r| *r);
+            match c {
+                Col::Host => Key::Text(f.hosts[i].label(privacy).into_owned()),
+                Col::State => Key::Num(Some(r.state as f64)),
+                Col::Cpu => Key::Num(r.cpu),
+                Col::Mem => Key::Num(r.mem),
+                Col::Power => Key::Num(r.watts),
+                Col::Gpu => Key::Num(r.gpu),
+                Col::Load => Key::Num(r.load),
+                Col::Up => Key::Num(r.up),
+            }
+        };
+        cluster_visible(f, v, Some((&key_fn, f.sort_rev)))
+    } else {
+        cluster_visible(f, v, None)
     }
-    v
 }
 
-/// The period view's hosts, in its order.
+/// The period view's hosts, in its order (keeping multi-boot siblings contiguous).
 fn porder(f: &Fleet, privacy: u8, days: u16, now: i64) -> Vec<(usize, PRow)> {
     let needle = f.filter.to_lowercase();
-    let mut v: Vec<usize> = (0..f.hosts.len()).filter(|&i| !f.hosts[i].dup && matches(&f.hosts[i], &needle, privacy)).collect();
+    let v: Vec<usize> = (0..f.hosts.len()).filter(|&i| !f.hosts[i].dup && matches(&f.hosts[i], &needle, privacy)).collect();
     let rows: Vec<PRow> = f.hosts.iter().map(|h| prow(h, host_period_start(h.zone.as_ref(), days, now))).collect();
-    if let Some(c) = f.psort {
-        sort_by_key(
-            &mut v,
-            |i| {
-                let r = &rows[i];
-                match c {
-                    PCol::Host => Key::Text(f.hosts[i].label(privacy).into_owned()),
-                    PCol::Kwh => Key::Num(r.kwh),
-                    PCol::Watts => Key::Num(r.watts),
-                    PCol::Cost => Key::Num(r.cost),
-                    PCol::Hours => Key::Num(r.hours),
-                }
-            },
-            f.psort_rev,
-        );
-    }
-    v.into_iter().map(|i| (i, rows[i].clone())).collect()
+    let ordered = if let Some(c) = f.psort {
+        let key_fn = |i: usize| {
+            let r = &rows[i];
+            match c {
+                PCol::Host => Key::Text(f.hosts[i].label(privacy).into_owned()),
+                PCol::Kwh => Key::Num(r.kwh),
+                PCol::Watts => Key::Num(r.watts),
+                PCol::Cost => Key::Num(r.cost),
+                PCol::Hours => Key::Num(r.hours),
+            }
+        };
+        cluster_visible(f, v, Some((&key_fn, f.psort_rev)))
+    } else {
+        cluster_visible(f, v, None)
+    };
+    ordered.into_iter().map(|i| (i, rows[i].clone())).collect()
 }
 
 // ------------------------------------------------------------- the table
@@ -540,9 +611,33 @@ fn value_cell(s: &mut Screen, x: usize, y: usize, cw: usize, txt: &str, st: Styl
     s.text(x + cw - tl, y, txt, st, tl);
 }
 
+/// Desired width of a host's name column including any tree prefix, copy mark,
+/// or multi-boot badge.
+fn host_cell_want(h: &FHost, meta: GroupMeta, privacy: u8) -> usize {
+    use super::super::hostsview::ClusterPos;
+    let base = ulen(&h.label(privacy));
+    let prefix = if meta.vis_pos != ClusterPos::None { 2 } else { 0 };
+    let copy_w = if h.copy_shown() { 7 } else { 0 };
+    let badge_w = if !h.copy_shown() && meta.group_len >= 2 && (meta.vis_pos == ClusterPos::First || meta.vis_pos == ClusterPos::None) {
+        if privacy == 0 && !h.machine.is_empty() {
+            // " [machine · N OS]"
+            ulen(&h.machine) + 10
+        } else {
+            // " [multi-boot · N OS]"
+            20
+        }
+    } else {
+        0
+    };
+    base + prefix + copy_w.max(badge_w)
+}
+
 /// A host's name cell: a state dot (an arrow on the host picked with the
-/// arrow keys), its number (1-9) and its name.
-fn host_cell(cx: &Ctx, s: &mut Screen, y: usize, cw: usize, h: &FHost, sibling_live: bool, picked: bool) {
+/// arrow keys), its number (1-9), optional multi-boot tree connector, its name,
+/// and optional `(copy)` or multi-boot badge.
+#[allow(clippy::too_many_arguments)]
+fn host_cell(cx: &Ctx, s: &mut Screen, y: usize, cw: usize, h: &FHost, sibling_live: bool, picked: bool, meta: GroupMeta, top_visible: bool) {
+    use super::super::hostsview::{ClusterPos, cluster_badge};
     let (_, warn) = state_short(h, sibling_live);
     let live = h.state == HostState::Live && h.have && h.live_seen && !warn;
     let dot = if live {
@@ -555,12 +650,48 @@ fn host_cell(cx: &Ctx, s: &mut Screen, y: usize, cw: usize, h: &FHost, sibling_l
     s.text(0, y, if picked { "▶" } else { "●" }, dot, cw);
     let num = SUPERSCRIPT.get(h.idx).copied().unwrap_or(" ");
     s.text(1, y, num, cx.hi_st(), cw.saturating_sub(1));
+    let (glyph, prefix_w) = match meta.vis_pos {
+        ClusterPos::None => ("", 0),
+        ClusterPos::First => {
+            if cw >= 12 {
+                ("┌ ", 2)
+            } else {
+                ("┌", 1)
+            }
+        }
+        ClusterPos::Mid => {
+            if cw >= 12 {
+                ("├ ", 2)
+            } else {
+                ("├", 1)
+            }
+        }
+        ClusterPos::Last => {
+            if cw >= 12 {
+                ("└ ", 2)
+            } else {
+                ("└", 1)
+            }
+        }
+    };
+    if prefix_w > 0 && cw > 2 {
+        s.text(2, y, glyph, st_(cx.th.net_box), cw.saturating_sub(2));
+    }
+    let name_x = 2 + prefix_w;
     let name = h.label(cx.privacy);
-    s.text(2, y, &name, if picked { cx.hi_st() } else { cx.title_st() }, cw.saturating_sub(3));
-    // figures from the collector's copy of a host that does not answer
-    let x = 2 + ulen(&name);
-    if h.copy_shown() && x + 7 < cw {
+    let name_room = cw.saturating_sub(name_x);
+    let nw = s.text(name_x, y, &name, if picked { cx.hi_st() } else { cx.title_st() }, name_room);
+    let x = name_x + nw;
+    if h.copy_shown() && x + 7 <= cw {
         s.text(x, y, " (copy)", cx.gtext(), cw - x);
+    } else if meta.group_len >= 2 {
+        let show_badge = match meta.vis_pos {
+            ClusterPos::None | ClusterPos::First => true,
+            ClusterPos::Mid | ClusterPos::Last => top_visible,
+        };
+        if show_badge && let Some(badge) = cluster_badge(cx.privacy, &h.machine, meta.group_len, cw.saturating_sub(x)) {
+            s.text(x, y, &badge, cx.gtext(), cw.saturating_sub(x));
+        }
     }
 }
 
@@ -610,8 +741,10 @@ pub(super) fn draw_table(
     let has_strip = !folded.is_empty() && hh >= 5;
     let y0 = usize::from(head);
     let room = hh - y0 - usize::from(footer) - usize::from(has_strip);
-    let mark_w = |h: &FHost| if h.copy_shown() { 7 } else { 0 };
-    let host_want = order.iter().map(|&i| ulen(&f.hosts[i].label(cx.privacy)) + mark_w(&f.hosts[i])).max().unwrap_or(4).clamp(4, 28) + 3;
+    let metas = super::group_meta(f, order);
+    let has_group = metas.iter().any(|m| m.group_len >= 2);
+    let host_cap = if has_group { 34 } else { 28 };
+    let host_want = order.iter().enumerate().map(|(slot, &i)| host_cell_want(&f.hosts[i], metas[slot], cx.privacy)).max().unwrap_or(4).clamp(4, host_cap) + 3;
     let (cols, spare) = fit(w, host_want, &Col::PRIORITY, &Col::ALL, Col::width, Col::Host);
     // the rest: each host's CPU history
     let spark = (spare >= 13).then(|| (w - spare + 1, (spare - 1).min(60)));
@@ -641,12 +774,13 @@ pub(super) fn draw_table(
     for (k, &hi) in order[first..first + shown].iter().enumerate() {
         let y = y0 + k;
         let h = &f.hosts[hi];
+        let meta = metas[first + k];
         let sibling_live = !h.is_live() && f.sibling_online(hi).is_some();
         let r = row_v_in(f, hi, h);
         for &(c, x, cw) in &cols {
             let (txt, st): (SBuf<24>, Style) = match c {
                 Col::Host => {
-                    host_cell(cx, s, y, cw, h, sibling_live, f.cursor == Some(h.idx));
+                    host_cell(cx, s, y, cw, h, sibling_live, f.cursor == Some(h.idx), meta, k == 0);
                     continue;
                 }
                 Col::State => {
@@ -859,8 +993,12 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
     let total = hh >= 6 && rows.len() > 1;
     let y0 = 1 + usize::from(head);
     let room = hh.saturating_sub(y0 + usize::from(footer) + usize::from(total));
+    let porder_idx: Vec<usize> = rows.iter().map(|&(i, _)| i).collect();
+    let metas = super::group_meta(f, &porder_idx);
+    let has_group = metas.iter().any(|m| m.group_len >= 2);
+    let host_cap = if has_group { 34 } else { 28 };
     let host_want =
-        rows.iter().map(|(i, _)| ulen(&f.hosts[*i].label(cx.privacy)) + if f.hosts[*i].copy_shown() { 7 } else { 0 }).max().unwrap_or(4).clamp(4, 28) + 3;
+        rows.iter().enumerate().map(|(slot, (i, _))| host_cell_want(&f.hosts[*i], metas[slot], cx.privacy)).max().unwrap_or(4).clamp(4, host_cap) + 3;
     let (cols, _) = fit(w, host_want, &PCol::PRIORITY, &PCol::ALL, PCol::width, PCol::Host);
     if head {
         for &(c, x, cw) in &cols {
@@ -904,10 +1042,11 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
     for (k, (hi, r)) in rows[first..first + shown].iter().enumerate() {
         let y = y0 + k;
         let h = &f.hosts[*hi];
+        let meta = metas[first + k];
         let sibling_live = !h.is_live() && f.sibling_online(*hi).is_some();
         for &(c, x, cw) in &cols {
             if c == PCol::Host {
-                host_cell(cx, s, y, cw, h, sibling_live, f.cursor == Some(h.idx));
+                host_cell(cx, s, y, cw, h, sibling_live, f.cursor == Some(h.idx), meta, k == 0);
             } else {
                 cell(s, c, x, y, cw, r, h.pending);
             }
@@ -1777,5 +1916,84 @@ mod tests {
         // GPU-only row is qualified with GPU 0.05 / GPU 50W and no host cost; Σ sums only the 1 full host (0.100 kWh, 100W, $0.05)
         assert!(per.contains("GPU 0.05") && per.contains("GPU 50W"), "period GPU row:\n{per}");
         assert!(per.contains("Σ 1/2 hosts") && per.contains("0.100") && per.contains("$0.05"), "period Σ total:\n{per}");
+    }
+
+    #[test]
+    fn multiboot_3boot_table_stays_clustered_across_sorts_renders_brackets_and_respects_privacy() {
+        let hs = vec![
+            CfgHost { name: "local".into(), addr: "/nonexistent".into(), ..Default::default() },
+            CfgHost { name: "arch-ws".into(), addr: "127.0.0.1:1".into(), machine: "ws".into(), ..Default::default() },
+            CfgHost { name: "nas".into(), addr: "127.0.0.1:2".into(), ..Default::default() },
+            CfgHost { name: "win-ws".into(), addr: "127.0.0.1:3".into(), machine: "ws".into(), disconnected: true, ..Default::default() },
+            CfgHost { name: "rpi".into(), addr: "127.0.0.1:4".into(), ..Default::default() },
+            CfgHost { name: "ubu-ws".into(), addr: "127.0.0.1:5".into(), machine: "ws".into(), ..Default::default() },
+            CfgHost { name: "solo".into(), addr: "127.0.0.1:6".into(), machine: "lone".into(), ..Default::default() },
+        ];
+        let mut f = Fleet::new(&hs);
+        live(&mut f, 0, "local", 15.0, 40.0, Some(10.0));
+        live(&mut f, 2, "nas", 20.0, 30.0, Some(25.0));
+        live(&mut f, 4, "rpi", 90.0, 50.0, Some(5.0));
+        live(&mut f, 5, "ubu-ws", 60.0, 70.0, Some(80.0));
+        live(&mut f, 6, "solo", 5.0, 10.0, Some(12.0));
+        f.hosts[1].state = HostState::Down; // standby
+
+        // With `o` OFF: only ubu-ws is visible (arch-ws + win-ws folded); no dangling bracket in table.
+        assert_eq!(order(&f, 0), vec![0, 2, 4, 5, 6]);
+        f.layout = Layout::Table;
+        let mut s = Screen::default();
+        s.resize(120, 14);
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        let tbl_off = all(&s);
+        assert!(!tbl_off.contains('┌') && !tbl_off.contains('├') && !tbl_off.contains('└'), "no dangling bracket when folded:\n{tbl_off}");
+        assert!(tbl_off.contains("ubu-ws [ws · 3 OS]"), "folded table shows group badge:\n{tbl_off}");
+        assert!(!tbl_off.contains("lone"), "single-host machine gets no multi-boot badge:\n{tbl_off}");
+
+        // With `o` ON: separated 3-boot entries cluster at first occurrence (1), live first -> standby -> disc.
+        f.show_offline = true;
+        assert_eq!(order(&f, 0), vec![0, 5, 1, 3, 2, 4, 6]);
+
+        // Sort by CPU descending: rpi (90%) -> [ubu-ws (60%), arch-ws, win-ws] -> nas (20%) -> local (15%) -> solo (5%)
+        f.sort = Some(Col::Cpu);
+        f.sort_rev = false;
+        assert_eq!(order(&f, 0), vec![4, 5, 1, 3, 2, 0, 6]);
+
+        // Sort by CPU ascending: solo (5%) -> local (15%) -> nas (20%) -> [ubu-ws (60%), arch-ws, win-ws] -> rpi (90%)
+        f.sort_rev = true;
+        assert_eq!(order(&f, 0), vec![6, 0, 2, 5, 1, 3, 4]);
+
+        // Sort by State: cluster uses live lead member's state (0), stays contiguous.
+        f.sort = Some(Col::State);
+        f.sort_rev = false;
+        let by_state = order(&f, 0);
+        let pos_ubu = by_state.iter().position(|&x| x == 5).unwrap();
+        assert_eq!(&by_state[pos_ubu..pos_ubu + 3], &[5, 1, 3], "siblings stay adjacent under state sort: {by_state:?}");
+
+        // Render wide & narrow table with brackets ┌ / ├ / └ and verify zero clipping.
+        f.sort = None;
+        for (w, h) in [(120, 14), (80, 14), (44, 12)] {
+            s.resize(w, h);
+            s.clear();
+            s.clipped = 0;
+            draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+            assert_eq!(s.clipped, 0, "table clipped at {w}x{h}");
+            let txt = all(&s);
+            assert!(txt.contains('┌') && txt.contains('├') && txt.contains('└'), "missing brackets at {w}x{h}:\n{txt}");
+        }
+        s.resize(120, 14);
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        let tbl_on = all(&s);
+        assert!(tbl_on.contains("┌ ubu-ws [ws · 3 OS]"), "{tbl_on}");
+        assert!(tbl_on.contains("├ arch-ws"), "{tbl_on}");
+        assert!(tbl_on.contains("└ win-ws"), "{tbl_on}");
+
+        // Privacy >= 1 hides raw machine name "ws" while keeping brackets and generic multi-boot badge.
+        s.clear();
+        draw(&mut f, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "", None, None, None);
+        let tbl_priv = all(&s);
+        assert!(!tbl_priv.contains("ws") && !tbl_priv.contains("ubu"), "{tbl_priv}");
+        assert!(tbl_priv.contains("┌ host 6 [multi-boot · 3 OS]"), "{tbl_priv}");
+        assert!(tbl_priv.contains("├ host 2") && tbl_priv.contains("└ host 4"), "{tbl_priv}");
     }
 }

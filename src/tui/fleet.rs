@@ -10,7 +10,7 @@ use super::btop::{self, Ctx, Rect, Reg, st_, tag, tag_r};
 use super::conn::missed;
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, GraphHover, GraphKind, GraphZones, Hint, Hits, Nav};
-use super::opener::{FLEET_OFFLINE_FOLD_MS, FLEET_SIBLING_WAIT_MS, Opener, fleet_lost_wait_ms, refusal, refused_wait_ms, retryable};
+use super::opener::{FLEET_OFFLINE_FOLD_MS, Opener, fleet_lost_wait_ms, refusal, refused_wait_ms, retryable};
 use super::term::{Ink, Screen, Style};
 use super::{Dir, GpuKind, Hist, Info, gpus_of, power_of, sf, short_gpu_name, ulen, watts_est_str};
 use crate::config::Host as CfgHost;
@@ -65,7 +65,7 @@ pub struct FHost {
     addr: String,
     /// `[hosts]` token spec ("" = none)
     token: String,
-    /// optional dual-boot physical machine name (`machine = "..."`)
+    /// optional multi-boot physical machine name (`machine = "..."`)
     machine: String,
     /// manually disconnected in settings (`disconnected = true`)
     disconnected: bool,
@@ -199,8 +199,30 @@ impl FHost {
         self.copy.is_some() && matches!(self.state, HostState::Down | HostState::AuthFailed | HostState::Version(_))
     }
 
+    /// Configured `[hosts]` name, masked at `privacy >= 1` (matches `H` Hosts modal rows).
+    pub(crate) fn config_label(&self, privacy: u8) -> std::borrow::Cow<'_, str> {
+        super::masked(privacy, 1, "host ", self.idx + 1, &self.name)
+    }
+
     fn label(&self, privacy: u8) -> std::borrow::Cow<'_, str> {
-        super::masked(privacy, 1, "host ", self.idx + 1, self.info.get("host").unwrap_or(&self.name))
+        let raw = match self.info.get("host") {
+            // Multi-boot OSes often share the physical box's OS hostname (e.g.
+            // `host=minipc` on both `win-minipc` and `lin-minipc` with
+            // `machine = "minipc"`): prefer the configured profile name so the
+            // active OS is unmistakable in cards, tables, and standby labels.
+            Some(host)
+                if self.idx > 0
+                    && !self.machine.is_empty()
+                    && !self.name.is_empty()
+                    && host.eq_ignore_ascii_case(&self.machine)
+                    && !self.name.eq_ignore_ascii_case(&self.machine) =>
+            {
+                self.name.as_str()
+            }
+            Some(host) => host,
+            None => self.name.as_str(),
+        };
+        super::masked(privacy, 1, "host ", self.idx + 1, raw)
     }
 
     /// Live sampling interval in ms for this host's history rings (clamped to
@@ -268,8 +290,17 @@ impl FHost {
     }
 
     fn schedule_with_sibling(&mut self, sibling_live: bool) {
-        self.backoff_ms = if sibling_live { FLEET_SIBLING_WAIT_MS } else { fleet_lost_wait_ms(self.backoff_ms) };
         self.why.clear();
+        if sibling_live {
+            // Paused standby: another OS on this physical machine is live, so
+            // do not schedule background dials. Dropping the active sibling
+            // wakes all non-disconnected siblings immediately.
+            self.backoff_ms = 0;
+            self.reconnect_at_ns = 0;
+            self.state = HostState::Down;
+            return;
+        }
+        self.backoff_ms = fleet_lost_wait_ms(self.backoff_ms);
         self.retry_later();
     }
 
@@ -440,7 +471,7 @@ pub struct Fleet {
     cursor: Option<usize>,
     /// the hosts of the last frame, in its order (the cursor moves on them)
     shown: Vec<usize>,
-    /// `o`: show long-offline, disconnected, and dual-boot standby hosts inline
+    /// `o`: show long-offline, disconnected, and multi-boot standby hosts inline
     /// instead of folding them into the compact offline strip
     pub show_offline: bool,
 }
@@ -484,7 +515,7 @@ impl Fleet {
     }
 
     /// Another non-dup host with the same `machine` that is currently live
-    /// (for dual-boot siblings like `minipc` and `lin-big-omarchy`).
+    /// (for multi-boot siblings sharing physical hardware).
     pub(crate) fn sibling_online(&self, hi: usize) -> Option<usize> {
         let m = self.hosts.get(hi)?.machine.as_str();
         if m.is_empty() {
@@ -493,8 +524,65 @@ impl Fleet {
         self.hosts.iter().enumerate().find(|&(oi, o)| oi != hi && !o.dup && o.machine == m && o.is_live()).map(|(oi, _)| oi)
     }
 
+    /// Number of non-dup hosts sharing `hi`'s non-empty `machine` group
+    /// (`0` if `machine` is empty or `hi` is out of range / dup).
+    pub(crate) fn machine_group_len(&self, hi: usize) -> usize {
+        let Some(h) = self.hosts.get(hi) else { return 0 };
+        if h.dup || h.machine.is_empty() {
+            return 0;
+        }
+        self.hosts.iter().filter(|o| !o.dup && o.machine == h.machine).count()
+    }
+
+    /// Once `hi` is live, cancel any pending retry timers on offline siblings
+    /// in its `machine` group so they stay in quiet paused standby (0 dials).
+    fn pause_standby_siblings(&mut self, hi: usize) {
+        let Some(h) = self.hosts.get(hi) else { return };
+        if h.dup || h.machine.is_empty() || !h.is_live() {
+            return;
+        }
+        let m = h.machine.clone();
+        for (oi, o) in self.hosts.iter_mut().enumerate() {
+            if oi == hi || o.dup || o.is_disconnected() || o.machine != m || o.is_live() {
+                continue;
+            }
+            if o.conn.is_none() && !o.opener.busy() && o.state == HostState::Down {
+                o.reconnect_at_ns = 0;
+                o.backoff_ms = 0;
+            }
+        }
+    }
+
+    /// When a live host in a multi-boot `machine` group drops and no other
+    /// sibling in that group is live, immediately wake all non-`disconnected`
+    /// offline siblings so bedside detects a rebooted OS right away.
+    fn wake_standby_siblings(&mut self, dropped_hi: usize) -> bool {
+        let m = self.hosts.get(dropped_hi).map(|h| h.machine.clone()).unwrap_or_default();
+        if m.is_empty() || !self.open {
+            return false;
+        }
+        if self.hosts.iter().enumerate().any(|(oi, o)| oi != dropped_hi && !o.dup && o.machine == m && o.is_live()) {
+            return false;
+        }
+        let mut woke = false;
+        let wake = self.wake.as_ref().and_then(|w| w.try_clone().ok());
+        for (oi, o) in self.hosts.iter_mut().enumerate() {
+            if oi == dropped_hi || o.dup || o.is_disconnected() || o.machine != m {
+                continue;
+            }
+            if o.conn.is_none() && !o.opener.busy() && matches!(o.state, HostState::Down | HostState::Idle) {
+                o.backoff_ms = 0;
+                o.reconnect_at_ns = 0;
+                o.why.clear();
+                o.start_connect(wake.as_ref());
+                woke = true;
+            }
+        }
+        woke
+    }
+
     /// True when host `hi` belongs in the compact offline strip instead of the
-    /// main card grid / table (manually disconnected, dual-boot standby with an
+    /// main card grid / table (manually disconnected, multi-boot standby with an
     /// online sibling, or persistently offline past the initial quick retries).
     pub(crate) fn is_offline_candidate(&self, hi: usize) -> bool {
         let Some(h) = self.hosts.get(hi) else { return false };
@@ -533,6 +621,7 @@ impl Fleet {
     /// connection immediately.
     pub fn set_disconnected(&mut self, idx: usize, disc: bool) {
         let Some(h) = self.hosts.get_mut(idx) else { return };
+        let was_live = h.is_live();
         h.disconnected = disc;
         if disc {
             h.conn = None;
@@ -543,6 +632,9 @@ impl Fleet {
             h.top_retry_armed = false;
             h.state = HostState::Disconnected;
             h.why.clear();
+            if was_live {
+                self.wake_standby_siblings(idx);
+            }
         } else {
             h.conn = None;
             h.opener.stop();
@@ -551,28 +643,32 @@ impl Fleet {
             h.why.clear();
             h.state = HostState::Idle;
             if self.open && !h.dup {
-                h.opener = Opener::default();
                 h.start_connect(self.wake.as_ref());
             }
         }
     }
 
-    /// Immediately retry all non-disconnected hosts that are down, auth-failed,
-    /// or version-mismatched. Returns how many hosts were retried.
+    /// Immediately retry all non-disconnected, non-standby hosts that are down,
+    /// auth-failed, or version-mismatched. Standby siblings of a currently-live
+    /// multi-boot host stay paused (0 wasted dials). Returns how many hosts
+    /// were retried.
     pub fn retry_now(&mut self) -> usize {
         if !self.open {
             return 0;
         }
         let mut n = 0;
-        for h in &mut self.hosts {
-            if h.dup || h.is_disconnected() || h.conn.is_some() {
+        for hi in 0..self.hosts.len() {
+            if self.hosts[hi].dup || self.hosts[hi].is_disconnected() || self.hosts[hi].conn.is_some() {
                 continue;
             }
+            if self.sibling_online(hi).is_some() {
+                continue;
+            }
+            let h = &mut self.hosts[hi];
             if matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_) | HostState::Idle) {
                 h.backoff_ms = 0;
                 h.reconnect_at_ns = 0;
                 h.why.clear();
-                h.opener = Opener::default();
                 h.start_connect(self.wake.as_ref());
                 n += 1;
             }
@@ -589,7 +685,7 @@ impl Fleet {
             return ("disconnected".into(), false, false);
         }
         if let Some(si) = (!h.is_live()).then(|| self.sibling_online(idx)).flatten() {
-            let sib = self.hosts[si].label(privacy);
+            let sib = self.hosts[si].config_label(privacy);
             return (format!("standby ({sib})"), false, false);
         }
         match h.state {
@@ -685,6 +781,7 @@ impl Fleet {
     /// Read what host `hi`'s connection has (waiting at most `ms`); true
     /// when a whole frame was in it, or the connection ended.
     fn read_host(&mut self, hi: usize, ms: u64) -> bool {
+        let was_live = self.hosts[hi].is_live();
         let h = &mut self.hosts[hi];
         let Some(cn) = h.conn.as_mut() else { return false };
         match cn.fill(proto::ms(ms)) {
@@ -692,14 +789,24 @@ impl Fleet {
                 h.last_frame_ns = sys::mono_ns();
                 let got = drain(h);
                 let changed = got.frames > 0 || h.conn.is_none();
+                let now_live = h.is_live();
                 // the names that tell one host from another come with info
                 if got.info {
                     self.mark_dups();
                 }
+                if now_live {
+                    self.pause_standby_siblings(hi);
+                }
                 changed
             }
             Ok(Fill::Eof) | Err(_) => {
-                h.lost();
+                let sibling_live = self.sibling_online(hi).is_some();
+                self.hosts[hi].conn = None;
+                self.hosts[hi].info_req_ns = 0;
+                self.hosts[hi].schedule_with_sibling(sibling_live);
+                if was_live {
+                    self.wake_standby_siblings(hi);
+                }
                 true
             }
             Ok(Fill::WouldBlock) => false,
@@ -733,49 +840,62 @@ impl Fleet {
                 continue;
             }
             let sibling_live = self.sibling_online(hi).is_some();
-            let h = &mut self.hosts[hi];
-            changed |= h.conn.is_none() && h.finish_connect(sibling_live);
-            if !shows_top {
-                h.top_followup_at_ns = 0;
-                h.top_retry_armed = false;
-            }
-            if shows_top && h.have && h.state == HostState::Live && h.info.get("procs").is_some_and(|v| !v.is_empty()) {
-                let followup = h.top_followup_at_ns != 0 && now >= h.top_followup_at_ns;
-                let regular = h.top_followup_at_ns == 0 && (h.top_req_ns == 0 || now.saturating_sub(h.top_req_ns) >= TOP_EVERY_NS);
-                if (followup || regular)
+            let mut dropped_live = false;
+            {
+                let h = &mut self.hosts[hi];
+                changed |= h.conn.is_none() && h.finish_connect(sibling_live);
+                if !shows_top {
+                    h.top_followup_at_ns = 0;
+                    h.top_retry_armed = false;
+                }
+                if shows_top && h.have && h.state == HostState::Live && h.info.get("procs").is_some_and(|v| !v.is_empty()) {
+                    let followup = h.top_followup_at_ns != 0 && now >= h.top_followup_at_ns;
+                    let regular = h.top_followup_at_ns == 0 && (h.top_req_ns == 0 || now.saturating_sub(h.top_req_ns) >= TOP_EVERY_NS);
+                    if (followup || regular)
+                        && let Some(cn) = h.conn.as_mut()
+                    {
+                        h.top_req_ns = now.max(1);
+                        h.top_followup_at_ns = 0;
+                        h.top_retry_armed = regular;
+                        let _ = cn.send(&[6, 0, 0, 0, b'p', 0, 1, 0, 0, 0]); // cpu, n = 1, no pid list
+                    }
+                }
+                if h.have
+                    && h.state == HostState::Live
+                    && h.info_req_ns != 0
+                    && now.saturating_sub(h.info_req_ns) >= 60_000_000_000
                     && let Some(cn) = h.conn.as_mut()
                 {
-                    h.top_req_ns = now.max(1);
-                    h.top_followup_at_ns = 0;
-                    h.top_retry_armed = regular;
-                    let _ = cn.send(&[6, 0, 0, 0, b'p', 0, 1, 0, 0, 0]); // cpu, n = 1, no pid list
+                    let mut b = Vec::with_capacity(8);
+                    proto::empty_frame(&mut b, proto::req::INFO);
+                    if cn.send(&b).is_ok() {
+                        h.info_req_ns = now.max(1);
+                    }
                 }
-            }
-            if h.have
-                && h.state == HostState::Live
-                && h.info_req_ns != 0
-                && now.saturating_sub(h.info_req_ns) >= 60_000_000_000
-                && let Some(cn) = h.conn.as_mut()
-            {
-                let mut b = Vec::with_capacity(8);
-                proto::empty_frame(&mut b, proto::req::INFO);
-                if cn.send(&b).is_ok() {
-                    h.info_req_ns = now.max(1);
+                if h.conn.is_some() {
+                    let quiet = (3 * h.interval_s as u64 * 1_000_000_000).max(10_000_000_000);
+                    if now.saturating_sub(h.last_frame_ns) > quiet {
+                        dropped_live = h.is_live();
+                        h.conn = None;
+                        h.info_req_ns = 0;
+                        h.schedule_with_sibling(sibling_live);
+                        changed = true;
+                    }
                 }
-            }
-            if h.conn.is_some() {
-                let quiet = (3 * h.interval_s as u64 * 1_000_000_000).max(10_000_000_000);
-                if now.saturating_sub(h.last_frame_ns) > quiet {
-                    h.conn = None;
-                    h.info_req_ns = 0;
-                    h.schedule_with_sibling(sibling_live);
+                if sibling_live && h.conn.is_none() && h.state == HostState::Down && h.reconnect_at_ns != 0 {
+                    // A sibling came live since this retry was scheduled: cancel it and
+                    // settle into quiet paused standby (0 background dials).
+                    h.reconnect_at_ns = 0;
+                    h.backoff_ms = 0;
+                }
+                if h.conn.is_none() && !sibling_live && h.reconnect_at_ns != 0 && now >= h.reconnect_at_ns {
+                    h.reconnect_at_ns = 0;
+                    h.start_connect(self.wake.as_ref());
                     changed = true;
                 }
             }
-            if h.conn.is_none() && h.reconnect_at_ns != 0 && now >= h.reconnect_at_ns {
-                h.reconnect_at_ns = 0;
-                h.start_connect(self.wake.as_ref());
-                changed = true;
+            if dropped_live {
+                changed |= self.wake_standby_siblings(hi);
             }
         }
         changed
@@ -888,14 +1008,17 @@ impl Fleet {
 
     /// Hide every host that reports the same name as an earlier, visible
     /// one. Run over all hosts after each info, so the earlier entry wins
-    /// whichever host answers first.
+    /// whichever host answers first. Multi-boot siblings sharing an explicit
+    /// `machine` group are exempt from deduplicating each other because two
+    /// OSes on the same computer commonly share the same OS hostname.
     fn mark_dups(&mut self) {
         for i in 0..self.hosts.len() {
             if self.hosts[i].dup {
                 continue;
             }
             let Some(name) = self.hosts[i].info.get("host") else { continue };
-            let seen = self.hosts[..i].iter().any(|o| !o.dup && o.info.get("host") == Some(name));
+            let m = self.hosts[i].machine.as_str();
+            let seen = self.hosts[..i].iter().any(|o| !o.dup && o.info.get("host") == Some(name) && (m.is_empty() || o.machine != m));
             if seen {
                 let h = &mut self.hosts[i];
                 // hidden for good: drop its connection, and a reconnect in
@@ -1193,6 +1316,85 @@ pub(crate) fn grid_for_min(w: usize, h: usize, n: usize, scroll: usize, min_h: u
     g
 }
 
+/// Per-slot multi-boot cluster metadata for an ordered slice of visible fleet
+/// hosts (shared by Fleet cards, Fleet table, and Period view).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GroupMeta {
+    /// Position in a contiguous visible multi-boot cluster of >= 2 rows.
+    pub vis_pos: super::hostsview::ClusterPos,
+    /// Number of visible rows in this contiguous cluster (0 if not visibly clustered).
+    pub vis_len: usize,
+    /// 1-based ordinal within the visible cluster (1..=vis_len), or 0 if not clustered.
+    pub vis_ord: usize,
+    /// Total non-dup hosts sharing this `machine` group (0 if < 2).
+    pub group_len: usize,
+    /// Stable color-slot index shared by all visible members of a cluster.
+    pub color_slot: usize,
+}
+
+/// Compute per-row multi-boot cluster metadata for an already-clustered `order`.
+pub(super) fn group_meta(f: &Fleet, order: &[usize]) -> Vec<GroupMeta> {
+    use super::hostsview::ClusterPos;
+    let mut out: Vec<GroupMeta> = order
+        .iter()
+        .enumerate()
+        .map(|(slot, &hi)| {
+            let gl = f.machine_group_len(hi);
+            GroupMeta { vis_pos: ClusterPos::None, vis_len: 0, vis_ord: 0, group_len: if gl >= 2 { gl } else { 0 }, color_slot: slot }
+        })
+        .collect();
+    let mut i = 0;
+    while i < order.len() {
+        let m = f.hosts[order[i]].machine.as_str();
+        if m.is_empty() {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < order.len() && f.hosts[order[j]].machine == m {
+            j += 1;
+        }
+        let run = j - i;
+        if run >= 2 {
+            for (p, meta) in out[i..j].iter_mut().enumerate() {
+                meta.vis_len = run;
+                meta.vis_ord = p + 1;
+                meta.vis_pos = if p == 0 {
+                    ClusterPos::First
+                } else if p + 1 == run {
+                    ClusterPos::Last
+                } else {
+                    ClusterPos::Mid
+                };
+                meta.color_slot = i;
+            }
+        }
+        i = j;
+    }
+    out
+}
+
+/// Compact top-border multi-boot badge for a Fleet card, never leaking raw
+/// `machine` names at `privacy >= 1`.
+fn card_group_badge(privacy: u8, machine: &str, meta: GroupMeta, room: usize) -> Option<String> {
+    if meta.group_len < 2 || room < 3 {
+        return None;
+    }
+    let candidates: [Option<String>; 3] = if meta.vis_len >= 2 {
+        let (ord, tot) = (meta.vis_ord, meta.group_len.max(meta.vis_len));
+        if privacy == 0 && !machine.is_empty() {
+            [Some(format!("{machine} {ord}/{tot}")), Some(format!("{ord}/{tot} OS")), Some(format!("{ord}/{tot}"))]
+        } else {
+            [Some(format!("multi-boot {ord}/{tot}")), Some(format!("{ord}/{tot} OS")), Some(format!("{ord}/{tot}"))]
+        }
+    } else if privacy == 0 && !machine.is_empty() {
+        [Some(format!("{machine} · {} OS", meta.group_len)), Some(machine.to_string()), Some(format!("{} OS", meta.group_len))]
+    } else {
+        [Some(format!("multi-boot · {} OS", meta.group_len)), Some(format!("{} OS", meta.group_len)), None]
+    };
+    candidates.into_iter().flatten().find(|c| ulen(c) <= room)
+}
+
 /// The whole fleet view: boxes in a grid, then the footer (or `status`).
 /// Clickable things (cards, the footer's keys and "more" counts) go to `hits`;
 /// graph regions for mouse hover go to `graphs`.
@@ -1229,12 +1431,13 @@ pub(crate) fn draw(
     let g = grid_for(s.w, card_h, nv, f.scroll);
     f.grid = g;
     f.scroll = g.first;
-    let vis: Vec<(usize, &FHost, Option<String>)> = order
+    let metas = group_meta(f, &order);
+    let vis: Vec<(GroupMeta, &FHost, Option<String>)> = order
         .iter()
         .enumerate()
         .map(|(i, &hi)| {
             let sib = (!f.hosts[hi].is_live()).then(|| f.sibling_online(hi)).flatten().map(|si| f.hosts[si].label(cx.privacy).into_owned());
-            (i, &f.hosts[hi], sib)
+            (metas[i], &f.hosts[hi], sib)
         })
         .collect();
     let mut y = 0;
@@ -1246,8 +1449,8 @@ pub(crate) fn draw(
         let mut x = 0;
         for ci in 0..in_row {
             let bw = s.w / in_row + usize::from(ci < s.w % in_row);
-            let (i, h, ref sib) = vis[first + ci];
-            host_box(cx, s, Rect { x, y, w: bw, h: bh }, h, sib.as_deref(), i, f.cursor == Some(h.idx), hover, hits.as_deref_mut(), graphs.as_deref_mut());
+            let (meta, h, ref sib) = vis[first + ci];
+            host_box(cx, s, Rect { x, y, w: bw, h: bh }, h, sib.as_deref(), meta, f.cursor == Some(h.idx), hover, hits.as_deref_mut(), graphs.as_deref_mut());
             if let Some(ht) = hits.as_deref_mut() {
                 ht.add(x, y, bw, bh, Act::Host(h.idx));
             }
@@ -1309,9 +1512,10 @@ pub(crate) fn draw(
     }
 }
 
-/// Compact 1-row summary strip for folded offline, disconnected, and dual-boot
-/// standby hosts above the footer. Clicking the strip expands (`o`); clicking
-/// `H hosts` opens the Hosts settings modal.
+/// Compact 1-row summary strip for folded offline, disconnected, and multi-boot
+/// standby hosts above the footer. Groups N-1 standby siblings of the same live
+/// multi-boot host cleanly (e.g. `arch-box, ubu-box (win-box on)`). Clicking
+/// the strip expands (`o`); clicking `H hosts` opens the Hosts settings modal.
 pub(super) fn draw_offline_strip(f: &Fleet, folded: &[usize], cx: &Ctx, s: &mut Screen, y: usize, mut hits: Option<&mut Hits>) {
     if folded.is_empty() || y >= s.h || s.w < 12 {
         return;
@@ -1322,27 +1526,50 @@ pub(super) fn draw_offline_strip(f: &Fleet, folded: &[usize], cx: &Ctx, s: &mut 
     let right_w = if w >= 36 { ulen(right_o) + 3 + ulen(right_h) } else { ulen(right_o) };
     let left_room = w.saturating_sub(right_w + 2);
     let mut x = s.text(0, y, &sf!(24, "offline ({}): ", folded.len()), Style::DIM, left_room);
+
+    // Build strip items, grouping non-disconnected standby siblings that share
+    // the same live sibling into one compact entry (`a, b (live on)`).
+    let mut consumed = vec![false; folded.len()];
+    let mut items: Vec<(usize, String)> = Vec::new();
     for (k, &hi) in folded.iter().enumerate() {
+        if consumed[k] {
+            continue;
+        }
         let h = &f.hosts[hi];
-        let sep = if k > 0 { " · " } else { "" };
-        let name = h.label(cx.privacy);
-        let note = if h.is_disconnected() {
-            sf!(32, " (disconnected)")
+        if h.is_disconnected() {
+            consumed[k] = true;
+            items.push((1, format!("{} (disconnected)", h.label(cx.privacy))));
         } else if let Some(si) = f.sibling_online(hi) {
-            sf!(32, " ({} on)", f.hosts[si].label(cx.privacy))
+            let mut names = vec![h.label(cx.privacy).into_owned()];
+            consumed[k] = true;
+            for (j, &hj) in folded.iter().enumerate().skip(k + 1) {
+                if !consumed[j] && !f.hosts[hj].is_disconnected() && f.sibling_online(hj) == Some(si) {
+                    consumed[j] = true;
+                    names.push(f.hosts[hj].label(cx.privacy).into_owned());
+                }
+            }
+            let cnt = names.len();
+            items.push((cnt, format!("{} ({} on)", names.join(", "), f.hosts[si].label(cx.privacy))));
         } else {
-            sf!(32, "")
-        };
-        let seg = sf!(64, "{sep}{name}{note}");
+            consumed[k] = true;
+            items.push((1, h.label(cx.privacy).into_owned()));
+        }
+    }
+
+    let mut shown_hosts = 0;
+    for (idx, (cnt, text)) in items.iter().enumerate() {
+        let sep = if idx > 0 { " · " } else { "" };
+        let seg = format!("{sep}{text}");
         if x + ulen(&seg) > left_room {
-            let rem = folded.len() - k;
+            let rem = folded.len().saturating_sub(shown_hosts);
             let tail = sf!(16, " +{rem}");
-            if x + ulen(&tail) <= left_room {
+            if rem > 0 && x + ulen(&tail) <= left_room {
                 s.text(x, y, &tail, Style::DIM, left_room.saturating_sub(x));
             }
             break;
         }
         x += s.text(x, y, &seg, cx.gtext(), left_room.saturating_sub(x));
+        shown_hosts += cnt;
     }
     if let Some(ht) = hits.as_deref_mut() {
         ht.add(0, y, left_room.max(1), 1, Act::Key(b'o'));
@@ -1475,7 +1702,7 @@ fn host_box(
     r: Rect,
     h: &FHost,
     sibling: Option<&str>,
-    i: usize,
+    meta: GroupMeta,
     picked: bool,
     hover: Option<GraphHover>,
     hits: Option<&mut Hits>,
@@ -1484,7 +1711,7 @@ fn host_box(
     if r.w < 4 || r.h < 2 {
         return;
     }
-    let col = if picked { cx.th.hi_fg } else { box_ink(cx, i) };
+    let col = if picked { cx.th.hi_fg } else { box_ink(cx, meta.color_slot) };
     btop::frame(cx, s, r, col);
     let in_ = cx.reg(r).sub(1, 1, r.w - 2, r.h - 2);
     let num = sf!(16, "{}{}", if picked { "▶" } else { "" }, SUPERSCRIPT.get(h.idx).copied().unwrap_or(""));
@@ -1547,8 +1774,15 @@ fn host_box(
         end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(sl_tag, if warn { cx.warn_st() } else { cx.gtext() })], false));
     }
     let name = super::cut(&full_name, end.saturating_sub(5 + num_w));
+    let mut left_end = 2;
     if !num.is_empty() || !name.is_empty() {
-        tag(cx, s, r, 2, 0, col, &[(num, cx.hi_st()), (name, cx.title_st())], false);
+        left_end += tag(cx, s, r, 2, 0, col, &[(num, cx.hi_st()), (name, cx.title_st())], false);
+    }
+    // Multi-boot badge in the spare top-border gap between the host name and
+    // right-hand telemetry badges (never stealing space from live/power/alerts).
+    let badge_room = end.saturating_sub(left_end + 2);
+    if let Some(mb) = card_group_badge(cx.privacy, &h.machine, meta, badge_room) {
+        tag(cx, s, r, left_end, 0, col, &[(&mb, cx.gtext())], false);
     }
     // bottom border: graph span on non-live / collector-copy cards, and CPU/GPU models
     if r.h > 2 {
@@ -3115,9 +3349,9 @@ pub(crate) mod tests {
         f.hosts[0].info.set(b"host=local\n");
         fake_host(&mut f, 1, b'g');
         f.hosts[1].info.set(b"host=minipc\n");
-        // lin-big is down while its dual-boot sibling minipc is live
+        // lin-big is paused in standby while its multi-boot sibling minipc is live
         f.hosts[2].state = HostState::Down;
-        f.hosts[2].reconnect_at_ns = sys::mono_ns() + FLEET_SIBLING_WAIT_MS * 1_000_000;
+        f.hosts[2].reconnect_at_ns = 0;
         // dead has escalated past FLEET_OFFLINE_FOLD_MS
         f.hosts[4].state = HostState::Down;
         f.hosts[4].backoff_ms = 64_000;
@@ -3132,7 +3366,7 @@ pub(crate) mod tests {
         assert_eq!(f.folded_hosts(), vec![2, 3, 4]);
         f.hosts[4].state = HostState::Down;
 
-        // Cards draw compact offline strip with dual-boot & disconnected notes, zero clipping
+        // Cards draw compact offline strip with multi-boot & disconnected notes, zero clipping
         let mut s = Screen::default();
         for (w, h) in [(120, 30), (80, 24), (40, 12)] {
             s.resize(w, h);
@@ -3160,11 +3394,13 @@ pub(crate) mod tests {
         assert_eq!(table::order(&f, 0), vec![2]);
         f.filter.clear();
 
-        // open() and retry_now() never connect disconnected hosts
+        // open() and retry_now() never connect disconnected hosts or paused standby siblings
         f.open = true;
         f.hosts[3].opener = Opener::default();
         let retried = f.retry_now();
-        assert_eq!(retried, 2, "only lin-big and dead retried, not disconnected spare");
+        assert_eq!(retried, 1, "only dead retried; lin-big stays paused in standby and spare stays disconnected");
+        assert_eq!(f.hosts[2].state, HostState::Down);
+        assert!(!f.hosts[2].opener.busy());
         assert_eq!(f.hosts[3].state, HostState::Disconnected);
         assert!(!f.hosts[3].opener.busy());
 
@@ -3184,5 +3420,136 @@ pub(crate) mod tests {
         assert!(f.hosts[3].conn.is_none());
         assert_eq!(f.hosts[3].state, HostState::Disconnected);
         assert_eq!(std::io::Read::read(&mut b, &mut [0u8; 8]).unwrap(), 0, "late connection closed on tick");
+    }
+
+    #[test]
+    fn multiboot_paused_standby_zero_dials_and_immediate_3boot_failover() {
+        // 4-entry group for "ws": 1 live (ubu), 2 standby (arch, fed), 1 disconnected (win).
+        let hs = vec![
+            CfgHost { name: "local".into(), addr: "/nonexistent".into(), ..Default::default() },
+            CfgHost { name: "arch".into(), addr: "127.0.0.1:1".into(), machine: "ws".into(), ..Default::default() },
+            CfgHost { name: "win".into(), addr: "127.0.0.1:2".into(), machine: "ws".into(), disconnected: true, ..Default::default() },
+            CfgHost { name: "ubu".into(), addr: "127.0.0.1:3".into(), machine: "ws".into(), ..Default::default() },
+            CfgHost { name: "fed".into(), addr: "127.0.0.1:4".into(), machine: "ws".into(), ..Default::default() },
+        ];
+        let mut f = Fleet::new(&hs);
+        f.open = true;
+        fake_host(&mut f, 0, b'n');
+        f.hosts[0].info.set(b"host=local\n");
+
+        // ubu is live over a local pair so we can trigger a real EOF drop.
+        let (a, peer) = LocalStream::pair().unwrap();
+        fake_host(&mut f, 3, b'g');
+        f.hosts[3].info.set(b"host=ws\ninterval=1\n"); // same OS hostname as machine!
+        f.hosts[3].conn = Some(Conn::new(proto::Stream::Local(a)));
+        f.hosts[3].last_frame_ns = sys::mono_ns();
+
+        // Profile name wins over ambiguous OS hostname matching `machine`!
+        assert_eq!(&*f.hosts[3].label(0), "ubu");
+        assert_eq!(f.host_status_summary(1, 0), ("standby (ubu)".into(), false, false));
+        assert_eq!(f.host_status_summary(1, 1), ("standby (host 4)".into(), false, false));
+
+        // 1. Failing an initial connect on arch while ubu is live settles into paused standby (0 timer).
+        let (tx, rx) = std::sync::mpsc::channel();
+        f.hosts[1].opener = Opener::fake(rx);
+        f.hosts[1].state = HostState::Connecting;
+        tx.send(Err(ConnError::Closed)).unwrap();
+        assert!(f.tick());
+        assert_eq!(f.hosts[1].state, HostState::Down);
+        assert_eq!(f.hosts[1].reconnect_at_ns, 0, "standby must schedule 0 background timers");
+        assert!(!f.hosts[1].opener.busy());
+
+        // 2. A previously expired retry timer on fed is cancelled instead of firing a dial once ubu is live.
+        f.hosts[4].state = HostState::Down;
+        f.hosts[4].reconnect_at_ns = 1; // already expired!
+        f.hosts[4].backoff_ms = 4_000;
+        f.tick();
+        assert_eq!(f.hosts[4].state, HostState::Down);
+        assert_eq!(f.hosts[4].reconnect_at_ns, 0, "expired timer cleared while sibling is live");
+        assert!(!f.hosts[4].opener.busy(), "zero dials fired while sibling is live");
+        // Another tick still fires zero dials.
+        f.tick();
+        assert!(!f.hosts[1].opener.busy() && !f.hosts[4].opener.busy());
+
+        // 3. Offline strip groups both standby siblings cleanly: "arch, fed (ubu on) · win (disconnected)"
+        assert_eq!(f.folded_hosts(), vec![1, 2, 4]);
+        let mut s = Screen::default();
+        s.resize(120, 24);
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        let strip = screen_line(&s, s.h - 2);
+        assert!(strip.contains("offline (3):") && strip.contains("arch, fed (ubu on)") && strip.contains("win (disconnected)"), "3-boot strip:\n{strip}");
+        // Live card shows multi-boot badge "ws · 4 OS" while siblings are folded.
+        let cards_off: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        assert!(cards_off.contains("ubu") && cards_off.contains("ws · 4 OS"), "folded card badge:\n{cards_off}");
+
+        // With `o` ON, all 4 siblings are adjacent with `ws 1/4`..`ws 4/4` badges, and privacy masks raw machine name.
+        f.show_offline = true;
+        f.layout = table::Layout::Cards;
+        s.resize(160, 40);
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        let cards_on: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        assert!(cards_on.contains("ws 1/4") && cards_on.contains("ws 2/4") && cards_on.contains("ws 3/4") && cards_on.contains("ws 4/4"), "{cards_on}");
+
+        s.clear();
+        draw(&mut f, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "", None, None, None);
+        let cards_priv: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        assert!(!cards_priv.contains("ws ") && !cards_priv.contains("ubu") && cards_priv.contains("multi-boot 1/4"), "{cards_priv}");
+
+        let woke = |h: &FHost| h.state == HostState::Connecting || (h.state == HostState::Down && h.reconnect_at_ns != 0);
+
+        // 4. Active sibling (ubu) drops via EOF -> arch & fed wake immediately, win stays Disconnected!
+        //    Also verify a timed-out opener with a still-running lookup thread on arch is reused
+        //    rather than replaced (NET-11: no duplicate lookup threads across failovers).
+        let (hang_tx, hang_rx) = std::sync::mpsc::channel();
+        f.hosts[1].opener = Opener::fake(hang_rx);
+        f.hosts[1].opener.expire();
+        assert!(f.hosts[1].finish_connect(true));
+        assert_eq!(f.hosts[1].state, HostState::Down);
+        assert!(!f.hosts[1].opener.busy());
+
+        drop(peer);
+        assert!(f.read_host(3, 100));
+        assert_eq!(f.hosts[3].state, HostState::Down);
+        assert_eq!(f.hosts[1].state, HostState::Connecting, "arch woke immediately on failover");
+        assert!(woke(&f.hosts[4]), "fed woke immediately on failover (state={:?}, retry={})", f.hosts[4].state, f.hosts[4].reconnect_at_ns);
+        assert_eq!(f.hosts[2].state, HostState::Disconnected, "disconnected win stayed untouched");
+        assert!(!f.hosts[2].opener.busy());
+        // Original hung opener channel on arch is still attached and receives the connection.
+        let (arch_a, _arch_peer) = LocalStream::pair().unwrap();
+        hang_tx.send(Ok(Conn::new(proto::Stream::Local(arch_a)))).expect("existing opener channel reused");
+        assert!(f.tick());
+        assert_eq!(f.hosts[1].state, HostState::Live);
+        f.hosts[1].conn = None;
+
+        // 5. Quiet timeout failover path works identically (deterministic even if localhost refuses immediately).
+        f.hosts[1].opener.stop();
+        f.hosts[1].state = HostState::Down;
+        f.hosts[1].reconnect_at_ns = 0;
+        f.hosts[4].opener.stop();
+        f.hosts[4].state = HostState::Down;
+        f.hosts[4].reconnect_at_ns = 0;
+        let (_qt_tx1, qt_rx1) = std::sync::mpsc::channel();
+        f.hosts[1].opener = Opener::fake(qt_rx1);
+        f.hosts[1].opener.expire();
+        assert!(f.hosts[1].finish_connect(true));
+        let (_qt_tx4, qt_rx4) = std::sync::mpsc::channel();
+        f.hosts[4].opener = Opener::fake(qt_rx4);
+        f.hosts[4].opener.expire();
+        assert!(f.hosts[4].finish_connect(true));
+        let (a2, _peer2) = LocalStream::pair().unwrap();
+        f.hosts[3].conn = Some(Conn::new(proto::Stream::Local(a2)));
+        f.hosts[3].state = HostState::Live;
+        f.hosts[3].have = true;
+        f.hosts[3].live_seen = true;
+        f.hosts[3].last_frame_ns = 1; // way past quiet timeout
+        assert!(f.tick());
+        assert_eq!(f.hosts[3].state, HostState::Down);
+        assert!(woke(&f.hosts[1]), "arch woke on quiet timeout failover");
+        assert!(woke(&f.hosts[4]), "fed woke on quiet timeout failover");
+        assert_eq!(f.hosts[2].state, HostState::Disconnected, "disconnected win stayed untouched");
     }
 }

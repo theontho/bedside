@@ -541,23 +541,34 @@ impl<'c> State<'c> {
 
     /// A key in the `H` Hosts settings overlay.
     fn hosts_key(&mut self, k: u8) -> bool {
-        let len = self.hosts.len();
         match k {
             b'q' | b'Q' | b'H' => self.overlay = Overlay::None,
             3 => self.quit = true,
-            b'j' => self.hosts_view.select(1, len),
-            b'k' => self.hosts_view.select(-1, len),
+            b'j' => {
+                let rows = self.hosts_rows(self.privacy);
+                self.hosts_view.select(1, &rows);
+            }
+            b'k' => {
+                let rows = self.hosts_rows(self.privacy);
+                self.hosts_view.select(-1, &rows);
+            }
             b'\r' | b'\n' | b' ' => {
-                let idx = self.hosts_view.sel;
-                self.toggle_host_disconnected(idx);
+                if let Some(idx) = self.hosts_selected_idx() {
+                    self.toggle_host_disconnected(idx);
+                    self.hosts_select_host(idx);
+                }
             }
             b'd' | b'D' => {
-                let idx = self.hosts_view.sel;
-                self.set_host_disconnected(idx, true);
+                if let Some(idx) = self.hosts_selected_idx() {
+                    self.set_host_disconnected(idx, true);
+                    self.hosts_select_host(idx);
+                }
             }
             b'c' | b'C' => {
-                let idx = self.hosts_view.sel;
-                self.set_host_disconnected(idx, false);
+                if let Some(idx) = self.hosts_selected_idx() {
+                    self.set_host_disconnected(idx, false);
+                    self.hosts_select_host(idx);
+                }
             }
             b'r' | b'R' => {
                 if self.view == View::Fleet
@@ -655,15 +666,15 @@ impl<'c> State<'c> {
                 return true;
             }
             if self.overlay == Overlay::Hosts {
-                let len = self.hosts.len();
+                let rows = self.hosts_rows(self.privacy);
                 match a {
-                    b'A' => self.hosts_view.select(-1, len),
-                    b'B' => self.hosts_view.select(1, len),
+                    b'A' => self.hosts_view.select(-1, &rows),
+                    b'B' => self.hosts_view.select(1, &rows),
                     b'H' => {
-                        self.hosts_view.nav(Nav::Home, len);
+                        self.hosts_view.nav(Nav::Home, &rows);
                     }
                     b'F' => {
-                        self.hosts_view.nav(Nav::End, len);
+                        self.hosts_view.nav(Nav::End, &rows);
                     }
                     _ => return false,
                 }
@@ -745,7 +756,8 @@ impl<'c> State<'c> {
             return self.menu_scroll != old;
         }
         if self.overlay == Overlay::Hosts {
-            return self.hosts_view.nav(n, self.hosts.len());
+            let rows = self.hosts_rows(self.privacy);
+            return self.hosts_view.nav(n, &rows);
         }
         if self.overlay == Overlay::Proc {
             return self.proc_page.as_mut().is_some_and(|p| p.nav(n));
@@ -808,7 +820,8 @@ impl<'c> State<'c> {
                     return true;
                 }
                 if self.overlay == Overlay::Hosts {
-                    self.hosts_view.select(if up { -1 } else { 1 }, self.hosts.len());
+                    let rows = self.hosts_rows(self.privacy);
+                    self.hosts_view.select(if up { -1 } else { 1 }, &rows);
                     return true;
                 }
                 if self.overlay == Overlay::Help {
@@ -940,8 +953,8 @@ impl<'c> State<'c> {
             }
             Act::HostToggle(idx) => {
                 if self.overlay == Overlay::Hosts && idx < self.hosts.len() {
-                    self.hosts_view.sel = idx;
                     self.toggle_host_disconnected(idx);
+                    self.hosts_select_host(idx);
                     true
                 } else {
                     false

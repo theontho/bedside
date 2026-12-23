@@ -21,10 +21,11 @@ pub struct Host {
     /// the client token to authenticate with: "file:PATH" or "env:VAR"
     /// ("" = none); see bedside_client::auth::TokenSpec
     pub token: String,
-    /// Optional physical-machine group name for dual-boot siblings (e.g.
-    /// `machine = "gpu-box"` on both `minipc` and `lin-big-omarchy`). When
-    /// another host with the same `machine` is live in the fleet view, an
-    /// offline sibling is folded away quietly instead of shown as broken.
+    /// Optional physical-machine group name for multi-boot siblings (2, 3, or
+    /// more OS profiles sharing hardware, e.g. `machine = "gpu-box"`). Siblings
+    /// are clustered visually in the TUI; while one is live in the fleet view,
+    /// offline siblings stay in quiet paused standby and fold away until the
+    /// active sibling goes down.
     pub machine: String,
     /// Manually disconnected in settings (`disconnected = true`): bedside
     /// does not connect or auto-reconnect until manually reconnected.

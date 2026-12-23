@@ -3017,6 +3017,90 @@ fn hosts_settings_overlay_disconnects_persists_and_skips_in_tab() {
     assert!(st.hosts_view.msg.contains("session only"), "{}", st.hosts_view.msg);
 }
 
+#[cfg(feature = "net")]
+#[test]
+fn hosts_overlay_multiboot_clustering_maps_keys_and_clicks_to_true_host_indices() {
+    let td = crate::store::TmpDir::new("tui-hosts-multiboot");
+    let cfg_path = td.0.join("config.toml");
+    // Separated 3-boot ("ws": arch=idx 1, win=idx 3, ubu=idx 5) interleaved with nas=idx 2 and rpi=idx 4.
+    std::fs::write(
+        &cfg_path,
+        "[hosts]\n\
+arch = { addr = \"100.64.0.10:7777\", machine = \"ws\" }\n\
+nas = \"100.64.0.20:7777\"\n\
+win = { addr = \"100.64.0.11:7777\", machine = \"ws\", disconnected = true }\n\
+rpi = \"100.64.0.30:7777\"\n\
+ubu = { addr = \"100.64.0.12:7777\", machine = \"ws\" }\n",
+    )
+    .unwrap();
+    let cfg = crate::config::load(Some(cfg_path.to_str().unwrap())).unwrap();
+    let mut st = State::new(&cfg);
+    st.persist_cfg = Some(cfg_path.clone());
+    st.hosts = vec![Host::new("local", "/nonexistent")];
+    st.hosts.extend(cfg.hosts.iter().cloned());
+    st.have_data = true;
+    // Mark ubu (idx 5) live in single-host view so it sorts first within the "ws" cluster!
+    st.host_i = 5;
+    let (a, _b) = crate::sys::LocalStream::pair().unwrap();
+    st.conn = Some(crate::proto::Conn::new(crate::proto::Stream::Local(a)));
+
+    st.open_hosts();
+    let rows = st.hosts_rows(0);
+    // Expected clustered visual order:
+    // row 0: local (idx 0)
+    // row 1: ubu   (idx 5, live, First)
+    // row 2: arch  (idx 1, enabled, Mid)
+    // row 3: win   (idx 3, disconnected, Last)
+    // row 4: nas   (idx 2)
+    // row 5: rpi   (idx 4)
+    let idxs: Vec<usize> = rows.iter().map(|r| r.idx).collect();
+    assert_eq!(idxs, vec![0, 5, 1, 3, 2, 4], "clustered visual rows");
+    assert_eq!(st.hosts_view.sel, 1, "starts on first remote visual row (ubu, idx 5)");
+
+    // Press `d` on visual row 1 -> must disconnect ubu (idx 5), NOT arch (idx 1)!
+    assert!(st.on_keys(b"d"));
+    assert!(st.hosts[5].disconnected, "ubu (idx 5) disconnected");
+    assert!(!st.hosts[1].disconnected, "arch (idx 1) untouched");
+    // Selection follows ubu (idx 5) to its new visual row within the cluster!
+    assert_eq!(st.hosts_selected_idx(), Some(5), "selection follows toggled host");
+
+    // Press `Enter` immediately -> reconnects ubu (idx 5) back!
+    assert!(st.on_keys(b"\r"));
+    assert!(!st.hosts[5].disconnected, "ubu (idx 5) reconnected");
+    assert_eq!(st.hosts_selected_idx(), Some(5));
+
+    // Render and click on visual row for `nas` (idx 2) -> toggles nas (idx 2) and selects nas's visual row!
+    let mut s = Screen::default();
+    s.resize(104, 24);
+    st.draw(&mut s);
+    let nas_hit = hit_of(&st, Act::HostToggle(2)).expect("nas click target");
+    assert!(click(&mut st, &mut s, nas_hit.x + 2, nas_hit.y));
+    assert!(st.hosts[2].disconnected, "click toggled nas (idx 2)");
+    assert!(!st.hosts[1].disconnected && !st.hosts[4].disconnected && !st.hosts[5].disconnected);
+    assert_eq!(st.hosts_selected_idx(), Some(2), "click moved visual selection to nas's row, not raw idx 2");
+
+    // Reconnect ubu as live and select it at visual row 1, then drop its liveness BEFORE redrawing:
+    // arch (idx 1) now sorts ahead of ubu (idx 5) in fresh hosts_rows(), yet pressing `d` must STILL
+    // act on the highlighted host ubu (idx 5), NOT arch (idx 1), and redraw keeps `▸` on ubu!
+    let (a2, _b2) = crate::sys::LocalStream::pair().unwrap();
+    st.host_i = 5;
+    st.conn = Some(crate::proto::Conn::new(crate::proto::Stream::Local(a2)));
+    st.hosts_select_host(5);
+    assert_eq!(st.hosts_view.sel, 1);
+    st.draw(&mut s);
+    // Drop liveness in background without redrawing first.
+    st.conn = None;
+    let reordered = st.hosts_rows(0);
+    assert_eq!(reordered[1].idx, 1, "arch moved into row 1 after ubu dropped");
+    assert_eq!(reordered[2].idx, 5, "ubu moved to row 2");
+    assert!(st.on_keys(b"d"));
+    assert!(st.hosts[5].disconnected, "pinned selection still disconnected ubu (idx 5)");
+    assert!(!st.hosts[1].disconnected, "arch (idx 1) was NOT accidentally disconnected");
+    assert_eq!(st.hosts_selected_idx(), Some(5));
+    st.draw(&mut s);
+    assert_eq!(st.hosts_view.sel, 3, "redraw keeps visual selection reconciled on ubu");
+}
+
 #[test]
 fn solo_panel_zoom_works_for_every_panel_and_preserves_panel_toggles() {
     let cfg = Config::default();

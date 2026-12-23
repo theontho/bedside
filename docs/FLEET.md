@@ -26,13 +26,16 @@ has the steps). `tab` and `shift-tab` step through the hosts in the TUI
 report command (`summary`, `export`, `ports`, `show`, `tail`) takes
 `--host` too.
 
-Two optional inline-table keys help with powered-off and dual-boot
+Two optional inline-table keys help with powered-off and multi-boot
 machines ([CONFIG.md](CONFIG.md#hosts)):
 
-- `machine = "NAME"` groups dual-boot OS profiles of the same physical
-  computer (such as Windows and Linux entries for one box). While one
-  sibling is live in the fleet view, any offline sibling is shown as
-  standby rather than broken and checked calmly every 5 minutes.
+- `machine = "NAME"` groups multi-boot OS profiles of the same physical
+  computer (2, 3, or more OSes sharing hardware). Siblings are clustered
+  together with a visual bracket/badge in both `H` hosts settings and the
+  fleet view. While one sibling is live in the fleet view, any offline
+  siblings stay in quiet paused standby (zero background probes) rather
+  than showing as broken; when the active OS drops or reboots, all
+  non-disconnected siblings wake immediately to detect the newly booted OS.
 - `disconnected = true` stops the TUI from connecting or auto-reconnecting
   to a host until you reconnect it manually (via `H` hosts settings, `D`
   on a picked host in fleet view, or `r` while viewing that host). Toggling
@@ -67,8 +70,9 @@ period view) and `Enter` opens it; `Enter` also opens the only host a
 filter leaves. The view keeps its own connections with backoff from 2 s doubling up to
 5 minutes plus up to a quarter jitter (so hosts lost together do not come
 back at once, and powered-off machines are not hammered every few
-seconds), and checks offline dual-boot siblings (`machine`) every 5
-minutes while a sibling is live. It connects on a thread (one per host at
+seconds). Offline multi-boot siblings (`machine`) stay paused with zero
+background probes while a sibling OS is live, and wake immediately if that
+active sibling drops so rebooting into another OS is picked up right away. It connects on a thread (one per host at
 a time), tries every address and fills the graphs with the last few
 minutes on connect. A host listed twice is shown once. In short panes the
 hosts sit side by side. Cards keep at least 5 rows; with more hosts than
@@ -76,14 +80,16 @@ fit the view scrolls by card rows and the footer counts the hosts above
 and below. Up to 256 hosts are shown; more are counted.
 
 Long-offline hosts (past the first few retries, at 16 s backoff), offline
-dual-boot siblings with a live `machine` partner, and manually disconnected
+multi-boot siblings with a live `machine` partner, and manually disconnected
 hosts fold into a 1-row compact offline strip above the footer (for
-example, `offline (2): lin-big (minipc on) · spare (disconnected)`) unless
+example, `offline (2): lin-big (minipc on) · spare (disconnected)`, or
+`offline (2): arch-box, ubu-box (win-box on)` for 3+ OSes) unless
 a collector copy is shown, a `/` filter is active (filters still match
 folded hosts), or folding would leave no visible hosts. Press `o` (or
-click the strip) to expand or fold them inline, and `r` to retry every
-non-disconnected offline host immediately (manually disconnected hosts
-stay off). Press `H` (also available from `?` help and the mobile touch
+click the strip) to expand or fold them inline (keeping multi-boot siblings
+clustered side-by-side with a visual connector and badge), and `r` to retry
+every non-disconnected, non-standby offline host immediately (manually
+disconnected hosts and paused standby siblings of a live host stay quiet). Press `H` (also available from `?` help and the mobile touch
 menu) to open the Hosts settings overlay, inspect every host's status, and
 disconnect or reconnect remote hosts (`Enter`/`Space` toggles, `d`
 disconnects, `c` reconnects, `r` retries offline, or click/tap a row);
@@ -92,7 +98,7 @@ disconnects, `c` reconnects, `r` retries offline, or click/tap a row);
 When the cards do not fit, the view shows a table instead, one line per
 host: a state dot, its number (`1`-`9` open it), state (showing `!ZFS`,
 `!RAID`, `!SMRT`, `!UV` or `!THRM` in warning colour when a live host reports
-an alert, `other` for a dual-boot standby sibling, `disc` for a manually
+an alert, `other` for a multi-boot standby sibling, `disc` for a manually
 disconnected host, and sorting alerting hosts above healthy ones under state sort `s`),
 CPU, memory, power (showing `GPU 29W` in the table and `↯GPU 29W` on cards
 when only discrete GPU board power is measured, never presenting GPU-only
