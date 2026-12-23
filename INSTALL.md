@@ -47,6 +47,15 @@ Each release also has the `.deb` and `.rpm` files for installing by hand.
 With Homebrew, `brew services start bedside` runs the daemon; elsewhere
 `bedside service enable` installs and starts it as a user service.
 
+## Upgrading
+
+Upgrade the clients and daemon together, and restart any open TUIs. They
+still speak protocol 4, but clients through 0.5.0 can mistake a full daemon's
+`E Full` at hello for an authentication failure and retry slowly. If the
+local diagnostic connection is available instead, a 0.5.0 TUI can report a
+closed connection and retry every second until a slot opens. Updated clients
+recognize both cases and the local TUI keeps sampling while it retries.
+
 ## Download a release
 
 [Releases](https://github.com/theontho/bedside/releases) have a prebuilt

@@ -360,6 +360,16 @@ pub fn mono_ns() -> u64 {
     clock_ns(libc::CLOCK_MONOTONIC)
 }
 
+/// Monotonic time excluding suspend, for measuring output stalls.
+pub fn awake_ns() -> u64 {
+    #[cfg(target_os = "macos")]
+    return clock_ns(libc::CLOCK_UPTIME_RAW);
+    #[cfg(windows)]
+    return crate::win::awake_ns();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    mono_ns()
+}
+
 /// How long the machine has been suspended since it booted, in nanoseconds:
 /// a clock that goes on in suspend less one that stops.
 pub fn asleep_ns() -> u64 {

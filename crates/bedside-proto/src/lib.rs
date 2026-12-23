@@ -303,6 +303,8 @@ pub mod err {
     /// `u` when the daemon could not write its config file (or the result
     /// would not load); nothing was changed
     pub const SAVE_FAILED: &str = "SaveFailed";
+    /// admission refused: the daemon or a connection quota is full
+    pub const FULL: &str = "Full";
     /// the daemon's system failed the request: no randomness for a
     /// challenge (`a`), no socket table to read (`t`)
     pub const SYS: &str = "Sys";

@@ -333,6 +333,10 @@ impl FHost {
                 self.reconnect_at_ns = 0;
                 self.state = HostState::Version(daemon);
             }
+            Some(Err(ConnError::Server(bedside_client::ServerError::Full))) => {
+                self.schedule();
+                self.why = "daemon is full".into();
+            }
             Some(Err(_)) => self.schedule(),
         }
         true
@@ -1957,6 +1961,21 @@ pub(crate) mod tests {
         tx.send(Ok(Conn::new(proto::Stream::Local(a)))).expect("the first attempt's receiver is still there");
         assert!(!f.tick() && f.hosts[0].conn.is_none());
         assert_eq!(std::io::Read::read(&mut b, &mut [0u8; 8]).unwrap(), 0, "closed, nothing sent");
+    }
+
+    #[test]
+    fn fleet_full_does_not_reset_backoff() {
+        let mut f = Fleet::new(&hosts(&[("a", "127.0.0.1:1")]));
+        let h = &mut f.hosts[0];
+        for wait in [1000, 2000, 4000, 8000, 10000, 10000] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.opener = Opener::fake(rx);
+            tx.send(Err(ConnError::Server(bedside_client::ServerError::Full))).unwrap();
+            assert!(h.finish_connect());
+            assert_eq!(h.backoff_ms, wait);
+            assert_eq!(h.why, "daemon is full");
+            assert_eq!(h.state, HostState::Down);
+        }
     }
 
     /// Hosts lost in the same instant do not all come back in one.

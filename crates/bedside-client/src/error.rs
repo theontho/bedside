@@ -168,6 +168,7 @@ impl fmt::Display for ConnError {
             ConnError::Closed => f.write_str("the daemon closed the connection"),
             ConnError::Exited(st) => write!(f, "the connection command ended ({st})"),
             ConnError::Corrupt { what } => write!(f, "Corrupt ({what})"),
+            ConnError::Server(ServerError::Full) => f.write_str("daemon is full"),
             ConnError::Server(s) => write!(f, "server error: {s}"),
             ConnError::Auth(_) => f.write_str("auth failed"),
             ConnError::Version { daemon } if *daemon < bedside_proto::VERSION => write!(
@@ -309,6 +310,8 @@ pub enum ServerError {
     /// `SaveFailed`: the daemon could not write its config file (`u`);
     /// nothing changed
     SaveFailed,
+    /// `Full`: no client slot available at hello
+    Full,
     /// a name not listed above: at most 200 characters of it, without
     /// control characters
     Other(String),
@@ -325,6 +328,7 @@ impl ServerError {
             err::LOCAL_ONLY => ServerError::LocalOnly,
             err::RELOAD_FAILED => ServerError::ReloadFailed,
             err::SYS => ServerError::Sys,
+            err::FULL => ServerError::Full,
             err::SAVE_FAILED => ServerError::SaveFailed,
             other => ServerError::Other(clean(other)),
         }
@@ -340,6 +344,7 @@ impl ServerError {
             ServerError::LocalOnly => err::LOCAL_ONLY,
             ServerError::ReloadFailed => err::RELOAD_FAILED,
             ServerError::Sys => err::SYS,
+            ServerError::Full => err::FULL,
             ServerError::SaveFailed => err::SAVE_FAILED,
             ServerError::Other(s) => s,
         }

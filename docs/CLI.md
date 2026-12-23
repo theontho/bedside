@@ -289,8 +289,12 @@ retention or delete its data unless asked.
 Fields may be added; a consumer should ignore those it does not know. A
 number that is not known is `null`. Times are Unix seconds.
 
-`status --json` (exit status as `status`: 0 when a daemon answered, else
-1):
+`status` can still report the holders of a full daemon's slots on a trusted
+local connection. It retries briefly if the diagnostic connection is busy.
+If that fails, look for `connection refused (Full)` in the daemon log.
+
+`status --json` (exit status as `status`: 0 when a daemon answered with
+INFO, including `clients.full=1` on the diagnostic connection, else 1):
 
 | Field | |
 |---|---|
@@ -298,7 +302,7 @@ number that is not known is `null`. Times are Unix seconds.
 | `running` | a daemon accepted the connection on `socket` |
 | `answered` | it gave its info; false also for a daemon of another protocol version |
 | `error` | why not |
-| `info` | the daemon's info, every key and value as strings (docs/PROTOCOL.md) |
+| `info` | the daemon's info, every key and value as strings; trusted local clients see slot usage and leading local PIDs in `info.clients` (docs/PROTOCOL.md) |
 | `data_dir`, `wal_bytes` | the store read here, and its open hour's size |
 | `storage` | `limit_bytes` (`null`: no limit), `limit_auto`, `bytes`, `steady_bytes`, and `tiers`: `tier` (`raw`, `1m`, `15m`), `files`, `bytes`, `bytes_per_day`, `oldest`, `retention_s`, `budget_bytes`, `goes_back_days`, `set` (by hand). `null` when nothing is on disk, or this build cannot read it |
 | `collector` | with a collector: per host `host`, `configured`, `pulled`, `until`, `files`, `bytes`, `error` |

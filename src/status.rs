@@ -27,7 +27,26 @@ struct Status {
 
 fn ask(cfg: &Config) -> Status {
     let socket = cfg.socket.clone();
-    match crate::proto::open(&socket) {
+    // A retrying TUI may be using the one local diagnostic connection.
+    // Only retry an explicit Full; absence and other errors are final.
+    let mut opened = proto::open(&socket);
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+    while opened.as_ref().is_err_and(proto::is_full_error) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let retry = proto::connect_timeout(&socket, Some(left)).and_then(|stream| {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            bedside_client::auth::handshake(proto::Conn::new(stream), None, Some(left)).map_err(io::Error::from)
+        });
+        if retry.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::TimedOut) {
+            break;
+        }
+        opened = retry;
+    }
+    match opened {
         Ok(mut cn) => {
             #[cfg(windows)]
             let socket = match cn.stream() {
@@ -44,8 +63,12 @@ fn ask(cfg: &Config) -> Status {
         Err(e) => Status {
             socket,
             denied: cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied,
-            running: crate::proto::is_version_error(&e),
-            error: Some(e.to_string()),
+            running: proto::is_version_error(&e) || proto::is_full_error(&e),
+            error: Some(if proto::is_full_error(&e) {
+                format!("{e}; see the daemon log for 'connection refused (Full)' and the leading client PIDs")
+            } else {
+                e.to_string()
+            }),
             info: None,
         },
     }
@@ -274,7 +297,7 @@ fn storage_note(daemon_info: Option<&str>) -> Option<String> {
 /// (as SIGHUP does; the request is refused over TCP).
 pub fn reload(cfg: &Config) -> io::Result<()> {
     let mut cn = crate::proto::open_exact(&cfg.socket).map_err(|e| {
-        if crate::proto::is_version_error(&e) {
+        if proto::is_version_error(&e) || proto::is_full_error(&e) {
             io::Error::new(e.kind(), format!("{}: {e}", cfg.socket))
         } else {
             io::Error::new(e.kind(), format!("no daemon on {}: {e}", cfg.socket))
@@ -309,17 +332,20 @@ pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Res
     let explicit_system = proto::system_pipe(&cfg.socket);
     #[cfg(unix)]
     let explicit_system = false;
-    // a daemon of another version runs there: neither ask it nor write
+    // A busy or incompatible daemon runs there: neither ask it nor write
     // its config file behind its back
     if let Err(e) = &opened
-        && (crate::proto::is_version_error(e) || explicit_system)
+        && (proto::is_version_error(e) || proto::is_full_error(e) || explicit_system)
     {
         return Err(io::Error::new(e.kind(), format!("{}: {e}", cfg.socket)));
     }
     if let Ok(mut cn) = opened {
         let mut b = Vec::new();
         proto::empty_frame(&mut b, proto::req::INFO);
-        let info = cn.request(&b, resp::INFO, crate::proto::ms(3000)).unwrap_or_default();
+        let info = cn.request(&b, resp::INFO, proto::ms(3000)).map_err(|e| io::Error::other(format!("storage: {}", proto::conn_why(&e))))?;
+        if proto::diagnostic_info(&info) {
+            return Err(io::Error::other("storage: daemon is full"));
+        }
         let serves = proto::info::Info::parse(&info).serves_storage_cfg();
         if explicit_system && !serves {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "storage: AdminRequired"));
