@@ -125,6 +125,12 @@ pub const BATT_W: &str = "batt.w";
 pub const AC: &str = "ac";
 /// CPU temperature: °C (scale 1)
 pub const T_CPU: &str = "t.cpu";
+/// Efficiency cluster CPU temperature (when per-core `t.c.N` is absent): °C (scale 1)
+pub const T_CPU_E: &str = "t.cpu.e";
+/// Performance cluster CPU temperature (when per-core `t.c.N` is absent): °C (scale 1)
+pub const T_CPU_P: &str = "t.cpu.p";
+/// Super / prime cluster CPU temperature (when per-core `t.c.N` is absent): °C (scale 1)
+pub const T_CPU_S: &str = "t.cpu.s";
 /// NPU temperature: °C (scale 1)
 pub const T_NPU: &str = "t.npu";
 /// processes (scale 1)
@@ -644,6 +650,9 @@ mod tests {
             ("wifi.cca", "%"),
             // Temperatures & Fans
             (T_CPU, "°C"),
+            (T_CPU_E, "°C"),
+            (T_CPU_P, "°C"),
+            (T_CPU_S, "°C"),
             ("t.nvme0", "°C"),
             ("t.sda", "°C"),
             ("t.ssd", "°C"),
@@ -910,6 +919,9 @@ mod tests {
             ("pi.uv", SeriesGroup::Power),
             // Temperature
             (T_CPU, SeriesGroup::Temperature),
+            (T_CPU_E, SeriesGroup::Temperature),
+            (T_CPU_P, SeriesGroup::Temperature),
+            (T_CPU_S, SeriesGroup::Temperature),
             ("t.nvme0", SeriesGroup::Temperature),
             ("t.ssd", SeriesGroup::Temperature),
             ("t.batt", SeriesGroup::Temperature),

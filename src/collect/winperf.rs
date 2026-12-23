@@ -181,6 +181,9 @@ struct ZoneReading {
     raw: String,
     group: &'static str,
     label: String,
+    /// 0-based hardware CPU cluster index when ACPI `_STR` names a
+    /// `"CPU Cluster N"` zone, used to aggregate `t.cpu.{e,p,s}`.
+    cpu_cluster: Option<usize>,
     temp: f64,
     /// The zone has reported two different temperatures since it was first
     /// read, so it is a live sensor rather than a frozen firmware value.
@@ -205,6 +208,7 @@ pub(super) struct Readings {
     extra_watts: [Option<f64>; EXTRA_RAILS.len()],
     ids: [Option<u32>; RAILS.len()],
     temp_id: Option<u32>,
+    cluster_temp_ids: [Option<u32>; 3],
     npu_temp_id: Option<u32>,
     thermal_id: Option<u32>,
 }
@@ -249,6 +253,34 @@ impl Readings {
     #[cfg(test)]
     pub(super) fn npu_temp(&self) -> Option<f64> {
         self.npu_temp
+    }
+
+    /// Hottest active CPU cluster thermal zone per tier `[E, P, S]`, matched
+    /// against `clusters.cluster_tiers` using ACPI `_STR` `"CPU Cluster N"`
+    /// indices. Multiple hardware clusters sharing a tier (e.g. Snapdragon X2
+    /// Elite's two P-core clusters `TZ1` and `TZ2`) take the maximum. Rejects
+    /// duplicate ACPI leaf names across zones so an unrelated zone sharing a
+    /// leaf NameSeg never contributes to a tier reading.
+    pub(super) fn cluster_temps(&self, clusters: &super::winsensors::CpuClusters) -> [Option<f64>; 3] {
+        if clusters.cluster_tiers.is_empty() {
+            return [None; 3];
+        }
+        let mut max = [None::<f64>; 3];
+        for (zi, z) in self.zones.iter().enumerate() {
+            let Some(ci) = z.cpu_cluster else { continue };
+            let seg = super::winsensors::acpi_zone_seg(&z.raw);
+            if self.zones.iter().enumerate().any(|(oj, other)| oj != zi && super::winsensors::acpi_zone_seg(&other.raw) == seg) {
+                continue;
+            }
+            let idx = match clusters.cluster_tiers.get(ci).copied().flatten() {
+                Some(b'E') => 0,
+                Some(b'P') => 1,
+                Some(b'S') => 2,
+                _ => continue,
+            };
+            max[idx] = Some(max[idx].map_or(z.temp, |m| m.max(z.temp)));
+        }
+        max
     }
 
     /// Mean actual frequency (MHz) per cluster tier `[E, P, S]` from the latest
@@ -301,11 +333,13 @@ impl Readings {
                     let z = &mut self.zones[nz];
                     if z.raw != name {
                         let seg = super::winsensors::acpi_zone_seg(name);
-                        let (group, label) = super::winsensors::friendly_acpi_zone(name, self.acpi.names.get(&seg).map(String::as_str));
+                        let acpi_str = self.acpi.names.get(&seg).map(String::as_str);
+                        let (group, label) = super::winsensors::friendly_acpi_zone(name, acpi_str);
                         z.raw.clear();
                         z.raw.push_str(name);
                         z.group = group;
                         z.label = label;
+                        z.cpu_cluster = super::winsensors::acpi_cpu_cluster_index(acpi_str);
                         z.varied = false;
                     } else if z.temp != c {
                         z.varied = true;
@@ -432,6 +466,19 @@ impl Readings {
         for (i, &(_, series, _)) in RAILS.iter().enumerate() {
             if let Some(w) = self.watts[i] {
                 s.set_f(*self.ids[i].get_or_insert_with(|| reg.add(series, 10)), 10, w);
+            }
+        }
+    }
+
+    /// Record honest per-cluster CPU temperatures (`t.cpu.e`, `t.cpu.p`, `t.cpu.s`)
+    /// when ACPI `_STR` exposes `"CPU Cluster N"` thermal zones matching distinct
+    /// heterogeneous hardware clusters.
+    pub(super) fn record_cluster_temps(&mut self, clusters: &super::winsensors::CpuClusters, reg: &mut Registry, s: &mut Sample) {
+        const NAMES: [&str; 3] = ["t.cpu.e", "t.cpu.p", "t.cpu.s"];
+        for (i, temp) in self.cluster_temps(clusters).into_iter().enumerate() {
+            if let Some(t) = temp {
+                let id = *self.cluster_temp_ids[i].get_or_insert_with(|| reg.add(NAMES[i], 1));
+                s.set_f(id, 1, t);
             }
         }
     }
@@ -565,8 +612,12 @@ pub(crate) mod native {
 
         pub(in crate::collect) fn sample(&mut self, readings: &mut Readings, on_battery: bool, medium_tick: bool) -> Option<f64> {
             if self.rates.is_some() || self.zones.is_some() {
-                if medium_tick && let Some(q) = &mut self.zones {
-                    q.sample(readings, on_battery);
+                if medium_tick {
+                    if let Some(q) = &mut self.zones {
+                        q.sample(readings, on_battery);
+                    } else {
+                        readings.clear_zones();
+                    }
                 }
                 return self.rates.as_mut()?.sample(readings, on_battery);
             }
@@ -943,6 +994,7 @@ mod tests {
             leading_e: 6,
             types: "EEEEEEPPPPPPSSSSSS".into(),
             core_keys: (0..18u8).map(|lp| (0u16, lp)).collect(),
+            cluster_tiers: vec![Some(b'E'), Some(b'P'), Some(b'S')],
         };
         let cmhz = r.cluster_mhz(&clusters);
         assert!(cmhz[0].is_some() && cmhz[1].is_some() && cmhz[2].is_some(), "expected E/P/S MHz: {cmhz:?}");
@@ -983,6 +1035,7 @@ mod tests {
             leading_e: 6,
             types: "EEEEEEPPPPPPSSSSSS".into(),
             core_keys: (0..18u8).map(|lp| (0u16, lp)).collect(),
+            cluster_tiers: vec![Some(b'E'), Some(b'P'), Some(b'S')],
         });
         assert_eq!(
             [&hybrid[0], &hybrid[5], &hybrid[6], &hybrid[12], &hybrid[17]],
@@ -1171,5 +1224,106 @@ mod tests {
         assert_eq!(reg.find("t.cpu"), None);
         assert_eq!(reg.find("t.npu"), None);
         assert_eq!(reg.find("thermal"), None);
+    }
+
+    #[test]
+    fn cpu_cluster_temps_from_zenbook_fixtures_and_edge_cases() {
+        // Real Zenbook A14 (Snapdragon X2 Elite X2E88100): 6 E (Cluster 0 / TZ0)
+        // + 6 P (Cluster 1 / TZ1) + 6 P (Cluster 2 / TZ2).
+        let x2_clusters = crate::collect::winsensors::CpuClusters {
+            is_efficiency: (0..18).map(|i| i < 6).collect(),
+            leading_e: 6,
+            types: "EEEEEEPPPPPPPPPPPP".into(),
+            core_keys: (0..18u8).map(|lp| (0u16, lp)).collect(),
+            cluster_tiers: vec![Some(b'E'), Some(b'P'), Some(b'P')],
+        };
+        let mut names = BTreeMap::new();
+        names.insert("TZ0".into(), "CPU Cluster 0 Thermal Zone".into());
+        names.insert("TZ1".into(), "CPU Cluster 1 Thermal Zone".into());
+        names.insert("TZ2".into(), "CPU Cluster 2 Thermal Zone".into());
+        names.insert("TZ37".into(), "SOC CPU".into());
+        names.insert("TZ33".into(), "U5000(CPU)".into());
+        let mut r = Readings::with_acpi_zones(crate::collect::winsensors::AcpiThermalZones { names: names.clone(), ..Default::default() });
+        r.update(FIRST, ORDER, false);
+        r.update(SECOND, ORDER, false);
+
+        let tz = |seg: &str| r.zones.iter().find(|z| super::super::winsensors::acpi_zone_seg(&z.raw) == seg).map(|z| z.temp).unwrap();
+        let (tz0, tz1, tz2) = (tz("TZ0"), tz("TZ1"), tz("TZ2"));
+        let ct = r.cluster_temps(&x2_clusters);
+        assert_eq!(ct[0], Some(tz0), "E cluster must map to TZ0");
+        assert_eq!(ct[1], Some(tz1.max(tz2)), "P cluster must take max(TZ1, TZ2)");
+        assert_eq!(ct[2], None, "X2 Elite has no S tier");
+
+        let (mut reg, mut s) = (Registry::new(), Sample::new());
+        r.record(&mut reg, &mut s);
+        r.record_cluster_temps(&x2_clusters, &mut reg, &mut s);
+        let e_id = reg.find("t.cpu.e").unwrap();
+        let p_id = reg.find("t.cpu.p").unwrap();
+        assert_eq!(s.get(e_id), tz0.round() as i64);
+        assert_eq!(s.get(p_id), tz1.max(tz2).round() as i64);
+        assert_eq!(reg.find("t.cpu.s"), None);
+        assert_eq!(reg.find("t.c.0"), None, "must never fabricate per-core t.c.N from cluster zones");
+
+        // clear_zones() drops cluster temps immediately so registered series read MISSING on the next sample
+        r.clear_zones();
+        assert_eq!(r.cluster_temps(&x2_clusters), [None, None, None]);
+        s.reset(reg.count(), 2);
+        r.record(&mut reg, &mut s);
+        r.record_cluster_temps(&x2_clusters, &mut reg, &mut s);
+        assert_eq!(s.get(e_id), crate::series::MISSING);
+        assert_eq!(s.get(p_id), crate::series::MISSING);
+
+        // Duplicate ACPI leaf segments (e.g. \_SB.TZ0 colliding with \_TZ.TZ0) are excluded
+        // from tier attribution without hiding raw sensors.
+        let mut r_dup = Readings::with_acpi_zones(crate::collect::winsensors::AcpiThermalZones { names: names.clone(), ..Default::default() });
+        zone_tick(&mut r_dup, &[(r"\_SB.TZ0", 3082, 100, 0), (r"\_TZ.TZ0", 3500, 100, 0), (r"\_SB.TZ1", 3152, 100, 0)]);
+        assert_eq!(r_dup.cluster_temps(&x2_clusters)[0], None, "ambiguous leaf TZ0 must not feed t.cpu.e");
+        assert!((r_dup.cluster_temps(&x2_clusters)[1].unwrap() - 42.05).abs() < 0.01);
+        assert_eq!(r_dup.zones.len(), 3, "raw zones remain visible in Sensors");
+
+        // Synthetic edge cases: 3-tier E/P/S, multiple P clusters taking max, out-of-bounds cluster ignored
+        let mut r3 = Readings::with_acpi_zones(crate::collect::winsensors::AcpiThermalZones {
+            names: [
+                ("TZ0".into(), "CPU Cluster 0 Thermal Zone".into()),
+                ("TZ1".into(), "CPU Cluster 1 Thermal Zone".into()),
+                ("TZ2".into(), "CPU Cluster 2 Thermal Zone".into()),
+                ("TZ9".into(), "CPU Cluster 9 Thermal Zone".into()),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        zone_tick(&mut r3, &[(r"\_SB.TZ0", 3082, 100, 0), (r"\_SB.TZ1", 3142, 100, 0), (r"\_SB.TZ2", 3282, 100, 0), (r"\_SB.TZ9", 3400, 100, 0)]);
+        // With X2 clusters [E, P, P]: P takes max(41.05, 55.05) = 55.05, TZ9 ignored
+        let ct_x2 = r3.cluster_temps(&x2_clusters);
+        assert!((ct_x2[0].unwrap() - 35.05).abs() < 0.01);
+        assert!((ct_x2[1].unwrap() - 55.05).abs() < 0.01);
+        assert_eq!(ct_x2[2], None);
+        // With 3-tier clusters [E, P, S]
+        let tri = crate::collect::winsensors::CpuClusters { cluster_tiers: vec![Some(b'E'), Some(b'P'), Some(b'S')], ..Default::default() };
+        let ct_tri = r3.cluster_temps(&tri);
+        assert!((ct_tri[0].unwrap() - 35.05).abs() < 0.01);
+        assert!((ct_tri[1].unwrap() - 41.05).abs() < 0.01);
+        assert!((ct_tri[2].unwrap() - 55.05).abs() < 0.01);
+
+        // Missing cluster zones: only E present -> P stays None (never fabricated)
+        let mut r_partial = Readings::with_acpi_zones(crate::collect::winsensors::AcpiThermalZones { names: names.clone(), ..Default::default() });
+        zone_tick(&mut r_partial, &[(r"\_SB.TZ0", 3102, 100, 0)]);
+        assert!(r_partial.cluster_temps(&x2_clusters)[0].is_some());
+        assert_eq!(r_partial.cluster_temps(&x2_clusters)[1], None);
+
+        // Non-heterogeneous CPU (homogeneous x86 like win-minipc) -> always None
+        assert_eq!(r3.cluster_temps(&crate::collect::winsensors::CpuClusters::default()), [None, None, None]);
+
+        // Shared-LLC hybrid CPU (Intel Hybrid with cluster_tiers = [None]) -> always None
+        let shared_llc = crate::collect::winsensors::CpuClusters { cluster_tiers: vec![None], ..Default::default() };
+        assert_eq!(r3.cluster_temps(&shared_llc), [None, None, None]);
+
+        // Generic / single-zone x86 host without "CPU Cluster N" _STR -> never matches
+        let mut r_x86 = Readings::with_acpi_zones(crate::collect::winsensors::AcpiThermalZones {
+            names: [("TZ00".into(), "CPU Thermal Zone".into()), ("TZ10".into(), "Thermal Zone".into())].into(),
+            ..Default::default()
+        });
+        zone_tick(&mut r_x86, &[(r"\_TZ.TZ00", 3232, 100, 0), (r"\_TZ.TZ10", 3100, 100, 0)]);
+        assert_eq!(r_x86.cluster_temps(&x2_clusters), [None, None, None]);
     }
 }
