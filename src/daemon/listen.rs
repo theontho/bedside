@@ -4,7 +4,9 @@ use super::Daemon;
 use super::conn::*;
 use crate::auth::{self, Mode};
 use crate::proto::{self, resp};
-use crate::sys::{AsRawFd, LocalListener, RawFd};
+use crate::sys::LocalListener;
+#[cfg(unix)]
+use crate::sys::{AsRawFd, RawFd};
 use crate::{elog, sys};
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, TcpListener};

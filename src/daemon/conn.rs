@@ -660,6 +660,7 @@ pub(super) fn sweep_at(clients: &mut [Client], now: u64, awake: u64) {
 #[cfg(test)]
 mod tests {
     use super::super::Daemon;
+    #[cfg(unix)]
     use super::super::listen::*;
     use super::*;
     use crate::daemon::tests::*;
