@@ -238,32 +238,70 @@ pub fn simple8b_encode(out: &mut Vec<u8>, vals: &[u64]) -> usize {
     words
 }
 
+/// Unpack `COUNT` values of constant width `BITS` from a Simple-8b word into
+/// `dst` (which must have length >= `COUNT`). Constant parameters let LLVM
+/// unroll the shifts and bit-extracts into straight-line instructions.
+#[inline(always)]
+fn unpack_full<const COUNT: usize, const BITS: u32>(word: u64, dst: &mut [u64]) {
+    let mask = (1u64 << BITS) - 1;
+    let dst = &mut dst[..COUNT];
+    let mut w = word;
+    for o in dst {
+        *o = w & mask;
+        w >>= BITS;
+    }
+}
+
 /// Decode exactly `out.len()` values from `nwords` words read from `r`.
 pub fn simple8b_decode(r: &mut Reader, nwords: usize, out: &mut [u64]) -> Result<(), Corrupt> {
+    let bytes = r.take(nwords.checked_mul(8).ok_or(Corrupt)?)?;
+    let (chunks, _) = bytes.as_chunks::<8>();
     let mut i = 0;
-    for _ in 0..nwords {
-        let word = r.u64le()?;
+    for &ch in chunks {
+        let word = u64::from_le_bytes(ch);
         let sel = (word >> 60) as usize;
-        let n = SEL_COUNT[sel];
-        let take = n.min(out.len() - i);
-        if take == 0 {
+        let rem = out.len() - i;
+        if rem == 0 {
             return Err(Corrupt);
         }
+        let n = SEL_COUNT[sel];
         if sel < 2 {
-            if n > out.len() - i {
+            if n > rem {
                 return Err(Corrupt);
             }
             out[i..i + n].fill(0);
+            i += n;
+            continue;
+        }
+        if rem >= n {
+            let dst = &mut out[i..];
+            match sel {
+                2 => unpack_full::<60, 1>(word, dst),
+                3 => unpack_full::<30, 2>(word, dst),
+                4 => unpack_full::<20, 3>(word, dst),
+                5 => unpack_full::<15, 4>(word, dst),
+                6 => unpack_full::<12, 5>(word, dst),
+                7 => unpack_full::<10, 6>(word, dst),
+                8 => unpack_full::<8, 7>(word, dst),
+                9 => unpack_full::<7, 8>(word, dst),
+                10 => unpack_full::<6, 10>(word, dst),
+                11 => unpack_full::<5, 12>(word, dst),
+                12 => unpack_full::<4, 15>(word, dst),
+                13 => unpack_full::<3, 20>(word, dst),
+                14 => unpack_full::<2, 30>(word, dst),
+                _ => dst[0] = word & SEL_MASK[15],
+            }
+            i += n;
         } else {
             let bits = SEL_BITS[sel];
             let mask = SEL_MASK[sel];
             let mut w = word;
-            for o in &mut out[i..i + take] {
+            for o in &mut out[i..i + rem] {
                 *o = w & mask;
                 w >>= bits;
             }
+            i += rem;
         }
-        i += take;
     }
     if i != out.len() {
         return Err(Corrupt);
@@ -430,10 +468,9 @@ pub fn decode_column(r: &mut Reader, out: &mut [i64], u: &mut Vec<u64>) -> Resul
     if nruns == 0 || nruns > out.len() as u64 + 1 {
         return Err(Corrupt);
     }
-    let mut pos = 0usize;
-    let mut present = true;
-    let mut npresent = 0usize;
     let all_present = nruns == 1;
+    let runs_reader = r.clone();
+    let mut npresent = 0usize;
     if all_present {
         let run = r.varint()?;
         if run != out.len() as u64 {
@@ -441,13 +478,14 @@ pub fn decode_column(r: &mut Reader, out: &mut [i64], u: &mut Vec<u64>) -> Resul
         }
         npresent = out.len();
     } else {
+        let mut pos = 0usize;
+        let mut present = true;
         for _ in 0..nruns {
             let run = r.varint()?;
             if run > (out.len() - pos) as u64 {
                 return Err(Corrupt);
             }
             let n = run as usize;
-            out[pos..pos + n].fill(if present { 0 } else { MISSING });
             if present {
                 npresent += n;
             }
@@ -460,7 +498,11 @@ pub fn decode_column(r: &mut Reader, out: &mut [i64], u: &mut Vec<u64>) -> Resul
     }
     let mode = r.byte()?;
     if mode == Mode::Empty as u8 {
-        return if npresent == 0 { Ok(()) } else { Err(Corrupt) };
+        if npresent != 0 {
+            return Err(Corrupt);
+        }
+        out.fill(MISSING);
+        return Ok(());
     }
     if npresent == 0 {
         return Err(Corrupt);
@@ -470,10 +512,14 @@ pub fn decode_column(r: &mut Reader, out: &mut [i64], u: &mut Vec<u64>) -> Resul
         if all_present {
             out.fill(c);
         } else {
-            for o in out.iter_mut() {
-                if *o != MISSING {
-                    *o = c;
-                }
+            let mut rr = runs_reader;
+            let mut pos = 0usize;
+            let mut present = true;
+            for _ in 0..nruns {
+                let n = rr.varint()? as usize;
+                out[pos..pos + n].fill(if present { c } else { MISSING });
+                pos += n;
+                present = !present;
             }
         }
         return Ok(());
@@ -487,12 +533,24 @@ pub fn decode_column(r: &mut Reader, out: &mut [i64], u: &mut Vec<u64>) -> Resul
     u.clear();
     u.resize(npresent, 0);
     decode_values(r, mode, u)?;
-    let mut j = 0;
-    for o in out.iter_mut() {
-        if *o != MISSING {
-            *o = u[j] as i64;
-            j += 1;
+    // Replay the validated presence runs in a single contiguous write pass:
+    // avoids zeroing present slots beforehand and eliminates the per-slot branch.
+    let mut rr = runs_reader;
+    let mut pos = 0usize;
+    let mut j = 0usize;
+    let mut present = true;
+    for _ in 0..nruns {
+        let n = rr.varint()? as usize;
+        if present {
+            for (o, &v) in out[pos..pos + n].iter_mut().zip(&u[j..j + n]) {
+                *o = v as i64;
+            }
+            j += n;
+        } else {
+            out[pos..pos + n].fill(MISSING);
         }
+        pos += n;
+        present = !present;
     }
     Ok(())
 }
@@ -626,6 +684,47 @@ mod tests {
         let mut out = vec![0u64; 1000];
         simple8b_decode(&mut Reader::new(&b), n, &mut out).unwrap();
         assert_eq!(vals, out);
+    }
+
+    #[test]
+    fn simple8b_all_selectors_and_tails() {
+        for sel in 0..16usize {
+            let count = SEL_COUNT[sel];
+            let mask = SEL_MASK[sel];
+            // Test full word, multi-word, and partial tail lengths for every selector.
+            let lens: &[usize] = if sel < 2 { &[count, count * 2] } else { &[1, count.saturating_sub(1).max(1), count, count + 1, count * 2 + 3] };
+            for &len in lens {
+                let vals: Vec<u64> = (0..len)
+                    .map(|i| {
+                        if sel < 2 {
+                            0
+                        } else if i == 0 {
+                            mask
+                        } else {
+                            (i as u64).wrapping_mul(2654435761) & mask
+                        }
+                    })
+                    .collect();
+                let mut b = Vec::new();
+                let nw = simple8b_encode(&mut b, &vals);
+                let mut out = vec![u64::MAX; len];
+                let mut r = Reader::new(&b);
+                simple8b_decode(&mut r, nw, &mut out).unwrap();
+                assert_eq!(r.rest(), 0);
+                assert_eq!(out, vals, "sel={sel} len={len}");
+            }
+        }
+        // Corrupt: zero-run selector exceeding remaining output length must fail.
+        let mut bad = Vec::new();
+        bad.u64le(0u64 << 60); // 240 zeros
+        let mut short = vec![0u64; 100];
+        assert_eq!(simple8b_decode(&mut Reader::new(&bad), 1, &mut short), Err(Corrupt));
+        // Corrupt: extra word past output length must fail.
+        let mut extra = Vec::new();
+        extra.u64le((15u64 << 60) | 7);
+        extra.u64le((15u64 << 60) | 8);
+        let mut one = [0u64; 1];
+        assert_eq!(simple8b_decode(&mut Reader::new(&extra), 2, &mut one), Err(Corrupt));
     }
 
     #[test]

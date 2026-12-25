@@ -116,9 +116,44 @@ impl QueryResult {
         self.start = start;
         self.nb = nb;
         for sr in &mut self.series {
+            sr.aggs.clear();
             sr.aggs.resize(nb, Agg::default());
-            sr.aggs[..nb].fill(Agg::default());
         }
+    }
+
+    /// Reuse this `QueryResult`'s `Vec<SeriesResult>` and per-series `Vec<Agg>`
+    /// allocations for a fresh query with `names`, `[start, end)`, `step`, and
+    /// `tier` (resetting every series' `scale` to 0 and clearing every bucket).
+    pub fn reuse(&mut self, names: &[&str], start: i64, end: i64, step: u32, tier: &str) {
+        let step = step.max(1);
+        let nb = bucket_count(start, end, step as i64);
+        self.start = start;
+        self.step = step;
+        self.nb = nb;
+        self.tier.clear();
+        self.tier.push_str(tier);
+        self.series.truncate(names.len());
+        for (sr, &name) in self.series.iter_mut().zip(names) {
+            if sr.name != name {
+                sr.name.clear();
+                sr.name.push_str(name);
+            }
+            sr.scale = 0;
+            sr.aggs.clear();
+            sr.aggs.resize(nb, Agg::default());
+        }
+        for &name in &names[self.series.len()..] {
+            self.series.push(SeriesResult { name: name.to_string(), scale: 0, aggs: vec![Agg::default(); nb] });
+        }
+    }
+
+    /// Release all per-series bucket allocations (e.g. when a daemon goes idle).
+    pub fn clear_and_shrink(&mut self) -> usize {
+        let freed: usize = self.series.iter().map(|s| s.aggs.capacity() * std::mem::size_of::<Agg>()).sum();
+        self.series = Vec::new();
+        self.tier = String::new();
+        self.nb = 0;
+        freed
     }
 
     /// Add raw slots (e.g. the in-memory open chunk) into the buckets.
@@ -139,17 +174,17 @@ impl QueryResult {
         let to_scale = s.scale;
         let iv = interval as i64;
         for (i, v) in vals.enumerate() {
-            if v == MISSING || v == i32::MIN as i64 {
-                continue;
-            }
             let t = start.saturating_add((i as i64).saturating_mul(iv));
-            if t < rstart || t >= end {
+            if t >= end {
+                break;
+            }
+            if v == MISSING || v == i32::MIN as i64 || t < rstart {
                 continue;
             }
             let Some(off) = t.checked_sub(rstart) else { continue };
-            let b = off.div_euclid(step);
+            let b = off / step;
             if b >= nb {
-                continue;
+                break;
             }
             let a = &mut s.aggs[b as usize];
             a.add_raw(if same_scale { v } else { rescale(v, scale, to_scale) });

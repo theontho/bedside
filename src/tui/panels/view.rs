@@ -1,0 +1,584 @@
+use super::*;
+
+impl PanelState {
+    /// A key for the boxes; true when handled. Sort keys the host does not
+    /// offer do nothing (they are not shown either).
+    pub fn on_key(&mut self, k: u8, info: &Info) -> bool {
+        if self.filter_edit {
+            return self.on_filter_key(k);
+        }
+        if k == b'U' {
+            self.units_mode = !self.units_mode;
+            self.scroll = 0;
+            if self.units_mode {
+                self.detail = false;
+                self.cancel_prompt();
+            }
+            return true;
+        }
+        if k == b'V' {
+            self.hist_sort = 3;
+            self.scroll = 0;
+            return true;
+        }
+        if let Some(i) = SORT_KEYS.iter().position(|&sk| sk == k) {
+            let key = procs::KEYS[i];
+            match key {
+                Key::Cpu => self.hist_sort = 0,
+                Key::Mem => self.hist_sort = 1,
+                Key::Disk => self.hist_sort = 2,
+                _ => {}
+            }
+            if !has_key(info, key) {
+                return false;
+            }
+            if self.key == key {
+                self.reverse = !self.reverse;
+            } else {
+                self.key = key;
+                self.reverse = false;
+            }
+            self.scroll = 0;
+            self.p_req_ns = 0;
+            return true;
+        }
+        match k {
+            b'/' => {
+                self.filter_edit = true;
+                self.cancel_prompt();
+                self.p_req_ns = 0;
+                true
+            }
+            b' ' => {
+                self.paused = !self.paused;
+                if !self.paused {
+                    self.p_req_ns = 0;
+                }
+                true
+            }
+            b'u' => {
+                self.sticky = !self.sticky;
+                true
+            }
+            b't' => {
+                self.tree = !self.tree;
+                if self.tree {
+                    self.grouped = false;
+                    self.selected_group = None;
+                }
+                self.scroll = 0;
+                self.p_req_ns = 0;
+                true
+            }
+            b'G' => {
+                self.grouped = !self.grouped;
+                if self.grouped {
+                    self.tree = false;
+                    self.selected_pid = None;
+                    self.cancel_prompt();
+                } else {
+                    self.selected_group = None;
+                }
+                self.detail = false;
+                self.scroll = 0;
+                self.p_req_ns = 0;
+                true
+            }
+            b'%' => {
+                self.mem_pct = !self.mem_pct;
+                true
+            }
+            b'o' => {
+                self.scope_mine = !self.scope_mine;
+                self.scroll = 0;
+                self.p_req_ns = 0;
+                true
+            }
+            b'H' => {
+                self.hide_kernel = !self.hide_kernel;
+                self.scroll = 0;
+                self.p_req_ns = 0;
+                true
+            }
+            b'x' => {
+                if self.grouped
+                    && let Some(ref g) = self.selected_group
+                {
+                    if !self.expanded_groups.remove(g) {
+                        self.expanded_groups.insert(g.clone());
+                    }
+                    return true;
+                }
+                if self.tree
+                    && let Some(pid) = self.selected_pid
+                {
+                    if !self.collapsed.remove(&pid) {
+                        self.collapsed.insert(pid);
+                    }
+                    return true;
+                }
+                false
+            }
+            b'\r' | b'\n' => {
+                if self.grouped {
+                    if self.selected_group.is_none() {
+                        if let Some(g) = self.view_line_groups.get(self.scroll).or_else(|| self.view_groups.first()) {
+                            self.selected_group = Some(g.clone());
+                            self.detail = true;
+                            return true;
+                        }
+                        return false;
+                    }
+                    self.detail = !self.detail;
+                    return true;
+                }
+                if self.selected_pid.is_none() {
+                    if let Some(&pid) = self.view_pids.get(self.scroll).or_else(|| self.view_pids.first()) {
+                        self.selected_pid = Some(pid);
+                        self.detail = true;
+                        return true;
+                    }
+                    return false;
+                }
+                self.detail = !self.detail;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Move selection cursor if a row is selected, else scroll the list by `n`.
+    pub fn scroll_by(&mut self, n: isize) {
+        if self.grouped {
+            if let Some(ref sg) = self.selected_group
+                && !self.view_groups.is_empty()
+            {
+                let cur = self.view_groups.iter().position(|g| g == sg).unwrap_or(0);
+                let next = (cur as isize + n).clamp(0, (self.view_groups.len() - 1) as isize) as usize;
+                self.selected_group = Some(self.view_groups[next].clone());
+                let line = self.view_group_lines.get(next).copied().unwrap_or(next);
+                if line < self.scroll {
+                    self.scroll = line;
+                } else if self.visible > 0 && line >= self.scroll + self.visible {
+                    self.scroll = line + 1 - self.visible;
+                }
+                return;
+            }
+            let max = self.max_scroll() as isize;
+            self.scroll = (self.scroll as isize + n).clamp(0, max) as usize;
+            self.p_req_ns = 0;
+            return;
+        }
+        if let Some(pid) = self.selected_pid
+            && !self.view_pids.is_empty()
+        {
+            let cur = self.view_pids.iter().position(|&p| p == pid).unwrap_or(self.scroll.min(self.view_pids.len() - 1));
+            let next = (cur as isize + n).clamp(0, (self.view_pids.len() - 1) as isize) as usize;
+            self.selected_pid = Some(self.view_pids[next]);
+            if next < self.scroll {
+                self.scroll = next;
+            } else if self.visible > 0 && next >= self.scroll + self.visible {
+                self.scroll = next + 1 - self.visible;
+            }
+            return;
+        }
+        let max = self.max_scroll() as isize;
+        self.scroll = (self.scroll as isize + n).clamp(0, max) as usize;
+        self.p_req_ns = 0;
+    }
+
+    pub(super) fn total(&self) -> usize {
+        if self.grouped || self.custom_view_len {
+            return self.view_len;
+        }
+        if self.narrowed() || self.tree {
+            return self.view_pids.len();
+        }
+        self.hdr.procs.saturating_sub(self.hdr.unreadable).max(self.rows.len())
+    }
+
+    pub(super) fn max_scroll(&self) -> usize {
+        if self.grouped || self.custom_view_len {
+            return self.total().saturating_sub(self.visible);
+        }
+        self.total().min(self.rows.len().max(MAX_ROWS)).saturating_sub(self.visible)
+    }
+
+    /// The open question or menu about the selected process, in at most `w`
+    /// columns where a shorter form does.
+    pub(super) fn prompt(&self, w: usize) -> Option<super::super::SBuf<64>> {
+        if let Some((pid, act)) = self.kill_confirm {
+            return Some(sf!(64, "{} {pid}? y/n", act.label()));
+        }
+        if let Some((pid, name)) = &self.sig_edit {
+            let full = sf!(64, "{pid}: signal (name or number): {name}_");
+            return Some(if ulen(&full) <= w { full } else { sf!(64, "{pid}: signal {name}_") });
+        }
+        let pid = self.sig_menu?;
+        let full = sf!(64, "{pid}: {}", procs::MENU.0);
+        #[cfg(not(windows))]
+        let short = [procs::MENU.0, "1trm 2kil 3hup 4int 5stp 6cnt 0oth +/-n"];
+        #[cfg(windows)]
+        let short = [procs::MENU.0];
+        #[cfg(not(windows))]
+        let least = "1trm 2kil 3hup 4int 5stp 6cnt +/-n";
+        #[cfg(windows)]
+        let least = "1end 2susp 3res +/-pri";
+        if ulen(&full) <= w {
+            return Some(full);
+        }
+        Some(sf!(64, "{}", short.into_iter().find(|m| ulen(m) <= w).unwrap_or(least)))
+    }
+
+    /// Why the list is empty.
+    pub(super) fn nothing_shown(&self) -> super::super::SBuf<64> {
+        if Pattern::new(&self.filter).is_bad() {
+            return sf!(64, "not a regular expression: {}", cut(&self.filter, 36));
+        }
+        match self.partial_total_procs() {
+            _ if !self.narrowed() => sf!(64, "no readable processes"),
+            Some(tot) if self.find_names => sf!(64, "no match in the names of {tot} processes"),
+            Some(tot) => sf!(64, "no match in the top {} of {tot} processes", self.top_rows()),
+            None => sf!(64, "no matching processes"),
+        }
+    }
+
+    /// What is shown depends on rows that may not have been received.
+    pub(super) fn selects(&self) -> bool {
+        self.narrowed() || self.tree || self.reverse || self.grouped
+    }
+
+    /// The top rows received (without those from below them).
+    pub(super) fn top_rows(&self) -> usize {
+        self.rows.len().saturating_sub(self.extra)
+    }
+
+    /// Only some of the rows are shown: a filter, or a kind left out.
+    pub(super) fn narrowed(&self) -> bool {
+        !self.filter.is_empty() || self.scope_mine || self.hide_kernel
+    }
+
+    /// Readable processes reported by the daemon when strictly greater than
+    /// the rows received: a filter, the tree, the reversed order and the
+    /// groups then work on the top rows only, and the box says so.
+    pub(super) fn partial_total_procs(&self) -> Option<usize> {
+        let readable = self.hdr.procs.saturating_sub(self.hdr.unreadable);
+        (!self.rows.is_empty() && readable > self.top_rows()).then_some(readable)
+    }
+
+    /// The local user's name (the scope filter compares row users to it).
+    pub(super) fn me(&mut self) -> &str {
+        if self.me.is_empty() {
+            self.me = procs::my_user();
+        }
+        &self.me
+    }
+
+    /// The inspector refresh for the detail card: local host only, every
+    /// 2 s while the card is open; dropped otherwise.
+    pub fn refresh_inspect(&mut self, local: bool) {
+        if self.grouped {
+            self.insp = None;
+            return;
+        }
+        let pid = match self.selected_pid {
+            Some(p) if self.detail && local => p,
+            _ => {
+                self.insp = None;
+                return;
+            }
+        };
+        let now = sys::mono_ns();
+        if self.insp.as_ref().is_some_and(|(p, t, _)| *p == pid && now.saturating_sub(*t) < INSPECT_EVERY_NS) {
+            return;
+        }
+        let d = procs::inspect(pid);
+        self.wake_rate = None;
+        if let Some(w) = d.idle_wakeups {
+            if let Some((pp, pw, pt)) = self.wake_prev
+                && pp == pid
+                && now > pt
+                && w >= pw
+            {
+                self.wake_rate = Some((w - pw) as f64 / ((now - pt) as f64 / 1e9));
+            }
+            self.wake_prev = Some((pid, w, now));
+        }
+        self.insp = Some((pid, now, d));
+    }
+
+    #[cfg(test)]
+    pub(super) fn build_view(&mut self) -> Vec<ViewRow<'_>> {
+        if self.scope_mine {
+            self.me();
+        }
+        Self::view_of(&self.rows, self, &btop::Ctx::DEFAULT)
+    }
+
+    #[cfg(test)]
+    pub(super) fn build_groups(&mut self) -> Vec<GroupRollup<'_>> {
+        if self.scope_mine {
+            self.me();
+        }
+        Self::groups_of(&self.rows, self, &btop::Ctx::DEFAULT)
+    }
+
+    /// Whether `r` is shown: the scope, `H` and the filter `pat`, which at
+    /// privacy 1 and above sees only what the screen shows (else typing
+    /// would tell what a hidden command line holds).
+    pub(super) fn shows(&self, r: &procs::Row, pat: &Pattern, cx: &btop::Ctx) -> bool {
+        if self.scope_mine && r.user != self.me || self.hide_kernel && is_kernel_thread(r) {
+            return false;
+        }
+        pat.is_empty()
+            || pat.is_match(&cx.program(&r.name, &r.args))
+            || cx.privacy == 0 && (pat.is_match(&r.args) || pat.is_match(&r.user))
+            || !r.cgroup.is_empty() && pat.is_match(&cx.cgroup(&r.cgroup))
+            || pat.is_match(&sf!(16, "{}", r.pid))
+    }
+
+    /// Roll up filtered processes by Linux cgroup/unit label when present,
+    /// falling back to program/app name on macOS, Windows, and ungrouped
+    /// Linux processes. Aggregates CPU, memory, disk, net, watts, GPU %,
+    /// VRAM, threads, time, and totals; sorts by `pv.key` (with `reverse`
+    /// and `sticky`).
+    pub(super) fn groups_of<'r>(rows: &'r [procs::Row], pv: &PanelState, cx: &btop::Ctx) -> Vec<GroupRollup<'r>> {
+        let pat = Pattern::new(&pv.filter);
+        let mut by_key: HashMap<(bool, &str), usize, sys::FastBuildHasher> = HashMap::default();
+        let mut groups: Vec<GroupRollup<'r>> = Vec::new();
+        let mut e12_by_name: Vec<HashMap<&str, f64, sys::FastBuildHasher>> = Vec::new();
+        let mut sleep_sets: Vec<Vec<&str>> = Vec::new();
+
+        for r in rows {
+            if !pv.shows(r, &pat, cx) {
+                continue;
+            }
+            let (is_cgroup, key_str) = if !r.cgroup.is_empty() {
+                (true, r.cgroup.as_str())
+            } else if !r.bundle.is_empty() {
+                (false, r.bundle.as_str())
+            } else if !r.name.is_empty() {
+                (false, r.name.as_str())
+            } else {
+                (false, "?")
+            };
+            let gi = if let Some(&idx) = by_key.get(&(is_cgroup, key_str)) {
+                idx
+            } else {
+                let idx = groups.len();
+                by_key.insert((is_cgroup, key_str), idx);
+                groups.push(GroupRollup {
+                    id: GroupId { is_cgroup, key: key_str.to_string() },
+                    agg: procs::Row {
+                        name: key_str.to_string(),
+                        cgroup: if is_cgroup { key_str.to_string() } else { String::new() },
+                        args: r.args.clone(),
+                        ..Default::default()
+                    },
+                    count: 0,
+                    members: Vec::new(),
+                });
+                e12_by_name.push(HashMap::default());
+                sleep_sets.push(Vec::new());
+                idx
+            };
+            let g = &mut groups[gi];
+            g.count += 1;
+            g.members.push(r);
+            let a = &mut g.agg;
+            add_usage(a, r);
+            if !r.user.is_empty() {
+                if a.user.is_empty() {
+                    a.user.push_str(&r.user);
+                } else if a.user != r.user && a.user != "multi" {
+                    a.user.clear();
+                    a.user.push_str("multi");
+                }
+            }
+            if let Some(e) = r.e12 {
+                let slot = e12_by_name[gi].entry(r.name.as_str()).or_insert(0.0);
+                if e > *slot {
+                    *slot = e;
+                }
+            }
+            if !r.sleep.is_empty() {
+                for code in r.sleep.split(',') {
+                    if !code.is_empty() && !sleep_sets[gi].contains(&code) {
+                        sleep_sets[gi].push(code);
+                    }
+                }
+            }
+        }
+
+        for (gi, g) in groups.iter_mut().enumerate() {
+            if !e12_by_name[gi].is_empty() {
+                g.agg.e12 = Some(e12_by_name[gi].values().sum());
+            }
+            if !sleep_sets[gi].is_empty() {
+                g.agg.sleep = sleep_sets[gi].join(",");
+            }
+            g.members.sort_unstable_by(|a, b| {
+                let (ra, rb) = (row_rank(a, pv.key), row_rank(b, pv.key));
+                if ra != rb {
+                    return rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal);
+                }
+                a.pid.cmp(&b.pid)
+            });
+        }
+
+        if pv.sticky && !pv.view_groups.is_empty() {
+            let pos: HashMap<&GroupId, usize, sys::FastBuildHasher> = pv.view_groups.iter().enumerate().map(|(i, id)| (id, i)).collect();
+            groups.sort_by_key(|g| pos.get(&g.id).copied().unwrap_or(usize::MAX));
+        } else {
+            groups.sort_unstable_by(|a, b| {
+                let (ra, rb) = (row_rank(&a.agg, pv.key), row_rank(&b.agg, pv.key));
+                if ra != rb {
+                    return rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal);
+                }
+                b.count.cmp(&a.count).then_with(|| a.id.key.cmp(&b.id.key)).then_with(|| b.id.is_cgroup.cmp(&a.id.is_cgroup))
+            });
+            if pv.reverse {
+                groups.reverse();
+            }
+        }
+        groups
+    }
+
+    /// The rows of `pv` (`rows`, borrowed apart so the view outlives other
+    /// borrows of the state) after the filter, the scope (`me()` looked up
+    /// before), and the tree or the order. Rows are copied only to add a
+    /// collapsed subtree's totals.
+    pub(super) fn view_of<'r>(rows: &'r [procs::Row], pv: &PanelState, cx: &btop::Ctx) -> Vec<ViewRow<'r>> {
+        let pat = Pattern::new(&pv.filter);
+        // the rows shown, in order
+        let mut order: Vec<usize> = (0..rows.len()).filter(|&i| pv.shows(&rows[i], &pat, cx)).collect();
+        if pv.sticky && !pv.view_pids.is_empty() {
+            let pos: HashMap<i32, usize, sys::FastBuildHasher> = pv.view_pids.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+            order.sort_by_key(|&i| pos.get(&rows[i].pid).copied().unwrap_or(usize::MAX));
+        } else if pv.reverse {
+            order.reverse();
+        }
+        if pv.tree {
+            // what a filter looks for is never inside a folded row
+            let none = HashSet::new();
+            return Tree::view(rows, &order, if pat.is_empty() { &pv.collapsed } else { &none });
+        }
+        order.into_iter().map(|i| ViewRow { row: Cow::Borrowed(&rows[i]), prefix: String::new(), collapsed_n: 0, has_children: false }).collect()
+    }
+}
+
+/// Deepest level drawn as a tree; what is below starts again at the left.
+pub(super) const TREE_DEPTH: usize = 32;
+
+/// The process tree being laid out.
+pub(super) struct Tree<'r, 'a> {
+    pub(super) rows: &'r [procs::Row],
+    /// the children of each row, in order
+    pub(super) kids: Vec<Vec<usize>>,
+    pub(super) collapsed: &'a HashSet<i32>,
+    pub(super) seen: Vec<bool>,
+    pub(super) out: Vec<ViewRow<'r>>,
+}
+
+impl<'r> Tree<'r, '_> {
+    /// The rows `order` as a tree, siblings in that order. A row whose
+    /// parent is not among them hangs on the nearest ancestor that is, and
+    /// each row comes exactly once, also when parents form a circle (pids
+    /// used again while the list was read).
+    pub(super) fn view(rows: &'r [procs::Row], order: &[usize], collapsed: &HashSet<i32>) -> Vec<ViewRow<'r>> {
+        let by_pid: HashMap<i32, usize, sys::FastBuildHasher> = rows.iter().enumerate().map(|(i, r)| (r.pid, i)).collect();
+        let mut shown = vec![false; rows.len()];
+        for &i in order {
+            shown[i] = true;
+        }
+        let parent = |i: usize| {
+            let mut at = i;
+            for _ in 0..rows.len() {
+                at = *by_pid.get(&rows[at].ppid).filter(|&&p| p != at && p != i)?;
+                if shown[at] {
+                    return Some(at);
+                }
+            }
+            None
+        };
+        let mut t = Tree { rows, kids: vec![Vec::new(); rows.len()], collapsed, seen: vec![false; rows.len()], out: Vec::with_capacity(order.len()) };
+        let mut roots = Vec::new();
+        for &i in order {
+            match parent(i) {
+                Some(p) => t.kids[p].push(i),
+                None => roots.push(i),
+            }
+        }
+        // then what no root reaches: below TREE_DEPTH, or in a circle
+        for i in roots.into_iter().chain(order.iter().copied()) {
+            if !t.seen[i] {
+                t.walk(i, "", "", 0);
+            }
+        }
+        t.out
+    }
+
+    /// Row `i` behind `prefix`, then its children behind `below`.
+    pub(super) fn walk(&mut self, i: usize, prefix: &str, below: &str, depth: usize) {
+        self.seen[i] = true;
+        let kids: Vec<usize> = self.kids[i].iter().copied().filter(|&k| !self.seen[k]).collect();
+        let mut row = Cow::Borrowed(&self.rows[i]);
+        let mut collapsed_n = 0;
+        if !kids.is_empty() && self.collapsed.contains(&row.pid) {
+            let mut todo = kids.clone();
+            while let Some(k) = todo.pop() {
+                if !std::mem::replace(&mut self.seen[k], true) {
+                    collapsed_n += 1;
+                    add_usage(row.to_mut(), &self.rows[k]);
+                    todo.extend(&self.kids[k]);
+                }
+            }
+        }
+        self.out.push(ViewRow { row, prefix: prefix.to_string(), collapsed_n, has_children: !kids.is_empty() });
+        if collapsed_n > 0 || depth == TREE_DEPTH {
+            return;
+        }
+        for (n, &k) in kids.iter().enumerate() {
+            // reached through a circle meanwhile
+            if self.seen[k] {
+                continue;
+            }
+            let (branch, under) = if n + 1 == kids.len() { ("└─", "  ") } else { ("├─", "│ ") };
+            self.walk(k, &format!("{below}{branch}"), &format!("{below}{under}"), depth + 1);
+        }
+    }
+}
+
+/// Add what `r` uses to `sum`: everything a group or a folded subtree shows
+/// as one number.
+pub(super) fn add_usage(sum: &mut procs::Row, r: &procs::Row) {
+    let add = |to: &mut Option<f64>, v: Option<f64>| {
+        if let Some(v) = v {
+            *to = Some(to.unwrap_or(0.0) + v);
+        }
+    };
+    add(&mut sum.cpu, r.cpu);
+    add(&mut sum.mem, r.mem);
+    add(&mut sum.rd, r.rd);
+    add(&mut sum.wr, r.wr);
+    add(&mut sum.rx, r.rx);
+    add(&mut sum.tx, r.tx);
+    add(&mut sum.watts, r.watts);
+    add(&mut sum.time, r.time);
+    add(&mut sum.rdtot, r.rdtot);
+    add(&mut sum.wrtot, r.wrtot);
+    add(&mut sum.rxtot, r.rxtot);
+    add(&mut sum.txtot, r.txtot);
+    add(&mut sum.gpu, r.gpu);
+    if let Some(v) = r.gpu_mem {
+        sum.gpu_mem = Some(sum.gpu_mem.unwrap_or(0).saturating_add(v));
+    }
+    sum.threads = sum.threads.saturating_add(r.threads);
+}
+
+/// A Linux kernel thread: kthreadd (pid 2) or a child of it. They have no
+/// memory of their own, which tells them from a container's pid 2 and from
+/// other systems' processes.
+pub(super) fn is_kernel_thread(r: &procs::Row) -> bool {
+    (r.pid == 2 || r.ppid == 2) && r.mem.unwrap_or(0.0) == 0.0 && r.args.is_empty()
+}

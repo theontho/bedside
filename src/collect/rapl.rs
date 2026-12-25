@@ -789,7 +789,7 @@ mod tests {
         std::fs::write(&file, "").unwrap();
         let mut r = Rapl::new_inactive();
         let t0 = 5 * S + 37_000_000;
-        r.use_helpers(vec![file.clone()], t0);
+        r.use_helpers(vec![file], t0);
         assert_eq!(r.mode, Mode::None);
         assert!(r.sigs[0].is_some());
         // as Linux::sample does: rescan when now - last >= 60 s, with that now

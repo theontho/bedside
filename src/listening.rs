@@ -19,11 +19,18 @@
 //!   (`bedside macos-helper`, its `S` query) every process is.
 //! - Windows: `GetExtendedTcpTable` and `GetExtendedUdpTable` (iphlpapi),
 //!   which give every socket's owning pid.
+#[cfg(target_os = "linux")]
+use crate::sys::FastBuildHasher;
 use bedside_proto::listening::{EnvStatus, Listener, Listening, Proto};
 #[cfg(target_os = "linux")]
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::rc::Rc;
+
+#[cfg(target_os = "linux")]
+type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+#[cfg(target_os = "linux")]
+type FastSet<T> = HashSet<T, FastBuildHasher>;
 
 /// A socket as the OS lists it, before its process is looked up.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,10 +77,10 @@ pub struct Collector {
     proc_root: String,
     /// inode → (pid, fd) of each process holding it, from the last walk
     #[cfg(target_os = "linux")]
-    owners: HashMap<u64, Vec<(u32, u32)>>,
+    owners: FastMap<u64, Vec<(u32, u32)>>,
     /// inodes the last walk found no process for
     #[cfg(target_os = "linux")]
-    orphans: HashSet<u64>,
+    orphans: FastSet<u64>,
     #[cfg(target_os = "linux")]
     walked_ns: u64,
     /// processes whose descriptors the last walk could not read
@@ -100,9 +107,9 @@ impl Collector {
             #[cfg(target_os = "linux")]
             proc_root: "/proc".into(),
             #[cfg(target_os = "linux")]
-            owners: HashMap::new(),
+            owners: FastMap::default(),
             #[cfg(target_os = "linux")]
-            orphans: HashSet::new(),
+            orphans: FastSet::default(),
             #[cfg(target_os = "linux")]
             walked_ns: 0,
             #[cfg(target_os = "linux")]
@@ -333,12 +340,12 @@ impl Collector {
         let stale = self.walked_ns == 0 || now.saturating_sub(self.walked_ns) >= WALK_TTL_NS;
         let unknown = socks.iter().any(|s| s.inode != 0 && !self.owners.contains_key(&s.inode) && !self.orphans.contains(&s.inode));
         if stale || unknown || !self.owners_still_hold(&socks) {
-            let want: HashSet<u64> = socks.iter().map(|s| s.inode).filter(|&i| i != 0).collect();
+            let want: FastSet<u64> = socks.iter().map(|s| s.inode).filter(|&i| i != 0).collect();
             self.walk(&want);
             self.walked_ns = now;
         }
         let mut l = listing(self.unreadable, "procfs");
-        let mut meta: HashMap<u32, Meta> = HashMap::new();
+        let mut meta: FastMap<u32, Meta> = FastMap::default();
         for s in &socks {
             let holders = self.owners.get(&s.inode).map(Vec::as_slice).unwrap_or(&[]);
             if holders.is_empty() {
@@ -383,7 +390,7 @@ impl Collector {
     }
 
     /// Walk every process's descriptors for the inodes in `want`.
-    fn walk(&mut self, want: &HashSet<u64>) {
+    fn walk(&mut self, want: &FastSet<u64>) {
         self.walks += 1;
         self.owners.clear();
         self.orphans.clear();

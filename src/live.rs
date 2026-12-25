@@ -127,10 +127,10 @@ impl Db {
     }
 
     /// The samples in [start, end) bucketed by `step`, from memory.
-    pub fn query(&mut self, reg: &Registry, names: &[&str], start: i64, end: i64, step: u32) -> QueryResult {
-        let mut res = QueryResult::new(names, start, end, step, "raw");
+    pub fn query_into(&mut self, reg: &Registry, names: &[&str], start: i64, end: i64, step: u32, res: &mut QueryResult) {
+        res.reuse(names, start, end, step, "raw");
         if res.nb == 0 {
-            return res;
+            return;
         }
         // only the window before the last sample, whatever older slots hold
         let span = self.slots as i64 * self.interval as i64;
@@ -149,6 +149,11 @@ impl Db {
                 }
             }
         }
+    }
+
+    pub fn query(&mut self, reg: &Registry, names: &[&str], start: i64, end: i64, step: u32) -> QueryResult {
+        let mut res = QueryResult::new(&[], start, start, step, "raw");
+        self.query_into(reg, names, start, end, step, &mut res);
         res
     }
 }

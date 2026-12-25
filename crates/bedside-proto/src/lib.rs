@@ -138,6 +138,7 @@ pub mod auth;
 pub mod changes;
 pub mod codec;
 pub mod events;
+mod history;
 pub mod info;
 pub mod json;
 pub mod listening;
@@ -154,9 +155,12 @@ pub mod top_procs;
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime};
 
 use codec::{Corrupt, Put, Reader};
+pub use history::{Bucket, BucketStats, RFrame, RSeries, TooLarge, align, decode_history, decode_history_into, history_frame, system_time, unix_secs};
 pub use query::{Agg, QueryResult, SeriesResult};
 
 /// Largest frame a daemon sends (length field; type and payload).
@@ -466,416 +470,6 @@ pub fn read_str16<'a>(r: &mut Reader<'a>) -> Result<&'a str, Corrupt> {
 /// `v` as an i32, clamped so that it never reads as [`NONE`].
 pub fn clamp32(v: i64) -> i32 {
     v.clamp(i32::MIN as i64 + 1, i32::MAX as i64) as i32
-}
-
-/// The header of a history answer: start, step, bucket count, tier,
-/// number of series.
-fn write_result_head(b: &mut Vec<u8>, res: &QueryResult) {
-    b.i64le(res.start);
-    b.u32le(res.step);
-    b.u32le(res.nb as u32);
-    str16(b, &res.tier);
-    b.u16le(res.series.len() as u16);
-}
-
-/// The history answer would not fit in a frame ([`MAX_FRAME`]):
-/// [`history_frame`] wrote nothing, and the daemon answers
-/// [`err::TOO_LARGE`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TooLarge;
-
-impl std::fmt::Display for TooLarge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(err::TOO_LARGE)
-    }
-}
-
-impl std::error::Error for TooLarge {}
-
-/// Answer a query (`c`): a `C` frame. Each series is str16 name (the
-/// request's raw bytes when given, so a name that is not UTF-8 is echoed
-/// back), u32 scale (0 goes out as 1), u32 len, then `len` bytes: for each
-/// bucket with data, varint count of empty buckets before it, varint n,
-/// svarint avg minus the previous such bucket's avg (0 before the first),
-/// svarint avg - min, svarint max - avg; then the varint count of trailing
-/// empty buckets, if any. After the last series, for each series in the same
-/// order: the seconds its buckets with data cover ([`RSeries::secs`]), as
-/// varint `k + 1`, varint count for a run of buckets whose seconds are `k * n`,
-/// or varint 0, varint seconds for one bucket.
-///
-/// [`check_query`] bounds a query by 16 bytes a bucket; packed buckets
-/// take a few bytes each, but a series of far-apart values can take up to
-/// 23. An answer that would still pass [`MAX_FRAME`] is not written: Err,
-/// and `b` is as it was.
-pub fn history_frame(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) -> Result<(), TooLarge> {
-    let at = begin(b, resp::COMPACT);
-    write_result_head(b, res);
-    for (i, s) in res.series.iter().enumerate() {
-        bytes16(b, raw.and_then(|r| r.get(i)).copied().unwrap_or(s.name.as_bytes()));
-        b.u32le(if s.scale == 0 { 1 } else { s.scale });
-        let len_at = b.len();
-        b.u32le(0);
-        let mut empty = 0u64;
-        let mut prev = 0i64;
-        for a in &s.aggs {
-            let bk = Bucket::of(a);
-            if bk.n <= 0 {
-                empty += 1;
-                continue;
-            }
-            b.varint(empty);
-            empty = 0;
-            b.varint(bk.n as u64);
-            let avg = bk.avg as i64;
-            b.svarint(avg - prev);
-            b.svarint(avg - bk.min as i64);
-            b.svarint(bk.max as i64 - avg);
-            prev = avg;
-        }
-        if empty > 0 {
-            b.varint(empty);
-        }
-        let len = (b.len() - len_at - 4) as u32;
-        b[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
-        if b.len() - at - 4 > MAX_FRAME as usize {
-            b.truncate(at);
-            return Err(TooLarge);
-        }
-    }
-    for s in &res.series {
-        write_secs(b, &s.aggs);
-    }
-    if b.len() - at - 4 > MAX_FRAME as usize {
-        b.truncate(at);
-        return Err(TooLarge);
-    }
-    end(b, at);
-    Ok(())
-}
-
-/// The seconds a bucket's samples cover, as [`RSeries::secs`] holds them.
-fn secs32(a: &Agg) -> u32 {
-    if a.n <= 0 { 0 } else { a.secs.clamp(0, u32::MAX as i64) as u32 }
-}
-
-/// The covered seconds of a series' buckets with data (see [`history_frame`]).
-fn write_secs(b: &mut Vec<u8>, aggs: &[Agg]) {
-    // buckets in a row whose seconds are this multiple of their n
-    let (mut k, mut count) = (0u64, 0u64);
-    let flush = |b: &mut Vec<u8>, k: u64, count: &mut u64| {
-        if *count > 0 {
-            b.varint(k + 1);
-            b.varint(std::mem::take(count));
-        }
-    };
-    for a in aggs.iter().filter(|a| a.n > 0) {
-        let (secs, n) = (secs32(a) as u64, Bucket::of(a).n as u64);
-        if !secs.is_multiple_of(n) {
-            flush(b, k, &mut count);
-            b.varint(0);
-            b.varint(secs);
-            continue;
-        }
-        if secs / n != k {
-            flush(b, k, &mut count);
-            k = secs / n;
-        }
-        count += 1;
-    }
-    flush(b, k, &mut count);
-}
-
-/// Read what [`write_secs`] wrote for `buckets`.
-fn read_secs(r: &mut Reader, buckets: &[Bucket]) -> Result<Vec<u32>, Corrupt> {
-    let mut out = vec![0u32; buckets.len()];
-    let (mut k, mut count) = (0u64, 0u64);
-    for (o, bk) in out.iter_mut().zip(buckets).filter(|(_, bk)| bk.n > 0) {
-        if count == 0 {
-            match r.varint()? {
-                0 => {
-                    *o = u32::try_from(r.varint()?).map_err(|_| Corrupt)?;
-                    continue;
-                }
-                v => (k, count) = (v - 1, r.varint()?),
-            }
-        }
-        count = count.checked_sub(1).ok_or(Corrupt)?;
-        *o = k.checked_mul(bk.n as u64).and_then(|s| u32::try_from(s).ok()).ok_or(Corrupt)?;
-    }
-    if count > 0 { Err(Corrupt) } else { Ok(out) }
-}
-
-/// One bucket of a history answer. Values are stored integers (real value
-/// = value / the series' scale); all three are [`NONE`] where `n` is 0.
-/// The wire format's fixed four numbers: [`RSeries::bucket`] reads one
-/// in real units.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Bucket {
-    /// raw samples in the bucket
-    pub n: i32,
-    /// the smallest value
-    pub min: i32,
-    /// the n-weighted mean, rounded
-    pub avg: i32,
-    /// the largest value
-    pub max: i32,
-}
-
-impl Bucket {
-    /// A query bucket as the wire carries it.
-    pub fn of(a: &Agg) -> Bucket {
-        match a.avg() {
-            None => Bucket { n: 0, min: NONE, avg: NONE, max: NONE },
-            Some(avg) => Bucket { n: a.n.min(i32::MAX as i64) as i32, min: clamp32(a.min), avg: clamp32(avg.round() as i64), max: clamp32(a.max) },
-        }
-    }
-}
-
-/// One series of a history answer. Later versions may add fields: build
-/// one with [`RSeries::new`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct RSeries {
-    /// the series name (docs/PROTOCOL.md, "Series")
-    pub name: String,
-    /// stored = real × scale
-    pub scale: u32,
-    /// the answer's `nb` buckets, stored integers
-    pub buckets: Vec<Bucket>,
-    /// the seconds the samples of each bucket cover, each sample counted at
-    /// the interval it was taken at ([`RSeries::covered`]); 0 for a bucket
-    /// without data, and empty when the daemon did not say
-    pub secs: Vec<u32>,
-}
-
-impl RSeries {
-    /// A series of these buckets (stored integers; real = stored / `scale`).
-    pub fn new(name: impl Into<String>, scale: u32, buckets: Vec<Bucket>) -> RSeries {
-        RSeries { name: name.into(), scale, buckets, secs: Vec::new() }
-    }
-
-    /// The seconds bucket i's samples cover; None without data, or when the
-    /// daemon did not say (an older one). A sampling interval longer than the
-    /// bucket covers more than the bucket's width.
-    pub fn covered(&self, i: usize) -> Option<u32> {
-        self.secs.get(i).copied().filter(|&s| s > 0)
-    }
-
-    /// Real value of bucket i's average, if it has data.
-    pub fn avg(&self, i: usize) -> Option<f64> {
-        let bk = self.buckets.get(i)?;
-        if bk.n <= 0 { None } else { Some(bk.avg as f64 / self.scale.max(1) as f64) }
-    }
-
-    /// Bucket i in real units (each value divided by the scale), if it has
-    /// data: how many samples, their smallest, mean and largest value.
-    pub fn bucket(&self, i: usize) -> Option<BucketStats> {
-        let bk = self.buckets.get(i)?;
-        if bk.n <= 0 {
-            return None;
-        }
-        let s = self.scale.max(1) as f64;
-        Some(BucketStats { n: bk.n as u32, min: bk.min as f64 / s, avg: bk.avg as f64 / s, max: bk.max as f64 / s })
-    }
-}
-
-/// One bucket of a history answer in real units ([`RSeries::bucket`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
-pub struct BucketStats {
-    /// raw samples in the bucket (more than 0)
-    pub n: u32,
-    /// the smallest value
-    pub min: f64,
-    /// the n-weighted mean
-    pub avg: f64,
-    /// the largest value
-    pub max: f64,
-}
-
-/// `[start, end)` widened to whole multiples of `step` seconds (`start`
-/// rounded down, `end` up; Unix time), so that the buckets of a history
-/// query fall on the same boundaries whenever it is asked: a bar chart
-/// that asks every few seconds keeps its bars still. A query's buckets
-/// start at its `start` exactly (docs/PROTOCOL.md, "Query semantics");
-/// the daemon does not align them. A step of 0 counts as 1.
-///
-/// ```
-/// assert_eq!(bedside_proto::align(1_000_007, 1_000_100, 60), (999_960, 1_000_140));
-/// assert_eq!(bedside_proto::align(-7, 5, 10), (-10, 10));
-/// ```
-pub fn align(start: i64, end: i64, step: u32) -> (i64, i64) {
-    let step = step.max(1) as i64;
-    let s = start.div_euclid(step).saturating_mul(step);
-    let e = end.div_euclid(step).saturating_mul(step);
-    let e = if e < end { e.saturating_add(step) } else { e };
-    (s, e)
-}
-
-/// Unix seconds as a [`SystemTime`] (times before 1970 too). A time past
-/// what the system's `SystemTime` holds (Windows: some 30,000 years, and
-/// none before 1601), which only a broken or hostile daemon sends, is
-/// [`UNIX_EPOCH`].
-pub fn system_time(t: i64) -> SystemTime {
-    let d = Duration::from_secs(t.unsigned_abs());
-    if t >= 0 { UNIX_EPOCH.checked_add(d) } else { UNIX_EPOCH.checked_sub(d) }.unwrap_or(UNIX_EPOCH)
-}
-
-/// A [`SystemTime`] as Unix seconds, rounded down (towards the past).
-pub fn unix_secs(t: SystemTime) -> i64 {
-    match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-        Err(e) => {
-            let d = e.duration();
-            let s = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
-            if d.subsec_nanos() > 0 { -s - 1 } else { -s }
-        }
-    }
-}
-
-/// A decoded history answer (`C`). Later versions may add fields: build
-/// one with [`RFrame::new`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct RFrame {
-    /// start of the first bucket, Unix seconds
-    pub start: i64,
-    /// bucket width, seconds
-    pub step: u32,
-    /// number of buckets in each series
-    pub nb: u32,
-    /// the storage tier the buckets came from (`raw`, `1m`, `15m`)
-    pub tier: String,
-    /// the series, in the order asked
-    pub series: Vec<RSeries>,
-}
-
-impl RFrame {
-    /// An answer of `nb` buckets of `step` seconds from `start` (Unix
-    /// seconds), from storage tier `tier`; each series should hold `nb`
-    /// buckets.
-    pub fn new(start: i64, step: u32, nb: u32, tier: impl Into<String>, series: Vec<RSeries>) -> RFrame {
-        RFrame { start, step, nb, tier: tier.into(), series }
-    }
-
-    /// The series named `name`.
-    pub fn find(&self, name: &str) -> Option<&RSeries> {
-        self.series.iter().find(|s| s.name == name)
-    }
-    /// Lookup closure over bucket i (real values).
-    pub fn at(&self, i: usize) -> impl Fn(&str) -> Option<f64> + '_ {
-        move |name| self.find(name).and_then(|s| s.avg(i))
-    }
-
-    /// The start of bucket i, Unix seconds (`start + i * step`; buckets
-    /// past `nb` are not checked).
-    pub fn bucket_start(&self, i: usize) -> i64 {
-        self.start.saturating_add((i as i64).saturating_mul(self.step as i64))
-    }
-
-    /// The start of bucket i as a [`SystemTime`].
-    pub fn bucket_time(&self, i: usize) -> SystemTime {
-        system_time(self.bucket_start(i))
-    }
-
-    /// The bucket width as a [`Duration`].
-    pub fn step_duration(&self) -> Duration {
-        Duration::from_secs(self.step as u64)
-    }
-
-    /// Each bucket of the series `name` with the time it starts: `nb`
-    /// items, None for a bucket without data; nothing when no series has
-    /// that name.
-    ///
-    /// ```
-    /// # let res = bedside_proto::QueryResult::new(&["cpu"], 60, 180, 60, "raw");
-    /// # let h = bedside_proto::RFrame::from_result(&res);
-    /// for (t, b) in h.buckets("cpu") {
-    ///     println!("{t:?}: {:?}", b.map(|b| (b.min, b.avg, b.max)));
-    /// }
-    /// ```
-    pub fn buckets<'a>(&'a self, name: &str) -> impl Iterator<Item = (SystemTime, Option<BucketStats>)> + 'a {
-        let s = self.find(name);
-        let n = if s.is_some() { self.nb as usize } else { 0 };
-        (0..n).map(move |i| (self.bucket_time(i), s.and_then(|s| s.bucket(i))))
-    }
-
-    /// Convert an in-process query result (the file fallback of the CLI).
-    pub fn from_result(res: &QueryResult) -> RFrame {
-        let series = res
-            .series
-            .iter()
-            .map(|s| RSeries {
-                name: s.name.clone(),
-                scale: if s.scale == 0 { 1 } else { s.scale },
-                buckets: s.aggs.iter().map(Bucket::of).collect(),
-                secs: s.aggs.iter().map(secs32).collect(),
-            })
-            .collect();
-        RFrame { start: res.start, step: res.step, nb: res.nb as u32, tier: res.tier.clone(), series }
-    }
-}
-
-/// Decode a history answer: a `C` payload, after the type byte (see
-/// [`history_frame`]).
-pub fn decode_history(payload: &[u8]) -> Result<RFrame, Corrupt> {
-    let mut r = Reader::new(payload);
-    let start = r.i64le()?;
-    let step = r.u32le()?;
-    let nb = r.u32le()?;
-    if nb as u64 > MAX_BUCKETS {
-        return Err(Corrupt);
-    }
-    let nb_us = nb as usize;
-    let tier = read_str16(&mut r)?.to_string();
-    let ns = r.u16le()?;
-    // gaps expand to empty buckets without costing wire bytes, so bound the
-    // total the way check_query bounds a query on the server: 16 bytes a
-    // bucket must fit in one frame
-    if ns as u64 * nb as u64 > MAX_FRAME as u64 / 16 {
-        return Err(Corrupt);
-    }
-    let mut series = Vec::with_capacity(ns as usize);
-    let empty = Bucket { n: 0, min: NONE, avg: NONE, max: NONE };
-    let i32_of = |v: Option<i64>| v.and_then(|v| i32::try_from(v).ok()).ok_or(Corrupt);
-    for _ in 0..ns {
-        let name = read_str16(&mut r)?.to_string();
-        let scale = r.u32le()?;
-        let len = r.u32le()? as usize;
-        let mut br = Reader::new(r.take(len)?);
-        let mut b = Vec::with_capacity(nb_us);
-        let mut prev = 0i64;
-        while b.len() < nb_us {
-            let gap = br.varint()?;
-            if gap > (nb_us - b.len()) as u64 {
-                return Err(Corrupt);
-            }
-            b.resize(b.len() + gap as usize, empty);
-            if b.len() == nb_us {
-                break;
-            }
-            let n = br.varint()?;
-            if n == 0 || n > i32::MAX as u64 {
-                return Err(Corrupt);
-            }
-            let avg = i32_of(prev.checked_add(br.svarint()?))?;
-            let min = i32_of((avg as i64).checked_sub(br.svarint()?))?;
-            let max = i32_of((avg as i64).checked_add(br.svarint()?))?;
-            prev = avg as i64;
-            b.push(Bucket { n: n as i32, min, avg, max });
-        }
-        if br.rest() != 0 {
-            return Err(Corrupt);
-        }
-        series.push(RSeries { name, scale, buckets: b, secs: Vec::new() });
-    }
-    // an older daemon leaves them out
-    if r.rest() > 0 {
-        for s in &mut series {
-            s.secs = read_secs(&mut r, &s.buckets)?;
-        }
-    }
-    Ok(RFrame { start, step, nb, tier, series })
 }
 
 /// A history query frame (`c`): i64 start, i64 end, u32 step, u16 n,
@@ -1572,5 +1166,63 @@ mod tests {
             hex(&c2),
             "5d00000043e8030000000000000a000000080000000200316d030003006370750a0000000f00000001034e54340301b0ffffff0f00000208006d656d2e75736564010000000600000000010e000007010078010000000100000008020101010101"
         );
+    }
+
+    #[test]
+    fn decode_history_into_reuses_buffers_across_shapes() {
+        let mut res = QueryResult::new(&["cpu", "mem.used"], 1000, 1060, 10, "raw");
+        res.series[0].scale = 10;
+        res.series[0].aggs[0].add_raw(42);
+        res.series[0].aggs[0].add_secs(1);
+        res.series[1].scale = 1;
+        res.series[1].aggs[3].add_raw(100);
+        res.series[1].aggs[3].add_secs(1);
+        let mut f1 = Vec::new();
+        history_frame(&mut f1, &res, None).unwrap();
+
+        let mut frame = RFrame::new(0, 1, 0, "", Vec::new());
+        decode_history_into(&f1[5..], &mut frame).unwrap();
+        assert_eq!(frame, decode_history(&f1[5..]).unwrap());
+
+        // Reuse the same QueryResult and RFrame with a different series count and bucket count
+        res.reuse(&["cpu"], 2000, 2120, 10, "1m");
+        res.series[0].scale = 10;
+        res.series[0].aggs[1].add_raw(75);
+        res.series[0].aggs[1].add_raw(85);
+        res.series[0].aggs[1].add_secs(2);
+        let mut f2 = Vec::new();
+        history_frame(&mut f2, &res, None).unwrap();
+        decode_history_into(&f2[5..], &mut frame).unwrap();
+        assert_eq!(frame, decode_history(&f2[5..]).unwrap());
+
+        // Grow series count back up
+        res.reuse(&["a", "b", "c"], 3000, 3030, 10, "raw");
+        res.series[2].scale = 1;
+        res.series[2].aggs[2].add_raw(9);
+        res.series[2].aggs[2].add_secs(1);
+        let mut f3 = Vec::new();
+        history_frame(&mut f3, &res, None).unwrap();
+        decode_history_into(&f3[5..], &mut frame).unwrap();
+        assert_eq!(frame, decode_history(&f3[5..]).unwrap());
+        assert!(res.clear_and_shrink() > 0);
+    }
+
+    #[test]
+    fn varint_fast_and_slow_boundaries() {
+        let vals = [0u64, 1, 127, 128, 129, 16383, 16384, 16385, (1 << 21) - 1, 1 << 21, u32::MAX as u64, u64::MAX - 1, u64::MAX];
+        let mut buf = Vec::new();
+        for v in vals {
+            buf.varint(v);
+        }
+        let mut r = Reader::new(&buf);
+        for v in vals {
+            assert_eq!(r.varint(), Ok(v), "v={v}");
+        }
+        assert_eq!(r.rest(), 0);
+        // Truncated 1-byte and 2-byte continuations and 10th-byte overflow
+        assert_eq!(Reader::new(&[]).varint(), Err(Corrupt));
+        assert_eq!(Reader::new(&[0x80]).varint(), Err(Corrupt));
+        assert_eq!(Reader::new(&[0x80, 0x80]).varint(), Err(Corrupt));
+        assert_eq!(Reader::new(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]).varint(), Err(Corrupt));
     }
 }

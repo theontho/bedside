@@ -370,7 +370,7 @@ mod tests {
         let c = Mark::new(T + 30, MarkKind::Note).with_text("deploy B");
         merge_to_dir(&dir.0, &[a.clone(), c.clone()], T).unwrap();
         let (list2, _) = read(&dir.0.join(FILE)).unwrap();
-        assert_eq!(list2, vec![a, b, c.clone()]);
+        assert_eq!(list2, vec![a, b, c]);
 
         // Updated suspend mark with the same start time coalesces to the latest end,
         // while independent notes at the same timestamp stay distinct.

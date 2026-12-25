@@ -243,6 +243,220 @@ fn limit_text(p: &sp::Plan, ch: &Choice, names: &[String; 3]) -> (String, String
     }
 }
 
+/// Draw the Enter confirmation/review summary inside the storage page.
+#[allow(clippy::too_many_arguments)]
+fn draw_review(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, in_: super::btop::Reg, host: &str, input: &Input, ch: &Choice, fill: Style, mut y: usize) {
+    let (w, h) = (in_.r.w, in_.r.h);
+    let foot = h - 2;
+    let mut lines = Vec::new();
+    for l in summary(input, ch) {
+        lines.extend(wrap(&l, w - 3));
+    }
+    let fits = y + 1 + lines.len() <= foot;
+    v.review_fits.set(fits);
+    if fits {
+        in_.text(s, 1, y, super::cut(&format!("apply to {host}:"), w - 1), cx.title_st());
+        y += 1;
+        for l in &lines {
+            in_.text(s, if l.starts_with(' ') { 1 } else { 3 }, y, l, fill);
+            y += 1;
+        }
+    } else {
+        let msg = "the changes do not fit this window: make it larger to review them, or run bedside storage --dry-run on the host";
+        for l in wrap(msg, w - 1).into_iter().take(foot.saturating_sub(y)) {
+            in_.text(s, 1, y, &l, fill);
+            y += 1;
+        }
+    }
+    let what = match &v.src {
+        Src::Daemon(_) => "the daemon writes its config file and reloads",
+        Src::File(Some(_)) => "writes config.toml and reloads the daemon",
+        _ => "--dump: nothing is written",
+    };
+    let keys: &[(&str, &str, Act)] =
+        if fits { &[("y", " apply  ", Act::Key(b'y')), ("n", " back", Act::Key(b'n'))] } else { &[("n", " back", Act::Key(b'n'))] };
+    let mut x = 1;
+    for &(k, l, a) in keys {
+        let x0 = x;
+        x += in_.text(s, x, foot, k, cx.hi_st());
+        x += in_.text(s, x, foot, l, fill);
+        hits.add(in_.r.x + x0, in_.r.y + foot, x - x0, 1, a);
+    }
+    in_.text(s, 1, foot + 1, super::cut(what, w - 1), cx.gtext());
+}
+
+/// Draw the storage limit slider (marks above, bar with knob + ∞, notch labels
+/// below) and register clickable/draggable notch hitboxes.
+#[allow(clippy::too_many_arguments)]
+fn draw_slider(
+    cx: &Ctx,
+    s: &mut Screen,
+    hits: &mut Hits,
+    in_: super::btop::Reg,
+    p: &sp::Plan,
+    rec: &sp::Rec,
+    used: f64,
+    sel_st: Style,
+    marks: bool,
+    labels: bool,
+    edit: bool,
+    y: &mut usize,
+) {
+    let w = in_.r.w;
+    let th = cx.th;
+    let bg = cx.bg_ink();
+    let bw = w - 4;
+    let xs = |pos: f64| 1 + ((pos / NO_LIMIT as f64) * (bw - 1) as f64).round() as usize;
+    let knob = xs(sp::slider_pos(p.total.map(|t| t as f64)));
+    let mark_row = *y;
+    if marks {
+        let use_st = Style { fg: th.used.e, bg, bold: true, dim: false };
+        let st_st = Style { fg: th.cached.e, bg, bold: true, dim: false };
+        let rec_st = Style { fg: th.hi_fg, bg, bold: true, dim: false };
+        let r = budget::fmt_size(rec.bytes());
+        let items = [
+            (xs(rec.notch as f64), '★', format!("★ {r} recommended"), rec_st),
+            (xs(sp::slider_pos(Some(used))), '▼', "▼ now".to_string(), use_st),
+            (xs(sp::slider_pos(Some(p.steady))), '◆', "◆ settles".to_string(), st_st),
+        ];
+        let mut taken = vec![false; w + 1];
+        for (gx, g, _, st) in &items {
+            in_.put(s, *gx, *y, *g, *st);
+            taken[*gx] = true;
+        }
+        for (gx, _, label, st) in &items {
+            let n = ulen(label);
+            if gx + n < w && (gx + 1..gx + n + 1).all(|x| !taken[x]) {
+                in_.text(s, *gx, *y, label, *st);
+                for t in &mut taken[*gx..gx + n + 1] {
+                    *t = true;
+                }
+            }
+        }
+        *y += 1;
+    }
+    let notch_x: Vec<usize> = (0..=NO_LIMIT).map(|i| xs(i as f64)).collect();
+    for x in 1..=bw {
+        let (ch_, st) = if x == knob {
+            ('●', Style { fg: th.title, bg, bold: true, dim: false })
+        } else if x < knob {
+            ('━', Style { fg: th.cpu.at(x as f64 / bw as f64), bg, bold: false, dim: false })
+        } else if notch_x.contains(&x) {
+            ('┼', cx.inactive())
+        } else {
+            ('─', cx.inactive())
+        };
+        in_.put(s, x, *y, ch_, st);
+    }
+    in_.text(s, bw + 2, *y, "∞", if p.total.is_none() { sel_st } else { cx.gtext() });
+    *y += 1;
+    if labels {
+        // the limit's and the recommended notch first, then the ends,
+        // then the rest left to right, each only where it does not touch
+        // another
+        let sel_notch = p.total.and_then(|t| NOTCHES.iter().rposition(|&n| n <= t));
+        let mut order: Vec<usize> = sel_notch.into_iter().chain([rec.notch, 0, NO_LIMIT - 1]).chain(0..NO_LIMIT).collect();
+        order.dedup();
+        let mut taken = vec![false; w + 2];
+        for i in order {
+            let l = budget::fmt_size(NOTCHES[i]);
+            let n = ulen(&l);
+            let x0 = (notch_x[i] + 1).saturating_sub(n.div_ceil(2)).max(1).min(w.saturating_sub(n));
+            if (x0.saturating_sub(1)..(x0 + n + 1).min(w + 1)).any(|x| taken[x]) {
+                continue;
+            }
+            for t in &mut taken[x0..x0 + n] {
+                *t = true;
+            }
+            let st = if Some(i) == sel_notch {
+                sel_st
+            } else if i == rec.notch {
+                cx.hi_st()
+            } else {
+                cx.gtext()
+            };
+            in_.text(s, x0, *y, &l, st);
+        }
+        *y += 1;
+    }
+    if edit {
+        // a click or drag along the slider picks the notch nearest it
+        let rows = (mark_row, *y - mark_row);
+        for i in 0..=NO_LIMIT {
+            let lo = if i == 0 { 0 } else { (notch_x[i - 1] + notch_x[i]) / 2 + 1 };
+            let hi = if i == NO_LIMIT { w } else { (notch_x[i] + notch_x[i + 1]) / 2 + 1 };
+            hits.add(in_.r.x + lo, in_.r.y + rows.0, hi - lo, rows.1, Act::StorageNotch(i));
+        }
+    }
+}
+
+/// Draw the storage page's bottom message line and interactive key legend.
+#[allow(clippy::too_many_arguments)]
+fn draw_footer(
+    v: &View,
+    cx: &Ctx,
+    s: &mut Screen,
+    hits: &mut Hits,
+    in_: super::btop::Reg,
+    fill: Style,
+    dim: Style,
+    edit: bool,
+    wide: bool,
+    msg_line: bool,
+    msg_y: usize,
+    keys_y: usize,
+) {
+    let w = in_.r.w;
+    if edit {
+        if msg_line {
+            let (l, st) = if !v.msg.is_empty() {
+                (cx.scrub(&v.msg).into_owned(), cx.warn_st())
+            } else if v.dirty() {
+                ("unsaved: Enter shows what changes before anything is written".to_string(), cx.gtext())
+            } else if v.row == 0 {
+                ("←→ scales every row · a row edit sets the limit".to_string(), dim)
+            } else {
+                ("a row's two values follow its growth · a gives it back".to_string(), dim)
+            };
+            in_.text(s, 1, msg_y, super::cut(&l, w - 1), st);
+        }
+        let all: [(&str, &str, Act); 6] = [
+            ("←→", " change  ", Act::Key(b'+')),
+            ("↑↓", " row  ", Act::Key(b'j')),
+            ("tab", " goes back/uses  ", Act::Key(b'\t')),
+            ("a", " auto  ", Act::Key(b'a')),
+            ("Enter", " review & apply  ", Act::Key(b'\r')),
+            ("q", " close", Act::Key(b'q')),
+        ];
+        // narrow (a phone): the cells are tapped, so the keys that apply
+        let few: [(&str, &str, Act); 4] =
+            [("←→", " set  ", Act::Key(b'+')), ("a", " auto  ", Act::Key(b'a')), ("Enter", " apply  ", Act::Key(b'\r')), ("q", " close", Act::Key(b'q'))];
+        let keys: &[(&str, &str, Act)] = if wide { &all } else { &few };
+        let mut x = 1;
+        for &(k, l, a) in keys {
+            if x + ulen(k) + ulen(l) > w {
+                continue;
+            }
+            let x0 = x;
+            x += in_.text(s, x, keys_y, k, cx.hi_st());
+            x += in_.text(s, x, keys_y, l, fill);
+            hits.add(in_.r.x + x0, in_.r.y + keys_y, x - x0, 1, a);
+        }
+    } else {
+        let msg = cx.scrub(&v.msg);
+        let why = if v.msg.is_empty() { "read-only over TCP" } else { &msg };
+        let line = format!("{why} · on that host: bedside storage --target auto");
+        if msg_line {
+            in_.text(s, 1, msg_y, super::cut(&line, w - 1), cx.gtext());
+            in_.text(s, 1, keys_y, "q", cx.hi_st());
+            in_.text(s, 2, keys_y, " close", fill);
+            hits.add(in_.r.x + 1, in_.r.y + keys_y, 7, 1, Act::Key(b'q'));
+        } else {
+            in_.text(s, 1, keys_y, super::cut(&line, w - 1), cx.gtext());
+        }
+    }
+}
+
 /// The page over `s` (a framed panel like the `?` overlay). `figs` is the
 /// use as the daemon reports it (`store.*` in its info), for a page
 /// without its own figures (over TCP).
@@ -404,131 +618,10 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     }
     y += 1;
     if v.confirm && edit {
-        // what Enter would apply, in place of the slider and the rows;
-        // every line of it, or no `y`
-        let foot = h - 2;
-        let mut lines = Vec::new();
-        for l in summary(input, &ch) {
-            lines.extend(wrap(&l, w - 3));
-        }
-        let fits = y + 1 + lines.len() <= foot;
-        v.review_fits.set(fits);
-        if fits {
-            in_.text(s, 1, y, super::cut(&format!("apply to {host}:"), w - 1), cx.title_st());
-            y += 1;
-            for l in &lines {
-                in_.text(s, if l.starts_with(' ') { 1 } else { 3 }, y, l, fill);
-                y += 1;
-            }
-        } else {
-            let msg = "the changes do not fit this window: make it larger to review them, or run bedside storage --dry-run on the host";
-            for l in wrap(msg, w - 1).into_iter().take(foot.saturating_sub(y)) {
-                in_.text(s, 1, y, &l, fill);
-                y += 1;
-            }
-        }
-        let what = match &v.src {
-            Src::Daemon(_) => "the daemon writes its config file and reloads",
-            Src::File(Some(_)) => "writes config.toml and reloads the daemon",
-            _ => "--dump: nothing is written",
-        };
-        let keys: &[(&str, &str, Act)] =
-            if fits { &[("y", " apply  ", Act::Key(b'y')), ("n", " back", Act::Key(b'n'))] } else { &[("n", " back", Act::Key(b'n'))] };
-        let mut x = 1;
-        for &(k, l, a) in keys {
-            let x0 = x;
-            x += in_.text(s, x, foot, k, cx.hi_st());
-            x += in_.text(s, x, foot, l, fill);
-            hits.add(in_.r.x + x0, in_.r.y + foot, x - x0, 1, a);
-        }
-        in_.text(s, 1, foot + 1, super::cut(what, w - 1), cx.gtext());
+        draw_review(v, cx, s, hits, in_, host, input, &ch, fill, y);
         return;
     }
-    // the slider: notch i at column xs(i) of the bar, ∞ after it; the
-    // marks above, the labels below
-    let bw = w - 4;
-    let xs = |pos: f64| 1 + ((pos / NO_LIMIT as f64) * (bw - 1) as f64).round() as usize;
-    let knob = xs(sp::slider_pos(p.total.map(|t| t as f64)));
-    let mark_row = y;
-    if marks {
-        let use_st = Style { fg: th.used.e, bg, bold: true, dim: false };
-        let st_st = Style { fg: th.cached.e, bg, bold: true, dim: false };
-        let rec_st = Style { fg: th.hi_fg, bg, bold: true, dim: false };
-        let r = budget::fmt_size(rec.bytes());
-        let items = [
-            (xs(rec.notch as f64), '★', format!("★ {r} recommended"), rec_st),
-            (xs(sp::slider_pos(Some(used))), '▼', "▼ now".to_string(), use_st),
-            (xs(sp::slider_pos(Some(p.steady))), '◆', "◆ settles".to_string(), st_st),
-        ];
-        let mut taken = vec![false; w + 1];
-        for (gx, g, _, st) in &items {
-            in_.put(s, *gx, y, *g, *st);
-            taken[*gx] = true;
-        }
-        for (gx, _, label, st) in &items {
-            let n = ulen(label);
-            if gx + n < w && (gx + 1..gx + n + 1).all(|x| !taken[x]) {
-                in_.text(s, *gx, y, label, *st);
-                for t in &mut taken[*gx..gx + n + 1] {
-                    *t = true;
-                }
-            }
-        }
-        y += 1;
-    }
-    let notch_x: Vec<usize> = (0..=NO_LIMIT).map(|i| xs(i as f64)).collect();
-    for x in 1..=bw {
-        let (ch_, st) = if x == knob {
-            ('●', Style { fg: th.title, bg, bold: true, dim: false })
-        } else if x < knob {
-            ('━', Style { fg: th.cpu.at(x as f64 / bw as f64), bg, bold: false, dim: false })
-        } else if notch_x.contains(&x) {
-            ('┼', cx.inactive())
-        } else {
-            ('─', cx.inactive())
-        };
-        in_.put(s, x, y, ch_, st);
-    }
-    in_.text(s, bw + 2, y, "∞", if p.total.is_none() { sel_st } else { cx.gtext() });
-    y += 1;
-    if labels {
-        // the limit's and the recommended notch first, then the ends,
-        // then the rest left to right, each only where it does not touch
-        // another
-        let sel_notch = p.total.and_then(|t| NOTCHES.iter().rposition(|&n| n <= t));
-        let mut order: Vec<usize> = sel_notch.into_iter().chain([rec.notch, 0, NO_LIMIT - 1]).chain(0..NO_LIMIT).collect();
-        order.dedup();
-        let mut taken = vec![false; w + 2];
-        for i in order {
-            let l = budget::fmt_size(NOTCHES[i]);
-            let n = ulen(&l);
-            let x0 = (notch_x[i] + 1).saturating_sub(n.div_ceil(2)).max(1).min(w.saturating_sub(n));
-            if (x0.saturating_sub(1)..(x0 + n + 1).min(w + 1)).any(|x| taken[x]) {
-                continue;
-            }
-            for t in &mut taken[x0..x0 + n] {
-                *t = true;
-            }
-            let st = if Some(i) == sel_notch {
-                sel_st
-            } else if i == rec.notch {
-                cx.hi_st()
-            } else {
-                cx.gtext()
-            };
-            in_.text(s, x0, y, &l, st);
-        }
-        y += 1;
-    }
-    if edit {
-        // a click or drag along the slider picks the notch nearest it
-        let rows = (mark_row, y - mark_row);
-        for i in 0..=NO_LIMIT {
-            let lo = if i == 0 { 0 } else { (notch_x[i - 1] + notch_x[i]) / 2 + 1 };
-            let hi = if i == NO_LIMIT { w } else { (notch_x[i] + notch_x[i + 1]) / 2 + 1 };
-            hits.add(in_.r.x + lo, in_.r.y + rows.0, hi - lo, rows.1, Act::StorageNotch(i));
-        }
-    }
+    draw_slider(cx, s, hits, in_, &p, &rec, used, sel_st, marks, labels, edit, &mut y);
     if note {
         let (l, st) = if let Some(m) = p.below_minimum().or_else(|| p.over_limit()) {
             (m, cx.warn_st())
@@ -580,53 +673,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         }
         y += 1;
     }
-    // the message line, then the keys
-    if edit {
-        if msg_line {
-            let (l, st) = if !v.msg.is_empty() {
-                (cx.scrub(&v.msg).into_owned(), cx.warn_st())
-            } else if v.dirty() {
-                ("unsaved: Enter shows what changes before anything is written".to_string(), cx.gtext())
-            } else if v.row == 0 {
-                ("←→ scales every row · a row edit sets the limit".to_string(), dim)
-            } else {
-                ("a row's two values follow its growth · a gives it back".to_string(), dim)
-            };
-            in_.text(s, 1, msg_y, super::cut(&l, w - 1), st);
-        }
-        let all: [(&str, &str, Act); 6] = [
-            ("←→", " change  ", Act::Key(b'+')),
-            ("↑↓", " row  ", Act::Key(b'j')),
-            ("tab", " goes back/uses  ", Act::Key(b'\t')),
-            ("a", " auto  ", Act::Key(b'a')),
-            ("Enter", " review & apply  ", Act::Key(b'\r')),
-            ("q", " close", Act::Key(b'q')),
-        ];
-        // narrow (a phone): the cells are tapped, so the keys that apply
-        let few: [(&str, &str, Act); 4] =
-            [("←→", " set  ", Act::Key(b'+')), ("a", " auto  ", Act::Key(b'a')), ("Enter", " apply  ", Act::Key(b'\r')), ("q", " close", Act::Key(b'q'))];
-        let keys: &[(&str, &str, Act)] = if wide { &all } else { &few };
-        let mut x = 1;
-        for &(k, l, a) in keys {
-            if x + ulen(k) + ulen(l) > w {
-                continue;
-            }
-            let x0 = x;
-            x += in_.text(s, x, keys_y, k, cx.hi_st());
-            x += in_.text(s, x, keys_y, l, fill);
-            hits.add(in_.r.x + x0, in_.r.y + keys_y, x - x0, 1, a);
-        }
-    } else {
-        let msg = cx.scrub(&v.msg);
-        let why = if v.msg.is_empty() { "read-only over TCP" } else { &msg };
-        let line = format!("{why} · on that host: bedside storage --target auto");
-        if msg_line {
-            in_.text(s, 1, msg_y, super::cut(&line, w - 1), cx.gtext());
-            close(s, hits, keys_y);
-        } else {
-            in_.text(s, 1, keys_y, super::cut(&line, w - 1), cx.gtext());
-        }
-    }
+    draw_footer(v, cx, s, hits, in_, fill, dim, edit, wide, msg_line, msg_y, keys_y);
 }
 
 /// The `store.*` lines of a daemon's info, when all four are there, and

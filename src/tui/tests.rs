@@ -145,6 +145,26 @@ fn system_pipe_without_storage_access_never_edits_a_local_file() {
     assert!(!cfg.config_path.exists());
 }
 
+/// Ensure `st.storage.input` reports a spacious filesystem (at least 500 GiB
+/// total and 100 GiB free) so tests asserting the 512M-capped-at-256M auto plan
+/// stay deterministic even when `/tmp` is a small tmpfs (e.g. 8 GiB on 16 GiB RAM).
+#[cfg(feature = "storage")]
+fn ensure_spacious_storage_fs(st: &mut State) {
+    if let Some(input) = st.storage.input.as_mut() {
+        if let Some(fs) = input.fs.as_mut() {
+            fs.size = fs.size.max(500 << 30);
+            fs.free = fs.free.max(100 << 30);
+        }
+        input.usage[3].budget = None;
+        let ch = crate::storageplan::Choice::current(input);
+        let st_cur = crate::storageplan::plan(input, &ch).effective();
+        input.set_current(&st_cur);
+        let c = crate::storageplan::Choice::current(input);
+        st.storage.base = Some(c);
+        st.storage.choice = Some(c);
+    }
+}
+
 /// The local host (its daemon has no `storage_cfg`): the files are
 /// measured here, the slider and the rows edit, Enter shows the summary,
 /// Esc leaves it, `y` writes the config file (only those keys); remote
@@ -158,6 +178,7 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     std::fs::write(&file, "# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n").unwrap();
     st.persist_cfg = Some(file.clone());
     assert!(st.on_keys(b"?S"));
+    ensure_spacious_storage_fs(&mut st);
     assert!(st.overlay == Overlay::Storage && st.overlay != Overlay::Help && st.storage.editable());
     let mut s = Screen::default();
     let sizes = [(24, 8), (30, 10), (36, 30), (38, 12), (40, 24), (45, 49), (60, 20), (70, 9), (80, 24), (120, 40), (200, 60)];
@@ -280,6 +301,7 @@ fn storage_page_on_a_phone() {
     let (_dir, cfg) = storage_cfg("tui-storage-phone");
     let mut st = fake_state(&cfg, false);
     assert!(st.on_keys(b"?S"));
+    ensure_spacious_storage_fs(&mut st);
     let mut s = Screen::default();
     s.resize(40, 30);
     st.draw(&mut s);
@@ -303,6 +325,7 @@ fn storage_page_opens_on_auto_and_the_limit_scales_the_rows() {
     let (_dir, cfg) = storage_cfg("tui-storage-auto");
     let mut st = fake_state(&cfg, false);
     assert!(st.on_keys(b"?S"));
+    ensure_spacious_storage_fs(&mut st);
     let mut s = Screen::default();
     s.resize(100, 18);
     let text = |s: &Screen| (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n");
@@ -3035,7 +3058,7 @@ ubu = { addr = \"100.64.0.12:7777\", machine = \"ws\" }\n",
     .unwrap();
     let cfg = crate::config::load(Some(cfg_path.to_str().unwrap())).unwrap();
     let mut st = State::new(&cfg);
-    st.persist_cfg = Some(cfg_path.clone());
+    st.persist_cfg = Some(cfg_path);
     st.hosts = vec![Host::new("local", "/nonexistent")];
     st.hosts.extend(cfg.hosts.iter().cloned());
     st.have_data = true;

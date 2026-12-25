@@ -376,7 +376,7 @@ mod tests {
         j.note(Store::History, T + 3000, T + 3000, T + 7200);
         assert_eq!(j.since(&c), Some(T + 3000));
         // the file reads back the same
-        let j2 = Journal::open(Some(path.clone()), T + 7300);
+        let j2 = Journal::open(Some(path), T + 7300);
         assert_eq!(j2.id, j.id);
         assert_eq!(j2.since(&c), Some(T + 3000));
     }

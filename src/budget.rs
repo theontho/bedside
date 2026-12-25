@@ -513,7 +513,7 @@ mod tests {
             // 1m: 60 of 100 (0.6), then 30 (0.3)
             cat("1m", tiers.m1.retention, vec![file(now - 60 * DAY, 100), file(now - 30 * DAY, 100), keep.clone()]),
             // 15m: 400 of 1000 (0.4)
-            cat("15m", tiers.m15.retention, vec![file(now - 400 * DAY, 100), keep.clone()]),
+            cat("15m", tiers.m15.retention, vec![file(now - 400 * DAY, 100), keep]),
         ];
         let mut order = Vec::new();
         plan(&cats, &Budgets { cat: [None; 3], total: Some(3) }, now, |c, f| order.push((NAMES[c], f)));

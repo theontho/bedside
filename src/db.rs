@@ -72,6 +72,8 @@ pub struct Db {
     reopened: bool,
     /// Sealed chunks and series that earlier queries read (`query`)
     pub cache: store::ChunkCache,
+    /// Reusable decode/I/O scratch buffers kept across `query` calls
+    query_scratch: store::QueryScratch,
     /// the daemon's change journal (`y`): each sample's time, and each
     /// hour stored late (it was neither open nor in the files meanwhile),
     /// noted before it is written
@@ -154,6 +156,7 @@ impl Db {
             last_wal_try_ns: 0,
             reopened: false,
             cache: store::ChunkCache::new(store::CACHE_BYTES),
+            query_scratch: store::QueryScratch::default(),
             changes: None,
             fresh_seal: i64::MIN,
             #[cfg(test)]
@@ -915,11 +918,24 @@ impl Db {
         })
     }
 
+    /// Release reusable query scratch buffers when the query cache goes idle.
+    pub fn shrink_query_scratch(&mut self) {
+        self.query_scratch.clear_and_shrink();
+    }
+
     /// Range query across files of the chosen tier plus the hours in memory.
     pub fn query(&mut self, reg: &Registry, names: &[&str], start: i64, end: i64, step: u32) -> QueryResult {
+        let mut res = QueryResult::new(&[], start, start, step, "");
+        self.query_into(reg, names, start, end, step, &mut res);
+        res
+    }
+
+    /// Like [`Db::query`], reusing `res`'s per-series bucket allocations across
+    /// back-to-back queries (avoids repeated multi-MiB mmap/munmap page faults).
+    pub fn query_into(&mut self, reg: &Registry, names: &[&str], start: i64, end: i64, step: u32, res: &mut QueryResult) {
         let now = sys::now();
         let tier = store::pick_tier(&self.query_tiers(now), start, step, now);
-        let mut res = QueryResult::new(names, start, end, step, tier.name);
+        res.reuse(names, start, end, step, tier.name);
         if res.nb > 0 && !res.series.is_empty() {
             // hours held whole in memory: what the files have of them (a
             // reopened hour's first part, rollups written before a seal
@@ -928,14 +944,20 @@ impl Db {
             let waiting = self.pending.iter().filter(|p| Some(p.start) != reopened);
             let held: Vec<i64> = waiting.clone().map(|p| p.start).chain(reopened).collect();
             self.cache.begin(&self.root);
-            store::FileQuerySession::new(&self.root, tier, names).without_hours(held).fill_cached(&mut res, &mut self.cache);
-            let mut raw = store::FileQuerySession::new(&self.root, self.tiers.raw, names);
-            for p in waiting {
-                raw.fold_chunk(&p.chunk, &mut res);
+            let scratch = std::mem::take(&mut self.query_scratch);
+            let mut sess = store::FileQuerySession::with_scratch(&self.root, tier, names, scratch).without_hours(held);
+            sess.fill_cached(res, &mut self.cache);
+            let mut scratch = sess.into_scratch();
+            if !self.pending.is_empty() {
+                let mut raw = store::FileQuerySession::with_scratch(&self.root, self.tiers.raw, names, scratch);
+                for p in waiting {
+                    raw.fold_chunk(&p.chunk, res);
+                }
+                scratch = raw.into_scratch();
             }
+            self.query_scratch = scratch;
         }
-        self.add_open_to_result(reg, &mut res);
-        res
+        self.add_open_to_result(reg, res);
     }
 }
 

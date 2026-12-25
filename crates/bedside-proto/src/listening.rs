@@ -494,7 +494,7 @@ mod tests {
         let mut b = Listener::new(Proto::Tcp, ANY_V4, 81);
         b.env = Some(Vec::new());
         let c = Listener::new(Proto::Tcp, ANY_V4, 82);
-        let mut l = Listening { time: 5, listeners: vec![a.clone(), b.clone(), c.clone()], ..Listening::default() };
+        let mut l = Listening { time: 5, listeners: vec![a, b, c], ..Listening::default() };
         l.env = EnvStatus::Sent;
         let mut s = String::new();
         write(&mut s, &l);

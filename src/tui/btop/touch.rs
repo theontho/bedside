@@ -122,6 +122,437 @@ pub(crate) fn draw_subview_dock(cx: &Ctx, s: &mut Screen, back_key_lbl: &str, ba
     touch_tile(cx, s, hits, Rect { x: lw, y, w: rw, h: 3 }, "", "≡  MENU", None, th.cpu_box, cx.hi_st(), Some(Act::TouchMenu));
 }
 
+fn draw_touch_sec(v: &mut Screen, y: &mut usize, w: usize, th: &crate::tui::btheme::Theme, bg: Ink, title: &str) {
+    v.text(1, *y, cut(title, w.saturating_sub(2)), Style { fg: th.graph_text, bg, bold: true, dim: false }, w.saturating_sub(1));
+    *y += 1;
+}
+
+/// Views, host switching, and history zoom/scroll sections of the touch menu.
+#[allow(clippy::too_many_arguments)]
+fn draw_touch_views_and_history(
+    st: &State,
+    cx: &Ctx,
+    v: &mut Screen,
+    hits: &mut Hits,
+    host: &str,
+    w: usize,
+    half: usize,
+    r_w: usize,
+    row_h: usize,
+    sm_h: usize,
+    y: &mut usize,
+) {
+    let th = cx.th;
+    let bg = cx.bg_ink();
+
+    // 1. Views & Host switching
+    draw_touch_sec(v, y, w, th, bg, "VIEWS & HOSTS");
+    let fl_sub = if st.view == View::Fleet { Some("active") } else { Some("all hosts") };
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: 0, y: *y, w: half, h: row_h },
+        "f",
+        "FLEET VIEW",
+        fl_sub,
+        if st.view == View::Fleet { th.hi_fg } else { th.net_box },
+        cx.title_st(),
+        Some(Act::MenuDo(b'f')),
+    );
+    let h_sub = sf!(24, "{}/{} {}", st.host_i + 1, st.hosts.len().max(1), cut(host, 12));
+    touch_tile(cx, v, hits, Rect { x: half, y: *y, w: r_w, h: row_h }, "Tab", "NEXT HOST", Some(&h_sub), th.net_box, cx.title_st(), Some(Act::MenuDo(b'\t')));
+    *y += row_h;
+
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: 0, y: *y, w: half, h: row_h },
+        "b",
+        "PORTS",
+        if st.view == View::Ports { Some("active") } else { Some("listening") },
+        if st.view == View::Ports { th.hi_fg } else { th.mem_box },
+        cx.title_st(),
+        Some(Act::MenuDo(b'b')),
+    );
+    touch_tile(cx, v, hits, Rect { x: half, y: *y, w: r_w, h: row_h }, "?", "HELP", Some("keys & options"), th.mem_box, cx.title_st(), Some(Act::MenuDo(b'?')));
+    *y += row_h;
+
+    // 2. History Zoom & Scroll
+    let hist_hdr =
+        if st.offset > 0 { sf!(40, "HISTORY · {} -{}h", st.mode.name(), st.offset.div_euclid(3600)) } else { sf!(40, "HISTORY · {}", st.mode.name()) };
+    draw_touch_sec(v, y, w, th, bg, &hist_hdr);
+    let q = w / 4;
+    let q4 = w - 3 * q;
+    touch_tile(cx, v, hits, Rect { x: 0, y: *y, w: q, h: sm_h }, "+", "ZOOM", None, th.cpu_box, cx.title_st(), Some(Act::Key(b'+')));
+    touch_tile(cx, v, hits, Rect { x: q, y: *y, w: q, h: sm_h }, "-", "ZOOM", None, th.cpu_box, cx.title_st(), Some(Act::Key(b'-')));
+    touch_tile(cx, v, hits, Rect { x: 2 * q, y: *y, w: q, h: sm_h }, "h", "◀", None, th.cpu_box, cx.title_st(), Some(Act::Key(b'h')));
+    if st.mode != crate::tui::Mode::Live && st.offset == 0 {
+        touch_tile(cx, v, hits, Rect { x: 3 * q, y: *y, w: q4, h: sm_h }, "L", "LIVE", None, th.hi_fg, cx.title_st(), Some(Act::MenuDo(b'L')));
+    } else {
+        touch_tile(cx, v, hits, Rect { x: 3 * q, y: *y, w: q4, h: sm_h }, "l", "▶", None, th.cpu_box, cx.title_st(), Some(Act::Key(b'l')));
+    }
+    *y += sm_h;
+}
+
+/// Auto-saved settings grid section of the touch menu.
+#[allow(clippy::too_many_arguments)]
+fn draw_touch_settings(st: &State, cx: &Ctx, v: &mut Screen, hits: &mut Hits, w: usize, half: usize, r_w: usize, row_h: usize, y: &mut usize) {
+    let th = cx.th;
+    let bg = cx.bg_ink();
+    let bo = cx.o;
+    let onoff = |b: bool| if b { "on" } else { "off" };
+
+    draw_touch_sec(v, y, w, th, bg, "SETTINGS (auto-saved)");
+
+    let rate_sub = btheme::rate_label(bo.update_ms, st.interval_s);
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: 0, y: *y, w: half, h: row_h },
+        "",
+        "SAMPLE RATE",
+        Some(&rate_sub),
+        if bo.update_ms > 0 { th.hi_fg } else { th.cpu_box },
+        cx.title_st(),
+        Some(Act::HelpOpt(11)),
+    );
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: half, y: *y, w: r_w, h: row_h },
+        "",
+        "GRAPH STYLE",
+        Some(bo.graph_symbol.as_str()),
+        th.mem_box,
+        cx.title_st(),
+        Some(Act::HelpOpt(0)),
+    );
+    *y += row_h;
+
+    let d_sub = if st.disk_io_mode { "I/O graphs" } else { "space bars" };
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: 0, y: *y, w: half, h: row_h },
+        "I",
+        "DISKS MODE",
+        Some(d_sub),
+        if st.disk_io_mode { th.hi_fg } else { th.mem_box },
+        cx.title_st(),
+        Some(Act::Key(b'I')),
+    );
+    let n_sub = match st.net_iface.as_deref() {
+        None => "all NICs",
+        Some(_) if cx.privacy >= 2 => "one NIC",
+        Some(n) => n,
+    };
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: half, y: *y, w: r_w, h: row_h },
+        "i",
+        "NET IFACE",
+        Some(n_sub),
+        if st.net_iface.is_some() { th.hi_fg } else { th.net_box },
+        cx.title_st(),
+        Some(Act::Key(b'i')),
+    );
+    *y += row_h;
+
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: 0, y: *y, w: half, h: row_h },
+        "s",
+        "NET SYNC",
+        Some(onoff(st.net_sync)),
+        if st.net_sync { th.hi_fg } else { th.net_box },
+        cx.title_st(),
+        Some(Act::Key(b's')),
+    );
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: half, y: *y, w: r_w, h: row_h },
+        "",
+        "TEMP UNIT",
+        Some(bo.temp_scale.as_str()),
+        th.net_box,
+        cx.title_st(),
+        Some(Act::HelpOpt(2)),
+    );
+    *y += row_h;
+
+    let sz_sub = if bo.base_10_sizes { "base-10 (kB)" } else { "base-2 (KiB)" };
+    touch_tile(cx, v, hits, Rect { x: 0, y: *y, w: half, h: row_h }, "", "SIZE UNITS", Some(sz_sub), th.net_box, cx.title_st(), Some(Act::HelpOpt(3)));
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: half, y: *y, w: r_w, h: row_h },
+        "",
+        "CPU UPPER",
+        Some(bo.cpu_upper.as_str()),
+        th.cpu_box,
+        cx.title_st(),
+        Some(Act::HelpOpt(6)),
+    );
+    *y += row_h;
+
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: 0, y: *y, w: half, h: row_h },
+        "",
+        "CPU LOWER",
+        Some(bo.cpu_lower.as_str()),
+        th.cpu_box,
+        cx.title_st(),
+        Some(Act::HelpOpt(7)),
+    );
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: half, y: *y, w: r_w, h: row_h },
+        "",
+        "CPU SINGLE",
+        Some(onoff(bo.single_graph)),
+        if bo.single_graph { th.hi_fg } else { th.cpu_box },
+        cx.title_st(),
+        Some(Act::HelpOpt(8)),
+    );
+    *y += row_h;
+
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: 0, y: *y, w: half, h: row_h },
+        "",
+        "16-COLOR TTY",
+        Some(onoff(bo.low_color)),
+        if bo.low_color { th.hi_fg } else { th.div_line },
+        cx.title_st(),
+        Some(Act::HelpOpt(1)),
+    );
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: half, y: *y, w: r_w, h: row_h },
+        "",
+        "ROUNDED BOX",
+        Some(onoff(bo.rounded)),
+        th.div_line,
+        cx.title_st(),
+        Some(Act::HelpOpt(4)),
+    );
+    *y += row_h;
+
+    touch_tile(cx, v, hits, Rect { x: 0, y: *y, w: half, h: row_h }, "", "THEME", Some(st.look.theme_name()), th.hi_fg, cx.title_st(), Some(Act::HelpOpt(12)));
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: half, y: *y, w: r_w, h: row_h },
+        "",
+        "THEME BG",
+        Some(onoff(bo.background)),
+        th.div_line,
+        cx.title_st(),
+        Some(Act::HelpOpt(5)),
+    );
+    *y += row_h;
+
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: 0, y: *y, w: half, h: row_h },
+        "",
+        "VIM KEYS j/k",
+        Some(onoff(bo.vim_keys)),
+        if bo.vim_keys { th.hi_fg } else { th.div_line },
+        cx.title_st(),
+        Some(Act::HelpOpt(10)),
+    );
+    if cfg!(feature = "net") && st.hosts.len() > 1 {
+        let disc_n = st.hosts.iter().skip(1).filter(|h| h.disconnected).count();
+        let h_sub = if disc_n > 0 { sf!(24, "{disc_n} disconnected") } else { sf!(24, "{} configured", st.hosts.len() - 1) };
+        touch_tile(
+            cx,
+            v,
+            hits,
+            Rect { x: half, y: *y, w: r_w, h: row_h },
+            "H",
+            "HOSTS",
+            Some(&h_sub),
+            if disc_n > 0 { th.hi_fg } else { th.net_box },
+            cx.title_st(),
+            Some(Act::MenuDo(b'H')),
+        );
+    }
+    *y += row_h;
+
+    let pc_sub = if bo.proc_per_core { "of one core" } else { "of all cores" };
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: 0, y: *y, w: half, h: row_h },
+        "C",
+        "PROC CPU%",
+        Some(pc_sub),
+        if bo.proc_per_core { th.proc_box } else { th.hi_fg },
+        cx.title_st(),
+        Some(Act::HelpOpt(13)),
+    );
+    let sc_sub = if st.pv.scope_mine { "my processes" } else { "all users" };
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: half, y: *y, w: r_w, h: row_h },
+        "o",
+        "PROC SCOPE",
+        Some(sc_sub),
+        if st.pv.scope_mine { th.hi_fg } else { th.proc_box },
+        cx.title_st(),
+        Some(Act::Key(b'o')),
+    );
+    *y += row_h;
+
+    let pv_sub = match cx.privacy {
+        0 => "off",
+        1 => "hide names",
+        _ => "hide all",
+    };
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: 0, y: *y, w: half, h: row_h },
+        "p",
+        "PRIVACY",
+        Some(pv_sub),
+        if cx.privacy > 0 { th.hi_fg } else { th.div_line },
+        cx.title_st(),
+        Some(Act::Key(b'p')),
+    );
+    let grp_sub = if st.pv.grouped { "by cgroup/app" } else { "individual" };
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: half, y: *y, w: r_w, h: row_h },
+        "G",
+        "PROC GROUP",
+        Some(grp_sub),
+        if st.pv.grouped { th.hi_fg } else { th.proc_box },
+        cx.title_st(),
+        Some(Act::Key(b'G')),
+    );
+    *y += row_h;
+
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: 0, y: *y, w: half, h: row_h },
+        "r",
+        "RECONNECT",
+        Some("refresh daemon"),
+        th.div_line,
+        cx.title_st(),
+        Some(Act::MenuDo(b'r')),
+    );
+    touch_tile(
+        cx,
+        v,
+        hits,
+        Rect { x: half, y: *y, w: r_w, h: row_h },
+        "0",
+        "RESET PANELS",
+        Some("show defaults"),
+        th.div_line,
+        cx.title_st(),
+        Some(Act::Key(b'0')),
+    );
+    *y += row_h;
+}
+
+/// Panel toggle grid (keys 1-8) at the bottom of the scrollable touch menu.
+fn draw_touch_panels(st: &State, cx: &Ctx, v: &mut Screen, hits: &mut Hits, w: usize, sm_h: usize, y: &mut usize) {
+    let th = cx.th;
+    let bg = cx.bg_ink();
+    let bo = st.box_opts(st.has_power());
+    draw_touch_sec(v, y, w, th, bg, if bo.has_gpu { "PANELS (keys 1-8)" } else { "PANELS (keys 1-7)" });
+    let vis = bo.visible();
+    let q = w / 4;
+    let q4 = w - 3 * q;
+    let row1 = [(0, "1", "CPU"), (1, "2", "MEM"), (2, "3", "DISK"), (3, "4", "NET")];
+    for (col_i, (bi, k, nm)) in row1.into_iter().enumerate() {
+        let tw = if col_i == 3 { q4 } else { q };
+        let on = vis[bi];
+        touch_tile(
+            cx,
+            v,
+            hits,
+            Rect { x: col_i * q, y: *y, w: tw, h: sm_h },
+            k,
+            nm,
+            None,
+            if on { th.cpu_box } else { th.div_line },
+            if on { cx.title_st() } else { cx.inactive() },
+            Some(Act::HelpPanel(bi)),
+        );
+    }
+    *y += sm_h;
+    let row2 = [(4, "5", "PWR"), (5, "6", "PROC"), (6, "7", "SENS")];
+    for (col_i, (bi, k, nm)) in row2.into_iter().enumerate() {
+        let on = vis[bi];
+        touch_tile(
+            cx,
+            v,
+            hits,
+            Rect { x: col_i * q, y: *y, w: q, h: sm_h },
+            k,
+            nm,
+            None,
+            if on { th.cpu_box } else { th.div_line },
+            if on { cx.title_st() } else { cx.inactive() },
+            Some(Act::HelpPanel(bi)),
+        );
+    }
+    if bo.has_gpu {
+        let on = vis[BOX_GPU];
+        touch_tile(
+            cx,
+            v,
+            hits,
+            Rect { x: 3 * q, y: *y, w: q4, h: sm_h },
+            "8",
+            "GPU",
+            None,
+            if on { th.cpu_box } else { th.div_line },
+            if on { cx.title_st() } else { cx.inactive() },
+            Some(Act::HelpPanel(BOX_GPU)),
+        );
+    } else {
+        touch_tile(cx, v, hits, Rect { x: 3 * q, y: *y, w: q4, h: sm_h }, "0", "ALL", None, th.div_line, cx.title_st(), Some(Act::Key(b'0')));
+    }
+}
+
 /// Full-screen big-button touch menu panel opened by tapping `≡ MENU` on mobile.
 /// Scrollable via swipe/drag/wheel, arrows, or the pinned ▲/▼ dock buttons so
 /// every tile stays reachable even when an on-screen phone keyboard halves the
@@ -173,467 +604,10 @@ pub(crate) fn draw_touch_menu(st: &mut State, cx: &Ctx, s: &mut Screen) {
     let half = w / 2;
     let r_w = w - half;
     let mut y = 0usize;
-    let sec = |v: &mut Screen, y: &mut usize, title: &str| {
-        v.text(1, *y, cut(title, w.saturating_sub(2)), Style { fg: th.graph_text, bg, bold: true, dim: false }, w.saturating_sub(1));
-        *y += 1;
-    };
 
-    // 1. Views & Host switching
-    sec(&mut v, &mut y, "VIEWS & HOSTS");
-    {
-        let fl_sub = if st.view == View::Fleet { Some("active") } else { Some("all hosts") };
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: 0, y, w: half, h: row_h },
-            "f",
-            "FLEET VIEW",
-            fl_sub,
-            if st.view == View::Fleet { th.hi_fg } else { th.net_box },
-            cx.title_st(),
-            Some(Act::MenuDo(b'f')),
-        );
-        let h_sub = sf!(24, "{}/{} {}", st.host_i + 1, st.hosts.len().max(1), cut(&host, 12));
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: half, y, w: r_w, h: row_h },
-            "Tab",
-            "NEXT HOST",
-            Some(&h_sub),
-            th.net_box,
-            cx.title_st(),
-            Some(Act::MenuDo(b'\t')),
-        );
-        y += row_h;
-    }
-    {
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: 0, y, w: half, h: row_h },
-            "b",
-            "PORTS",
-            if st.view == View::Ports { Some("active") } else { Some("listening") },
-            if st.view == View::Ports { th.hi_fg } else { th.mem_box },
-            cx.title_st(),
-            Some(Act::MenuDo(b'b')),
-        );
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: half, y, w: r_w, h: row_h },
-            "?",
-            "HELP",
-            Some("keys & options"),
-            th.mem_box,
-            cx.title_st(),
-            Some(Act::MenuDo(b'?')),
-        );
-        y += row_h;
-    }
-
-    // 2. History Zoom & Scroll
-    let hist_hdr =
-        if st.offset > 0 { sf!(40, "HISTORY · {} -{}h", st.mode.name(), st.offset.div_euclid(3600)) } else { sf!(40, "HISTORY · {}", st.mode.name()) };
-    sec(&mut v, &mut y, &hist_hdr);
-    {
-        let q = w / 4;
-        let q4 = w - 3 * q;
-        touch_tile(cx, &mut v, &mut hits, Rect { x: 0, y, w: q, h: sm_h }, "+", "ZOOM", None, th.cpu_box, cx.title_st(), Some(Act::Key(b'+')));
-        touch_tile(cx, &mut v, &mut hits, Rect { x: q, y, w: q, h: sm_h }, "-", "ZOOM", None, th.cpu_box, cx.title_st(), Some(Act::Key(b'-')));
-        touch_tile(cx, &mut v, &mut hits, Rect { x: 2 * q, y, w: q, h: sm_h }, "h", "◀", None, th.cpu_box, cx.title_st(), Some(Act::Key(b'h')));
-        if st.mode != crate::tui::Mode::Live && st.offset == 0 {
-            touch_tile(cx, &mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "L", "LIVE", None, th.hi_fg, cx.title_st(), Some(Act::MenuDo(b'L')));
-        } else {
-            touch_tile(cx, &mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "l", "▶", None, th.cpu_box, cx.title_st(), Some(Act::Key(b'l')));
-        }
-        y += sm_h;
-    }
-
-    // 3. All Settings (every option directly settable & auto-saved to config.toml)
-    sec(&mut v, &mut y, "SETTINGS (auto-saved)");
-    let bo = cx.o;
-    let onoff = |b: bool| if b { "on" } else { "off" };
-    {
-        let rate_sub = btheme::rate_label(bo.update_ms, st.interval_s);
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: 0, y, w: half, h: row_h },
-            "",
-            "SAMPLE RATE",
-            Some(&rate_sub),
-            if bo.update_ms > 0 { th.hi_fg } else { th.cpu_box },
-            cx.title_st(),
-            Some(Act::HelpOpt(11)),
-        );
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: half, y, w: r_w, h: row_h },
-            "",
-            "GRAPH STYLE",
-            Some(bo.graph_symbol.as_str()),
-            th.mem_box,
-            cx.title_st(),
-            Some(Act::HelpOpt(0)),
-        );
-        y += row_h;
-    }
-    {
-        let d_sub = if st.disk_io_mode { "I/O graphs" } else { "space bars" };
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: 0, y, w: half, h: row_h },
-            "I",
-            "DISKS MODE",
-            Some(d_sub),
-            if st.disk_io_mode { th.hi_fg } else { th.mem_box },
-            cx.title_st(),
-            Some(Act::Key(b'I')),
-        );
-        let n_sub = match st.net_iface.as_deref() {
-            None => "all NICs",
-            Some(_) if cx.privacy >= 2 => "one NIC",
-            Some(n) => n,
-        };
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: half, y, w: r_w, h: row_h },
-            "i",
-            "NET IFACE",
-            Some(n_sub),
-            if st.net_iface.is_some() { th.hi_fg } else { th.net_box },
-            cx.title_st(),
-            Some(Act::Key(b'i')),
-        );
-        y += row_h;
-    }
-    {
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: 0, y, w: half, h: row_h },
-            "s",
-            "NET SYNC",
-            Some(onoff(st.net_sync)),
-            if st.net_sync { th.hi_fg } else { th.net_box },
-            cx.title_st(),
-            Some(Act::Key(b's')),
-        );
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: half, y, w: r_w, h: row_h },
-            "",
-            "TEMP UNIT",
-            Some(bo.temp_scale.as_str()),
-            th.net_box,
-            cx.title_st(),
-            Some(Act::HelpOpt(2)),
-        );
-        y += row_h;
-    }
-    {
-        let sz_sub = if bo.base_10_sizes { "base-10 (kB)" } else { "base-2 (KiB)" };
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: 0, y, w: half, h: row_h },
-            "",
-            "SIZE UNITS",
-            Some(sz_sub),
-            th.net_box,
-            cx.title_st(),
-            Some(Act::HelpOpt(3)),
-        );
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: half, y, w: r_w, h: row_h },
-            "",
-            "CPU UPPER",
-            Some(bo.cpu_upper.as_str()),
-            th.cpu_box,
-            cx.title_st(),
-            Some(Act::HelpOpt(6)),
-        );
-        y += row_h;
-    }
-    {
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: 0, y, w: half, h: row_h },
-            "",
-            "CPU LOWER",
-            Some(bo.cpu_lower.as_str()),
-            th.cpu_box,
-            cx.title_st(),
-            Some(Act::HelpOpt(7)),
-        );
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: half, y, w: r_w, h: row_h },
-            "",
-            "CPU SINGLE",
-            Some(onoff(bo.single_graph)),
-            if bo.single_graph { th.hi_fg } else { th.cpu_box },
-            cx.title_st(),
-            Some(Act::HelpOpt(8)),
-        );
-        y += row_h;
-    }
-    {
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: 0, y, w: half, h: row_h },
-            "",
-            "16-COLOR TTY",
-            Some(onoff(bo.low_color)),
-            if bo.low_color { th.hi_fg } else { th.div_line },
-            cx.title_st(),
-            Some(Act::HelpOpt(1)),
-        );
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: half, y, w: r_w, h: row_h },
-            "",
-            "ROUNDED BOX",
-            Some(onoff(bo.rounded)),
-            th.div_line,
-            cx.title_st(),
-            Some(Act::HelpOpt(4)),
-        );
-        y += row_h;
-    }
-    {
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: 0, y, w: half, h: row_h },
-            "",
-            "THEME",
-            Some(st.look.theme_name()),
-            th.hi_fg,
-            cx.title_st(),
-            Some(Act::HelpOpt(12)),
-        );
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: half, y, w: r_w, h: row_h },
-            "",
-            "THEME BG",
-            Some(onoff(bo.background)),
-            th.div_line,
-            cx.title_st(),
-            Some(Act::HelpOpt(5)),
-        );
-        y += row_h;
-    }
-    {
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: 0, y, w: half, h: row_h },
-            "",
-            "VIM KEYS j/k",
-            Some(onoff(bo.vim_keys)),
-            if bo.vim_keys { th.hi_fg } else { th.div_line },
-            cx.title_st(),
-            Some(Act::HelpOpt(10)),
-        );
-        if cfg!(feature = "net") && st.hosts.len() > 1 {
-            let disc_n = st.hosts.iter().skip(1).filter(|h| h.disconnected).count();
-            let h_sub = if disc_n > 0 { sf!(24, "{disc_n} disconnected") } else { sf!(24, "{} configured", st.hosts.len() - 1) };
-            touch_tile(
-                cx,
-                &mut v,
-                &mut hits,
-                Rect { x: half, y, w: r_w, h: row_h },
-                "H",
-                "HOSTS",
-                Some(&h_sub),
-                if disc_n > 0 { th.hi_fg } else { th.net_box },
-                cx.title_st(),
-                Some(Act::MenuDo(b'H')),
-            );
-        }
-        y += row_h;
-    }
-    {
-        let pc_sub = if bo.proc_per_core { "of one core" } else { "of all cores" };
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: 0, y, w: half, h: row_h },
-            "C",
-            "PROC CPU%",
-            Some(pc_sub),
-            if bo.proc_per_core { th.proc_box } else { th.hi_fg },
-            cx.title_st(),
-            Some(Act::HelpOpt(13)),
-        );
-        let sc_sub = if st.pv.scope_mine { "my processes" } else { "all users" };
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: half, y, w: r_w, h: row_h },
-            "o",
-            "PROC SCOPE",
-            Some(sc_sub),
-            if st.pv.scope_mine { th.hi_fg } else { th.proc_box },
-            cx.title_st(),
-            Some(Act::Key(b'o')),
-        );
-        y += row_h;
-    }
-    {
-        let pv_sub = match cx.privacy {
-            0 => "off",
-            1 => "hide names",
-            _ => "hide all",
-        };
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: 0, y, w: half, h: row_h },
-            "p",
-            "PRIVACY",
-            Some(pv_sub),
-            if cx.privacy > 0 { th.hi_fg } else { th.div_line },
-            cx.title_st(),
-            Some(Act::Key(b'p')),
-        );
-        let grp_sub = if st.pv.grouped { "by cgroup/app" } else { "individual" };
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: half, y, w: r_w, h: row_h },
-            "G",
-            "PROC GROUP",
-            Some(grp_sub),
-            if st.pv.grouped { th.hi_fg } else { th.proc_box },
-            cx.title_st(),
-            Some(Act::Key(b'G')),
-        );
-        y += row_h;
-    }
-    {
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: 0, y, w: half, h: row_h },
-            "r",
-            "RECONNECT",
-            Some("refresh daemon"),
-            th.div_line,
-            cx.title_st(),
-            Some(Act::MenuDo(b'r')),
-        );
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: half, y, w: r_w, h: row_h },
-            "0",
-            "RESET PANELS",
-            Some("show defaults"),
-            th.div_line,
-            cx.title_st(),
-            Some(Act::Key(b'0')),
-        );
-        y += row_h;
-    }
-
-    // 4. Panels 1-8 (GPU on GPU hosts, else All)
-    let bo = st.box_opts(st.has_power());
-    sec(&mut v, &mut y, if bo.has_gpu { "PANELS (keys 1-8)" } else { "PANELS (keys 1-7)" });
-    let vis = bo.visible();
-    let q = w / 4;
-    let q4 = w - 3 * q;
-    let row1 = [(0, "1", "CPU"), (1, "2", "MEM"), (2, "3", "DISK"), (3, "4", "NET")];
-    for (col_i, (bi, k, nm)) in row1.into_iter().enumerate() {
-        let tw = if col_i == 3 { q4 } else { q };
-        let on = vis[bi];
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: col_i * q, y, w: tw, h: sm_h },
-            k,
-            nm,
-            None,
-            if on { th.cpu_box } else { th.div_line },
-            if on { cx.title_st() } else { cx.inactive() },
-            Some(Act::HelpPanel(bi)),
-        );
-    }
-    y += sm_h;
-    let row2 = [(4, "5", "PWR"), (5, "6", "PROC"), (6, "7", "SENS")];
-    for (col_i, (bi, k, nm)) in row2.into_iter().enumerate() {
-        let on = vis[bi];
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: col_i * q, y, w: q, h: sm_h },
-            k,
-            nm,
-            None,
-            if on { th.cpu_box } else { th.div_line },
-            if on { cx.title_st() } else { cx.inactive() },
-            Some(Act::HelpPanel(bi)),
-        );
-    }
-    if bo.has_gpu {
-        let on = vis[BOX_GPU];
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: 3 * q, y, w: q4, h: sm_h },
-            "8",
-            "GPU",
-            None,
-            if on { th.cpu_box } else { th.div_line },
-            if on { cx.title_st() } else { cx.inactive() },
-            Some(Act::HelpPanel(BOX_GPU)),
-        );
-    } else {
-        touch_tile(cx, &mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "0", "ALL", None, th.div_line, cx.title_st(), Some(Act::Key(b'0')));
-    }
+    draw_touch_views_and_history(st, cx, &mut v, &mut hits, &host, w, half, r_w, row_h, sm_h, &mut y);
+    draw_touch_settings(st, cx, &mut v, &mut hits, w, half, r_w, row_h, &mut y);
+    draw_touch_panels(st, cx, &mut v, &mut hits, w, sm_h, &mut y);
 
     // Shift body hits down by body_y and reset clip window for pinned dock
     for item in &mut hits.items {

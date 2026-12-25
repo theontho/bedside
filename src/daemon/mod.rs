@@ -22,9 +22,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod api;
 mod conn;
 mod events;
+#[cfg(any(test, fuzzing))]
+mod fuzz;
+mod listen;
+mod run;
 
 use api::auth_setup;
-use conn::{Client, Listener, listen_local, listen_tcp, sweep_idle};
+use conn::{Client, Listener, sweep_idle};
+#[cfg(any(test, fuzzing))]
+pub use fuzz::*;
+use listen::{listen_local, listen_tcp};
+use run::interval_text;
+pub use run::main;
+#[cfg(windows)]
+pub use run::run_with_ready;
+#[cfg(test)]
+use run::sample_period_ns;
 
 use crate::sys::VERSION;
 /// Requests are not answered while more than this much output is unread;
@@ -256,6 +269,9 @@ pub struct Daemon<'a> {
     live_buf: Vec<u8>,
     text_buf: String,
     read_buf: Vec<u8>,
+    /// reusable history query bucket buffer (released on idle cache sweep)
+    query_res: proto::QueryResult,
+    query_res_last_ns: u64,
 }
 
 /// Process scans while asked: every tick, but at most every 2 s (a scan
@@ -352,6 +368,8 @@ impl<'a> Daemon<'a> {
             live_buf: Vec::new(),
             text_buf: String::new(),
             read_buf: vec![0u8; 16384],
+            query_res: proto::QueryResult::new(&[], 0, 0, 1, ""),
+            query_res_last_ns: 0,
         };
         #[cfg(feature = "storage")]
         d.replan();
@@ -473,12 +491,14 @@ impl<'a> Daemon<'a> {
     }
 
     fn build_info(&mut self) {
+        use std::fmt::Write as _;
         self.info_gen = self.reg.generation;
         let c = self.cfg;
-        let mut s = format!("host={}\nversion={VERSION}\nproto={}\ninterval={}\nsource=daemon\n", self.host, proto::VERSION, interval_text(c));
+        let mut s = String::with_capacity(self.info.len().max(512));
+        let _ = writeln!(s, "host={}\nversion={VERSION}\nproto={}\ninterval={}\nsource=daemon", self.host, proto::VERSION, interval_text(c));
         // a development build says so after the version (absent on a release)
         if let Some(b) = sys::BUILD.info_value() {
-            s += &format!("build={b}\n");
+            let _ = writeln!(s, "build={b}");
         }
         self.col.info(&mut s);
         if let Some(cg) = &self.cgroups {
@@ -486,25 +506,25 @@ impl<'a> Daemon<'a> {
         }
         // (their values are in the sensor list)
         if self.custom.is_some() && !s.contains("\nsensors=1\n") {
-            s += "sensors=1\n";
+            s.push_str("sensors=1\n");
         }
         if let Some(p) = c.price_per_kwh {
-            s += &format!("price_per_kwh={p}\ncurrency={}\n", c.currency);
+            let _ = writeln!(s, "price_per_kwh={p}\ncurrency={}", c.currency);
         }
-        s += &format!("baseline_watts={}\npsu_efficiency={}\n", c.baseline_watts, c.psu_efficiency);
+        let _ = writeln!(s, "baseline_watts={}\npsu_efficiency={}", c.baseline_watts, c.psu_efficiency);
         if !self.has_direct_power_rail()
             && let Some(pe) = self.power_est.format_info()
         {
-            s += &format!("power_est={pe}\n");
+            let _ = writeln!(s, "power_est={pe}");
             if let Some(pg) = self.power_est.format_gpu_info() {
-                s += &format!("power_est.gpu={pg}\n");
+                let _ = writeln!(s, "power_est.gpu={pg}");
             }
         }
-        s += &format!("procs={}\n", self.procs.keys_text());
+        let _ = writeln!(s, "procs={}", self.procs.keys_text());
         // the local socket answers `v` and `u` (storage settings)
         #[cfg(feature = "storage")]
         {
-            s += "storage_cfg=1\n";
+            s.push_str("storage_cfg=1\n");
         }
         let now = sys::now();
         let name = crate::tz::machine_zone_name();
@@ -516,14 +536,15 @@ impl<'a> Daemon<'a> {
         }
         let offset = crate::tz::Zone::Local.offset_at(now);
         if let Some(n) = &name {
-            s += &format!("tz={n}\n");
+            let _ = writeln!(s, "tz={n}");
         }
-        s += &format!("tz_offset={offset}\n");
-        s += &format!("auth={}\n", self.mode.name());
+        let _ = writeln!(s, "tz_offset={offset}");
+        let _ = writeln!(s, "auth={}", self.mode.name());
         // protocol features beyond the requests of version 4: pushed
         // events (`s` flag 1 → `H`), the change cursor (`y` → `Y`) and the
         // names of a time range (`r` → `R`), served by every build
-        s += &format!(
+        let _ = write!(
+            s,
             "caps={},{},{},{},{}",
             proto::info::CAP_CHANGES,
             proto::info::CAP_EVENTS,
@@ -552,7 +573,7 @@ impl<'a> Daemon<'a> {
                 } else {
                     "set"
                 };
-                self.store_info += &format!("store.limit={limit}\n");
+                let _ = writeln!(self.store_info, "store.limit={limit}");
             }
             // live only: no store.* figures, so clients hide the storage page
             #[cfg(not(feature = "storage"))]
@@ -560,7 +581,7 @@ impl<'a> Daemon<'a> {
             self.store_info_ns = now_ns;
             self.store_sealed = self.db.sealed;
         }
-        s += &self.store_info;
+        s.push_str(&self.store_info);
         self.info = s.into_bytes();
     }
 
@@ -649,368 +670,6 @@ impl<'a> Daemon<'a> {
             proto::err::RELOAD_FAILED
         })
     }
-
-    pub fn run(&mut self, on_ready: impl FnOnce()) -> io::Result<()> {
-        let now = sys::now();
-        self.db.recover(&mut self.reg, now)?;
-        // retention and budgets as configured now, not only from the next seal
-        self.db.retention(now);
-        match listen_local(&self.cfg.socket) {
-            Ok(l) => {
-                self.listeners.push(Listener::Local(l));
-                self.socket_path = self.cfg.socket.clone();
-            }
-            Err(e) => {
-                // without it no local command reaches this daemon: say so by
-                // failing, not by running unreachable
-                elog!("cannot listen on {}: {e}", self.cfg.socket);
-                return Err(e);
-            }
-        }
-        // without the net feature config::apply has emptied the list
-        for addr in &self.cfg.listen {
-            match listen_tcp(addr) {
-                Ok(l) => self.listeners.push(Listener::Tcp(l)),
-                Err(e) => {
-                    elog!("cannot listen on {addr}: {e}; retrying every 30 s");
-                    self.pending_listen.push(addr.clone());
-                }
-            }
-        }
-        self.last_listen_try_ns = sys::mono_ns();
-        // prime rate counters
-        self.sample.reset(self.reg.count(), now);
-        self.col.sample(&mut self.reg, &mut self.sample);
-        // Seed after WAL recovery and initial collector registration so
-        // unsealed current-hour battery discharge samples are included.
-        self.seed_power_est();
-        if !self.cfg.custom_dir.as_os_str().is_empty() {
-            let max_age = std::time::Duration::from_secs(self.cfg.custom_max_age.unsigned_abs());
-            self.custom = crate::custom::Custom::start(self.cfg.custom_dir.clone(), max_age);
-        }
-        if self.cfg.cgroups.enabled() {
-            #[cfg(target_os = "linux")]
-            {
-                let mut cg = crate::collect::cgroup_series::CgroupSeries::new(self.cfg.cgroups.clone());
-                cg.sample(&mut self.reg, &mut self.sample, sys::mono_ns());
-                self.cgroups = Some(cg);
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                elog!("[cgroups] is Linux-only, ignored on this OS");
-            }
-        }
-        self.build_info();
-        self.last_info_ns = sys::mono_ns();
-        self.mark_start(now);
-        on_ready();
-        let iv = sample_period_ns(self.cfg);
-        let mut next_ns = sys::now_ns().div_euclid(iv) * iv + iv;
-        let mut pfds: Vec<crate::sys::PollFd> = Vec::new();
-        while !stopping() {
-            sys::log_tend();
-            if RELOAD.swap(false, Ordering::AcqRel) {
-                match self.reload() {
-                    Ok(m) => elog!("{m}"),
-                    Err(e) => elog!("reload failed, settings unchanged: {e}"),
-                }
-            }
-            let wait_ns = next_ns - sys::now_ns();
-            if wait_ns > iv {
-                // the clock was set back: sample from now on rather than
-                // waiting for the old time to come round (Db::append then
-                // seals and reopens the earlier hour)
-                next_ns = sys::now_ns().div_euclid(iv) * iv + iv;
-                continue;
-            }
-            if wait_ns <= 0 {
-                let t = next_ns.div_euclid(1_000_000_000) as i64;
-                self.sample_ms = (next_ns.rem_euclid(1_000_000_000) / 1_000_000) as u16;
-                if let Err(e) = self.tick(t) {
-                    elog!("storing a sample failed: {e}");
-                }
-                next_ns += iv;
-                let behind = sys::now_ns() - next_ns;
-                if behind > 0 {
-                    next_ns += behind.div_euclid(iv) * iv + iv;
-                }
-                continue;
-            }
-            pfds.clear();
-            pfds.extend(self.listeners.iter().map(|l| crate::sys::PollFd { fd: l.fd(), events: crate::sys::POLLIN, revents: 0 }));
-            pfds.extend(self.clients.iter().chain(&self.refusals).chain(&self.diagnostic).map(|c| crate::sys::PollFd {
-                fd: c.stream.as_raw_fd(),
-                // over the output cap: only write until the client catches up;
-                // after its EOF there is nothing more to read, and while its
-                // requests are held back nothing is
-                events: if c.output_blocked() || c.eof || c.held_ns != 0 { 0 } else { crate::sys::POLLIN }
-                    | if c.pending() > 0 { crate::sys::POLLOUT } else { 0 },
-                revents: 0,
-            }));
-            let now_ns = sys::mono_ns();
-            let held = self.held_ms(now_ns);
-            let ms = (wait_ns / 1_000_000 + 1).min(1000) as i32;
-            let n = sys::poll(&mut pfds, held.map_or(ms, |h| h.min(ms)));
-            let now = sys::mono_ns();
-            let end = self.listeners.len() + self.clients.len();
-            let (refusals, diagnostic) = pfds[end..].split_at(self.refusals.len());
-            self.drain_refusals(refusals, now);
-            if let Some(p) = diagnostic.first() {
-                self.serve_diagnostic(p.revents, now);
-            }
-            sweep_idle(&mut self.clients, now);
-            if n <= 0 && held.is_none() {
-                self.clients.retain(|c| !c.dead);
-                continue;
-            }
-            let nl = self.listeners.len();
-            // clients first: accepting may evict one and reorder the list
-            self.serve_clients(&pfds[nl..end], now_ns.saturating_add(wait_ns as u64));
-            for (i, p) in pfds[..nl].iter().enumerate() {
-                if p.revents & crate::sys::POLLIN != 0 {
-                    self.accept(i);
-                }
-            }
-        }
-        self.db.sync();
-        Ok(())
-    }
-
-    /// The marks of this start, and of the host's boot when no daemon has
-    /// made one since.
-    fn mark_start(&mut self, now: i64) {
-        use std::time::UNIX_EPOCH;
-        let boot = proto::info::Info::parse(&self.info).boot().and_then(|b| b.duration_since(UNIX_EPOCH).ok());
-        let boot = boot.and_then(|b| i64::try_from(b.as_secs()).ok());
-        self.marks.started(now, boot, self.db.kept_from(), &sys::BUILD.version_text());
-    }
-
-    /// A mark when the host was suspended since the last sample: `asleep`
-    /// is `sys::asleep_ns` read at wall-clock time `now`.
-    fn mark_suspend(&mut self, now: i64, asleep: u64) {
-        let slept = asleep.saturating_sub(std::mem::replace(&mut self.asleep_ns, asleep)) / 1_000_000_000;
-        if let Some(m) = self.marks.suspended(now, slept as i64) {
-            self.new_marks.push(proto::events::EventKind::Mark(m));
-        }
-    }
-
-    fn tick(&mut self, t: i64) -> io::Result<()> {
-        self.tick_with_asleep(t, sys::asleep_ns())
-    }
-
-    fn tick_with_asleep(&mut self, t: i64, asleep: u64) -> io::Result<()> {
-        let t0 = sys::mono_ns();
-        self.sample.reset(self.reg.count(), t);
-        self.col.sample(&mut self.reg, &mut self.sample);
-        if let Some(c) = &mut self.custom {
-            c.sample(&mut self.reg, &mut self.sample);
-        }
-        let now = sys::mono_ns();
-        self.update_power_est(now);
-        if let Some(ai) = self.reg.find("ac")
-            && let Some(ac_val) = crate::collect::sval(&self.reg, &self.sample, ai)
-        {
-            let cur = ac_val >= 0.5;
-            match self.last_ac {
-                None => self.last_ac = Some(cur),
-                Some(prev) if prev != cur => {
-                    // Only advance `last_ac` once the mark is actually recorded;
-                    // if rejected by the 60 s debounce, keep retrying until the
-                    // sustained state can be recorded (while brief glitches revert).
-                    if let Some(m) = self.marks.power_changed(t, cur) {
-                        self.last_ac = Some(cur);
-                        self.new_marks.push(proto::events::EventKind::Mark(m));
-                    }
-                }
-                Some(_) => {}
-            }
-        }
-        if let Some(cg) = &mut self.cgroups {
-            cg.sample(&mut self.reg, &mut self.sample, now);
-        }
-        // the 12-hour per-app energy ledger (macOS; once a minute)
-        self.procs.tick_ledger(now);
-        // processes: while asked, every 2 s, or 4 s on hosts with many
-        // processes (procs::next_period)
-        if now < self.procs_until_ns {
-            let w = self.cpu_watts();
-            self.procs_w.add(w);
-            if self.procs.due(now, 100_000_000) {
-                let mean = self.procs_w.take(w);
-                self.procs.scan_with_gpu(now, mean, self.col.nvml());
-                #[cfg(windows)]
-                self.procs.fill_win_gpu(self.col.generic_gpu(), self.col.npu());
-            }
-        }
-        // nobody is asking any more: drop the kept /proc fds and old readings
-        if now >= self.procs_until_ns && self.procs.last_ns != 0 {
-            self.procs.reset();
-            self.procs_w = procs::PowerMean::default();
-        }
-        // periodic recorded top-process snapshots (`[top_procs]`, F-1)
-        if self.top_store.is_some() && now >= self.top_next_ns {
-            let w = self.cpu_watts();
-            let nv = self.col.nvml();
-            #[cfg(windows)]
-            let (gg, npu) = (self.col.generic_gpu(), self.col.npu());
-            if let (Some(store), Some(scanner)) = (&mut self.top_store, &mut self.top_scanner) {
-                scanner.scan_with_gpu(now, w, nv);
-                #[cfg(windows)]
-                scanner.fill_win_gpu(gg, npu);
-                if self.top_primed {
-                    let rows = scanner.snapshot_top(self.cfg.top_procs.top_n as usize, now);
-                    if !rows.is_empty() {
-                        store.append(&proto::top_procs::TopSnapshot::new(t, rows));
-                    }
-                } else {
-                    self.top_primed = true;
-                }
-                scanner.release_fds();
-                self.top_next_ns = now.saturating_add(u64::from(self.cfg.top_procs.every) * 1_000_000_000);
-                if t.saturating_sub(self.top_last_prune) >= 3600 {
-                    store.prune(t);
-                    self.top_last_prune = t;
-                }
-            }
-        }
-        // a series registered after reset() but never set must still get an id slot
-        if self.sample.vals.len() < self.reg.count() {
-            self.sample.vals.resize(self.reg.count(), MISSING);
-        }
-        self.mark_suspend(sys::now(), asleep);
-        // a store that fails does not stop what follows: the live stream,
-        // events, the listeners, the token check
-        let stored = self.store_sample(t);
-        self.sample_ns_total += sys::mono_ns() - t0;
-        self.ticks += 1;
-        self.marks.expire(self.db.kept_from());
-        #[cfg(feature = "storage")]
-        if sys::mono_ns().saturating_sub(self.replan_ns) >= REPLAN_NS {
-            self.replan();
-        }
-        #[cfg(feature = "storage")]
-        {
-            let sweep_now = sys::mono_ns();
-            if sweep_now.saturating_sub(self.cache_sweep_ns) >= CACHE_SWEEP_NS {
-                self.cache_sweep_ns = sweep_now;
-                let freed = self.db.cache.evict_idle(sweep_now, crate::store::CACHE_IDLE_TTL_NS);
-                self.cache_freed = self.cache_freed.saturating_add(freed);
-                if self.cache_freed >= CACHE_TRIM_MIN_BYTES {
-                    self.cache_freed = 0;
-                    sys::release_heap();
-                }
-            }
-        }
-        if !self.pending_listen.is_empty() && sys::mono_ns() - self.last_listen_try_ns >= LISTEN_RETRY_NS {
-            self.last_listen_try_ns = sys::mono_ns();
-            self.retry_listeners();
-        }
-        let info_dirty = self.col.info_dirty();
-        if sys::mono_ns() - self.last_info_ns > 60_000_000_000 || self.info_gen != self.reg.generation || info_dirty {
-            self.build_info();
-            self.last_info_ns = sys::mono_ns();
-        }
-        // revocations reach open connections within a minute; nothing is
-        // checked while no authenticated client is connected. Without a
-        // tokens file, one that appears is taken up as soon
-        if sys::mono_ns().saturating_sub(self.tokens_check_ns) >= TOKENS_CHECK_NS && (self.tokens.is_none() || self.clients.iter().any(|c| !c.user.is_empty()))
-        {
-            self.adopt_tokens();
-            self.tokens_check_ns = sys::mono_ns();
-            self.refresh_tokens();
-        }
-        self.listening.sweep();
-        // events, for the subscribers that asked for them
-        self.event_pass();
-        // live stream
-        let generation = self.reg.generation;
-        let mut dir = std::mem::take(&mut self.dir_buf);
-        let mut live = std::mem::take(&mut self.live_buf);
-        dir.clear();
-        live.clear();
-        for i in 0..self.clients.len() {
-            if !self.clients[i].subscribed || self.clients[i].dead {
-                continue;
-            }
-            // a subscriber that stopped reading
-            if self.clients[i].subscriber_stalled() {
-                self.clients[i].dead = true;
-                continue;
-            }
-            if self.clients[i].dir_gen != generation {
-                if dir.is_empty() {
-                    self.write_directory(&mut dir);
-                }
-                self.clients[i].out.extend_from_slice(&dir);
-                self.clients[i].dir_gen = generation;
-            }
-            if live.is_empty() {
-                self.write_live(&mut live);
-            }
-            let c = &mut self.clients[i];
-            c.out.extend_from_slice(&live);
-            c.flush();
-        }
-        self.dir_buf = dir;
-        self.live_buf = live;
-        self.clients.retain(|c| !c.dead);
-        stored
-    }
-
-    /// Append the sample to the store. Under a second the raw tier has one
-    /// slot a second (docs/FORMAT.md): the first sample of each second goes
-    /// there, and a later one of the same second adds only the series the
-    /// slot has no value for yet (readings a collector takes now and then,
-    /// such as the process count, may come on any tick of the second; a
-    /// WAL record skips the series it leaves missing).
-    fn store_sample(&mut self, t: i64) -> io::Result<()> {
-        if self.cfg.subsec_ms == 0 || t != self.stored_t {
-            self.db.append(&mut self.reg, t, &self.sample.vals)?;
-            if self.cfg.subsec_ms > 0 {
-                self.stored_t = t;
-                self.stored_have.clear();
-                self.stored_have.extend(self.sample.vals.iter().map(|&v| v != MISSING));
-            }
-            return Ok(());
-        }
-        let mut extra = std::mem::take(&mut self.store_extra);
-        extra.clear();
-        let mut any = false;
-        for (i, &v) in self.sample.vals.iter().enumerate() {
-            let new = v != MISSING && !self.stored_have.get(i).copied().unwrap_or(false);
-            extra.push(if new { v } else { MISSING });
-            any |= new;
-        }
-        if any {
-            self.db.append(&mut self.reg, t, &extra)?;
-            self.stored_have.resize(extra.len(), false);
-            for (h, &v) in self.stored_have.iter_mut().zip(&extra) {
-                *h |= v != MISSING;
-            }
-        }
-        self.store_extra = extra;
-        Ok(())
-    }
-
-    fn write_directory(&self, b: &mut Vec<u8>) {
-        let at = proto::begin(b, resp::DIRECTORY);
-        b.u32le(self.reg.generation);
-        // as many as the live frame has values for (proto::live_frame)
-        let n = self.reg.count().min(u16::MAX as usize);
-        b.u16le(n as u16);
-        for s in &self.reg.list[..n] {
-            proto::str16(b, &s.name);
-            b.u32le(s.scale);
-        }
-        proto::end(b, at);
-    }
-
-    /// The `L` frame of the last sample, taken at Unix milliseconds.
-    fn write_live(&self, b: &mut Vec<u8>) {
-        let vals = self.sample.vals.iter().map(|&v| if v == MISSING { proto::NONE } else { proto::clamp32(v) });
-        let ms = self.sample.t.saturating_mul(1000).saturating_add(i64::from(self.sample_ms));
-        proto::live_frame(b, ms, vals);
-    }
 }
 
 impl Drop for Daemon<'_> {
@@ -1020,261 +679,6 @@ impl Drop for Daemon<'_> {
             let _ = std::fs::remove_file(&self.socket_path);
         }
     }
-}
-
-/// Nanoseconds between two samples: `interval` seconds, or `subsec_ms`.
-fn sample_period_ns(cfg: &Config) -> i128 {
-    if cfg.subsec_ms > 0 { cfg.subsec_ms as i128 * 1_000_000 } else { cfg.interval.max(1) as i128 * 1_000_000_000 }
-}
-
-/// The info's `interval`: whole seconds as before ("1"), a fraction as
-/// seconds ("0.25").
-fn interval_text(cfg: &Config) -> String {
-    if cfg.subsec_ms > 0 { format!("{}", cfg.subsec_ms as f64 / 1000.0) } else { cfg.interval.to_string() }
-}
-
-pub fn main(cfg: &Config) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        crate::win::enable_efficiency_mode();
-        crate::win::service::stop_on_event(&crate::service::stop_event_name(&cfg.socket));
-    }
-    run_with_ready(cfg, || {})
-}
-
-pub fn run_with_ready(cfg: &Config, on_ready: impl FnOnce()) -> io::Result<()> {
-    install_signals();
-    sys::log_collapse();
-    let mut d = Daemon::new(cfg).inspect_err(|e| {
-        if e.kind() == ErrorKind::AddrInUse {
-            elog!("another daemon already uses {}", cfg.data_dir.display());
-        } else {
-            elog!("{e}");
-        }
-    })?;
-    elog!(
-        "daemon on {}: {} series, data in {}, {} {}",
-        d.host,
-        d.series_count(),
-        cfg.data_dir.display(),
-        if sys::IS_WINDOWS { "pipe" } else { "socket" },
-        cfg.socket
-    );
-    if !cfg.listen.is_empty() {
-        elog!("TCP API auth: {}", d.auth_mode().name());
-    }
-    crate::features::collector_start(cfg);
-    d.run(on_ready)?;
-    elog!("stopping after {} samples (avg {} us/sample)", d.ticks, d.sample_ns_total.checked_div(d.ticks).unwrap_or(0) / 1000);
-    Ok(())
-}
-
-// ---------------------------------------------------------------- fuzzing
-
-/// Fuzzing (`fuzz/fuzz_targets/daemon_requests.rs`): answer `data` as the
-/// requests of one client of a daemon kept for the whole run (auth =
-/// required, an hour and a half of history). `data` is a flags byte (bit
-/// 0: the client came in over TCP, so the handshake gate is in front),
-/// the client's IPv4 address, then frames as `u8` type, `u16` length and
-/// payload, sent with the protocol's `u32` length. Requests that read the
-/// machine rather than bytes (`p`, `n`, `t`, `v`), `l` and `u` are sent as
-/// `i`.
-#[cfg(any(test, fuzzing))]
-pub fn fuzz_requests(data: &[u8]) {
-    use std::cell::RefCell;
-    thread_local! {
-        static D: RefCell<Option<Daemon<'static>>> = const { RefCell::new(None) };
-    }
-    let Some((&flags, rest)) = data.split_first() else { return };
-    let Some((ip, inbuf)) = fuzz_frames(rest) else { return };
-    D.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let d = slot.get_or_insert_with(fuzz_daemon);
-        // after the hello, which this target does not fuzz (handshake does)
-        let mut b = Vec::with_capacity(9 + inbuf.len());
-        auth::hello_frame(&mut b);
-        b.extend_from_slice(&inbuf);
-        fuzz_answer(d, flags & 1 != 0, ip, b);
-    });
-}
-
-/// Fuzzing (`fuzz/fuzz_targets/handshake.rs`): [`fuzz_requests`] for a
-/// TCP client, from its first frame: the hello `a` (of any version), `x`
-/// and its Noise message, requests before or between them. `data` is as
-/// there (the flags byte is not read).
-#[cfg(all(any(test, fuzzing), feature = "net"))]
-pub fn fuzz_handshake(data: &[u8]) {
-    use std::cell::RefCell;
-    thread_local! {
-        static D: RefCell<Option<Daemon<'static>>> = const { RefCell::new(None) };
-    }
-    let Some((_, rest)) = data.split_first() else { return };
-    let Some((ip, inbuf)) = fuzz_frames(rest) else { return };
-    D.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let d = slot.get_or_insert_with(fuzz_daemon);
-        fuzz_answer(d, true, ip, inbuf);
-    });
-}
-
-/// Fuzzing (`fuzz/fuzz_targets/records.rs`, the daemon's half): a TCP
-/// client that completed the encrypted handshake, then sends the records
-/// `data` describes ([`crate::fuzzing::sealed_stream`]): requests sealed
-/// whole or cut anywhere, changed, replayed or sent in the clear. A
-/// record that does not verify drops the client; nothing panics.
-#[cfg(all(any(test, fuzzing), feature = "net"))]
-pub fn fuzz_records(data: &[u8]) {
-    use std::cell::RefCell;
-    use std::io::Read;
-    thread_local! {
-        static D: RefCell<Option<Daemon<'static>>> = const { RefCell::new(None) };
-    }
-    D.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let d = slot.get_or_insert_with(fuzz_daemon);
-        d.limiter = auth::Limiter::default();
-        let Ok((mut peer, stream)) = sys::LocalStream::pair() else { return };
-        let _ = stream.set_nonblocking(true);
-        let _ = peer.set_nonblocking(true);
-        let mut c = Client::new(proto::Stream::Local(stream), true, sys::mono_ns());
-        c.peer = Some(std::net::Ipv4Addr::new(100, 64, 0, 1).into());
-        d.clients.push(c);
-        let i = d.clients.len() - 1;
-        // the handshake, as bedside-client makes it
-        let mut a = Vec::new();
-        auth::hello_frame(&mut a);
-        let mut got = Vec::new();
-        let mut take = |d: &mut Daemon, input: Vec<u8>, got: &mut Vec<u8>| -> Option<(u8, Vec<u8>)> {
-            d.clients[i].inbuf = input;
-            d.clients[i].in_pos = 0;
-            d.answer(i);
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = peer.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                got.extend_from_slice(&buf[..n]);
-            }
-            let n = proto::frame_size(got, proto::MAX_FRAME as usize).ok()??;
-            let f = (got[4], got[5..n].to_vec());
-            got.drain(..n);
-            Some(f)
-        };
-        let Some((auth::resp::CHALLENGE, ch)) = take(d, a.clone(), &mut got) else { panic!("no challenge") };
-        let prologue = auth::noise_prologue(&a[5..], &ch, "fuzz");
-        let Ok((init, m1)) = bedside_client::secure::Initiator::start(&[0x5a; 32], &prologue) else { panic!("initiator") };
-        let mut x = Vec::new();
-        auth::key_exchange_frame(&mut x, "fuzz", &m1);
-        let Some((auth::resp::KEY_EXCHANGE, m2)) = take(d, x, &mut got) else { panic!("no key exchange") };
-        let Ok(mut ch) = init.finish(&m2) else { panic!("daemon's proof") };
-        assert!(d.clients[i].sec.is_some());
-        let wire = crate::fuzzing::sealed_stream(&mut ch, data, |ty| match ty {
-            proto::req::PROCS
-            | proto::req::SENSORS
-            | proto::req::RELOAD
-            | proto::req::LISTENING
-            | proto::req::SET_STORAGE
-            | proto::req::STORAGE
-            | proto::req::ADD_MARK => proto::req::INFO,
-            t => t,
-        });
-        d.clients[i].feed_sealed(&wire);
-        d.clients[i].eof = true;
-        d.answer(i);
-        // what it answered opens with the client's half of the session
-        let mut buf = [0u8; 4096];
-        let mut answers = Vec::new();
-        while let Ok(n) = peer.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            ch.push(&buf[..n]);
-            if ch.open(&mut answers, usize::MAX).is_err() {
-                panic!("the daemon sent a record that does not open");
-            }
-        }
-        d.clients.pop();
-        drop(peer);
-    });
-}
-
-/// The client's address and the request frames of a [`fuzz_requests`] input
-/// (after its flags byte).
-#[cfg(any(test, fuzzing))]
-fn fuzz_frames(rest: &[u8]) -> Option<(std::net::Ipv4Addr, Vec<u8>)> {
-    use crate::codec::{Put, Reader};
-    let mut r = Reader::new(rest);
-    let ip = r.take(4).ok()?;
-    let ip = std::net::Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]);
-    let mut inbuf = Vec::new();
-    while let (Ok(ty), Ok(len)) = (r.byte(), r.u16le()) {
-        let payload = r.take((len as usize).min(r.rest())).unwrap_or(&[]);
-        // some requests are not answered (reading the machine for every
-        // input is too slow), but their payloads are decoded as the
-        // daemon decodes them
-        crate::fuzzing::request_payload(ty, payload);
-        let ty = match ty {
-            proto::req::PROCS
-            | proto::req::SENSORS
-            | proto::req::RELOAD
-            | proto::req::LISTENING
-            | proto::req::SET_STORAGE
-            | proto::req::STORAGE
-            | proto::req::ADD_MARK => proto::req::INFO,
-            t => t,
-        };
-        inbuf.u32le(1 + payload.len() as u32);
-        inbuf.push(ty);
-        inbuf.extend_from_slice(payload);
-    }
-    Some((ip, inbuf))
-}
-
-/// The daemon a fuzz target keeps for its whole run: auth = required with
-/// one token ("fuzz", 0x5a × 32), an hour and a half of history.
-#[cfg(any(test, fuzzing))]
-fn fuzz_daemon() -> Daemon<'static> {
-    use std::sync::atomic::AtomicU32;
-    static N: AtomicU32 = AtomicU32::new(0);
-    let root = std::env::temp_dir().join(format!("bedside-fuzz-daemon-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-    let _ = std::fs::remove_dir_all(&root);
-    let cfg = Config { data_dir: root.clone(), interval: 1, tokens: root.join("tokens"), auth: "required".into(), ..Config::default() };
-    auth::write_tokens(&cfg.tokens, &[auth::Token { name: "fuzz".into(), secret: [0x5a; 32], extra: String::new() }]).expect("tokens file");
-    let cfg: &'static Config = Box::leak(Box::new(cfg));
-    let mut d = Daemon::new(cfg).expect("daemon");
-    for (name, scale) in [("cpu", 100), ("mem.used", 1), ("c.0", 100), ("p.sys", 1000)] {
-        d.reg.add(name, scale);
-    }
-    // sealed chunks, rollups and the open hour for queries to read
-    let now = sys::now();
-    for k in 0..90i64 {
-        let vals: Vec<i64> = (0..d.reg.count() as i64).map(|i| if (i + k) % 7 == 0 { MISSING } else { i * 1000 + k * k }).collect();
-        let _ = d.db.append(&mut d.reg, now - 5400 + k * 60, &vals);
-    }
-    d.build_info();
-    d
-}
-
-/// Answer `inbuf` as the whole input of one client of `d`.
-#[cfg(any(test, fuzzing))]
-fn fuzz_answer(d: &mut Daemon, tcp: bool, ip: std::net::Ipv4Addr, inbuf: Vec<u8>) {
-    // each input on its own: no failed attempts from earlier ones
-    d.limiter = auth::Limiter::default();
-    let Ok((peer, stream)) = sys::LocalStream::pair() else { return };
-    let _ = stream.set_nonblocking(true);
-    let mut c = Client::new(proto::Stream::Local(stream), tcp, sys::mono_ns());
-    if tcp {
-        c.peer = Some(ip.into());
-    }
-    c.inbuf = inbuf;
-    c.eof = true;
-    d.clients.push(c);
-    let i = d.clients.len() - 1;
-    d.answer(i);
-    d.clients.pop();
-    // the peer goes last: writing to a closed socket raises SIGPIPE,
-    // which a fuzz target does not ignore
-    drop(peer);
 }
 
 #[cfg(test)]

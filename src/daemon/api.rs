@@ -458,8 +458,9 @@ impl Daemon<'_> {
                 // holds a NUL) matches no series and is echoed back
                 let raw = q.names;
                 let names: Vec<&str> = raw.iter().map(|b| std::str::from_utf8(b).unwrap_or("\0")).collect();
-                let res = self.db.query(&self.reg, &names, start, stop, step);
-                proto::history_frame(out, &res, Some(&raw)).map_err(|_| proto::err::TOO_LARGE)?;
+                self.db.query_into(&self.reg, &names, start, stop, step, &mut self.query_res);
+                self.query_res_last_ns = sys::mono_ns();
+                proto::history_frame(out, &self.query_res, Some(&raw)).map_err(|_| proto::err::TOO_LARGE)?;
             }
             req::PROCS => {
                 let session = self.clients[ci].session();

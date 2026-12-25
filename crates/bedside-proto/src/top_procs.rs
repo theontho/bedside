@@ -261,7 +261,7 @@ mod tests {
             .with_gpu(64.5)
             .with_gpu_mem(1_073_741_824);
         let p2 = TopProc::new(99, "-", "postgres").with_mem(512_000_000);
-        let snaps = vec![TopSnapshot::new(120, vec![p1.clone(), p2.clone()]), TopSnapshot::new(180, vec![p2.clone()])];
+        let snaps = vec![TopSnapshot::new(120, vec![p1, p2.clone()]), TopSnapshot::new(180, vec![p2])];
 
         let mut wire = String::new();
         write(&mut wire, 200, &snaps);

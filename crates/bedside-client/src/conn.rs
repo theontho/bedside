@@ -309,6 +309,27 @@ impl Conn {
         self.await_any(&[want], timeout).map(|(_, p)| p)
     }
 
+    /// Wait for a frame of any type in `want` and pass its borrowed payload
+    /// slice directly to `f` (zero extra copies or allocations for either
+    /// skipped or matched frames). See [`Conn::await_any`].
+    pub fn await_any_with<T>(&mut self, want: &[u8], timeout: Option<Duration>, f: impl FnOnce(u8, &[u8]) -> T) -> Result<T, ConnError> {
+        loop {
+            while let Some((ty, p)) = self.poll_frame_ref()? {
+                if want.contains(&ty) {
+                    return Ok(f(ty, p));
+                }
+                if ty == resp::ERR {
+                    return Err(ConnError::from_err_frame(p));
+                }
+            }
+            match self.fill(timeout)? {
+                Fill::Ready => {}
+                Fill::Eof => return Err(self.eof_error()),
+                Fill::WouldBlock => return Err(ConnError::Timeout),
+            }
+        }
+    }
+
     /// Wait for a frame of any type in `want`; returns its type and
     /// payload. An `E` frame is the error it names ([`ConnError::Server`],
     /// or [`ConnError::Auth`] for the handshake's names); the end of the
@@ -321,21 +342,7 @@ impl Conn {
     /// [`Client`](crate::Client) and [`Subscription`](crate::Subscription)
     /// keep count of abandoned requests and skip their answers.
     pub fn await_any(&mut self, want: &[u8], timeout: Option<Duration>) -> Result<(u8, Vec<u8>), ConnError> {
-        loop {
-            while let Some((ty, p)) = self.poll_frame()? {
-                if want.contains(&ty) {
-                    return Ok((ty, p));
-                }
-                if ty == resp::ERR {
-                    return Err(ConnError::from_err_frame(&p));
-                }
-            }
-            match self.fill(timeout)? {
-                Fill::Ready => {}
-                Fill::Eof => return Err(self.eof_error()),
-                Fill::WouldBlock => return Err(ConnError::Timeout),
-            }
-        }
+        self.await_any_with(want, timeout, |ty, p| (ty, p.to_vec()))
     }
 
     /// Send a request and wait for its response payload.

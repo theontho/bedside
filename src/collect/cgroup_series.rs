@@ -217,7 +217,7 @@ pub struct CgroupSeries {
     last_sample_ns: u64,
     last_discover_ns: u64,
     entries: Vec<CgEntry>,
-    label_cache: std::collections::HashMap<String, String>,
+    label_cache: std::collections::HashMap<String, String, crate::sys::FastBuildHasher>,
 }
 
 impl CgroupSeries {
@@ -237,11 +237,11 @@ impl CgroupSeries {
             last_sample_ns: 0,
             last_discover_ns: 0,
             entries: Vec::new(),
-            label_cache: std::collections::HashMap::new(),
+            label_cache: std::collections::HashMap::default(),
         }
     }
 
-    fn unique_label(entries: &[CgEntry], label_cache: &std::collections::HashMap<String, String>, base: &str) -> String {
+    fn unique_label(entries: &[CgEntry], label_cache: &std::collections::HashMap<String, String, crate::sys::FastBuildHasher>, base: &str) -> String {
         let used = |cand: &str| entries.iter().any(|e| e.label == cand) || label_cache.values().any(|v| v == cand);
         if !used(base) {
             return base.to_string();
@@ -258,7 +258,12 @@ impl CgroupSeries {
         base.to_string()
     }
 
-    fn ensure_entry(entries: &mut Vec<CgEntry>, label_cache: &mut std::collections::HashMap<String, String>, relpath: &str, configured: bool) {
+    fn ensure_entry(
+        entries: &mut Vec<CgEntry>,
+        label_cache: &mut std::collections::HashMap<String, String, crate::sys::FastBuildHasher>,
+        relpath: &str,
+        configured: bool,
+    ) {
         if let Some(existing) = entries.iter_mut().find(|e| e.relpath == relpath) {
             existing.configured |= configured;
             return;

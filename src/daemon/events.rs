@@ -316,7 +316,7 @@ mod tests {
         assert_eq!(&out[n..], &f[..]);
         assert_eq!(q.waiting(), (0, 0, 0));
         // a pass too large to send is lost whole
-        q.push(f.clone(), 3);
+        q.push(f, 3);
         q.lose(MAX_PER_PASS + 1);
         assert_eq!(q.waiting(), (0, 0, MAX_PER_PASS as u64 + 4));
     }

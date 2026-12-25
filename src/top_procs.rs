@@ -434,7 +434,7 @@ mod tests {
             .with_gpu_mem(64 << 20);
         st.append(&TopSnapshot::new(t_old, vec![p.clone()]));
         st.append(&TopSnapshot::new(t_mid1, vec![p.clone()]));
-        st.append(&TopSnapshot::new(t_mid2, vec![p.clone()]));
+        st.append(&TopSnapshot::new(t_mid2, vec![p]));
 
         // Query across midnight (d0+2 to d0+3).
         let got = st.query(t_mid1 - 10, t_mid2 + 10);
@@ -492,7 +492,7 @@ mod tests {
         let s3 = TopSnapshot::new(t0 + 3 * 86400, vec![TopProc::new(12, "alice", "python").with_cpu(40.0)]);
         merge_snapshots(&dir.0, &[s2.clone(), s1.clone()]).unwrap();
         // Repeat s1/s2 and add s3: must not duplicate s1 or s2
-        merge_snapshots(&dir.0, &[s1.clone(), s2.clone(), s3.clone()]).unwrap();
+        merge_snapshots(&dir.0, &[s1, s2, s3]).unwrap();
         let got = query_dir(&dir.0, t0 - 1, t0 + 4 * 86400).unwrap();
         assert_eq!(got.len(), 3);
         assert_eq!(got[0].t, t0);

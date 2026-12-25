@@ -173,7 +173,7 @@ fn auth_required_daemon_over_tcp() {
     // token add prints the client's key line once; it goes into a 0600 key file
     let o = bedside(dir, &["token", "add", "laptop"]);
     assert!(o.status.success(), "{}", text(&o));
-    let key_line = String::from_utf8(o.stdout.clone()).unwrap();
+    let key_line = String::from_utf8(o.stdout).unwrap();
     assert!(key_line.starts_with("laptop ") && key_line.trim().len() == 7 + 64, "{key_line}");
     #[cfg(unix)]
     assert_eq!(std::fs::metadata(&tokens).unwrap().permissions().mode() & 0o777, 0o600);

@@ -69,11 +69,19 @@ impl Put for Vec<u8> {
             self.push(v as u8);
             return;
         }
-        while v >= 0x80 {
-            self.push(v as u8 | 0x80);
-            v >>= 7;
+        if v < 0x4000 {
+            self.extend_from_slice(&[(v as u8) | 0x80, (v >> 7) as u8]);
+            return;
         }
-        self.push(v as u8);
+        let mut buf = [0u8; 10];
+        let mut i = 0;
+        while v >= 0x80 {
+            buf[i] = (v as u8) | 0x80;
+            v >>= 7;
+            i += 1;
+        }
+        buf[i] = v as u8;
+        self.extend_from_slice(&buf[..=i]);
     }
     #[inline]
     fn u16le(&mut self, v: u16) {
@@ -127,6 +135,17 @@ impl<'a> Reader<'a> {
     pub fn rest(&self) -> usize {
         self.data.len() - self.pos
     }
+    /// Unread tail slice (for fast-path multi-byte decoders).
+    #[inline]
+    pub(crate) fn remaining(&self) -> &'a [u8] {
+        &self.data[self.pos..]
+    }
+    /// Advance cursor by `n` bytes (caller must ensure `n <= self.rest()`).
+    #[inline]
+    pub(crate) fn advance(&mut self, n: usize) {
+        debug_assert!(n <= self.rest());
+        self.pos += n;
+    }
     /// One byte.
     #[inline]
     pub fn byte(&mut self) -> Result<u8, Corrupt> {
@@ -175,12 +194,24 @@ impl<'a> Reader<'a> {
     /// An unsigned LEB128 value (at most 64 bits).
     #[inline]
     pub fn varint(&mut self) -> Result<u64, Corrupt> {
-        let b0 = self.byte()?;
+        let rest = &self.data[self.pos..];
+        let &b0 = rest.first().ok_or(Corrupt)?;
         if b0 < 0x80 {
+            self.pos += 1;
             return Ok(b0 as u64);
         }
-        let mut v = (b0 & 0x7f) as u64;
-        let mut shift = 7u32;
+        if let Some(&b1) = rest.get(1)
+            && b1 < 0x80
+        {
+            self.pos += 2;
+            return Ok(((b0 & 0x7f) as u64) | ((b1 as u64) << 7));
+        }
+        self.varint_slow()
+    }
+    #[cold]
+    fn varint_slow(&mut self) -> Result<u64, Corrupt> {
+        let mut v = 0u64;
+        let mut shift = 0u32;
         loop {
             let b = self.byte()?;
             if shift == 63 && b > 1 {
