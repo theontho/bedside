@@ -101,11 +101,7 @@ impl EventKind {
 /// `s` with control characters (tabs, newlines) made spaces, at most
 /// [`MAX_VALUE`] bytes.
 fn clean(s: &str, out: &mut String) {
-    let mut n = s.len().min(MAX_VALUE);
-    while !s.is_char_boundary(n) {
-        n -= 1;
-    }
-    out.extend(s[..n].chars().map(|c| if c.is_control() { ' ' } else { c }));
+    out.extend(crate::utf8_prefix(s, MAX_VALUE).chars().map(|c| if c.is_control() { ' ' } else { c }));
 }
 
 /// A value as read: no longer than [`MAX_VALUE`] and without control
@@ -151,7 +147,10 @@ pub fn write_line(out: &mut String, e: &EventKind) {
                 field(out, "args", a);
             }
         }
-        EventKind::Mark(m) => crate::marks::write_fields(out, m),
+        EventKind::Mark(m) => {
+            out.push('\t');
+            crate::marks::write_fields(out, m);
+        }
         EventKind::Resync { dropped } => {
             let _ = write!(out, "\tdropped={dropped}");
         }
@@ -175,11 +174,7 @@ pub struct Malformed {
 impl Malformed {
     /// `line` (cut to [`MAX_VALUE`] bytes) and why it does not read.
     pub fn new(line: &str, why: &'static str) -> Malformed {
-        let mut n = line.len().min(MAX_VALUE);
-        while !line.is_char_boundary(n) {
-            n -= 1;
-        }
-        Malformed { line: line[..n].to_string(), why }
+        Malformed { line: crate::utf8_prefix(line, MAX_VALUE).to_string(), why }
     }
 }
 

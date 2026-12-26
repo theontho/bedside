@@ -170,7 +170,11 @@ fn env_unescape(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%'
-            && let Some(v) = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok())
+            && let Some(v) = b
+                .get(i + 1..i + 3)
+                .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
         {
             out.push(v);
             i += 3;
@@ -307,10 +311,7 @@ impl Default for Listening {
     }
 }
 
-/// Append `s` with tabs and line breaks turned into spaces.
-fn field(out: &mut String, s: &str) {
-    out.extend(s.chars().map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c }));
-}
+use crate::write_tsv_field as field;
 
 fn opt(out: &mut String, v: Option<u32>) {
     match v {
@@ -474,9 +475,12 @@ mod tests {
         let r = &back.listeners[1];
         assert_eq!((r.proto, r.port, r.pid, r.ppid, r.uid), (Proto::Udp, 53, Some(7), Some(1), Some(0)));
         assert_eq!((r.name.as_str(), r.args.as_deref()), ("dns server", Some("dnsd --x --y")));
-        // a newer daemon's keys and columns are ignored
-        let p = parse(b"t=1\nfuture=x\n\ntcp\t::1\t80\t9\t1\t501\tweb\t-\tnew\n").unwrap();
-        assert_eq!((p.listeners.len(), p.listeners[0].args.as_deref(), p.listeners[0].name.as_str()), (1, None, "web"));
+        // a newer daemon's keys and extra columns (past column 9: env) are ignored
+        let p = parse(b"t=1\nfuture=x\n\ntcp\t::1\t80\t9\t1\t501\tweb\t-\tK=V\textra\n").unwrap();
+        assert_eq!(
+            (p.listeners.len(), p.listeners[0].args.as_deref(), p.listeners[0].name.as_str(), p.listeners[0].env.as_deref()),
+            (1, None, "web", Some(&[("K".to_string(), "V".to_string())][..]))
+        );
         assert!(p.complete, "complete unless it says otherwise");
         // rows that do not decode
         assert_eq!(parse(b"t=1\n\nsctp\t::1\t80\n"), Err(Corrupt));
@@ -509,8 +513,8 @@ mod tests {
         for (v, want) in [("withheld", EnvStatus::Withheld), ("unsupported", EnvStatus::Unsupported), ("later", EnvStatus::Unsupported)] {
             assert_eq!(parse(format!("t=1\nenv={v}\n\n").as_bytes()).unwrap().env, want);
         }
-        // a stray `%` stays
-        assert_eq!(env_unescape("50%%zz%4"), "50%%zz%4");
+        // a stray `%` (or `%+X` with non-hex `+`) stays
+        assert_eq!(env_unescape("50%%zz%4%+A%+0"), "50%%zz%4%+A%+0");
     }
 
     #[test]

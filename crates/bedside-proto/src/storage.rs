@@ -153,7 +153,9 @@ pub fn parse_category(v: &str) -> Option<Category> {
 pub fn write(out: &mut String, f: &Facts) {
     let _ = writeln!(out, "now={}", f.now);
     // paths hold no newlines on any system bedside runs on; one that does is cut
-    let line = |s: &str| s.split(['\n', '\r']).next().unwrap_or("").to_string();
+    fn line(s: &str) -> &str {
+        s.split(['\n', '\r']).next().unwrap_or("")
+    }
     let _ = writeln!(out, "data={}", line(&f.data_dir));
     let _ = writeln!(out, "config={}", line(&f.config));
     if !f.mount.is_empty() {
@@ -211,15 +213,17 @@ pub fn parse(text: &[u8]) -> Facts {
             "auto.total" => f.total_auto = v.trim() == "1",
             "interval_ms" => f.interval_ms = v.trim().parse().ok().filter(|&i| i > 0),
             "file" => {
-                let p: Vec<&str> = v.split(',').collect();
-                if p.len() < 5 {
+                let mut p = v.split(',');
+                let (Some(cat), Some(start), Some(end), Some(size), Some(keep)) = (p.next(), p.next(), p.next(), p.next(), p.next()) else {
                     continue;
-                }
-                let (Some(category), Ok(start), Ok(end), Ok(size)) = (cat_index(p[0]), p[1].parse(), p[2].parse(), p[3].parse()) else { continue };
+                };
+                let (Some(category), Ok(start), Ok(end), Ok(size)) = (cat_index(cat), start.parse(), end.parse(), size.parse()) else {
+                    continue;
+                };
                 if !crate::sane_time(start) || !crate::sane_time(end) {
                     continue;
                 }
-                f.files.push(File { category, start, end, size, keep: p[4] == "1" });
+                f.files.push(File { category, start, end, size, keep: keep == "1" });
             }
             _ => {
                 if let Some(i) = k.strip_prefix("store.").and_then(cat_index) {
@@ -318,8 +322,9 @@ pub fn decode_set(payload: &[u8]) -> Result<Settings, Corrupt> {
             }
         } else if k == "budget.total" && v == "auto" {
             s.total_auto = true;
-            s.total = Some(None);
+            s.total = None;
         } else if k == "budget.total" {
+            s.total_auto = false;
             s.total = Some(size(v)?);
         } else if let Some(c) = k.strip_prefix("budget.") {
             s.budget[cat_index(c).ok_or(Corrupt)?] = Some(size(v)?);
@@ -396,12 +401,19 @@ mod tests {
         }
         assert!(decode_set(&vec![b'\n'; MAX_SET + 1]).is_err());
         // "auto" total and retention marks
-        let mut a = Settings { total_auto: true, total: Some(None), retention: [Some(400 * 86400), None, None], ..Settings::default() };
+        let mut a = Settings { total_auto: true, retention: [Some(400 * 86400), None, None], ..Settings::default() };
         a.retention_auto[0] = true;
         let mut b = Vec::new();
         set_frame(&mut b, &a);
         assert_eq!(std::str::from_utf8(&b[5..]).unwrap(), "retention.raw=34560000\nbudget.total=auto\nauto.retention=raw\n");
         assert_eq!(decode_set(&b[5..]).unwrap(), a);
+        // last-write-wins for budget.total between auto and explicit/off
+        let overridden = decode_set(b"budget.total=auto\nbudget.total=1073741824\n").unwrap();
+        assert_eq!((overridden.total_auto, overridden.total), (false, Some(Some(1073741824))));
+        let off = decode_set(b"budget.total=auto\nbudget.total=off\n").unwrap();
+        assert_eq!((off.total_auto, off.total), (false, Some(None)));
+        let back_auto = decode_set(b"budget.total=1073741824\nbudget.total=auto\n").unwrap();
+        assert_eq!((back_auto.total_auto, back_auto.total), (true, None));
         assert!(decode_set(b"auto.retention=wal").is_err());
     }
 }

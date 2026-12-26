@@ -37,17 +37,6 @@ pub const MAX_ROWS: u16 = 500;
 /// Maximum UTF-8 byte length of a `cgroup` field on the wire.
 pub const MAX_CGROUP_LEN: usize = 64;
 
-fn utf8_prefix(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 /// What a `p` request sorts by (descending).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -348,6 +337,7 @@ with_fields!(Process {
     with_pgid => pgid = u32,
     with_tpgid => tpgid = u32,
     with_cgroup => cgroup: String,
+    with_app_bundle => app_bundle: String,
 });
 with_fields!(Processes {
     with_sort => sort = SortKey,
@@ -486,7 +476,7 @@ pub fn write(out: &mut String, p: &Processes) {
         let _ = writeln!(out, "matches={n}");
     }
     out.push('\n');
-    let text = |out: &mut String, s: &str| out.extend(s.chars().map(|c| if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c }));
+    let text = crate::write_tsv_field;
     let num = |out: &mut String, v: Option<f64>, prec: usize| match v {
         Some(x) if x.is_finite() => {
             let _ = write!(out, "{x:.prec$}");
@@ -545,11 +535,11 @@ pub fn write(out: &mut String, p: &Processes) {
         out.push('\t');
         int(out, r.gpu_mem);
         out.push('\t');
-        match r.cgroup.as_deref().map(|s| utf8_prefix(s, MAX_CGROUP_LEN)).filter(|s| !s.is_empty() && *s != "-") {
+        match r.cgroup.as_deref().map(|s| crate::utf8_prefix(s, MAX_CGROUP_LEN)).filter(|s| !s.is_empty() && *s != "-") {
             Some(cg) => text(out, cg),
             None => out.push('-'),
         }
-        if let Some(bundle) = r.app_bundle.as_deref().map(|s| utf8_prefix(s, MAX_CGROUP_LEN)).filter(|s| !s.is_empty() && *s != "-") {
+        if let Some(bundle) = r.app_bundle.as_deref().map(|s| crate::utf8_prefix(s, MAX_CGROUP_LEN)).filter(|s| !s.is_empty() && *s != "-") {
             out.push('\t');
             text(out, bundle);
         }
@@ -584,7 +574,8 @@ mod tests {
             .with_start(SystemTime::UNIX_EPOCH + Duration::from_millis(1_797_000_000_123))
             .with_pgid(7)
             .with_tpgid(9)
-            .with_cgroup("docker:a1b2c3d4e5f6");
+            .with_cgroup("docker:a1b2c3d4e5f6")
+            .with_app_bundle("com.example.srv");
         let p = Processes::default()
             .with_sort(SortKey::Mem)
             .with_keys([SortKey::Cpu, SortKey::Mem])
@@ -696,8 +687,8 @@ mod tests {
         let row27 = "13\tu\t0.5\t4096\t-\t-\t-\t-\t-\tcuda\t\t1\tS\t2\t1.00\t-\t-\t-\t-\t40.0\t-\t-\t1797000000000\t13\t-\t536870912\tdocker:a1b2c3d4e5f6";
         // 27 columns with '-' cgroup -> None
         let row27_dash = "14\tu\t0.1\t1024\t-\t-\t-\t-\t-\tinit\t\t0\tS\t1\t0.10\t-\t-\t-\t-\t-\t-\t-\t1797000000000\t14\t-\t-\t-";
-        // 28 columns (extra trailing column ignored)
-        let row28 = "15\tu\t1.2\t8192\t-\t-\t-\t-\t-\tpostgres\t\t1\tS\t3\t2.50\t-\t-\t-\t-\t-\t-\t-\t1797000000000\t15\t-\t-\tpostgresql.service\tfuture";
+        // 28 columns with explicit app_bundle (and 29th extra trailing column ignored)
+        let row28 = "15\tu\t1.2\t8192\t-\t-\t-\t-\t-\tpostgres\t\t1\tS\t3\t2.50\t-\t-\t-\t-\t-\t-\t-\t1797000000000\t15\t-\t-\tpostgresql.service\tcom.example.pg\tfuture";
         let payload = format!("sort=cpu\n\n{row25}\n{row26}\n{row26_dash}\n{row27}\n{row27_dash}\n{row28}\n");
         let p = parse(payload.as_bytes()).unwrap();
         assert_eq!(p.processes.len(), 6);
@@ -712,7 +703,10 @@ mod tests {
             (13, Some(40.0), Some(536_870_912), Some("docker:a1b2c3d4e5f6"))
         );
         assert_eq!((p.processes[4].pid, p.processes[4].gpu_mem, p.processes[4].cgroup.as_deref()), (14, None, None));
-        assert_eq!((p.processes[5].pid, p.processes[5].gpu_mem, p.processes[5].cgroup.as_deref()), (15, None, Some("postgresql.service")));
+        assert_eq!(
+            (p.processes[5].pid, p.processes[5].gpu_mem, p.processes[5].cgroup.as_deref(), p.processes[5].app_bundle.as_deref()),
+            (15, None, Some("postgresql.service"), Some("com.example.pg"))
+        );
     }
 
     #[test]

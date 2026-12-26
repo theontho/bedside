@@ -127,25 +127,27 @@ impl std::error::Error for ParseError {}
 /// Most nesting of arrays and objects [`parse`] reads.
 pub const MAX_DEPTH: usize = 128;
 
-/// Index of the first `"` or `\` in `b`, or `b.len()` if none (8-byte SWAR).
+/// Index of the first `"`, `\`, or ASCII control byte (`< 0x20`) in `b`, or
+/// `b.len()` if none (8-byte SWAR).
 fn find_quote_or_bs(b: &[u8]) -> usize {
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
     const Q: u64 = LO * b'"' as u64;
     const BS: u64 = LO * b'\\' as u64;
+    const CTRL: u64 = LO * 0x20;
     let mut i = 0;
     while i + 8 <= b.len() {
         let w = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
         let xq = w ^ Q;
         let xbs = w ^ BS;
-        let m = ((xq.wrapping_sub(LO) & !xq) | (xbs.wrapping_sub(LO) & !xbs)) & HI;
+        let m = ((xq.wrapping_sub(LO) & !xq) | (xbs.wrapping_sub(LO) & !xbs) | (w.wrapping_sub(CTRL) & !w)) & HI;
         if m != 0 {
             return i + (m.trailing_zeros() / 8) as usize;
         }
         i += 8;
     }
     while i < b.len() {
-        if b[i] == b'"' || b[i] == b'\\' {
+        if b[i] == b'"' || b[i] == b'\\' || b[i] < 0x20 {
             return i;
         }
         i += 1;
@@ -162,13 +164,7 @@ struct P<'a> {
 /// Parse `text` as one JSON value (whitespace around it allowed), nested
 /// at most [`MAX_DEPTH`] deep. A lone surrogate escape reads as U+FFFD.
 pub fn parse(text: &str) -> Result<Value, ParseError> {
-    let mut p = P { s: text.as_bytes(), i: 0, depth: 0 };
-    let v = p.value()?;
-    p.ws();
-    if p.i != p.s.len() {
-        return Err(ParseError(p.i));
-    }
-    Ok(v)
+    parse_filtered(text, |_, _| true)
 }
 
 /// Parse `text` as one JSON value, skipping object members for which
@@ -195,34 +191,12 @@ impl<'a> P<'a> {
     fn err<T>(&self) -> Result<T, ParseError> {
         Err(ParseError(self.i))
     }
-    fn lit(&mut self, word: &[u8], v: Value) -> Result<Value, ParseError> {
+    fn lit<T>(&mut self, word: &[u8], v: T) -> Result<T, ParseError> {
         if self.s[self.i..].starts_with(word) {
             self.i += word.len();
             Ok(v)
         } else {
             self.err()
-        }
-    }
-    fn skip_lit(&mut self, word: &[u8]) -> Result<(), ParseError> {
-        if self.s[self.i..].starts_with(word) {
-            self.i += word.len();
-            Ok(())
-        } else {
-            self.err()
-        }
-    }
-    fn value(&mut self) -> Result<Value, ParseError> {
-        self.ws();
-        let Some(&c) = self.s.get(self.i) else { return self.err() };
-        match c {
-            b'{' => self.nested(|p| p.object()),
-            b'[' => self.nested(|p| p.array()),
-            b'"' => Ok(Value::Str(self.string()?)),
-            b't' => self.lit(b"true", Value::Bool(true)),
-            b'f' => self.lit(b"false", Value::Bool(false)),
-            b'n' => self.lit(b"null", Value::Null),
-            b'-' | b'0'..=b'9' => self.number(),
-            _ => self.err(),
         }
     }
     fn value_filtered(&mut self, keep: &mut impl FnMut(usize, &str) -> bool) -> Result<Value, ParseError> {
@@ -243,17 +217,17 @@ impl<'a> P<'a> {
         self.ws();
         let Some(&c) = self.s.get(self.i) else { return self.err() };
         match c {
-            b'{' => self.nested_unit(|p| p.skip_object()),
-            b'[' => self.nested_unit(|p| p.skip_array()),
+            b'{' => self.nested(|p| p.skip_object()),
+            b'[' => self.nested(|p| p.skip_array()),
             b'"' => self.skip_string(),
-            b't' => self.skip_lit(b"true"),
-            b'f' => self.skip_lit(b"false"),
-            b'n' => self.skip_lit(b"null"),
+            b't' => self.lit(b"true", ()),
+            b'f' => self.lit(b"false", ()),
+            b'n' => self.lit(b"null", ()),
             b'-' | b'0'..=b'9' => self.number().map(|_| ()),
             _ => self.err(),
         }
     }
-    fn nested(&mut self, f: impl FnOnce(&mut Self) -> Result<Value, ParseError>) -> Result<Value, ParseError> {
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, ParseError>) -> Result<T, ParseError> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return self.err();
@@ -261,47 +235,6 @@ impl<'a> P<'a> {
         let v = f(self);
         self.depth -= 1;
         v
-    }
-    fn nested_unit(&mut self, f: impl FnOnce(&mut Self) -> Result<(), ParseError>) -> Result<(), ParseError> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            return self.err();
-        }
-        let v = f(self);
-        self.depth -= 1;
-        v
-    }
-    fn object(&mut self) -> Result<Value, ParseError> {
-        self.i += 1;
-        let mut kv = Vec::new();
-        self.ws();
-        if self.s.get(self.i) == Some(&b'}') {
-            self.i += 1;
-            return Ok(Value::Obj(kv));
-        }
-        loop {
-            self.ws();
-            if self.s.get(self.i) != Some(&b'"') {
-                return self.err();
-            }
-            let k = self.string()?;
-            self.ws();
-            if self.s.get(self.i) != Some(&b':') {
-                return self.err();
-            }
-            self.i += 1;
-            let v = self.value()?;
-            kv.push((k, v));
-            self.ws();
-            match self.s.get(self.i) {
-                Some(b',') => self.i += 1,
-                Some(b'}') => {
-                    self.i += 1;
-                    return Ok(Value::Obj(kv));
-                }
-                _ => return self.err(),
-            }
-        }
     }
     fn object_filtered(&mut self, keep: &mut impl FnMut(usize, &str) -> bool) -> Result<Value, ParseError> {
         self.i += 1;
@@ -370,27 +303,6 @@ impl<'a> P<'a> {
             }
         }
     }
-    fn array(&mut self) -> Result<Value, ParseError> {
-        self.i += 1;
-        let mut a = Vec::new();
-        self.ws();
-        if self.s.get(self.i) == Some(&b']') {
-            self.i += 1;
-            return Ok(Value::Arr(a));
-        }
-        loop {
-            a.push(self.value()?);
-            self.ws();
-            match self.s.get(self.i) {
-                Some(b',') => self.i += 1,
-                Some(b']') => {
-                    self.i += 1;
-                    return Ok(Value::Arr(a));
-                }
-                _ => return self.err(),
-            }
-        }
-    }
     fn array_filtered(&mut self, keep: &mut impl FnMut(usize, &str) -> bool) -> Result<Value, ParseError> {
         self.i += 1;
         let mut a = Vec::new();
@@ -434,6 +346,9 @@ impl<'a> P<'a> {
     }
     fn hex4(&mut self) -> Result<u32, ParseError> {
         let h = self.s.get(self.i..self.i + 4).ok_or(ParseError(self.i))?;
+        if !h.iter().all(u8::is_ascii_hexdigit) {
+            return self.err();
+        }
         let v = u32::from_str_radix(std::str::from_utf8(h).map_err(|_| ParseError(self.i))?, 16).map_err(|_| ParseError(self.i))?;
         self.i += 4;
         Ok(v)
@@ -444,6 +359,9 @@ impl<'a> P<'a> {
             let run = find_quote_or_bs(&self.s[self.i..]);
             self.i += run;
             let Some(&c) = self.s.get(self.i) else { return self.err() };
+            if c < 0x20 {
+                return self.err();
+            }
             self.i += 1;
             if c == b'"' {
                 return Ok(());
@@ -470,8 +388,8 @@ impl<'a> P<'a> {
                 self.i += 1;
                 return std::str::from_utf8(slice).map(std::borrow::Cow::Borrowed).map_err(|_| ParseError(self.i));
             }
-            None => return self.err(),
-            _ => {}
+            Some(&b'\\') => {}
+            _ => return self.err(),
         }
         let mut out = Vec::with_capacity(run + 16);
         out.extend_from_slice(&self.s[start..self.i]);
@@ -482,60 +400,95 @@ impl<'a> P<'a> {
     }
     fn string_rest(&mut self, mut out: Vec<u8>) -> Result<String, ParseError> {
         loop {
-            // copy the run up to the next quote or backslash in one go
+            // copy the run up to the next quote, backslash, or control byte
             let run = find_quote_or_bs(&self.s[self.i..]);
             out.extend_from_slice(&self.s[self.i..self.i + run]);
             self.i += run;
             let Some(&c) = self.s.get(self.i) else { return self.err() };
-            self.i += 1;
-            match c {
-                b'"' => return String::from_utf8(out).map_err(|_| ParseError(self.i)),
-                b'\\' => {
-                    let Some(&e) = self.s.get(self.i) else { return self.err() };
-                    self.i += 1;
-                    let ch = match e {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\u{8}',
-                        b'f' => '\u{c}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => {
-                            let mut cp = self.hex4()?;
-                            if (0xD800..0xDC00).contains(&cp) && self.s[self.i..].starts_with(b"\\u") {
-                                // a pair only with a low surrogate; else the
-                                // high one is lone (U+FFFD) and the next
-                                // escape stands on its own
-                                let at = self.i;
-                                self.i += 2;
-                                let lo = self.hex4()?;
-                                if (0xDC00..0xE000).contains(&lo) {
-                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                                } else {
-                                    self.i = at;
-                                }
-                            }
-                            // a lone surrogate is not a char: U+FFFD
-                            char::from_u32(cp).unwrap_or('\u{fffd}')
-                        }
-                        _ => return self.err(),
-                    };
-                    let mut b = [0u8; 4];
-                    out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
-                }
-                _ => out.push(c),
+            if c < 0x20 {
+                return self.err();
             }
+            self.i += 1;
+            if c == b'"' {
+                return String::from_utf8(out).map_err(|_| ParseError(self.i));
+            }
+            let Some(&e) = self.s.get(self.i) else { return self.err() };
+            self.i += 1;
+            let ch = match e {
+                b'"' => '"',
+                b'\\' => '\\',
+                b'/' => '/',
+                b'b' => '\u{8}',
+                b'f' => '\u{c}',
+                b'n' => '\n',
+                b'r' => '\r',
+                b't' => '\t',
+                b'u' => {
+                    let mut cp = self.hex4()?;
+                    if (0xD800..0xDC00).contains(&cp) && self.s[self.i..].starts_with(b"\\u") {
+                        // a pair only with a low surrogate; else the
+                        // high one is lone (U+FFFD) and the next
+                        // escape stands on its own
+                        let at = self.i;
+                        self.i += 2;
+                        let lo = self.hex4()?;
+                        if (0xDC00..0xE000).contains(&lo) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        } else {
+                            self.i = at;
+                        }
+                    }
+                    // a lone surrogate is not a char: U+FFFD
+                    char::from_u32(cp).unwrap_or('\u{fffd}')
+                }
+                _ => return self.err(),
+            };
+            let mut b = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
         }
     }
     fn number(&mut self) -> Result<Value, ParseError> {
         let st = self.i;
-        while self.i < self.s.len() && matches!(self.s[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+        if self.s.get(self.i) == Some(&b'-') {
             self.i += 1;
         }
+        match self.s.get(self.i) {
+            Some(b'0') => self.i += 1,
+            Some(b'1'..=b'9') => {
+                self.i += 1;
+                while self.s.get(self.i).is_some_and(u8::is_ascii_digit) {
+                    self.i += 1;
+                }
+            }
+            _ => return self.err(),
+        }
+        if self.s.get(self.i) == Some(&b'.') {
+            self.i += 1;
+            if !self.s.get(self.i).is_some_and(u8::is_ascii_digit) {
+                return self.err();
+            }
+            while self.s.get(self.i).is_some_and(u8::is_ascii_digit) {
+                self.i += 1;
+            }
+        }
+        if matches!(self.s.get(self.i), Some(b'e' | b'E')) {
+            self.i += 1;
+            if matches!(self.s.get(self.i), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            if !self.s.get(self.i).is_some_and(u8::is_ascii_digit) {
+                return self.err();
+            }
+            while self.s.get(self.i).is_some_and(u8::is_ascii_digit) {
+                self.i += 1;
+            }
+        }
         let t = std::str::from_utf8(&self.s[st..self.i]).unwrap();
-        t.parse::<f64>().map(Value::Num).map_err(|_| ParseError(st))
+        let n = t.parse::<f64>().map_err(|_| ParseError(st))?;
+        if !n.is_finite() {
+            return Err(ParseError(st));
+        }
+        Ok(Value::Num(n))
     }
 }
 
@@ -601,16 +554,37 @@ mod tests {
             let base = vec![b'a'; len];
             assert_eq!(find_quote_or_bs(&base), len);
             for pos in 0..len {
-                for ch in *b"\"\\" {
+                for ch in [0x00u8, 0x09, 0x0a, 0x1f, b'"', b'\\'] {
                     let mut buf = base.clone();
                     buf[pos] = ch;
                     assert_eq!(find_quote_or_bs(&buf), pos, "len={len} pos={pos} ch={ch}");
                 }
             }
         }
-        // bytes near '"' (0x22) and '\\' (0x5c) and high bytes (>= 0x80)
-        let tricky = [0x00u8, 0x01, 0x21, 0x23, 0x5b, 0x5d, 0x7f, 0x80, 0xff, 0x22, 0x5c];
-        assert_eq!(find_quote_or_bs(&tricky), 9);
+        // bytes near 0x20, '"' (0x22), '\\' (0x5c), and high bytes (>= 0x80)
+        let tricky = [0x20u8, 0x21, 0x23, 0x5b, 0x5d, 0x7f, 0x80, 0xff, 0x22, 0x5c];
+        assert_eq!(find_quote_or_bs(&tricky), 8);
+        assert_eq!(find_quote_or_bs(&[0x20u8, 0x21, 0x7f, 0x80, 0xff, 0x00, b'"']), 5);
+    }
+
+    #[test]
+    fn strict_rfc8259_strings_and_numbers() {
+        // Reject leading '+' in \uXXXX
+        assert!(parse(r#""\u+041""#).is_err());
+        assert!(parse_filtered(r#"{"skip":"\u+041","keep":1}"#, |_, k| k == "keep").is_err());
+        // Reject unescaped ASCII control characters in all string paths
+        for bad in ["\"\x00\"", "\"a\nb\"", "\"a\tb\"", "\"a\\n\x1fb\"", "{\"skip\":\"\n\",\"k\":1}"] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+            assert!(parse_filtered(bad, |_, k| k == "k").is_err(), "{bad:?}");
+        }
+        // Reject non-JSON numbers and non-finite overflow
+        for bad in ["01", "-01", "1.", "1.e2", "-.5", "+1", "1e", "1e+", "1e-", "-", "1e999", "-1e999"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        // Valid edge-case JSON numbers
+        for (s, want) in [("0", 0.0), ("-0", -0.0), ("0.5", 0.5), ("-0.5", -0.5), ("1e+2", 100.0), ("1E-2", 0.01)] {
+            assert_eq!(parse(s), Ok(Value::Num(want)), "{s}");
+        }
     }
 
     #[test]

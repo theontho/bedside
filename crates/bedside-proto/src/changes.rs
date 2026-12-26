@@ -194,10 +194,6 @@ impl Changes {
     }
 }
 
-fn opt(v: Option<i64>) -> String {
-    v.map(|v| v.to_string()).unwrap_or_default()
-}
-
 with_fields!(Changes {
     with_t => t = i64,
     with_cursor => cursor = Cursor,
@@ -209,10 +205,18 @@ with_fields!(Changes {
 
 /// The `Y` text of `c`.
 pub fn write(out: &mut String, c: &Changes) {
-    let _ = writeln!(out, "t={}\ncursor={}\nfull={}", c.t, c.cursor.to_hex(), u8::from(c.full));
-    let _ = writeln!(out, "history.from={}", opt(c.history_from));
+    let _ = writeln!(out, "t={}\ncursor={}\nfull={}", c.t, c.cursor, u8::from(c.full));
+    out.push_str("history.from=");
+    if let Some(v) = c.history_from {
+        let _ = write!(out, "{v}");
+    }
+    out.push('\n');
     for (name, o) in TIERS.iter().zip(c.history_oldest) {
-        let _ = writeln!(out, "history.oldest.{name}={}", opt(o));
+        let _ = write!(out, "history.oldest.{name}=");
+        if let Some(v) = o {
+            let _ = write!(out, "{v}");
+        }
+        out.push('\n');
     }
 }
 

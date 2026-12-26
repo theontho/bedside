@@ -449,9 +449,26 @@ pub fn check_request(ty: u8, payload: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Append `s` as a str16 (cut at 65535 bytes).
+/// Longest UTF-8 prefix of `s` of at most `max` bytes.
+pub(crate) fn utf8_prefix(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Append `s` with tabs and line breaks turned into spaces.
+pub(crate) fn write_tsv_field(out: &mut String, s: &str) {
+    out.extend(s.chars().map(|c| if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c }));
+}
+
+/// Append `s` as a str16 (cut at 65535 bytes on a UTF-8 char boundary).
 pub fn str16(b: &mut Vec<u8>, s: &str) {
-    bytes16(b, s.as_bytes())
+    bytes16(b, utf8_prefix(s, 65535).as_bytes())
 }
 
 /// str16 of raw bytes (cut at 65535).
@@ -485,6 +502,7 @@ pub fn clamp32(v: i64) -> i32 {
 /// assert_eq!((ty, q.start, q.stop, q.step, q.names), (proto::req::QUERY, 1_800_000_000, 1_800_003_600, 60, vec![&b"cpu"[..]]));
 /// ```
 pub fn query_frame(b: &mut Vec<u8>, start: i64, stop: i64, step: u32, names: &[&str]) {
+    let names = &names[..names.len().min(u16::MAX as usize)];
     let at = begin(b, req::QUERY);
     b.i64le(start);
     b.i64le(stop);
@@ -560,7 +578,7 @@ pub fn decode_query(payload: &[u8]) -> Result<Query<'_>, Corrupt> {
     let mut r = Reader::new(payload);
     let (start, stop, step) = (r.i64le()?, r.i64le()?, r.u32le()?);
     let n = r.u16le()?;
-    let mut names = Vec::with_capacity(n as usize);
+    let mut names = Vec::with_capacity((n as usize).min(r.rest() / 2));
     for _ in 0..n {
         let len = r.u16le()? as usize;
         names.push(r.take(len)?);
@@ -589,7 +607,7 @@ pub fn decode_directory(payload: &[u8]) -> Result<Directory, Corrupt> {
     let mut r = Reader::new(payload);
     let generation = r.u32le()?;
     let n = r.u16le()?;
-    let mut series = Vec::with_capacity(n as usize);
+    let mut series = Vec::with_capacity((n as usize).min(r.rest() / 6));
     for _ in 0..n {
         let name = read_str16(&mut r)?.to_string();
         series.push((name, r.u32le()?));
@@ -1224,5 +1242,66 @@ mod tests {
         assert_eq!(Reader::new(&[0x80]).varint(), Err(Corrupt));
         assert_eq!(Reader::new(&[0x80, 0x80]).varint(), Err(Corrupt));
         assert_eq!(Reader::new(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]).varint(), Err(Corrupt));
+    }
+
+    #[test]
+    fn str16_truncates_on_utf8_boundary() {
+        let s = "é".repeat(40_000);
+        let mut buf = Vec::new();
+        str16(&mut buf, &s);
+        let mut r = Reader::new(&buf);
+        let decoded = read_str16(&mut r).unwrap();
+        assert_eq!(decoded.len(), 65_534);
+        assert_eq!(decoded, "é".repeat(32_767));
+        assert_eq!(r.rest(), 0);
+    }
+
+    #[test]
+    fn query_frame_and_history_frame_respect_wire_u16_u32_limits() {
+        let names = vec!["a"; u16::MAX as usize + 2];
+        let mut b = Vec::new();
+        query_frame(&mut b, 1000, 1060, 10, &names);
+        let (ty, payload) = split_frame(&b).unwrap();
+        assert_eq!(ty, req::QUERY);
+        let q = decode_query(payload).unwrap();
+        assert_eq!(q.names.len(), u16::MAX as usize);
+
+        // history_frame rejects > u16::MAX series or > u32::MAX buckets instead of wrapping
+        let mut res = QueryResult::new(&[], 1000, 1010, 10, "raw");
+        res.series = (0..=u16::MAX as usize).map(|_| SeriesResult { name: "x".into(), scale: 1, aggs: Vec::new() }).collect();
+        let mut out = Vec::new();
+        assert_eq!(history_frame(&mut out, &res, None), Err(TooLarge));
+        assert!(out.is_empty());
+
+        let mut res_nb = QueryResult::new(&["x"], 1000, 1010, 10, "raw");
+        res_nb.nb = u32::MAX as usize + 1;
+        assert_eq!(history_frame(&mut out, &res_nb, None), Err(TooLarge));
+        assert!(out.is_empty());
+
+        // Malformed huge counts with tiny payloads fail cleanly
+        let mut tiny_q = Vec::new();
+        tiny_q.i64le(1000);
+        tiny_q.i64le(1060);
+        tiny_q.u32le(10);
+        tiny_q.u16le(u16::MAX);
+        assert_eq!(decode_query(&tiny_q), Err(Corrupt));
+
+        let mut tiny_d = Vec::new();
+        tiny_d.u32le(1);
+        tiny_d.u16le(u16::MAX);
+        assert_eq!(decode_directory(&tiny_d), Err(Corrupt));
+    }
+
+    #[test]
+    fn add_raw_slots_does_not_stamp_scale_for_out_of_range_chunk() {
+        let mut res = QueryResult::new(&["cpu"], 1000, 1010, 10, "raw");
+        // Future chunk completely past `res.end()` must not set `scale`
+        res.add_raw_slots(0, 2000, 1, [500].into_iter(), 100);
+        assert_eq!(res.series[0].scale, 0);
+        // Subsequent in-range chunk sets the true scale without rescaling
+        res.add_raw_slots(0, 1000, 1, [42].into_iter(), 10);
+        assert_eq!(res.series[0].scale, 10);
+        assert_eq!(res.series[0].aggs[0].n, 1);
+        assert_eq!(res.series[0].aggs[0].min, 42);
     }
 }

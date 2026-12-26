@@ -471,7 +471,9 @@ impl Gpu {
 
     /// The `gpu_series.<p>` value for this GPU (what a daemon sends).
     pub fn series_value(&self) -> String {
-        let o = |s: &Option<String>| s.clone().unwrap_or_default();
+        fn o(s: &Option<String>) -> &str {
+            s.as_deref().unwrap_or("")
+        }
         format!("{},{},{},{},{},{}", self.vendor.name(), o(&self.usage), o(&self.mem_used), o(&self.mem_total), o(&self.power), o(&self.temp))
     }
 }

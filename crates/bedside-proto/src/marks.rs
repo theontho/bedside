@@ -117,36 +117,60 @@ fn unwanted(c: char) -> bool {
     c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// Append `s` with unwanted characters replaced by spaces, trimmed at both
+/// ends and capped at `max_bytes` UTF-8 bytes (never ending in whitespace).
+pub(crate) fn write_clean(out: &mut String, s: &str, max_bytes: usize) {
+    let start = out.len();
+    let mut started = false;
+    let mut used = 0usize;
+    for c in s.chars() {
+        let c = if unwanted(c) { ' ' } else { c };
+        if !started {
+            if c.is_whitespace() {
+                continue;
+            }
+            started = true;
+        }
+        let clen = c.len_utf8();
+        if used + clen > max_bytes {
+            break;
+        }
+        out.push(c);
+        used += clen;
+    }
+    let trimmed = out[start..].trim_end().len();
+    out.truncate(start + trimmed);
+}
+
+pub(crate) fn clean_text_max(s: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_bytes));
+    write_clean(&mut out, s, max_bytes);
+    out
+}
+
 /// `s` as a mark's text: unwanted characters (controls, line separators,
 /// direction overrides) made spaces, none at the ends, and at most
 /// [`MAX_TEXT`] bytes.
 pub fn clean_text(s: &str) -> String {
-    let s: String = s.chars().map(|c| if unwanted(c) { ' ' } else { c }).collect();
-    let s = s.trim();
-    let mut n = s.len().min(MAX_TEXT);
-    while !s.is_char_boundary(n) {
-        n -= 1;
-    }
-    s[..n].trim_end().to_string()
+    clean_text_max(s, MAX_TEXT)
 }
 
-/// The fields of `m`, each after a tab (as in a line of an `M` answer,
-/// which starts without one).
+/// The fields of `m`, starting with `t=...` (without a leading tab).
 pub(crate) fn write_fields(out: &mut String, m: &Mark) {
-    let _ = write!(out, "\tt={}\tkind={}", m.t, clean_text(m.kind.name()));
+    let _ = write!(out, "t={}\tkind=", m.t);
+    write_clean(out, m.kind.name(), MAX_TEXT);
     if let Some(e) = m.end {
         let _ = write!(out, "\tend={e}");
     }
     if !m.text.is_empty() {
-        let _ = write!(out, "\ttext={}", clean_text(&m.text));
+        out.push_str("\ttext=");
+        write_clean(out, &m.text, MAX_TEXT);
     }
 }
 
 /// Append `m` as one line.
 pub fn write_line(out: &mut String, m: &Mark) {
-    let mut s = String::new();
-    write_fields(&mut s, m);
-    out.push_str(&s[1..]);
+    write_fields(out, m);
     out.push('\n');
 }
 

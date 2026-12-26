@@ -408,7 +408,7 @@ pub fn is_whole_system_power(name: &str) -> bool {
 /// ```
 pub fn group(name: &str) -> SeriesGroup {
     match name {
-        "cpu" | "load1" | "load5" | "load15" => return SeriesGroup::Cpu,
+        "cpu" | "load1" | "load5" | "load15" | "ctxt" | "intr" => return SeriesGroup::Cpu,
         "majflt" => return SeriesGroup::Swap,
         "procs" | "forks" => return SeriesGroup::Process,
         "batt" | "ac" => return SeriesGroup::Battery,
@@ -431,7 +431,7 @@ pub fn group(name: &str) -> SeriesGroup {
         "md" => SeriesGroup::Disk,
         "fs" => SeriesGroup::Filesystem,
         "zfs" => SeriesGroup::Filesystem,
-        "n" => SeriesGroup::Network,
+        "n" | "tcp" => SeriesGroup::Network,
         "wifi" => SeriesGroup::Wifi,
         "p" => SeriesGroup::Power,
         "t" => SeriesGroup::Temperature,
@@ -948,6 +948,13 @@ mod tests {
             ("procs.blk", SeriesGroup::Process),
             ("procs.threads", SeriesGroup::Process),
             ("forks", SeriesGroup::Process),
+            // CPU counters and TCP series
+            ("ctxt", SeriesGroup::Cpu),
+            ("intr", SeriesGroup::Cpu),
+            ("tcp.estab", SeriesGroup::Network),
+            ("tcp.retrans", SeriesGroup::Network),
+            ("tcp.active", SeriesGroup::Network),
+            ("tcp.passive", SeriesGroup::Network),
             // Other / malformed
             ("", SeriesGroup::Other),
             ("whatever", SeriesGroup::Other),

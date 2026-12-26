@@ -47,6 +47,9 @@ impl std::error::Error for TooLarge {}
 /// 23. An answer that would still pass [`MAX_FRAME`] is not written: Err,
 /// and `b` is as it was.
 pub fn history_frame(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) -> Result<(), TooLarge> {
+    if res.series.len() > u16::MAX as usize || res.nb > u32::MAX as usize {
+        return Err(TooLarge);
+    }
     let at = begin(b, resp::COMPACT);
     let est = res.series.len().saturating_mul(res.nb.min(512).saturating_mul(4).saturating_add(24)).min(MAX_FRAME as usize / 4);
     b.reserve(est);
@@ -447,11 +450,9 @@ pub fn decode_history_into(payload: &[u8], out: &mut RFrame) -> Result<(), Corru
         s.scale = r.u32le()?;
         let len = r.u32le()? as usize;
         let mut br = Reader::new(r.take(len)?);
-        let mut b = std::mem::take(&mut s.buckets);
+        let b = &mut s.buckets;
         b.clear();
-        if b.capacity() < nb_us {
-            b.reserve(nb_us);
-        }
+        b.reserve(nb_us);
         let mut prev = 0i64;
         while b.len() < nb_us {
             // Fast path for the common 5-byte contiguous bucket record:
@@ -474,7 +475,6 @@ pub fn decode_history_into(payload: &[u8], out: &mut RFrame) -> Result<(), Corru
             let gap = br.varint()?;
             if gap > 0 {
                 if gap > (nb_us - b.len()) as u64 {
-                    s.buckets = b;
                     return Err(Corrupt);
                 }
                 b.resize(b.len() + gap as usize, empty);
@@ -484,7 +484,6 @@ pub fn decode_history_into(payload: &[u8], out: &mut RFrame) -> Result<(), Corru
             }
             let n = br.varint()?;
             if n == 0 || n > i32::MAX as u64 {
-                s.buckets = b;
                 return Err(Corrupt);
             }
             let avg = i32_of(prev.checked_add(br.svarint()?))?;
@@ -495,7 +494,6 @@ pub fn decode_history_into(payload: &[u8], out: &mut RFrame) -> Result<(), Corru
             prev = avg as i64;
             b.push(Bucket { n: n as i32, min, avg, max });
         }
-        s.buckets = b;
         if br.rest() != 0 {
             return Err(Corrupt);
         }

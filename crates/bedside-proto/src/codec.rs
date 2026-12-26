@@ -222,9 +222,6 @@ impl<'a> Reader<'a> {
                 return Ok(v);
             }
             shift += 7;
-            if shift > 63 {
-                return Err(Corrupt);
-            }
         }
     }
     /// A [`zigzag`]ged varint.

@@ -163,12 +163,12 @@ impl QueryResult {
         }
         let (rstart, step, nb) = (self.start, self.step as i64, self.nb as i64);
         let end = self.end();
+        if start >= end {
+            return;
+        }
         let s = &mut self.series[si];
         if s.scale == 0 {
             s.scale = scale;
-        }
-        if start >= end {
-            return;
         }
         let same_scale = scale == s.scale;
         let to_scale = s.scale;

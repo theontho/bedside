@@ -296,10 +296,7 @@ impl Sensors {
     }
 }
 
-/// `s` with tabs and line breaks (the wire format's separators) as spaces.
-fn field(out: &mut String, s: &str) {
-    out.extend(s.chars().map(|ch| if ch == '\t' || ch == '\n' || ch == '\r' { ' ' } else { ch }));
-}
+use crate::write_tsv_field as field;
 
 fn fmt_val(out: &mut String, unit: &str, v: f64) {
     let _ = match unit {
@@ -386,6 +383,7 @@ pub fn parse_at_most(payload: &[u8], max: usize) -> Result<Sensors, Corrupt> {
     let mut out = Sensors::default();
     let mut lines = text.split('\n');
     for line in lines.by_ref() {
+        let line = line.trim_end_matches('\r');
         if line.is_empty() {
             break;
         }
@@ -458,6 +456,10 @@ mod tests {
         write(&mut again, &s);
         let s2 = parse(again.as_bytes()).unwrap();
         assert_eq!((s2.t, s2.readings), (s.t, s.readings));
+        // CRLF line endings in header and rows
+        let crlf = parse(b"t=42\r\n\r\ncpu\tCore 0\tC\t55.00\t100.00\r\n").unwrap();
+        assert_eq!((crlf.t, crlf.readings.len(), crlf.skipped), (Some(42), 1, 0));
+        assert_eq!((crlf.readings[0].label.as_str(), crlf.readings[0].number(), crlf.readings[0].max), ("Core 0", Some(55.0), Some(100.0)));
     }
 
     #[test]

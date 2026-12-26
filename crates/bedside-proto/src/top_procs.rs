@@ -18,7 +18,7 @@ use crate::codec::{Corrupt, Put, Reader};
 use crate::{begin, end, req};
 use std::fmt::Write as _;
 
-/// Maximum snapshots returned in a single `X` answer.
+/// Maximum snapshots returned in a single `J` answer.
 pub const MAX_SNAPSHOTS: usize = 2048;
 /// Maximum process rows retained per snapshot timestamp.
 pub const MAX_ROWS_PER_SNAPSHOT: usize = 32;
@@ -26,20 +26,6 @@ pub const MAX_ROWS_PER_SNAPSHOT: usize = 32;
 pub const MAX_NAME_LEN: usize = 32;
 /// Maximum UTF-8 byte length of `user` on the wire.
 pub const MAX_USER_LEN: usize = 32;
-
-fn unwanted(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-}
-
-fn clean_field(s: &str, max_bytes: usize) -> String {
-    let cleaned: String = s.chars().map(|c| if unwanted(c) { ' ' } else { c }).collect();
-    let trimmed = cleaned.trim();
-    let mut n = trimmed.len().min(max_bytes);
-    while n > 0 && !trimmed.is_char_boundary(n) {
-        n -= 1;
-    }
-    trimmed[..n].trim_end().to_string()
-}
 
 /// One process entry within a recorded [`TopSnapshot`].
 #[derive(Clone, Debug, PartialEq)]
@@ -79,8 +65,8 @@ impl TopProc {
     pub fn new(pid: i32, user: &str, name: &str) -> TopProc {
         TopProc {
             pid,
-            user: clean_field(user, MAX_USER_LEN),
-            name: clean_field(name, MAX_NAME_LEN),
+            user: crate::marks::clean_text_max(user, MAX_USER_LEN),
+            name: crate::marks::clean_text_max(name, MAX_NAME_LEN),
             cpu: None,
             mem: None,
             rd: None,
@@ -131,9 +117,15 @@ pub fn write(out: &mut String, now: i64, snapshots: &[TopSnapshot]) {
     let _ = write!(out, "t={now}\n\n");
     for snap in snapshots.iter().take(MAX_SNAPSHOTS) {
         for p in snap.procs.iter().take(MAX_ROWS_PER_SNAPSHOT) {
-            let user = clean_field(&p.user, MAX_USER_LEN);
-            let name = clean_field(&p.name, MAX_NAME_LEN);
-            let _ = write!(out, "{}\t{}\t{}\t{}\t", snap.t, p.pid, if user.is_empty() { "-" } else { &user }, if name.is_empty() { "-" } else { &name });
+            let _ = write!(out, "{}\t{}\t", snap.t, p.pid);
+            for (s, max) in [(&p.user, MAX_USER_LEN), (&p.name, MAX_NAME_LEN)] {
+                let at = out.len();
+                crate::marks::write_clean(out, s, max);
+                if out.len() == at {
+                    out.push('-');
+                }
+                out.push('\t');
+            }
             match p.cpu {
                 Some(v) if v.is_finite() => {
                     let _ = write!(out, "{v:.1}\t");
