@@ -468,8 +468,8 @@ impl Handshake {
             #[cfg(not(feature = "remote"))]
             resp::CHALLENGE => self.on_challenge(payload, out),
             #[cfg(feature = "remote")]
-            resp::KEY_EXCHANGE if self.init.is_some() => {
-                let Some(init) = self.init.take() else { return Ok(None) };
+            resp::KEY_EXCHANGE => {
+                let Some(init) = self.init.take() else { return Err(ConnError::corrupt("handshake answer")) };
                 self.session = Some(init.finish(payload).map_err(|_| AuthError::ServerProof)?);
                 Ok(Some(Done::Authenticated))
             }
@@ -588,11 +588,20 @@ pub fn run(cn: Conn, hs: Handshake, timeout: Option<Duration>) -> Result<Conn, C
 
 fn run_once(mut cn: Conn, mut hs: Handshake, timeout: Option<Duration>) -> Result<Conn, ConnError> {
     use crate::conn::Fill;
+    // a deadline past what Instant holds is no deadline
+    let until = timeout.and_then(|t| Instant::now().checked_add(t));
+    let remaining = || -> Result<Option<Duration>, ConnError> {
+        match until {
+            Some(u) => {
+                let left = u.saturating_duration_since(Instant::now());
+                if left.is_zero() { Err(ConnError::Timeout) } else { Ok(Some(left)) }
+            }
+            None => Ok(None),
+        }
+    };
     let mut b = Vec::new();
     hs.first_frame(&mut b);
     cn.send_req(&b, timeout)?;
-    // a deadline past what Instant holds is no deadline
-    let until = timeout.and_then(|t| Instant::now().checked_add(t));
     loop {
         while let Some((ty, p)) = cn.poll_frame()? {
             let mut out = Vec::new();
@@ -601,20 +610,11 @@ fn run_once(mut cn: Conn, mut hs: Handshake, timeout: Option<Duration>) -> Resul
                     hs.finish(&mut cn)?;
                     return Ok(cn);
                 }
-                None if !out.is_empty() => cn.send_req(&out, timeout)?,
+                None if !out.is_empty() => cn.send_req(&out, remaining()?)?,
                 None => {}
             }
         }
-        let left = match until {
-            Some(u) => {
-                let left = u.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(ConnError::Timeout);
-                }
-                Some(left)
-            }
-            None => None,
-        };
+        let left = remaining()?;
         if cn.fill(left)? == Fill::Eof {
             return Err(cn.eof_error());
         }
@@ -771,5 +771,17 @@ mod tests {
         challenge_frame(&mut ch, Mode::Off, None);
         peer.write_all(&ch).unwrap();
         assert!(run(Conn::new(Stream::Local(b)), Handshake::with_key(None), Some(Duration::MAX)).is_ok());
+    }
+
+    /// Regression (CRT-007): the handshake timeout bounds the exchange.
+    #[test]
+    fn handshake_timeout_bounds_exchange() {
+        use crate::transport::{LocalStream, Stream};
+        let (a, b) = LocalStream::pair().unwrap();
+        let _keep = a;
+        let t0 = Instant::now();
+        let r = run(Conn::new(Stream::Local(b)), Handshake::with_key(None), Some(Duration::from_millis(60)));
+        assert!(matches!(r, Err(ConnError::Timeout)));
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
     }
 }

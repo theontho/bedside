@@ -105,8 +105,11 @@ impl ConnError {
                 | K::NetworkDown => Failure::Transport,
                 K::PermissionDenied => Failure::Auth,
                 K::InvalidData => Failure::Protocol,
-                // the name did not resolve: not a kind of its own in std
-                _ if e.raw_os_error().is_none() && e.to_string().contains("lookup") => Failure::Transport,
+                // the name did not resolve: not a kind of its own in std (on
+                // Windows, GetAddrInfoW surfaces WinSock codes 11001..=11004)
+                _ if (e.raw_os_error().is_none() && e.to_string().contains("lookup")) || (cfg!(windows) && matches!(e.raw_os_error(), Some(11001..=11004))) => {
+                    Failure::Transport
+                }
                 _ => Failure::Other,
             },
         }
@@ -176,8 +179,11 @@ impl fmt::Display for ConnError {
                 "the daemon speaks bedside protocol {daemon}, older than this client's {}: upgrade bedside on the daemon's host",
                 bedside_proto::VERSION
             ),
-            ConnError::Version { daemon } => {
+            ConnError::Version { daemon } if *daemon > bedside_proto::VERSION => {
                 write!(f, "the daemon speaks bedside protocol {daemon}, newer than this client's {}: upgrade bedside here", bedside_proto::VERSION)
+            }
+            ConnError::Version { daemon } => {
+                write!(f, "protocol version {daemon} handshake rejected by the daemon")
             }
         }
     }
@@ -521,6 +527,19 @@ mod tests {
         assert_eq!(ConnError::corrupt("x").failure(), Failure::Protocol);
         assert_eq!(ConnError::Timeout.failure(), Failure::Timeout);
         assert!(ConnError::Closed.is_closed() && io(io::ErrorKind::ConnectionReset).is_closed() && !ConnError::Timeout.is_closed());
+        // Version Display must distinguish older, equal, and newer daemon versions
+        assert!(ConnError::Version { daemon: bedside_proto::VERSION - 1 }.to_string().contains("older"));
+        assert!(ConnError::Version { daemon: bedside_proto::VERSION + 1 }.to_string().contains("newer"));
+        let same = ConnError::Version { daemon: bedside_proto::VERSION }.to_string();
+        assert!(!same.contains("newer") && !same.contains("older"), "{same}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dns_errors_classify_as_transport() {
+        for code in [11001, 11002, 11003, 11004] {
+            assert_eq!(ConnError::Io(io::Error::from_raw_os_error(code)).failure(), Failure::Transport, "code={code}");
+        }
     }
 
     #[cfg(windows)]

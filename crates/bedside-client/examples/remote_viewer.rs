@@ -44,7 +44,7 @@ fn main() {
                 };
             }
             "--ssh-bin" => ssh_opts.binary = Some(args.next().unwrap_or_else(|| usage(2))),
-            "-n" => count = args.next().and_then(|n| n.parse().ok()).unwrap_or(u64::MAX),
+            "-n" => count = args.next().and_then(|n| n.parse().ok()).unwrap_or_else(|| usage(2)),
             "-h" | "--help" => usage(0),
             _ if addr.is_none() => addr = Some(a),
             _ => usage(2),
@@ -100,9 +100,8 @@ fn power(s: &Sample, info: &Info) -> Option<f64> {
     if let Some(w) = s.get(series::P_APU) {
         return Some(w);
     }
-    let apple: Vec<f64> = [series::P_CPU, series::P_GPU, series::P_ANE, series::P_DRAM].iter().filter_map(|n| s.get(n)).collect();
-    if !apple.is_empty() {
-        return Some(apple.iter().sum());
+    if let Some(w) = [series::P_CPU, series::P_GPU, series::P_ANE, series::P_DRAM].iter().filter_map(|n| s.get(n)).reduce(|a, b| a + b) {
+        return Some(w);
     }
     // RAPL package plus the GPUs' own power, whatever their vendor
     let gpus: f64 = s.gpus(info).iter().filter_map(|(_, r)| r.power).sum();

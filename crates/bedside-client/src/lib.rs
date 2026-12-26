@@ -398,6 +398,19 @@ where
     unreachable!("shells is non-empty")
 }
 
+/// Shells that accept `binary` (None: every shell). Fails with `InvalidInput`
+/// only when `binary` is rejected by every shell.
+fn ssh_shells_for_binary(binary: Option<&str>) -> Result<Vec<transport::SshShell>, ConnError> {
+    let Some(bin) = binary else {
+        return Ok(transport::SshShell::ALL.to_vec());
+    };
+    let valid: Vec<_> = transport::SshShell::ALL.into_iter().filter(|&sh| transport::validate_remote_binary(bin, Some(sh)).is_ok()).collect();
+    if valid.is_empty() {
+        transport::validate_remote_binary(bin, None)?;
+    }
+    Ok(valid)
+}
+
 /// The shells hosts were found to have ([`Client::over_ssh_with`] without
 /// a shell), by host and extra ssh arguments.
 #[derive(Default)]
@@ -409,13 +422,22 @@ impl KnownShells {
     /// [`ssh_try_shells`] over every shell, or first the one this host was
     /// found to have: with that one, "bedside is not installed" is the
     /// answer, not a reason to log in again with the next.
-    fn connect<T, F>(&self, host: &str, extra_args: &[String], mut connect: F) -> Result<T, ConnError>
+    #[cfg(test)]
+    fn connect<T, F>(&self, host: &str, extra_args: &[String], connect: F) -> Result<T, ConnError>
     where
         F: FnMut(transport::SshShell) -> Result<T, ConnError>,
     {
+        self.connect_in(host, extra_args, &transport::SshShell::ALL, connect)
+    }
+
+    fn connect_in<T, F>(&self, host: &str, extra_args: &[String], allowed: &[transport::SshShell], mut connect: F) -> Result<T, ConnError>
+    where
+        F: FnMut(transport::SshShell) -> Result<T, ConnError>,
+    {
+        debug_assert!(!allowed.is_empty());
         let key = (host.to_string(), extra_args.to_vec());
         let lock = || self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let known = lock().get(&key).copied();
+        let known = lock().get(&key).copied().filter(|s| allowed.contains(s));
         let mut first = None;
         if let Some(shell) = known {
             match connect(shell) {
@@ -425,7 +447,10 @@ impl KnownShells {
                 r => return r,
             }
         }
-        let shells: Vec<transport::SshShell> = transport::SshShell::ALL.into_iter().filter(|s| Some(*s) != known).collect();
+        let shells: Vec<transport::SshShell> = allowed.iter().copied().filter(|s| Some(*s) != known).collect();
+        if shells.is_empty() {
+            return Err(first.expect("known shell failed when allowed had only it"));
+        }
         // each shell tried, and whether it says "not found" for sure
         let mut tried: Vec<(transport::SshShell, bool)> = Vec::new();
         let r = ssh_try_shells(&shells, |shell| {
@@ -470,11 +495,6 @@ fn checked_query_frame(start: i64, end: i64, step: u32, names: &[&str]) -> Resul
         return Err(ServerError::TooLarge.into());
     }
     Ok(b)
-}
-
-/// A `T` payload as a [`Listening`].
-pub(crate) fn decode_listening(p: &[u8]) -> Result<Listening, ConnError> {
-    proto::listening::parse(p).map_err(|_| ConnError::corrupt("listening sockets"))
 }
 
 /// A blocking connection to a daemon, authenticated if it asked for a token.
@@ -594,7 +614,10 @@ impl Client {
         };
         match opts.shell {
             Some(sh) => ssh_try_shells(&[sh], connect),
-            None => KNOWN_SHELLS.connect(host, &opts.extra_args, connect),
+            None => {
+                let allowed = ssh_shells_for_binary(opts.binary.as_deref())?;
+                KNOWN_SHELLS.connect_in(host, &opts.extra_args, &allowed, connect)
+            }
         }
     }
 
@@ -1571,6 +1594,26 @@ mod tests {
         // a host that cannot be reached teaches nothing
         assert_eq!(go("off", &|_| exit(255)), (vec![Posix], Err(Failure::Transport)));
         assert_eq!(go("off", &win), (vec![Posix, Cmd, PowerShell], Ok(())));
+
+        // CRT-011: auto shell selection skips shells whose binary validation fails
+        // (e.g. `%` is valid on POSIX and PowerShell, rejected by cmd.exe)
+        let allowed = ssh_shells_for_binary(Some(r"C:\Tools\100%\bedside.exe")).unwrap();
+        assert_eq!(allowed, vec![Posix, PowerShell]);
+        let mut tried = Vec::new();
+        let r = known.connect_in("ps-pct", &[], &allowed, |sh| {
+            tried.push(sh);
+            if sh == PowerShell { Ok(()) } else { exit(1) }
+        });
+        assert_eq!((tried, r.is_ok()), (vec![Posix, PowerShell], true));
+        // On Unix where binary is missing, POSIX NotInstalled (127) is preserved
+        let mut tried = Vec::new();
+        let r = known.connect_in("unix-pct", &[], &allowed, |sh| {
+            tried.push(sh);
+            if sh == Posix { exit(127) } else { exit(2) }
+        });
+        assert_eq!((tried, r.unwrap_err().failure()), (vec![Posix, PowerShell], Failure::NotInstalled));
+        // Universally invalid binary fails immediately before any shell is tried
+        assert!(ssh_shells_for_binary(Some("bedside\nid")).is_err());
     }
 
     /// The counts a daemon sends are added without overflow, in the queue
@@ -1883,6 +1926,11 @@ mod tests {
         assert_eq!(s.info_timeout_for_test(timeout).unwrap().len(), 4000);
         assert!(t0.elapsed() > timeout, "the answer came in {:?}, within the timeout: nothing tested", t0.elapsed());
         t.join().unwrap();
+        // CRT-012 / CRT-014: malformed frame header >= u32::MAX - 3 returns InvalidInput without overflow
+        let (a, b) = LocalStream::pair().unwrap();
+        let _keep = a;
+        let mut c = Client::from_conn(Conn::new(Stream::Local(b)));
+        assert!(matches!(c.request(&[0xff, 0xff, 0xff, 0xff, req::INFO], resp::INFO), Err(ConnError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
         // a subscribe frame with a second request in it is refused
         let (a, b) = LocalStream::pair().unwrap();
         let _keep = a;
@@ -1925,5 +1973,31 @@ mod tests {
         check::<OwnedSample>();
         check::<Client>();
         check::<Subscription>();
+    }
+
+    /// Regression (CRT-016): evicted event/malformed counts in Pending are
+    /// surfaced by drain_events() and next_event() even when no newer H frame
+    /// arrives (and before Closed on EOF).
+    #[test]
+    fn evicted_pending_events_surface_without_another_event_frame() {
+        let (mut s, mut d) = subscribed();
+        // Drain the client's subscribe frame so closing `d` yields a clean EOF
+        // rather than ECONNRESET on Linux Unix sockets.
+        let mut req_buf = [0u8; 5];
+        std::io::Read::read_exact(&mut d, &mut req_buf).unwrap();
+        s.pend.events_lost = 7;
+        s.pend.malformed_lost = 3;
+        drop(d);
+        let drained = s.drain_events().unwrap();
+        assert_eq!(drained.dropped, 7);
+        assert_eq!(drained.malformed_dropped, 3);
+        assert_eq!(drained.events.len(), 1);
+        assert!(matches!(drained.events[0].kind, EventKind::Resync { dropped: 7 }));
+        assert!(matches!(s.drain_events(), Err(ConnError::Closed)));
+
+        let (mut s, _d) = subscribed();
+        s.pend.events_lost = 4;
+        let ev = s.next_event(Some(Duration::from_millis(50))).unwrap();
+        assert!(matches!(ev.kind, EventKind::Resync { dropped: 4 }));
     }
 }

@@ -271,13 +271,9 @@ mod tests {
         all::<crate::Client>();
         all::<crate::auth::Handshake>();
     }
-    use bedside_proto::auth::{NOISE_MSG1_LEN, noise_prologue};
+    use bedside_proto::auth::{NOISE_MSG1_LEN, hex, noise_prologue};
 
     const S: Secret = [0x42; 32];
-
-    fn hex(b: &[u8]) -> String {
-        bedside_proto::auth::hex(b)
-    }
 
     fn pair() -> (Channel, Channel) {
         let p = noise_prologue(&[4, 0, 0, 0], &[2; 37], "laptop");

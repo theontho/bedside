@@ -10,7 +10,6 @@ pub type HANDLE = *mut c_void;
 pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 
 pub const WAIT_OBJECT_0: u32 = 0;
-pub const GENERIC_READ: u32 = 0x8000_0000;
 pub const OPEN_EXISTING: u32 = 3;
 pub const TOKEN_QUERY: u32 = 0x0008;
 pub const TokenUser: u32 = 1;
@@ -29,6 +28,7 @@ unsafe extern "system" {
     pub fn ReadFile(h: HANDLE, buf: *mut u8, n: u32, read: *mut u32, ov: *mut c_void) -> BOOL;
     pub fn WriteFile(h: HANDLE, buf: *const u8, n: u32, written: *mut u32, ov: *mut c_void) -> BOOL;
     /// FILETIMEs as [lo, hi] pairs
+    #[cfg(test)]
     pub fn GetProcessTimes(h: HANDLE, c: *mut u32, e: *mut u32, k: *mut u32, u: *mut u32) -> BOOL;
 }
 
@@ -82,7 +82,6 @@ pub struct SECURITY_ATTRIBUTES {
     pub bInheritHandle: BOOL,
 }
 
-pub const GENERIC_WRITE: u32 = 0x4000_0000;
 pub const PIPE_ACCESS_DUPLEX: u32 = 3;
 pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 pub const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
@@ -96,7 +95,6 @@ pub const ERROR_BROKEN_PIPE: u32 = 109;
 pub const ERROR_PIPE_BUSY: u32 = 231;
 pub const ERROR_NO_DATA: u32 = 232;
 pub const ERROR_PIPE_CONNECTED: u32 = 535;
-pub const ERROR_OPERATION_ABORTED: u32 = 995;
 pub const ERROR_IO_PENDING: u32 = 997;
 pub const INFINITE: u32 = 0xFFFF_FFFF;
 pub const SE_KERNEL_OBJECT: u32 = 6;

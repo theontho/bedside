@@ -802,24 +802,30 @@ mod tests {
     // Both controls start with the same token, with BA disabled even when
     // this test runs elevated. Only the mandatory integrity level differs.
     fn as_reader<T>(label_kind: u32, f: impl FnOnce() -> T) -> T {
+        #[repr(C)]
+        struct MandatoryLabel {
+            label: SidAndAttributes,
+            sid: [u64; 16],
+        }
         let mut h = null_mut();
-        let mut sid = [0u64; 16];
+        let mut buf = MandatoryLabel { label: SidAndAttributes { sid: null_mut(), attributes: 0 }, sid: [0u64; 16] };
         let mut len = 128;
-        // SAFETY: valid handle outputs, one aligned SID_AND_ATTRIBUTES,
-        // SecurityImpersonation, TokenImpersonation and TokenIntegrityLevel.
+        // SAFETY: valid handle outputs, one contiguous aligned TOKEN_MANDATORY_LABEL + SID
+        // buffer, SecurityImpersonation, TokenImpersonation and TokenIntegrityLevel.
         unsafe {
             assert_ne!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | 2, &mut h), 0);
             let process = Handle(h);
-            let mut label = SidAndAttributes { sid: sid.as_mut_ptr().cast(), attributes: 0 };
-            assert_ne!(CreateWellKnownSid(26, null_mut(), label.sid, &mut len), 0);
-            assert_ne!(CreateRestrictedToken(process.0, 0, 1, &label, 0, std::ptr::null(), 0, std::ptr::null(), &mut h), 0);
+            buf.label.sid = buf.sid.as_mut_ptr().cast();
+            assert_ne!(CreateWellKnownSid(26, null_mut(), buf.label.sid, &mut len), 0);
+            assert_ne!(CreateRestrictedToken(process.0, 0, 1, &buf.label, 0, std::ptr::null(), 0, std::ptr::null(), &mut h), 0);
             let filtered = Handle(h);
             assert_ne!(DuplicateTokenEx(filtered.0, 0x008c, null_mut(), 2, 2, &mut h), 0);
             let token = Handle(h);
-            label.attributes = 0x20;
+            buf.label.attributes = 0x20;
             len = 128;
-            assert_ne!(CreateWellKnownSid(label_kind, null_mut(), label.sid, &mut len), 0);
-            assert_ne!(SetTokenInformation(token.0, 25, &mut label, std::mem::size_of::<SidAndAttributes>() as u32 + len), 0);
+            assert_ne!(CreateWellKnownSid(label_kind, null_mut(), buf.label.sid, &mut len), 0);
+            let total = std::mem::size_of::<SidAndAttributes>() as u32 + len;
+            assert_ne!(SetTokenInformation(token.0, 25, (&raw mut buf).cast(), total), 0);
             assert_ne!(SetThreadToken(null_mut(), token.0), 0);
         }
         struct Revert;

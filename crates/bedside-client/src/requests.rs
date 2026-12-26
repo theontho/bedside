@@ -75,33 +75,9 @@ impl ListeningRequest {
     }
 }
 
-/// A `Y` payload, or Corrupt.
-fn decode_changes(p: &[u8]) -> Result<proto::changes::Changes, ConnError> {
-    proto::changes::parse(p).map_err(|_| ConnError::corrupt("changes answer"))
-}
-
-/// A `y` request frame.
-fn changes_frame(cursor: &proto::changes::Cursor) -> Vec<u8> {
-    let mut b = Vec::with_capacity(5 + proto::changes::CURSOR_LEN);
-    proto::changes::request_frame(&mut b, cursor);
-    b
-}
-
-/// An `r` request frame.
-fn names_frame(start: i64, end: i64) -> Vec<u8> {
-    let mut b = Vec::with_capacity(21);
-    proto::names_request_frame(&mut b, start, end);
-    b
-}
-
 /// Read an `M` answer.
 fn decode_marks(p: &[u8]) -> Result<proto::marks::Marks, ConnError> {
     proto::marks::parse(p).map_err(|_| ConnError::corrupt("marks answer"))
-}
-
-/// Read a `J` answer.
-fn decode_top_procs(p: &[u8]) -> Result<proto::top_procs::TopHistory, ConnError> {
-    proto::top_procs::parse(p).map_err(|_| ConnError::corrupt("top_procs answer"))
 }
 
 /// A frame without a payload.
@@ -109,11 +85,6 @@ fn empty(ty: u8) -> Vec<u8> {
     let mut b = Vec::with_capacity(5);
     proto::empty_frame(&mut b, ty);
     b
-}
-
-/// A `C` payload, or Corrupt.
-fn decode_history(p: &[u8]) -> Result<RFrame, ConnError> {
-    proto::decode_history(p).map_err(|_| ConnError::corrupt("history answer"))
 }
 
 /// A history request over SystemTimes as the protocol has it: whole
@@ -139,13 +110,6 @@ fn decode_procs(p: &[u8]) -> Result<Processes, ConnError> {
     proto::procs::parse(p).map_err(|_| ConnError::corrupt("processes"))
 }
 
-/// A `p` request frame.
-fn procs_frame(key: SortKey, n: u16) -> Vec<u8> {
-    let mut b = Vec::with_capacity(8);
-    proto::procs::request_frame(&mut b, key, n);
-    b
-}
-
 /// A `p` request frame for `pids`; more than
 /// [`proto::procs::MAX_PIDS`] is refused before anything is sent.
 fn procs_pids_frame(pids: &[u32]) -> Result<Vec<u8>, ConnError> {
@@ -158,13 +122,6 @@ fn procs_pids_frame(pids: &[u32]) -> Result<Vec<u8>, ConnError> {
         ConnError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, m))
     })?;
     Ok(b)
-}
-
-/// The answer to an empty pid list, which is not sent.
-fn no_pids() -> Processes {
-    let mut p = Processes::default();
-    p.by_pid = true;
-    p
 }
 
 /// A [`Client`] or [`Subscription`] whose requests wait `timeout` for
@@ -281,7 +238,7 @@ impl Timed<'_> {
     /// [`Client::request`] (or [`Subscription::request`]) waiting this
     /// timeout.
     pub fn request(&mut self, frame: &[u8], want: u8) -> Result<Vec<u8>, ConnError> {
-        let one = frame.first_chunk::<4>().is_some_and(|h| u32::from_le_bytes(*h) as usize + 4 == frame.len());
+        let one = frame.first_chunk::<4>().is_some_and(|h| u32::from_le_bytes(*h) as usize == frame.len() - 4);
         if !self.subscribed && one && frame.get(4) == Some(&req::SUBSCRIBE) && want == resp::DIRECTORY {
             let end = crate::deadline(self.within);
             self.conn.send_req(frame, crate::shorter(self.timeout, self.within))?;
@@ -356,7 +313,7 @@ typed_requests! {
     fn history(&mut self, start: i64, end: i64, step: u32, names: &[impl AsRef<str>]) -> Result<RFrame, ConnError> {
         let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
         let b = crate::checked_query_frame(start, end, step, &names)?;
-        decode_history(&self.request(&b, resp::COMPACT)?)
+        proto::decode_history(&self.request(&b, resp::COMPACT)?).map_err(|_| ConnError::corrupt("history answer"))
     }
 
     /// [`Client::history`] over a range of [`SystemTime`]s, in buckets of
@@ -393,7 +350,9 @@ typed_requests! {
     /// # }
     /// ```
     fn recorded_names(&mut self, start: i64, end: i64) -> Result<Vec<String>, ConnError> {
-        let p = self.request(&names_frame(start, end), resp::NAMES)?;
+        let mut b = Vec::with_capacity(21);
+        proto::names_request_frame(&mut b, start, end);
+        let p = self.request(&b, resp::NAMES)?;
         proto::decode_names(&p).map_err(|_| ConnError::corrupt("names answer"))
     }
 
@@ -436,7 +395,7 @@ typed_requests! {
     fn top_procs(&mut self, start: i64, end: i64) -> Result<proto::top_procs::TopHistory, ConnError> {
         let mut b = Vec::with_capacity(21);
         proto::top_procs::request_frame(&mut b, start, end);
-        decode_top_procs(&self.request(&b, resp::TOP_PROCS)?)
+        proto::top_procs::parse(&self.request(&b, resp::TOP_PROCS)?).map_err(|_| ConnError::corrupt("top_procs answer"))
     }
 
     /// The host's top `n` processes by `key` (`p` → `P`; docs/PROTOCOL.md,
@@ -456,7 +415,9 @@ typed_requests! {
     /// keys the host supports, how many processes there are and how long
     /// the rates are averaged over.
     fn processes_report(&mut self, key: SortKey, n: u16) -> Result<Processes, ConnError> {
-        decode_procs(&self.request(&procs_frame(key, n), resp::PROCS)?)
+        let mut b = Vec::with_capacity(8);
+        proto::procs::request_frame(&mut b, key, n);
+        decode_procs(&self.request(&b, resp::PROCS)?)
     }
 
     /// The processes whose pid is in `pids` (`p` with a pid list;
@@ -484,7 +445,7 @@ typed_requests! {
     /// [`Client::processes_by_pid`] with the answer's header.
     fn processes_by_pid_report(&mut self, pids: &[u32]) -> Result<Processes, ConnError> {
         if pids.is_empty() {
-            return Ok(no_pids());
+            return Ok(Processes::default().with_by_pid(true));
         }
         decode_procs(&self.request(&procs_pids_frame(pids)?, resp::PROCS)?)
     }
@@ -548,7 +509,7 @@ typed_requests! {
     /// [`Client::listening_report`] for a [`ListeningRequest`]: with
     /// environment variables of each listener's process.
     fn listening_with(&mut self, req: &ListeningRequest) -> Result<Listening, ConnError> {
-        crate::decode_listening(&self.request(&req.frame()?, resp::LISTENING)?)
+        proto::listening::parse(&self.request(&req.frame()?, resp::LISTENING)?).map_err(|_| ConnError::corrupt("listening sockets"))
     }
 
     /// What a planner of the host's `[retention]` and `[budget]` needs
@@ -649,7 +610,9 @@ typed_requests! {
     /// # }
     /// ```
     fn changes(&mut self, cursor: &proto::changes::Cursor) -> Result<proto::changes::Changes, ConnError> {
-        decode_changes(&self.request(&changes_frame(cursor), resp::CHANGES)?)
+        let mut b = Vec::with_capacity(5 + proto::changes::CURSOR_LEN);
+        proto::changes::request_frame(&mut b, cursor);
+        proto::changes::parse(&self.request(&b, resp::CHANGES)?).map_err(|_| ConnError::corrupt("changes answer"))
     }
 }
 
@@ -711,7 +674,9 @@ mod tests {
         proto::names_frame(&mut answer, &["cpu".to_string(), "d.old.u".into()]);
         d.frame(resp::NAMES, &answer[5..]).unwrap();
         assert_eq!(c.recorded_names(100, 200).unwrap(), ["cpu", "d.old.u"]);
-        assert_eq!(d.request().unwrap(), (proto::req::NAMES, names_frame(100, 200)[5..].to_vec()));
+        let mut want_req = Vec::new();
+        proto::names_request_frame(&mut want_req, 100, 200);
+        assert_eq!(d.request().unwrap(), (proto::req::NAMES, want_req[5..].to_vec()));
         d.frame(resp::NAMES, b"\x02\x00\x03\x00cpu").unwrap();
         assert!(matches!(c.recorded_names(100, 200), Err(ConnError::Corrupt { .. })));
         d.frame(resp::ERR, b"UnknownRequest").unwrap();

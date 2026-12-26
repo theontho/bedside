@@ -635,15 +635,18 @@ pub fn validate_remote_binary(binary: &str, shell: Option<SshShell>) -> io::Resu
     Ok(())
 }
 
-/// Single-quote `s` for POSIX `sh` (also safe in `bash`, `zsh`, `fish`, `csh`).
+/// Single-quote `s` for POSIX `sh`, `bash`, `zsh`, `fish`, and `csh`:
+/// neither `'` nor `\` ever appears inside a single-quoted segment, so
+/// `fish`'s `\'` / `\\` single-quote escapes cannot alter parsing or split
+/// the token.
 fn quote_posix_single(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
+        match ch {
+            '\'' => out.push_str("'\\''"),
+            '\\' => out.push_str("'\\\\'"),
+            _ => out.push(ch),
         }
     }
     out.push('\'');
@@ -924,6 +927,34 @@ mod tests {
         assert_eq!(remote_command(SshShell::PowerShell, Some(r#"C:\a"\bedside.exe"#)).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         // POSIX allows % and ! and " when explicitly targeting POSIX
         assert!(remote_command(SshShell::Posix, Some("/opt/100%!/bedside")).is_ok());
+
+        // Regression (CRT-017): POSIX quoting must be safe under fish, where \' and \\
+        // are escapes inside single quotes. Neither ' nor \ may appear inside any
+        // single-quoted segment, and parsing with fish single-quote rules must round-trip.
+        for tricky in ["/a\\';id;#", "/a\\", "/a\\\\b", "\\", "'", "\\'\\", "'\\'"] {
+            let q = quote_posix_single(tricky);
+            let mut decoded = String::new();
+            let mut chars = q.chars().peekable();
+            let mut in_sq = false;
+            while let Some(c) = chars.next() {
+                if in_sq {
+                    assert_ne!(c, '\\', "backslash inside single quotes breaks fish: {q}");
+                    if c == '\'' {
+                        in_sq = false;
+                    } else {
+                        decoded.push(c);
+                    }
+                } else if c == '\'' {
+                    in_sq = true;
+                } else if c == '\\' {
+                    decoded.push(chars.next().expect("dangling escape"));
+                } else {
+                    panic!("unquoted char {c:?} in {q}");
+                }
+            }
+            assert!(!in_sq, "unclosed quote in {q}");
+            assert_eq!(decoded, tricky, "q={q}");
+        }
     }
 
     #[test]
@@ -961,11 +992,18 @@ mod tests {
     fn posix_custom_binary_prevents_injection_and_exits_127() {
         let marker = std::env::temp_dir().join(format!("bedside-ssh-inject-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
-        let evil = format!("/no/such/it's $(touch {}) ; `touch {}`/bedside", marker.display(), marker.display());
+        let evil = format!("/no/such/it's \\';touch {}; $(touch {}) ; `touch {}`/bedside\\", marker.display(), marker.display(), marker.display());
         let remote = remote_command(SshShell::Posix, Some(&evil)).unwrap();
         let out = Command::new("sh").args(["-c", &remote]).output().unwrap();
         assert_eq!(out.status.code(), Some(127), "stderr={}", String::from_utf8_lossy(&out.stderr));
         assert!(!marker.exists(), "command injection must not execute");
+        // Verify POSIX sh receives exact unmangled argument for backslash + quote combos
+        for tricky in ["/a\\';id;#", "/a\\", "/a\\\\b", "\\'\\"] {
+            let q = quote_posix_single(tricky);
+            let out = Command::new("sh").args(["-c", &format!("printf '%s' {q}")]).output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout), tricky, "q={q}");
+        }
 
         // Windows remote commands fail at parse time in POSIX sh (no side effects)
         for win_cmd in [SSH_REMOTE_CMD, SSH_REMOTE_POWERSHELL] {

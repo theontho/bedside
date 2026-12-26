@@ -85,20 +85,24 @@ impl Addr {
     /// else `~/.local/state/bedside`). A config file that cannot be read
     /// counts as empty.
     pub fn default_local() -> Addr {
-        let text = config_path().and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let text = std::fs::read(config_path()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         default_local_from(&text)
     }
 }
 
 /// bedside's config file, where its commands look without `--config`.
-fn config_path() -> Option<PathBuf> {
+fn config_path() -> PathBuf {
     use crate::auth::{getenv, home};
-    let dir = match getenv("XDG_CONFIG_HOME") {
-        Some(x) => format!("{x}/bedside"),
-        None if cfg!(windows) && getenv("APPDATA").is_some() => format!("{}\\bedside", getenv("APPDATA")?),
-        None => format!("{}/.config/bedside", home()),
+    let dir = if let Some(x) = getenv("XDG_CONFIG_HOME") {
+        format!("{x}/bedside")
+    } else if cfg!(windows)
+        && let Some(a) = getenv("APPDATA")
+    {
+        format!("{a}\\bedside")
+    } else {
+        format!("{}/.config/bedside", home())
     };
-    Some(PathBuf::from(format!("{dir}/config.toml")))
+    PathBuf::from(format!("{dir}/config.toml"))
 }
 
 /// [`Addr::default_local`] for a config file's text.
@@ -118,11 +122,11 @@ fn default_local_from(config: &str) -> Addr {
         }
         let Some((k, v)) = line.split_once('=') else { continue };
         let (k, v) = (unquote(k.trim_matches(|c| c == ' ' || c == '\t')), unquote(v.trim_matches(|c| c == ' ' || c == '\t')));
-        match (section.as_str(), k) {
-            ("api", "socket") => socket = Some(expand(v)),
+        match (section.as_str(), k.as_ref()) {
+            ("api", "socket") => socket = Some(expand(&v)),
             // only the current keys: a config with `dir` or `[power]`
             // (removed) does not start a daemon, so it names no socket
-            ("", "data_dir") => data_dir = Some(expand(v)),
+            ("", "data_dir") => data_dir = Some(expand(&v)),
             _ => {}
         }
     }
@@ -149,22 +153,57 @@ fn default_local_from(config: &str) -> Addr {
     }
 }
 
-/// `v` without the quotes around it, if it has them.
-fn unquote(v: &str) -> &str {
+/// `v` without the quotes around it, unescaping `\\` and `\"` inside basic
+/// double-quoted strings (matching the daemon's `config.toml` parser).
+fn unquote(v: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
     let b = v.as_bytes();
-    if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] { &v[1..v.len() - 1] } else { v }
+    if b.len() < 2 || b[b.len() - 1] != b[0] {
+        return Cow::Borrowed(v);
+    }
+    let inner = &v[1..v.len() - 1];
+    match b[0] {
+        b'\'' => Cow::Borrowed(inner),
+        b'"' if !inner.contains('\\') => Cow::Borrowed(inner),
+        b'"' => {
+            let mut out = String::with_capacity(inner.len());
+            let mut it = inner.chars();
+            while let Some(c) = it.next() {
+                if c != '\\' {
+                    out.push(c);
+                    continue;
+                }
+                match it.next() {
+                    Some(e @ ('\\' | '"')) => out.push(e),
+                    // anything else is kept as written: "C:\Users\me\sock"
+                    Some(e) => {
+                        out.push('\\');
+                        out.push(e);
+                    }
+                    None => out.push('\\'),
+                }
+            }
+            Cow::Owned(out)
+        }
+        _ => Cow::Borrowed(v),
+    }
 }
 
-/// `line` up to a `#` outside quotes.
+/// `line` up to a `#` outside quotes (respecting backslash escapes inside
+/// double-quoted basic strings).
 fn strip_comment(line: &str) -> &str {
-    let mut in_str = 0u8;
+    let (mut q, mut esc) = (0u8, false);
     for (i, ch) in line.bytes().enumerate() {
-        if in_str != 0 {
-            if ch == in_str {
-                in_str = 0;
+        if q == b'"' && esc {
+            esc = false;
+        } else if q == b'"' && ch == b'\\' {
+            esc = true;
+        } else if q != 0 {
+            if ch == q {
+                q = 0;
             }
         } else if ch == b'"' || ch == b'\'' {
-            in_str = ch;
+            q = ch;
         } else if ch == b'#' {
             return &line[..i];
         }
@@ -228,6 +267,10 @@ mod tests {
         assert_eq!(p("./s"), Addr::Local("./s".into()));
         assert_eq!(p("unix:s"), Addr::Local("s".into()));
         assert_eq!("".parse::<Addr>(), Err(AddrError));
+        // TOML basic-string escapes and comments in default_local_from
+        assert_eq!(default_local_from("[api]\nsocket = \"\\\\\\\\.\\\\pipe\\\\custom\" # win pipe\n"), Addr::Local(PathBuf::from(r"\\.\pipe\custom")));
+        assert_eq!(default_local_from("[api]\nsocket = '\\\\.\\pipe\\custom'\n"), Addr::Local(PathBuf::from(r"\\.\pipe\custom")));
+        assert_eq!(default_local_from("[api]\nsocket = \"/tmp/a\\\"#b.sock\" # real comment\n"), Addr::Local(PathBuf::from("/tmp/a\"#b.sock")));
         for s in ["nas:7777", "[::1]:9000", "/tmp/s", "./s", "unix:s", "10.0.0.1:1", "unix", "[.x]:1"] {
             assert_eq!(p(&p(s).to_string()), p(s), "{s}");
         }

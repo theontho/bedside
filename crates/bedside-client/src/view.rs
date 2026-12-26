@@ -157,8 +157,8 @@ macro_rules! typed_view {
             }
 
             /// The space of filesystem `label` ([`Info::filesystems`],
-            /// [`Info::home_fs`]); None if the sample has no size or used
-            /// space for it.
+            /// [`Info::home_fs`]); None if the sample has no size, used, or
+            /// available space for it.
             pub fn fs(&self, label: &str) -> Option<FsReading> {
                 read_fs(|n| self.get(n), label)
             }

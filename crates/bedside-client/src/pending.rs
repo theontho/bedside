@@ -258,7 +258,7 @@ impl Pending {
         within: Option<Duration>,
     ) -> Result<(u8, Vec<u8>), ConnError> {
         // the answer must be the one frame after it that is not a live one
-        let one = frame.first_chunk::<4>().is_some_and(|h| u32::from_le_bytes(*h) as usize + 4 == frame.len() && frame.len() > 4);
+        let one = frame.first_chunk::<4>().is_some_and(|h| u32::from_le_bytes(*h) as usize == frame.len() - 4 && frame.len() > 4);
         if !one || frame[4] == req::SUBSCRIBE {
             let e = "a request must be one frame, and not a subscribe (Client::subscribe)";
             return Err(ConnError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)));

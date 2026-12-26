@@ -46,6 +46,12 @@ pub const POLLNVAL: i16 = 0x0004;
 pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
     startup();
     if fds.iter().all(|p| p.fd < 0) {
+        for p in fds.iter_mut() {
+            p.revents = 0;
+        }
+        if timeout_ms < 0 {
+            return -1;
+        }
         if timeout_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
         }
@@ -58,9 +64,9 @@ pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
 fn startup() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let mut data = [0u8; 512];
-        // SAFETY: data is larger than WSADATA.
-        unsafe { WSAStartup(0x0202, data.as_mut_ptr()) };
+        let mut data = [0u64; 64];
+        // SAFETY: data is 8-byte aligned and larger than WSADATA.
+        unsafe { WSAStartup(0x0202, data.as_mut_ptr().cast()) };
     });
 }
 
@@ -97,5 +103,12 @@ mod tests {
         assert_eq!(b.read(&mut buf).unwrap(), 2);
         drop(a);
         assert_eq!(b.read(&mut buf).unwrap(), 0);
+        // CRT-020: all-negative fd slice zeroes stale revents and returns -1 on infinite timeout
+        let mut neg = [PollFd { fd: -1, events: POLLIN, revents: POLLIN | POLLERR }];
+        assert_eq!(poll(&mut neg, 0), 0);
+        assert_eq!(neg[0].revents, 0);
+        neg[0].revents = POLLHUP;
+        assert_eq!(poll(&mut neg, -1), -1);
+        assert_eq!(neg[0].revents, 0);
     }
 }

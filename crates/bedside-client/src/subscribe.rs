@@ -252,6 +252,27 @@ impl Subscription {
         self.events.extend(new);
     }
 
+    /// Flush any event/malformed drop counts recorded by [`Pending::hold`] when
+    /// older `H` frames were evicted and no newer `H` frame has arrived to carry
+    /// them.
+    fn flush_lost_events(&mut self) {
+        let bad = std::mem::take(&mut self.pend.malformed_lost);
+        self.malformed_dropped = self.malformed_dropped.saturating_add(bad);
+        let mut lost = std::mem::take(&mut self.pend.events_lost);
+        if lost == 0 {
+            return;
+        }
+        if self.events.len() + 1 > MAX_EVENTS {
+            for e in self.events.drain(..) {
+                lost = lost.saturating_add(match e.kind {
+                    EventKind::Resync { dropped } => dropped,
+                    _ => 1,
+                });
+            }
+        }
+        self.events.push_back(Event::new(0, EventKind::Resync { dropped: lost }));
+    }
+
     /// Read what has arrived without waiting: events are kept, samples
     /// held for [`Subscription::next`] and the others. Ok(false): the
     /// connection ended.
@@ -271,8 +292,14 @@ impl Subscription {
             }
             match self.conn.fill(Some(Duration::ZERO))? {
                 Fill::Ready => {}
-                Fill::WouldBlock => return Ok(true),
-                Fill::Eof => return Ok(false),
+                Fill::WouldBlock => {
+                    self.flush_lost_events();
+                    return Ok(true);
+                }
+                Fill::Eof => {
+                    self.flush_lost_events();
+                    return Ok(false);
+                }
             }
         }
     }
