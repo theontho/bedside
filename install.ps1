@@ -250,6 +250,7 @@ function Assert-SafeSystemPrefix {
 
 function Stop-NamedWinService {
     param([string]$Name)
+    $ErrorActionPreference = "Continue"
     $q = & sc.exe query $Name 2>&1
     $wasRunning = ($LASTEXITCODE -eq 0) -and (($q -join "`n") -match 'RUNNING|START_PENDING')
     if ($wasRunning) {
@@ -267,6 +268,7 @@ function Stop-NamedWinService {
 
 function Stop-RunningServiceIfNeeded {
     param([switch]$UseSystem, [switch]$UseService, [switch]$UseHelper)
+    $ErrorActionPreference = "Continue"
     $restartedHelper = $false
     $restartedTask = $false
     if ($UseSystem) {
@@ -418,7 +420,9 @@ try {
             throw "$DestExe $($svcArgs -join ' ') failed with exit code $LASTEXITCODE"
         }
     } elseif ($stopped.Task) {
-        & schtasks.exe /Run /TN bedside *> $null
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try { & schtasks.exe /Run /TN bedside *> $null } finally { $ErrorActionPreference = $prevEap }
     }
     if ($Helper) {
         $helperArgs = @("service", "enable", "--helper")
@@ -428,7 +432,9 @@ try {
             throw "$DestExe service enable --helper failed with exit code $LASTEXITCODE"
         }
     } elseif ($stopped.Helper) {
-        & sc.exe start bedside-helper *> $null
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try { & sc.exe start bedside-helper *> $null } finally { $ErrorActionPreference = $prevEap }
     }
 } finally {
     if ($TempDir -and (Test-Path $TempDir)) {

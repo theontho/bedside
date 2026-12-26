@@ -71,10 +71,6 @@ function parseCSV(text) {
   return rows.map((r) => Object.fromEntries(head.map((h, i) => [h, r[i] ?? ""])));
 }
 
-const FILES = ["idle", "idle-background", "procs", "procs-background", "tui", "tui-background",
-  "fleet", "fleet-background", "fleet-remote", "fleet-remote-background", "latency", "builds",
-  "build-disk", "binaries", "loc", "effort", "parity-mac", "parity-gpu", "zig-bugs-found", "toolchains"];
-
 // ---------------------------------------------------------------- formatting
 // Python's format() rounds the exact binary value with ties to even; the
 // report's tables were printed by Python, so do the same here.
@@ -131,12 +127,6 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideTip();
 
 // ---------------------------------------------------------------- bar charts
 // rows: [{id, label, v, lo, hi, max, text, tip, na, segs:[{v, fill, name}], light}]
-function niceMax(m) {
-  if (m <= 0) return 1;
-  const p = 10 ** Math.floor(Math.log10(m));
-  for (const s of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (s * p >= m) return s * p;
-  return 10 * p;
-}
 // Axis ticks: a 1, 2 or 5 step giving at most maxN ticks, so labels never
 // crowd a narrow plot.
 function ticks(max, maxN = 7) {
@@ -158,7 +148,6 @@ function compact(v) {
 }
 // Three significant figures, so short times keep their differences: 0.144, 2.31, 23.4, 118.
 function sig3(v) { const a = Math.abs(v); return a >= 100 ? fx(v, 0) : a >= 10 ? fx(v, 1) : a >= 1 ? fx(v, 2) : fx(v, 3); }
-function tickText(t, fmt) { return fmt ? fmt(t) : compact(t); }
 // A bare number of five or more digits becomes 12.3k; text with units stays.
 function shortVal(text) {
   const t = String(text ?? "");
@@ -169,7 +158,7 @@ function shortVal(text) {
 
 // px: the column's real width. The chart is then drawn at 1:1 so text keeps
 // its size in a narrow column, and label and value gutters fit their text.
-function barSVG(rows, { max, title, labelW = 96, width = 380, rowH = 22, tickFmt, valW = 60, px } = {}) {
+function barSVG(rows, { max, title, labelW = 96, width = 380, rowH = 22, valW = 60, px } = {}) {
   if (px) {
     const longest = (f) => rows.reduce((a, r) => Math.max(a, String(f(r) || "").length), 0);
     labelW = Math.min(labelW, Math.ceil(longest((r) => r.label) * 6.7) + 10);
@@ -185,7 +174,7 @@ function barSVG(rows, { max, title, labelW = 96, width = 380, rowH = 22, tickFmt
     if (t > max * 1.0001) continue;
     const x = sx(t);
     s += `<line class="gridline" x1="${x}" x2="${x}" y1="${top}" y2="${top + rows.length * rowH}"/>`;
-    s += `<text class="axis" x="${x}" y="${h - 6}" text-anchor="middle">${esc(tickText(t, tickFmt))}</text>`;
+    s += `<text class="axis" x="${x}" y="${h - 6}" text-anchor="middle">${esc(compact(t))}</text>`;
   }
   rows.forEach((r, i) => {
     const y = top + i * rowH, cy = y + rowH / 2, bh = 12;
@@ -545,7 +534,7 @@ function latencySections(D) {
       }),
     }));
     const el = $(id);
-    renderPanels(el, panels, { title, better, tickFmt: null });
+    renderPanels(el, panels, { title, better });
     const nRuns = nOf(test);
     el.insertAdjacentHTML("afterbegin", legendHTML([`bar: ${better === "higher" ? `median throughput of ${nRuns} runs` : `median of ${nRuns} runs`} (${unit}); ${better} is better`, ...(better === "lower" ? [`<span class="whisk" aria-hidden="true"></span> fastest to slowest run`] : [])]));
   };

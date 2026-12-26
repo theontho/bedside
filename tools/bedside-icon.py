@@ -29,7 +29,7 @@ def shade(n):
     xr, yr = rot(n[0], n[1])
     return xr*LIGHT[0] + yr*LIGHT[1] + n[2]*LIGHT[2]
 
-pts, under, faces, lines = [], [], [], []
+pts, under, faces = [], [], []
 
 def box(x0, x1, y0, y1, z0, z1, base):
     F = [((0, 0, 1), [(x0,y0,z1),(x1,y0,z1),(x1,y1,z1),(x0,y1,z1)]),

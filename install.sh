@@ -3,10 +3,10 @@
 #
 #   ./install.sh [--service] [PREFIX]     (in any order; PREFIX defaults to ~/.local)
 #
-# Installs PREFIX/bin/bedside (release build), and on Linux the two optional
-# helpers PREFIX/bin/bedside-read (Tier-1 read-only counters) and
-# PREFIX/bin/bedside-smart (Tier-2 SMART ioctls); see INSTALL.md. With
-# --service it then runs
+# Installs PREFIX/bin/bedside (release build), and on Linux the three optional
+# helpers PREFIX/bin/bedside-read (Tier-1 read-only counters),
+# PREFIX/bin/bedside-smart (Tier-2 SMART ioctls) and PREFIX/bin/bedside-vcio
+# (Raspberry Pi PMIC/temperature); see INSTALL.md. With --service it then runs
 # `PREFIX/bin/bedside service enable`, which installs and (re)starts the daemon
 # as a user service: contrib/bedside.service as a systemd user unit on Linux,
 # contrib/com.theontho.bedside.plist as a LaunchAgent on macOS. Without it,
@@ -19,7 +19,7 @@ prefix=
 while [ $# -gt 0 ]; do
   case $1 in
     --service) service=1 ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     -*) echo "install.sh: unknown option $1" >&2; exit 2 ;;
     *)
       [ -z "$prefix" ] || { echo "install.sh: more than one PREFIX: $prefix and $1" >&2; exit 2; }

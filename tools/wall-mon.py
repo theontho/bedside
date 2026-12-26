@@ -34,16 +34,25 @@ def cputime(pid, mac_time):
             return (int(fields[11]) + int(fields[12])) / TICK
         except (OSError, ValueError, IndexError):
             return None
+    days = 0
+    rest = mac_time
+    if "-" in rest:
+        d_str, rest = rest.split("-", 1)
+        days = int(d_str)
     secs = 0.0
-    for part in mac_time.replace("-", ":").split(":"):
+    for part in rest.split(":"):
         secs = secs * 60 + float(part)
-    return secs
+    return days * 86400 + secs
 
 
 def sample():
-    out = subprocess.run(["ps", "-axo", "pid=,rss=,time=,args="] if not LINUX else
+    res = subprocess.run(["ps", "-axo", "pid=,rss=,time=,args="] if not LINUX else
                          ["ps", "-eo", "pid=,rss=,time=,args="],
-                         capture_output=True, text=True, timeout=10).stdout
+                         capture_output=True, text=True, timeout=10)
+    if res.returncode != 0:
+        sys.stderr.write(f"wall-mon: ps failed ({res.returncode}): {res.stderr.strip()}\n")
+        return None
+    out = res.stdout
     procs = {}
     for line in out.splitlines():
         parts = line.split(None, 3)
@@ -65,9 +74,17 @@ def main():
     prev = {}
     t0 = time.monotonic()
     tprev = t0
+    def add_opt(a, b):
+        if a is None and b is None:
+            return None
+        return (a or 0.0) + (b or 0.0)
+
     while True:
         now = time.monotonic()
         cur = sample()
+        if cur is None:
+            time.sleep(INTERVAL)
+            continue
         for pid, v in cur.items():
             start.setdefault(pid, (v[3], now))
         rows = {}
@@ -79,8 +96,8 @@ def main():
             # several TUIs of one implementation: add them up
             old = r.get(role)
             if old:
-                last = (old[0] or 0) + (last or 0)
-                avg = (old[1] or 0) + (avg or 0)
+                last = add_opt(old[0], last)
+                avg = add_opt(old[1], avg)
                 rss += old[2]
             r[role] = (last, avg, rss)
         prev, tprev = cur, now

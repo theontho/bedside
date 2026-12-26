@@ -8,7 +8,7 @@
 # built in one Docker container here (Debian bookworm, glibc 2.36, so they
 # run on any distribution with glibc 2.36 or newer); a macOS host other than
 # this one is built for on this Mac. Each host gets ~/.local/bin/bedside (and
-# bedside-read + bedside-smart on Linux) and its user service restarted. An
+# bedside-read, bedside-smart, bedside-vcio on Linux) and its user service restarted. An
 # unchanged helper is left in place, keeping its file capabilities (the
 # capability belongs to the file); a changed one that had it gets it back
 # through `sudo -n` or an active sudo-session there, else the command to run
@@ -29,7 +29,11 @@ image=bedside-build:bookworm
 out=$here/target/docker
 linux_bin() { echo "$out/$1/release"; }
 
-if [ -n "$build" ]; then
+built_linux=
+built_mac=
+build_linux() {
+  [ -n "$build" ] && [ -z "$built_linux" ] || return 0
+  built_linux=1
   if ! docker image inspect "$image" > /dev/null 2>&1; then
     echo "building the $image image (once)"
     docker build -q -t "$image" - <<'EOF'
@@ -57,7 +61,7 @@ EOF
   docker run --rm -v "$here:/src" -v "$(cd "$out" && pwd -P):/out" -v bedside-cargo-registry:/usr/local/cargo/registry $buildenv \
     -w /src -e CARGO_TARGET_DIR=/out -e CARGO_BUILD_BUILD_DIR=/out/build "$image" \
     sh -c 'cargo build -q --locked --release --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu'
-fi
+}
 
 for h in "$@"; do
   echo "== $h"
@@ -67,10 +71,13 @@ for h in "$@"; do
   fi
   sys=$(ssh -o BatchMode=yes "$h" 'uname -sm')
   case $sys in
-    "Linux x86_64") dir=$(linux_bin x86_64-unknown-linux-gnu); files="bedside bedside-read bedside-smart bedside-vcio" ;;
-    "Linux aarch64") dir=$(linux_bin aarch64-unknown-linux-gnu); files="bedside bedside-read bedside-smart bedside-vcio" ;;
+    "Linux x86_64") build_linux; dir=$(linux_bin x86_64-unknown-linux-gnu); files="bedside bedside-read bedside-smart bedside-vcio" ;;
+    "Linux aarch64") build_linux; dir=$(linux_bin aarch64-unknown-linux-gnu); files="bedside bedside-read bedside-smart bedside-vcio" ;;
     Darwin*)
-      [ -n "$build" ] && (cd "$here" && cargo build -q --locked --release)
+      if [ -n "$build" ] && [ -z "$built_mac" ]; then
+        built_mac=1
+        (cd "$here" && cargo build -q --locked --release)
+      fi
       dir=$here/target/release
       files=bedside ;;
     *) echo "  skipped: no build for $sys"; continue ;;
@@ -110,19 +117,25 @@ restore_helper() {
     rm -f "$hname.new"
   fi
   had=
-  if [ -f "$hname.new" ] && [ -e "$hname" ] && command -v getcap > /dev/null && has_all_caps "$hname" "$cap_name"; then
-    had=1
+  had_partial=
+  if [ -f "$hname.new" ] && [ -e "$hname" ] && command -v getcap > /dev/null; then
+    if has_all_caps "$hname" "$cap_name"; then
+      had=1
+    elif [ -n "$(getcap "$hname" 2> /dev/null)" ]; then
+      had_partial=1
+    fi
   fi
   if [ -f "$hname.new" ]; then
     chmod 0755 "$hname.new" && mv -f "$hname.new" "$hname"
   fi
   if [ -n "$had" ]; then
-    set_cap="setcap $cap_name=ep $HOME/.local/bin/$hname"
-    if as_root $set_cap; then
+    if as_root setcap "$cap_name=ep" "$HOME/.local/bin/$hname"; then
       echo "  $hname: capability restored"
     else
-      echo "  $hname: for $label run there: sudo $set_cap"
+      echo "  $hname: for $label run there: sudo setcap \"$cap_name=ep\" \"$HOME/.local/bin/$hname\""
     fi
+  elif [ -n "$had_partial" ]; then
+    echo "  $hname: updated with new capabilities required; for $label run there: sudo setcap \"$cap_name=ep\" \"$HOME/.local/bin/$hname\""
   fi
 }
 migrated_read=
@@ -137,11 +150,10 @@ for old in bedside-rapl bedside-qcom; do
 done
 restore_helper bedside-read cap_dac_read_search "read-only counters (RAPL, Qualcomm)"
 if [ -n "$migrated_read" ] && ! { command -v getcap > /dev/null && has_all_caps bedside-read cap_dac_read_search; }; then
-  set_cap="setcap cap_dac_read_search=ep $HOME/.local/bin/bedside-read"
-  if as_root $set_cap; then
+  if as_root setcap cap_dac_read_search=ep "$HOME/.local/bin/bedside-read"; then
     echo "  bedside-read: capability migrated"
   else
-    echo "  bedside-read: migrate capability there: sudo $set_cap"
+    echo "  bedside-read: migrate capability there: sudo setcap cap_dac_read_search=ep \"$HOME/.local/bin/bedside-read\""
   fi
 fi
 restore_helper bedside-smart cap_dac_read_search,cap_sys_rawio,cap_sys_admin "drive SMART"

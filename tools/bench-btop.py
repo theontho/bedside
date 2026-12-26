@@ -99,8 +99,11 @@ def spawn_pty(cmd):
     )
     pid, fd = pty.fork()
     if pid == 0:
-        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", H, W, 0, 0))
-        os.execvpe(cmd[0], cmd, env)
+        try:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", H, W, 0, 0))
+            os.execvpe(cmd[0], cmd, env)
+        except BaseException:
+            os._exit(127)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", H, W, 0, 0))
     return pid, fd
 
@@ -120,17 +123,22 @@ def stop_pty(pid, fd):
             break
         time.sleep(0.05)
     else:
+        reaped = False
         try:
             os.kill(pid, signal.SIGTERM)
             time.sleep(0.2)
-            os.waitpid(pid, os.WNOHANG)
+            p, _ = os.waitpid(pid, os.WNOHANG)
+            reaped = p == pid
+        except ChildProcessError:
+            reaped = True
         except OSError:
             pass
-        try:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-        except OSError:
-            pass
+        if not reaped:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
     try:
         os.close(fd)
     except OSError:
