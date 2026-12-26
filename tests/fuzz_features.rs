@@ -1,6 +1,6 @@
 //! fuzz/Cargo.toml compiles bedside's source as its library and declares
 //! the program's features itself (cargo cannot inherit them), on as in a
-//! default build plus any it turns on for its own targets (`encrypt`).
+//! default build plus any extra program features it turns on for its targets.
 //! This fails when the two lists drift apart: a feature added to
 //! ../Cargo.toml and not to the fuzz crate leaves its code out of every
 //! fuzz target without a word.
@@ -47,8 +47,8 @@ fn fuzz_crate_features_match_the_program() {
     let mut fuzz = features(&root.join("fuzz/Cargo.toml"));
     let mut fuzz_on = fuzz.remove("default").unwrap_or_default();
     let program_on = program.remove("default").unwrap_or_default();
-    // every default of the program is on in the fuzz build; more may be
-    // (`encrypt`, for its targets), as long as the program has them
+    // every default of the program is on in the fuzz build; more may be,
+    // as long as the program has them
     let missing: Vec<&String> = program_on.iter().filter(|f| !fuzz_on.contains(f)).collect();
     assert!(missing.is_empty(), "fuzz/Cargo.toml's default features leave out {missing:?}, on by default in ../Cargo.toml");
     fuzz_on.retain(|f| !program.contains_key(f));

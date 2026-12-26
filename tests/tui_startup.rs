@@ -7,35 +7,13 @@
 //! Unix only (a pty); needs the TUI and `[hosts]` (the `tui` and `net`
 //! features).
 #![cfg(all(unix, feature = "tui", feature = "net"))]
+mod common;
+use common::{Daemon as Kill, Scratch, bin, chmod, scratch_args, spawn_daemon};
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-/// The binary under test; BEDSIDE_BIN overrides it.
-fn bin() -> String {
-    std::env::var("BEDSIDE_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_bedside").to_string())
-}
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// A child killed when dropped (also when an assertion fails).
-struct Kill(Child);
-
-impl Drop for Kill {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 /// How long the first data frame may take: generous for a loaded CI
 /// runner and a debug build; on a desktop it takes some 20-50 ms.
@@ -44,7 +22,7 @@ const FIRST_DATA: Duration = Duration::from_secs(1);
 fn config(dir: &Path) {
     let key = dir.join("key");
     std::fs::write(&key, "blackhole-token\n").unwrap();
-    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    chmod(&key, 0o600);
     // 10.255.255.1 drops packets: a connection there hangs until it times out
     std::fs::write(
         dir.join("config.toml"),
@@ -57,98 +35,47 @@ fn config(dir: &Path) {
     .unwrap();
 }
 
-fn start_daemon(dir: &Path, sock: &Path) -> Kill {
-    let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
-    let child = Command::new(bin())
-        .args(["daemon", "--interval", "1"])
-        .args(["--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
-        .args(["--socket", sock.to_str().unwrap()])
-        .env("XDG_CONFIG_HOME", dir.join("xdg"))
-        .stdin(Stdio::null())
-        .stdout(log.try_clone().unwrap())
-        .stderr(log)
-        .spawn()
-        .unwrap();
-    Kill(child)
-}
-
-/// A pty of 160x50: (master, slave).
+/// A pty of 160x50: (master, slave), both marked `FD_CLOEXEC` so child
+/// processes never inherit extra master/slave descriptors across `exec`.
 fn pty() -> (OwnedFd, OwnedFd) {
     let (mut m, mut s) = (-1, -1);
-    let ws = libc::winsize { ws_row: 50, ws_col: 160, ws_xpixel: 0, ws_ypixel: 0 };
-    // SAFETY: valid out pointers and winsize; null name and termios.
-    let r = unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), &ws as *const _ as *mut _) };
+    let mut ws = libc::winsize { ws_row: 50, ws_col: 160, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: valid out pointers and mutable winsize; null name and termios.
+    let r = unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), (&raw mut ws) as _) };
     assert_eq!(r, 0, "openpty: {}", std::io::Error::last_os_error());
     // SAFETY: openpty returned two fresh descriptors we own.
-    unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) }
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
+    for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+        // SAFETY: valid owned file descriptor; F_SETFD takes one c_int flag.
+        assert_ne!(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) }, -1, "fcntl(FD_CLOEXEC): {}", std::io::Error::last_os_error());
+    }
+    (master, slave)
 }
 
 /// Start the TUI in a pty; return how long until its output first holds a
 /// number with a percent sign (the CPU box's figures: drawn only from data)
 /// and the output so far.
-fn first_data(dir: &Path, sock: &Path) -> (Option<Duration>, String) {
-    let (master, slave) = pty();
-    let io = |fd: &OwnedFd| Stdio::from(fd.try_clone().unwrap());
+fn first_data(dir: &Path) -> (Option<Duration>, String) {
     let t0 = Instant::now();
-    let tui = Kill(
-        Command::new(bin())
-            .args(["--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
-            .args(["--socket", sock.to_str().unwrap(), "--no-mouse"])
-            .env("XDG_CONFIG_HOME", dir.join("xdg"))
-            .env("TERM", "xterm-256color")
-            .stdin(io(&slave))
-            .stdout(io(&slave))
-            .stderr(io(&slave))
-            .spawn()
-            .unwrap(),
-    );
-    drop(slave);
-    let mut f = std::fs::File::from(master);
-    let mut out = Vec::new();
-    let mut buf = vec![0u8; 65536];
-    let until = t0 + Duration::from_secs(10);
-    let mut found = None;
-    while Instant::now() < until {
-        let mut pfd = libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd.
-        if unsafe { libc::poll(&mut pfd, 1, 50) } <= 0 {
-            continue;
-        }
-        let n = match f.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        out.extend_from_slice(&buf[..n]);
-        if out.windows(2).any(|w| w[0].is_ascii_digit() && w[1] == b'%') {
-            found = Some(t0.elapsed());
-            break;
-        }
-    }
-    drop(tui);
-    (found, String::from_utf8_lossy(&out).into_owned())
+    let mut tui = Tui::start(dir, &["--no-mouse"]);
+    let found = tui.read(10_000, |t| t.out.windows(2).any(|w| w[0].is_ascii_digit() && w[1] == b'%')).then(|| t0.elapsed());
+    (found, tui.since(0))
 }
 
 #[test]
 fn first_data_frame_is_near_instant() {
-    let d = std::env::temp_dir().join(format!("bedside-it-tuistart-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    let scratch = Scratch(d);
+    let scratch = Scratch::new("tuistart");
     let dir = scratch.0.as_path();
     config(dir);
     let sock = dir.join("sock");
-    let _daemon = start_daemon(dir, &sock);
-    let until = Instant::now() + Duration::from_secs(20);
-    while std::os::unix::net::UnixStream::connect(&sock).is_err() {
-        assert!(Instant::now() < until, "the daemon did not start: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let _daemon = spawn_daemon(dir);
+    wait_for_daemon(dir, &sock);
     // a sample or two (and some history) to show
     std::thread::sleep(Duration::from_millis(2500));
     // the best of three: one slow start on a busy runner is not the TUI's
     let mut times = Vec::new();
     for _ in 0..3 {
-        let (t, out) = first_data(dir, &sock);
+        let (t, out) = first_data(dir);
         let t = t.unwrap_or_else(|| panic!("no data frame in 10 s; the TUI printed:\n{out}"));
         times.push(t);
         eprintln!("first data frame after {t:?}");
@@ -168,19 +95,12 @@ struct Tui {
 }
 
 impl Tui {
-    fn start(dir: &Path, sock: &Path) -> Tui {
+    fn start(dir: &Path, extra_args: &[&str]) -> Tui {
         let (master, slave) = pty();
         let io = |fd: &OwnedFd| Stdio::from(fd.try_clone().unwrap());
-        let child = Command::new(bin())
-            .args(["--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
-            .args(["--socket", sock.to_str().unwrap()])
-            .env("XDG_CONFIG_HOME", dir.join("xdg"))
-            .env("TERM", "xterm-256color")
-            .stdin(io(&slave))
-            .stdout(io(&slave))
-            .stderr(io(&slave))
-            .spawn()
-            .unwrap();
+        let mut cmd = Command::new(bin());
+        scratch_args(&mut cmd, dir);
+        let child = cmd.args(extra_args).env("TERM", "xterm-256color").stdin(io(&slave)).stdout(io(&slave)).stderr(io(&slave)).spawn().unwrap();
         Tui { child: Kill(child), master: std::fs::File::from(master), out: Vec::new(), size: (160, 50) }
     }
 
@@ -202,6 +122,22 @@ impl Tui {
             }
         }
         done(self)
+    }
+
+    /// Drain any bytes already buffered in the PTY master after the child exits.
+    fn drain(&mut self) {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let mut pfd = libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd.
+            if unsafe { libc::poll(&mut pfd, 1, 50) } <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+                break;
+            }
+            match self.master.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => self.out.extend_from_slice(&buf[..n]),
+            }
+        }
     }
 
     fn type_keys(&mut self, b: &[u8]) {
@@ -277,16 +213,13 @@ fn wait_for_daemon(dir: &Path, sock: &Path) {
 /// and `q`.
 #[test]
 fn the_loop_survives_resize_suspend_paste_and_a_daemon_restart() {
-    let d = std::env::temp_dir().join(format!("bedside-it-tuiloop-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    let scratch = Scratch(d);
+    let scratch = Scratch::new("tuiloop");
     let dir = scratch.0.as_path();
     config(dir);
     let sock = dir.join("sock");
-    let daemon = start_daemon(dir, &sock);
+    let daemon = spawn_daemon(dir);
     wait_for_daemon(dir, &sock);
-    let mut t = Tui::start(dir, &sock);
+    let mut t = Tui::start(dir, &[]);
     assert!(t.read(15_000, |t| t.shows("%") && t.shows("q quits")), "no data:\n{:?}", t.screen());
 
     // ten sizes in a burst: drawn once or twice, at the last one, inside it
@@ -332,7 +265,7 @@ fn the_loop_survives_resize_suspend_paste_and_a_daemon_restart() {
     drop(daemon);
     assert!(t.read(15_000, |t| t.shows("no daemon on")), "{:?}", t.screen());
     let _ = std::fs::remove_file(&sock);
-    let _daemon = start_daemon(dir, &sock);
+    let _daemon = spawn_daemon(dir);
     wait_for_daemon(dir, &sock);
     assert!(t.read(30_000, |t| t.shows("q quits") && !t.shows("no daemon on")), "{:?}", t.screen());
 
@@ -342,6 +275,7 @@ fn the_loop_survives_resize_suspend_paste_and_a_daemon_restart() {
         t.read(50, |_| false);
         if let Some(st) = t.child.0.try_wait().unwrap() {
             assert!(st.success(), "{st}");
+            t.drain();
             break;
         }
         assert!(Instant::now() < until, "q did not quit");

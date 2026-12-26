@@ -2,63 +2,18 @@
 //! build on a store of its own: exit codes, the JSON forms, and `tail`
 //! across a daemon restart.
 #![cfg(all(unix, feature = "storage"))]
+mod common;
 use bedside_client::Client;
 use bedside_client::proto::json::{self, Value};
+use common::{Daemon as Kill, Scratch, command as bedside, start_daemon};
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::path::Path;
+use std::process::{Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    /// (under /tmp: a Unix socket's path has a length limit)
-    fn new(tag: &str) -> Scratch {
-        let p = PathBuf::from(format!("/tmp/bsr-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        std::fs::write(p.join("config.toml"), "").unwrap();
-        Scratch(p)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-struct Kill(Child);
-
-impl Drop for Kill {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// `bedside ARGS` on the scratch config, store and socket only.
-fn bedside(dir: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bedside"));
-    cmd.args(args).arg("--config").arg(dir.join("config.toml")).arg("--data").arg(dir.join("data")).arg("--socket").arg(dir.join("sock"));
-    cmd.stdin(Stdio::null());
-    cmd
-}
-
 fn run(dir: &Path, args: &[&str]) -> Output {
     bedside(dir, args).output().unwrap()
-}
-
-fn start_daemon(dir: &Path) -> Kill {
-    let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
-    let d = Kill(bedside(dir, &["daemon", "--interval", "1"]).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
-    let until = Instant::now() + Duration::from_secs(30);
-    while Client::open(dir.join("sock").to_str().unwrap(), None).is_err() {
-        assert!(Instant::now() < until, "no daemon: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    d
 }
 
 fn parsed(text: &str) -> Value {
@@ -72,7 +27,7 @@ fn unix(v: &Value) -> i64 {
 /// `status` says by its exit status whether a daemon answered.
 #[test]
 fn status_is_scriptable() {
-    let dir = Scratch::new("status");
+    let dir = Scratch::short("status");
     let out = run(&dir.0, &["status"]);
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert_eq!(out.status.code(), Some(1), "{text}");
@@ -101,7 +56,7 @@ fn status_is_scriptable() {
 /// (It used to read the files once and then show nothing more.)
 #[test]
 fn tail_follows_a_restarted_daemon() {
-    let dir = Scratch::new("tail");
+    let dir = Scratch::short("tail");
     let d = start_daemon(&dir.0);
     let mut tail = Kill(bedside(&dir.0, &["tail", "-n", "1", "--ndjson"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
     let (tx, rx) = mpsc::channel();
@@ -133,7 +88,7 @@ fn tail_follows_a_restarted_daemon() {
 /// are still found by glob once their file is gone.
 #[test]
 fn files_of_numbers_are_recorded() {
-    let dir = Scratch::new("custom");
+    let dir = Scratch::short("custom");
     let m = dir.0.join("metrics");
     std::fs::create_dir_all(&m).unwrap();
     std::fs::write(m.join("queue"), "queue.depth 12.5\n../evil 1\n").unwrap();
@@ -176,7 +131,7 @@ fn files_of_numbers_are_recorded() {
 /// start and the machine's boot are marks of their own, once.
 #[test]
 fn marks_of_a_daemon() {
-    let dir = Scratch::new("marks");
+    let dir = Scratch::short("marks");
     std::fs::write(dir.0.join("config.toml"), "").unwrap();
     let marks = || {
         let out = run(&dir.0, &["marks", "--since", "20y", "--json"]);
@@ -207,7 +162,7 @@ fn marks_of_a_daemon() {
 /// answer holds, the JSON forms, and bad command lines.
 #[test]
 fn reports_through_the_daemon() {
-    let dir = Scratch::new("reports");
+    let dir = Scratch::short("reports");
     let _d = start_daemon(&dir.0);
     std::thread::sleep(Duration::from_secs(3));
     let ok = |args: &[&str]| {
@@ -222,10 +177,14 @@ fn reports_through_the_daemon() {
     let v = parsed(&ok(&["summary", "--since", "1h", "--metrics", "cpu,load1", "--json"]));
     assert_eq!(v.get("series").and_then(Value::as_arr).map(|a| a.len()), Some(2));
     assert!(ok(&["export", "--since", "1m", "--metrics", "cpu"]).starts_with("time,unix,cpu\n"));
-    for l in ok(&["export", "--since", "1m", "--metrics", "cpu", "--ndjson"]).lines() {
-        parsed(l);
+    let nd = ok(&["export", "--since", "1m", "--metrics", "cpu", "--ndjson"]);
+    assert!(nd.lines().count() >= 2, "{nd}");
+    for l in nd.lines() {
+        assert!(parsed(l).get("unix").and_then(Value::as_f64).is_some(), "{l}");
     }
-    parsed(&ok(&["export", "--since", "1m", "--json"]));
+    let v = parsed(&ok(&["export", "--since", "1m", "--json"]));
+    assert!(v.get("series").and_then(Value::as_arr).is_some_and(|a| !a.is_empty()), "{v:?}");
+    assert!(v.get("rows").and_then(Value::as_arr).is_some_and(|a| a.len() >= 2), "{v:?}");
     assert!(ok(&["export", "--prom", "--metrics", "cpu"]).contains("series=\"cpu\",unit=\"%\"} "));
     for (args, want) in [
         (&["export", "--metrics", "cpuu,cpu"][..], "has no series 'cpuu'"),

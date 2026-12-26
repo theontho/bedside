@@ -8,67 +8,15 @@
 //!
 //! Needs the TCP API (the `net` feature).
 #![cfg(feature = "net")]
+mod common;
 use bedside_client::auth::TokenSpec;
 use bedside_client::{Addr, Client, ConnError, EnvStatus, ListeningRequest, SortKey, proto};
+use common::{Daemon, Scratch, bin, chmod, command, command_of, free_port, listening, start_daemon_on_port};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
-
-/// The binary under test; BEDSIDE_BIN overrides it.
-fn bin() -> String {
-    std::env::var("BEDSIDE_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_bedside").to_string())
-}
 
 /// An environment variable of the daemon a client may ask for.
 const VAR: &str = "BEDSIDE_IT_DISCLOSE";
 const VAL: &str = "not-for-the-network";
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-struct Daemon(Child);
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// A port that was free a moment ago, for a daemon's `[api] listen`. The
-/// probe's socket can outlive this call: macOS has no SOCK_CLOEXEC, so a
-/// child another test thread spawns between the probe's socket() and its
-/// close-on-exec flag inherits the socket and holds the port while it runs
-/// (#209). [`listening`] says whether the daemon got it.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
-/// Whether the daemon in `dir`, already answering on its local socket (so
-/// past binding its TCP ports), took every port it was given.
-fn listening(dir: &Path) -> bool {
-    !std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default().contains("cannot listen on")
-}
-
-/// `bedside ARGS` on the scratch directory `dir`, in its own home.
-fn command(dir: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new(bin());
-    cmd.args(args)
-        .args(["--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
-        .args(["--socket", dir.join("sock").to_str().unwrap()])
-        .env("HOME", dir.join("home"))
-        .env("USERPROFILE", dir.join("home"))
-        .env("XDG_CONFIG_HOME", dir.join("xdg"))
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env_remove("XDG_RUNTIME_DIR")
-        .stdin(Stdio::null());
-    cmd
-}
 
 /// A daemon with these `[api]` lines on a TCP port, and a token `laptop`
 /// in `key` when auth is required.
@@ -81,51 +29,30 @@ struct Setup {
 }
 
 fn setup(tag: &str, api: &str) -> Setup {
-    let dir = std::env::temp_dir().join(format!("bedside-disclose-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("home")).unwrap();
-    setup_with(&dir, "", api)
-}
-
-/// The daemon of `setup` in `dir`, with `top` before the `[api]` lines.
-fn setup_with(dir: &Path, top: &str, api: &str) -> Setup {
-    let dir = dir.to_path_buf();
-    let s = Scratch(dir.clone());
+    let s = Scratch::new(&format!("disclose-{tag}"));
+    let dir = s.0.clone();
     let tokens = dir.join("tokens");
-    let cfg = |addr: &str| format!("{top}\n[api]\nlisten = [\"{addr}\"]\ntokens = \"{}\"\n{api}\n", tokens.display().to_string().replace('\\', "/"));
-    let mut addr = format!("127.0.0.1:{}", free_port());
-    std::fs::write(dir.join("config.toml"), cfg(&addr)).unwrap();
+    let cfg = |port: u16| format!("[api]\nlisten = [\"127.0.0.1:{port}\"]\ntokens = \"{}\"\n{api}\n", tokens.display().to_string().replace('\\', "/"));
+    std::fs::write(dir.join("config.toml"), cfg(free_port())).unwrap();
     if api.contains("auth = \"required\"") {
         let o = command(&dir, &["token", "add", "laptop"]).output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         std::fs::write(dir.join("key"), &o.stdout).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.join("key"), std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        chmod(&dir.join("key"), 0o600);
     }
-    let sock = dir.join("sock").to_str().unwrap().to_string();
-    // a port the daemon could not take (see free_port): another
-    for _ in 0..10 {
-        let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
-        let mut cmd = command(&dir, &["daemon", "--interval", "1"]);
-        cmd.env(VAR, VAL).stdout(log.try_clone().unwrap()).stderr(log);
-        let d = Daemon(cmd.spawn().unwrap());
-        let pid = d.0.id();
-        let until = Instant::now() + Duration::from_secs(20);
-        while Client::open(&sock, None).is_err() {
-            assert!(Instant::now() < until, "no daemon after 20 s: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if listening(&dir) {
-            return Setup { _s: s, dir, addr, pid, _d: d };
-        }
-        drop(d);
-        addr = format!("127.0.0.1:{}", free_port());
-        std::fs::write(dir.join("config.toml"), cfg(&addr)).unwrap();
-    }
-    panic!("no free port in 10 tries: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
+    let (port, d) = start_daemon_on_port(
+        &dir,
+        |p| std::fs::write(dir.join("config.toml"), cfg(p)).unwrap(),
+        |d| {
+            let mut cmd = command(d, &["daemon", "--interval", "1"]);
+            cmd.env(VAR, VAL);
+            cmd
+        },
+        |sock| Client::open(sock, None).is_ok(),
+        |d, _| listening(d),
+    );
+    let pid = d.0.id();
+    Setup { _s: s, dir, addr: format!("127.0.0.1:{port}"), pid, _d: d }
 }
 
 /// How a test client connects.
@@ -242,31 +169,14 @@ fn explicit_settings() {
 /// that still has one does not load, and says why.
 #[test]
 fn an_encrypt_setting_is_refused() {
-    let dir = std::env::temp_dir().join(format!("bedside-disclose-enc-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("home")).unwrap();
-    let _s = Scratch(dir.clone());
+    let s = Scratch::new("disclose-enc");
+    let dir = &s.0;
     for text in ["[api]\nencrypt = \"on\"\n", "[hosts]\nbox = { addr = \"box:7777\", encrypt = \"off\" }\n"] {
         std::fs::write(dir.join("config.toml"), text).unwrap();
-        let o = command(&dir, &["status"]).output().unwrap();
+        let o = command(dir, &["status"]).output().unwrap();
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(!o.status.success() && err.contains("encrypt was removed in bedside 0.4.0"), "{text}: {err}");
     }
-}
-
-/// `command`, run with the binary `b` instead.
-fn command_of(b: &str, dir: &Path, args: &[&str]) -> Command {
-    let cmd = command(dir, args);
-    let mut c = Command::new(b);
-    c.args(cmd.get_args()).stdin(Stdio::null());
-    // the variables `command` sets, and those it removes
-    for (k, v) in cmd.get_envs() {
-        match v {
-            Some(v) => c.env(k, v),
-            None => c.env_remove(k),
-        };
-    }
-    c
 }
 
 /// A `[hosts]` entry `box` for `addr` with the scratch key.
@@ -310,43 +220,25 @@ fn protocol_3_peers_are_told_to_upgrade() {
 
     // an old daemon, new clients: the CLI and bedside-client
     for (tag, auth) in [("olddreq", "required"), ("olddoff", "off")] {
-        let dir = std::env::temp_dir().join(format!("bedside-disclose-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("home")).unwrap();
-        let _s = Scratch(dir.clone());
-        let mut addr = format!("127.0.0.1:{}", free_port());
+        let s = Scratch::new(&format!("disclose-{tag}"));
+        let dir = &s.0;
         let tokens = dir.join("tokens").display().to_string().replace('\\', "/");
         // `jobs` is a 0.3 key: its daemon is not to track this machine's jobs
-        let cfg = |addr: &str| format!("jobs = false\n[api]\nlisten = [\"{addr}\"]\nauth = \"{auth}\"\ntokens = \"{tokens}\"\n");
-        std::fs::write(dir.join("config.toml"), cfg(&addr)).unwrap();
-        let o = command_of(&old, &dir, &["token", "add", "laptop"]).output().unwrap();
+        let cfg = |port: u16| format!("jobs = false\n[api]\nlisten = [\"127.0.0.1:{port}\"]\nauth = \"{auth}\"\ntokens = \"{tokens}\"\n");
+        std::fs::write(dir.join("config.toml"), cfg(free_port())).unwrap();
+        let o = command_of(&old, dir, &["token", "add", "laptop"]).output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         std::fs::write(dir.join("key"), &o.stdout).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.join("key"), std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        // a port the daemon could not take (see free_port): another
-        let mut tries = 0;
-        let _d = loop {
-            let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
-            let d = Daemon(command_of(&old, &dir, &["daemon", "--interval", "1"]).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
+        chmod(&dir.join("key"), 0o600);
+        let (port, _d) = start_daemon_on_port(
+            dir,
+            |p| std::fs::write(dir.join("config.toml"), cfg(p)).unwrap(),
+            |d| command_of(&old, d, &["daemon", "--interval", "1"]),
             // its local socket answers (refusing this client): its TCP ports are tried
-            let until = Instant::now() + Duration::from_secs(20);
-            while matches!(Client::open(dir.join("sock").to_str().unwrap(), None), Err(ConnError::Io(_))) {
-                assert!(Instant::now() < until, "no old daemon after 20 s");
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if listening(&dir) {
-                break d;
-            }
-            tries += 1;
-            assert!(tries < 10, "no free port in 10 tries");
-            drop(d);
-            addr = format!("127.0.0.1:{}", free_port());
-            std::fs::write(dir.join("config.toml"), cfg(&addr)).unwrap();
-        };
+            |sock| !matches!(Client::open(sock, None), Err(ConnError::Io(_))),
+            |d, _| listening(d),
+        );
+        let addr = format!("127.0.0.1:{port}");
         let tcp: Addr = addr.parse().unwrap();
         let token = (auth == "required").then(|| TokenSpec::File(dir.join("key")));
         let e = Client::connect_with_token(&tcp, token.as_ref()).err().expect("an old daemon refused");
@@ -355,8 +247,8 @@ fn protocol_3_peers_are_told_to_upgrade() {
         let e = Client::open(dir.join("sock").to_str().unwrap(), None).err().expect("an old daemon refused");
         assert!(matches!(e, ConnError::Version { daemon: 3 }), "{tag}, local socket: {e:?}");
         if auth == "required" {
-            add_host(&dir, &addr);
-            let e = export_fails(&bin(), &dir);
+            add_host(dir, &addr);
+            let e = export_fails(&bin(), dir);
             assert!(e.contains("upgrade bedside on the daemon's host"), "{tag}: new client, old daemon: {e}");
         }
     }

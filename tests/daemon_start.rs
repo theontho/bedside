@@ -1,39 +1,23 @@
 //! End to end: what a daemon refuses to start on, and its log file. Each
 //! daemon is a scratch one, with its own config, data and socket.
 #![cfg(unix)]
+mod common;
+use common::{Scratch, bin};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(tag: &str) -> Scratch {
-        let d = std::env::temp_dir().join(format!("bedside-it-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("config.toml"), "").unwrap();
-        Scratch(d)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// `bedside daemon` with the scratch config and `args`; it never finds this
 /// user's own files.
 fn daemon(dir: &Path, args: &[&str]) -> Command {
-    let bin = std::env::var("BEDSIDE_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_bedside").to_string());
-    let mut c = Command::new(bin);
+    let mut c = Command::new(bin());
     c.args(["daemon", "--config", dir.join("config.toml").to_str().unwrap(), "--socket", dir.join("s").to_str().unwrap()])
         .args(args)
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir.join("xdg"))
         .env("XDG_STATE_HOME", dir.join("state"))
+        .env("BEDSIDE_HELPER_SOCK", dir.join("no-helper"))
         .env_remove("XDG_RUNTIME_DIR")
         .env_remove("JOURNAL_STREAM")
         .stdin(Stdio::null())

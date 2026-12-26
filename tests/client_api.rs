@@ -2,90 +2,16 @@
 //! data directory and socket): info, history, the daemon's errors as typed
 //! errors, live samples taken with next(), latest() and try_next(), and
 //! the child-process transport through the real `bedside connect --stdio`.
+mod common;
 use bedside_client::proto::{self, req, resp};
 use bedside_client::{Client, ConnError, ServerError};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use common::{Scratch, bin, listening, read_frame, scratch_args, sock, start_daemon, start_daemon_on_port, start_daemon_ready};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The binary under test; BEDSIDE_BIN overrides it.
-fn bin() -> String {
-    std::env::var("BEDSIDE_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_bedside").to_string())
-}
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn scratch(tag: &str) -> Scratch {
-    let d = std::env::temp_dir().join(format!("bedside-client-it-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    std::fs::write(d.join("config.toml"), "").unwrap();
-    Scratch(d)
-}
-
-struct Daemon(Child);
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// `--config`, `--data` and `--socket` of the scratch directory.
-fn scratch_args(cmd: &mut Command, dir: &Path) {
-    cmd.args(["--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
-        .args(["--socket", dir.join("sock").to_str().unwrap()])
-        .env("XDG_CONFIG_HOME", dir.join("xdg"));
-}
-
-fn start_daemon_ready(dir: &Path) -> (Daemon, Client) {
-    let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
-    let mut cmd = Command::new(bin());
-    cmd.args(["daemon", "--interval", "1"]).stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log);
-    scratch_args(&mut cmd, dir);
-    let d = Daemon(cmd.spawn().unwrap());
-    let sock = sock(dir);
-    let until = Instant::now() + Duration::from_secs(20);
-    let first = loop {
-        match Client::open(&sock, None) {
-            Ok(c) => break c,
-            Err(_) => {
-                assert!(Instant::now() < until, "no daemon after 20 s: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-    };
-    (d, first)
-}
-
-fn start_daemon(dir: &Path) -> Daemon {
-    start_daemon_ready(dir).0
-}
-
-/// A port that was free a moment ago, for a daemon's `[api] listen`. The
-/// probe's socket can outlive this call: macOS has no SOCK_CLOEXEC, so a
-/// child another test thread spawns between the probe's socket() and its
-/// close-on-exec flag inherits the socket and holds the port while it runs
-/// (#209). [`listening`] says whether the daemon got it.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
-/// Whether the daemon in `dir`, already answering on its local socket (so
-/// past binding its TCP ports), took every port it was given.
-fn listening(dir: &Path) -> bool {
-    !std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default().contains("cannot listen on")
-}
-
-fn sock(dir: &Path) -> String {
-    dir.join("sock").to_str().unwrap().to_string()
+    Scratch::new(&format!("client-{tag}"))
 }
 
 /// `bedside connect --stdio` on the scratch daemon, as a Command.
@@ -386,21 +312,23 @@ fn storage_settings_over_the_socket_not_tcp() {
     use std::io::{Read, Write};
     let s = scratch("storage");
     let file = s.0.join("config.toml");
-    // a port the daemon could not take (see free_port): another
-    let mut tries = 0;
-    let (port, before, _d) = loop {
-        let port = free_port();
-        if cfg!(feature = "net") {
-            std::fs::write(&file, format!("# scratch\n[api]\nlisten = [\"127.0.0.1:{port}\"]\nauth = \"off\"\n")).unwrap();
-        }
-        let before = std::fs::read_to_string(&file).unwrap();
-        let d = start_daemon(&s.0);
-        if listening(&s.0) {
-            break (port, before, d);
-        }
-        tries += 1;
-        assert!(tries < 10, "no free port in 10 tries: {}", std::fs::read_to_string(s.0.join("daemon.log")).unwrap_or_default());
-    };
+    let (port, _d) = start_daemon_on_port(
+        &s.0,
+        |port| {
+            if cfg!(feature = "net") {
+                std::fs::write(&file, format!("# scratch\n[api]\nlisten = [\"127.0.0.1:{port}\"]\nauth = \"off\"\n")).unwrap();
+            }
+        },
+        |d| {
+            let mut cmd = Command::new(bin());
+            cmd.args(["daemon", "--interval", "1"]);
+            scratch_args(&mut cmd, d);
+            cmd
+        },
+        |s| Client::open(s, None).is_ok(),
+        |d, _| listening(d),
+    );
+    let before = std::fs::read_to_string(&file).unwrap();
     let mut c = Client::open(&sock(&s.0), None).unwrap();
     let info = c.info().unwrap();
     if !cfg!(feature = "storage") {
@@ -491,11 +419,7 @@ fn storage_settings_over_the_socket_not_tcp() {
     proto::storage::set_frame(&mut put, &set);
     for frame in [vec![1, 0, 0, 0, req::STORAGE], put] {
         t.write_all(&frame).unwrap();
-        let mut len = [0u8; 4];
-        t.read_exact(&mut len).unwrap();
-        let mut b = vec![0u8; u32::from_le_bytes(len) as usize];
-        t.read_exact(&mut b).unwrap();
-        assert_eq!((b[0], &b[1..]), (resp::ERR, &b"LocalOnly"[..]));
+        assert_eq!(read_frame(&mut t), Some((resp::ERR, b"LocalOnly".to_vec())));
     }
     assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"256M\""), "unchanged");
 }
