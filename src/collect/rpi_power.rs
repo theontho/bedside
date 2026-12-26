@@ -249,7 +249,9 @@ pub fn estimate(inp: &Pi4Input) -> Pi4Estimate {
 
 #[cfg(unix)]
 pub mod client {
-    use super::super::helper::{HelperRetry, LineHelper, helper_paths};
+    #[cfg(target_os = "linux")]
+    use super::super::helper::helper_paths;
+    use super::super::helper::{HelperRetry, LineHelper};
     use super::super::vcio_raw::{VcioReading, parse_helper_line};
     use std::os::fd::RawFd;
     use std::path::{Path, PathBuf};

@@ -422,7 +422,7 @@ impl KnownShells {
     /// [`ssh_try_shells`] over every shell, or first the one this host was
     /// found to have: with that one, "bedside is not installed" is the
     /// answer, not a reason to log in again with the next.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn connect<T, F>(&self, host: &str, extra_args: &[String], connect: F) -> Result<T, ConnError>
     where
         F: FnMut(transport::SshShell) -> Result<T, ConnError>,

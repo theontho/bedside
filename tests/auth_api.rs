@@ -6,7 +6,9 @@
 //! Needs the TCP API and the TUI (the `net` and `tui` features).
 #![cfg(all(feature = "net", feature = "tui"))]
 mod common;
-use common::{Daemon, Scratch, bin, chmod, frame, free_port, listening_on, read_frame, spawn_daemon, start_daemon_on_port, wait_for};
+use common::{Daemon, Scratch, bin, chmod, frame, free_port, listening_on, read_frame, start_daemon_on_port};
+#[cfg(unix)]
+use common::{spawn_daemon, wait_for};
 use std::io::Write;
 use std::net::TcpStream;
 #[cfg(unix)]

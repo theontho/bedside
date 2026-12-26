@@ -15,7 +15,7 @@ use storage::storage_cfg;
 fn os_dark_reads_what_defaults_prints() {
     let out = std::process::Command::new("/usr/bin/defaults").args(["read", "-g", "AppleInterfaceStyle"]).stderr(std::process::Stdio::null()).output().unwrap();
     let dark = out.status.success() && String::from_utf8_lossy(&out.stdout).trim().eq_ignore_ascii_case("dark");
-    assert_eq!(os_dark(), Some(dark));
+    assert_eq!(app::os_dark(), Some(dark));
 }
 
 #[test]

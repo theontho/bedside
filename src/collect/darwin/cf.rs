@@ -431,8 +431,7 @@ pub fn read_tcp_stats() -> Option<TcpStats> {
     for _ in 0..4 {
         // SAFETY: null oldp queries required pcblist size.
         if unsafe { libc::sysctlbyname(c"net.inet.tcp.pcblist".as_ptr(), std::ptr::null_mut(), &mut need, std::ptr::null_mut(), 0) } != 0
-            || need < 48
-            || need >= 16 * 1024 * 1024
+            || !(48..16 * 1024 * 1024).contains(&need)
         {
             break;
         }
