@@ -274,9 +274,9 @@ impl FHost {
         self.top_followup_at_ns = 0;
         match rows.first() {
             Some(r) => {
-                // 32 characters, then at most 32 bytes ending on a character
-                // boundary (a daemon other than ours may send any name)
-                self.top_name = sys::str_prefix(sys::ucut(&r.name, 32), 32).to_string();
+                // at most 32 bytes ending on a character boundary (also at most
+                // 32 characters; a daemon other than ours may send any name)
+                self.top_name = sys::str_prefix(&r.name, 32).to_string();
                 // started from a home directory: its name can name the work
                 self.top_home = super::super::anon::in_home(&r.args) || super::super::anon::in_home(&r.name);
                 self.top_cpu = r.cpu;

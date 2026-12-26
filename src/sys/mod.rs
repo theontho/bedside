@@ -587,14 +587,6 @@ pub fn str_prefix(s: &str, max: usize) -> &str {
     &s[..n]
 }
 
-/// The first `n` chars of `s` (labels cut to a column width).
-pub fn ucut(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => &s[..i],
-        None => s,
-    }
-}
-
 #[allow(clippy::unnecessary_cast)]
 pub fn local_tm(t: i64) -> Tm {
     // Clamp to what the platform's localtime accepts (years 0..9999 on 64-bit
@@ -699,8 +691,6 @@ mod tests {
         assert_eq!(utf8_prefix("a\u{e9}b".as_bytes(), 3), "a\u{e9}".as_bytes());
         assert_eq!(utf8_prefix("\u{20ac}".as_bytes(), 2), b"");
         assert_eq!(str_prefix("a\u{e9}", 2), "a");
-        assert_eq!(ucut("\u{20ac}\u{20ac}\u{20ac}", 2), "\u{20ac}\u{20ac}");
-        assert_eq!(ucut("ab", 9), "ab");
         for t in [i64::MIN, -1_000_000_000_000_000, -1, 0, 32_535_216_000, i64::MAX] {
             let tm = local_tm(t);
             assert!((0..=9999).contains(&tm.year), "{t}: {}", tm.year);
