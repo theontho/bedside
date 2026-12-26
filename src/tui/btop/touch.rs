@@ -181,7 +181,7 @@ fn draw_touch_views_and_history(
 
     // 2. History Zoom & Scroll
     let hist_hdr =
-        if st.offset > 0 { sf!(40, "HISTORY · {} -{}h", st.mode.name(), st.offset.div_euclid(3600)) } else { sf!(40, "HISTORY · {}", st.mode.name()) };
+        if st.offset > 0 { sf!(40, "HISTORY · {} {}", st.mode.name(), crate::tui::fmt_offset(st.offset)) } else { sf!(40, "HISTORY · {}", st.mode.name()) };
     draw_touch_sec(v, y, w, th, bg, &hist_hdr);
     let q = w / 4;
     let q4 = w - 3 * q;

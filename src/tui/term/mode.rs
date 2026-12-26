@@ -247,7 +247,46 @@ pub fn emergency_restore() {
 }
 
 #[cfg(unix)]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "dragonfly"))]
+    // SAFETY: __error returns the thread-local errno pointer.
+    unsafe {
+        libc::__error()
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: __errno_location returns the thread-local errno pointer.
+    unsafe {
+        libc::__errno_location()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "dragonfly", target_os = "linux")))]
+    // SAFETY: __errno returns the thread-local errno pointer.
+    unsafe {
+        libc::__errno()
+    }
+}
+
+#[cfg(unix)]
+struct SavedErrno(libc::c_int);
+
+#[cfg(unix)]
+impl SavedErrno {
+    fn save() -> Self {
+        // SAFETY: errno_ptr returns a valid thread-local pointer.
+        Self(unsafe { *errno_ptr() })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SavedErrno {
+    fn drop(&mut self) {
+        // SAFETY: errno_ptr returns a valid thread-local pointer.
+        unsafe { *errno_ptr() = self.0 };
+    }
+}
+
+#[cfg(unix)]
 extern "C" fn on_signal(sig: libc::c_int) {
+    let _errno = SavedErrno::save();
     if sig != libc::SIGWINCH {
         QUIT.store(true, Ordering::Relaxed); // TERM, INT, HUP, QUIT
     }
@@ -276,6 +315,7 @@ pub(super) fn set_handler_flags(sig: libc::c_int, h: libc::sighandler_t, flags: 
 /// the stop is discarded (an orphaned process group) the terminal is taken
 /// back at once.
 extern "C" fn on_tstp(_: libc::c_int) {
+    let _errno = SavedErrno::save();
     emergency_restore();
     set_handler(libc::SIGTSTP, libc::SIG_DFL);
     // SAFETY: sigset operations on a local set; raise and sigprocmask are
@@ -295,13 +335,14 @@ extern "C" fn on_tstp(_: libc::c_int) {
 /// fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
 /// terminal again if it was given back.
 extern "C" fn on_cont(_: libc::c_int) {
+    let _errno = SavedErrno::save();
     retake();
 }
 
 #[cfg(unix)]
 pub(super) fn retake() {
     with_term(|t| {
-        if !t.active.load(Ordering::SeqCst) {
+        if t.active.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
             // SAFETY: isatty has no memory arguments.
             t.enter_tty(unsafe { libc::isatty(t.fd_out) } != 0);
         }
@@ -430,7 +471,6 @@ pub fn read_fd(fd: RawFd, buf: &mut [u8]) -> isize {
     let s = std::mem::ManuallyDrop::new(unsafe { std::net::TcpStream::from_raw_socket(fd as u64) });
     match io::Read::read(&mut &*s, buf) {
         Ok(n) => n as isize,
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => -1,
         Err(_) => -1,
     }
 }

@@ -48,8 +48,6 @@ pub struct View {
     /// what the host's files and filesystem look like (None: only the
     /// daemon's info, over TCP)
     pub input: Option<Input>,
-    /// the settings when the page opened
-    pub base: Option<Choice>,
     /// the settings as edited (None: read-only)
     pub choice: Option<Choice>,
     pub src: Src,
@@ -69,7 +67,7 @@ impl View {
     }
 
     pub fn dirty(&self) -> bool {
-        self.choice.is_some() && self.input.as_ref().zip(self.choice.as_ref()).is_some_and(|(i, c)| sp::changes(i, c))
+        self.input.as_ref().zip(self.choice.as_ref()).is_some_and(|(i, c)| sp::changes(i, c))
     }
 
     /// The plan for the settings as edited.
@@ -577,7 +575,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     let mw = if s.w <= 84 { s.w } else { (s.w - 4).min(100) };
     let review = match (&v.input, v.choice) {
         (Some(i), Some(ch)) if v.confirm && v.editable() => {
-            let lw = mw.saturating_sub(4);
+            let lw = mw.saturating_sub(5);
             summary(i, &ch).iter().map(|l| wrap(l, lw).len()).sum::<usize>() + 6
         }
         _ => 0,
@@ -737,7 +735,7 @@ mod tests {
     fn view() -> View {
         let i = input();
         let c = Choice::current(&i);
-        View { input: Some(i), base: Some(c), choice: Some(c), src: Src::File(None), ..View::default() }
+        View { input: Some(i), choice: Some(c), src: Src::File(None), ..View::default() }
     }
 
     #[test]
@@ -792,7 +790,7 @@ mod tests {
     fn the_summary_says_what_changes() {
         let v = view();
         let i = v.input.as_ref().unwrap();
-        let base = v.base.unwrap();
+        let base = v.choice.unwrap();
         assert_eq!(summary(i, &base), ["nothing changes"]);
         // a row edit: the limit up to the sum, that row's values
         let mut ch = base;

@@ -14,11 +14,6 @@ pub fn dump_size(spec: &str) -> Option<(usize, usize)> {
     Some((w, h))
 }
 
-/// poll(2) over `fds`; negative fds are skipped by the kernel.
-pub(super) fn poll_fds(fds: &mut [crate::sys::PollFd], timeout_ms: i32) {
-    crate::sys::poll(fds, timeout_ms);
-}
-
 fn pfd(fd: crate::sys::RawFd) -> crate::sys::PollFd {
     crate::sys::pollfd(fd, crate::sys::POLLIN)
 }
@@ -106,7 +101,8 @@ impl App<'_> {
     fn compute_poll_timeout(&self, mut timeout: i32, next_local_ns: u64, resize: Option<((usize, usize), u64, u64)>, held_ns: u64) -> i32 {
         if self.st.local.is_some() {
             let now = sys::mono_ns();
-            timeout = if next_local_ns > now { ((next_local_ns - now) / 1_000_000 + 1) as i32 } else { 0 };
+            let until = if next_local_ns > now { ((next_local_ns - now) / 1_000_000).min(i32::MAX as u64 - 1) as i32 + 1 } else { 0 };
+            timeout = timeout.min(until);
         }
         if self.st.reconnect_at_ns != 0 {
             let now = sys::mono_ns();
@@ -329,7 +325,7 @@ impl App<'_> {
                 first_local = had_local;
             }
             timeout = self.compute_poll_timeout(timeout, next_local_ns, resize, held_ns);
-            poll_fds(&mut pfds, timeout);
+            crate::sys::poll(&mut pfds, timeout);
             if self.st.expire_notice(sys::mono_ns()) {
                 dirty = true;
             }

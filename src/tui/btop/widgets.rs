@@ -180,17 +180,13 @@ impl<'a> Ctx<'a> {
 /// background when theme_background is on. `State::draw` does this once
 /// per frame, after every overlay; the views themselves do not.
 pub(crate) fn paint_theme(cx: &Ctx, s: &mut Screen) {
-    paint_theme_cells(cx, &mut s.back);
-}
-
-fn paint_theme_cells(cx: &Ctx, cells: &mut [crate::tui::term::Cell]) {
     let th = cx.th;
     let paint_bg = cx.o.background && !th.main_bg.is_default();
     let paint_fg = !th.main_fg.is_default();
     if !paint_fg && !paint_bg {
         return;
     }
-    for c in cells {
+    for c in &mut s.back {
         if paint_fg && c.st.fg.is_default() {
             c.st.fg = th.main_fg;
         }

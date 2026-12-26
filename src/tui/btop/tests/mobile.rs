@@ -206,43 +206,25 @@ fn mobile_graphs_are_tall_and_layout_is_clean() {
     assert_eq!(&*cpu::core_label(&st, 7), "S7");
     assert_eq!(&*cpu::core_label(&st, 8), "P8");
     assert_eq!(&*cpu::core_label(&st, 11), "P11");
-    for (k, v) in [("cpu.e", 12), ("cpu.p", 34), ("cpu.s", 88)] {
-        if let Some(&idx) = st.dir.map.get(k) {
-            st.dir.vals[idx] = v;
-        } else {
-            let idx = st.dir.names.len();
-            st.dir.names.push(k.into());
-            st.dir.scales.push(1);
-            st.dir.vals.push(v);
-            st.dir.map.insert(k.into(), idx);
-        }
-    }
+    with_series(&mut st, &[("cpu.e", 12.0, 1), ("cpu.p", 34.0, 1), ("cpu.s", 88.0, 1)]);
     let sum3 = core_summary_fit(&st, 10, 80);
     assert!(sum3.contains("E 12% S 88% P 34%"), "{sum3}");
 
     // Per-tier CPU clocks, Apple ANE/media detail, and unified memory bandwidth
-    for (k, v, sc) in [
-        ("cpu.mhz", 1800, 1),
-        ("cpu.e.mhz", 1000, 1),
-        ("cpu.s.mhz", 3200, 1),
-        ("cpu.p.mhz", 2400, 1),
-        ("ane.u", 42, 1),
-        ("p.ane", 18, 10),
-        ("media.enc", 15, 1),
-        ("media.dec", 30, 1),
-        ("mem.bw", 968, 10),
-    ] {
-        if let Some(&idx) = st.dir.map.get(k) {
-            st.dir.vals[idx] = v;
-            st.dir.scales[idx] = sc;
-        } else {
-            let idx = st.dir.names.len();
-            st.dir.names.push(k.into());
-            st.dir.scales.push(sc);
-            st.dir.vals.push(v);
-            st.dir.map.insert(k.into(), idx);
-        }
-    }
+    with_series(
+        &mut st,
+        &[
+            ("cpu.mhz", 1800.0, 1),
+            ("cpu.e.mhz", 1000.0, 1),
+            ("cpu.s.mhz", 3200.0, 1),
+            ("cpu.p.mhz", 2400.0, 1),
+            ("ane.u", 42.0, 1),
+            ("p.ane", 1.8, 10),
+            ("media.enc", 15.0, 1),
+            ("media.dec", 30.0, 1),
+            ("mem.bw", 96.8, 10),
+        ],
+    );
     assert_eq!(&*cpu::cpu_freq_tag(&st.dir, true, 56, 8), "E 1.0 S 3.2 P 2.4 GHz");
     assert_eq!(&*cpu::cpu_freq_tag(&st.dir, true, 24, 8), "1.8 GHz");
     assert_eq!(&*cpu::cpu_freq_tag(&st.dir, false, 56, 8), "");

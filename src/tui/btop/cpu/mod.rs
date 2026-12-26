@@ -429,7 +429,6 @@ fn more_gpus(st: &State) -> crate::tui::SBuf<16> {
     if n == 0 { crate::tui::SBuf::new() } else { sf!(16, "+{n} GPU{}", if n == 1 { "" } else { "s" }) }
 }
 
-/// `with_gpu`: the GPU rows, detail lines and the mirrored GPU graph are
 #[allow(clippy::too_many_arguments)]
 fn draw_cpu_border_tags(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, col: Ink, graph_w: usize, with_gpu: bool, hits: &mut Hits) {
     let d = &st.dir;
@@ -634,7 +633,7 @@ fn draw_cpu_wide_panel(
         let freq = cpu_freq_tag(d, cx.o.cpu_freq, pr.w, model.len());
         let fw = if freq.is_empty() { 0 } else { ulen(&freq) + 3 };
         let mlen = model.len().min(pr.w.saturating_sub(fw + 6));
-        tag(cx, s, pr, 2, 0, th.div_line, &[(cut(&model, mlen), cx.title_st())], false);
+        tag(cx, s, pr, 2, 0, th.div_line, &[(cut(model, mlen), cx.title_st())], false);
         if !freq.is_empty() {
             tag_r(cx, s, pr, pr.w - 1, 0, th.div_line, &[(&freq, cx.title_st())], false);
         }
@@ -667,7 +666,7 @@ fn draw_cpu_wide_panel(
         if c > 0 {
             pin.put(s, x0 - 1, y + row, '│', cx.div_st());
         }
-        core_entry(st, s, r, pin.sub(x0, y + row, ew, 1), nc, i, lw, gw, temp_on, hover_left_keep, hits, graphs);
+        core_entry(st, s, r, pin.sub(x0, y + row, ew, 1), i, lw, gw, temp_on, hover_left_keep, hits, graphs);
     }
     y += core_rows;
     if has_load && y < pin.r.h {
@@ -693,6 +692,7 @@ fn draw_cpu_wide_panel(
     }
 }
 
+/// `with_gpu`: the GPU rows, detail lines and the mirrored GPU graph are
 /// drawn here (false when the dedicated GPU box is on).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: bool, with_gpu: bool, solo: bool, hits: &mut Hits, graphs: &mut GraphZones) {
@@ -896,7 +896,7 @@ fn npu_line(st: &State, s: &mut Screen, g: Reg, lw: usize, target: HoverTarget, 
         graphs.add(g.r.x + x + 1, g.r.y, 5, 1, kind);
         if let Some(col) = st.hover_col(kind, 5) {
             graph::draw_crosshair(s, g.r.x + x + 1, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
-            draw_gpu_util_spark_hover(SparkHoverCtx { st, cx, s, target, w: 5, col, hits, graphs: Some(graphs) }, "NPU", &src);
+            draw_pct_hover(SparkHoverCtx { st, cx, s, target, w: 5, col, hits, graphs: Some(graphs) }, "NPU", &src);
         }
         x += 6;
     }

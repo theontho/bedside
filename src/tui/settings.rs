@@ -142,11 +142,6 @@ impl<'c> State<'c> {
         }
     }
 
-    /// The config file the storage page edits: the one this TUI loaded.
-    fn storage_cfg_path(&self) -> Option<std::path::PathBuf> {
-        self.persist_cfg.clone()
-    }
-
     /// Open the storage page. A daemon that serves `v` on a local socket
     /// sends what the planner needs and takes changes itself (`u`); a
     /// local daemon without it, or no daemon at all, has the files measured
@@ -164,9 +159,7 @@ impl<'c> State<'c> {
                 i.raw_every = every.unwrap_or_else(|| crate::storageplan::raw_every(self.cfg));
             }
             if let Some(i) = &v.input {
-                let c = crate::storageplan::Choice::current(i);
-                v.base = Some(c);
-                v.choice = Some(c);
+                v.choice = Some(crate::storageplan::Choice::current(i));
             }
         }
         self.storage = v;
@@ -212,7 +205,7 @@ impl<'c> State<'c> {
             return;
         }
         // this machine, measured here
-        let path = self.storage_cfg_path();
+        let path = self.persist_cfg.clone();
         let file = path.clone().unwrap_or_else(|| self.cfg.config_path.clone());
         let (st, marks) = match path.as_ref() {
             Some(p) => match crate::config::load_storage(p) {

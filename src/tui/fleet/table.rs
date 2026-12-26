@@ -112,12 +112,6 @@ pub(super) fn period_tag(r: &proto::RFrame) -> Option<i64> {
 /// The energy at the wall in a power query's answer, by the rules of
 /// `summary` (the whole Mac, or the measured parts plus a baseline over
 /// the PSU's efficiency); a bucket counts for the time its samples cover.
-pub(super) fn on_energy(h: &mut FHost, r: &proto::RFrame, start: i64) {
-    h.energy = Some(energy_of(&h.info, h.interval_s, r, start));
-}
-
-/// The energy at the wall in a power query's answer from a host with this
-/// info and sampling interval.
 pub(super) fn energy_of(info: &super::Info, interval_s: u32, r: &proto::RFrame, start: i64) -> Energy {
     let params = crate::energy::Params {
         baseline_watts: info.num("baseline_watts").unwrap_or(30.0),
@@ -319,7 +313,7 @@ pub(crate) fn order(f: &Fleet, privacy: u8) -> Vec<usize> {
     if let Some(c) = f.sort {
         let rows: Vec<Option<RowV>> = f.hosts.iter().enumerate().map(|(i, h)| (!h.dup).then(|| row_v_in(f, i, h))).collect();
         let key_fn = |i: usize| {
-            let r = rows[i].as_ref().map_or_else(RowV::default, |r| *r);
+            let r = rows[i].unwrap_or_default();
             match c {
                 Col::Host => Key::Text(f.hosts[i].label(privacy).into_owned()),
                 Col::State => Key::Num(Some(r.state as f64)),
@@ -700,8 +694,10 @@ pub(super) fn host_cell(cx: &Ctx, s: &mut Screen, y: usize, cw: usize, h: &FHost
     let name_room = cw.saturating_sub(name_x);
     let nw = s.text(name_x, y, &name, if picked { cx.hi_st() } else { cx.title_st() }, name_room);
     let x = name_x + nw;
-    if h.copy_shown() && x + 7 <= cw {
-        s.text(x, y, " (copy)", cx.gtext(), cw - x);
+    if h.copy_shown() {
+        if x + 7 <= cw {
+            s.text(x, y, " (copy)", cx.gtext(), cw - x);
+        }
     } else if meta.group_len >= 2 {
         let show_badge = match meta.vis_pos {
             ClusterPos::None | ClusterPos::First => true,
@@ -750,7 +746,7 @@ pub(super) fn draw_table(
     order: &[usize],
     folded: &[usize],
 ) {
-    let (w, hh) = (s.w, view_h(s));
+    let (w, hh) = (s.w, s.h);
     if w < 8 || hh == 0 {
         return;
     }
@@ -850,8 +846,7 @@ pub(super) fn draw_table(
         }
     }
     if has_strip {
-        let sy = if footer { hh - 2 } else { hh - 1 };
-        super::draw_offline_strip(f, folded, cx, s, sy, hits.as_deref_mut());
+        super::draw_offline_strip(f, folded, cx, s, hh - 2, hits.as_deref_mut());
     }
     if footer {
         let fy = hh - 1;
@@ -899,12 +894,6 @@ pub(super) fn draw_table(
     }
 }
 
-/// Rows for the table or the period view (`State::draw_view` already
-/// left the phone's touch dock out of the screen it draws on).
-pub(super) fn view_h(s: &Screen) -> usize {
-    s.h
-}
-
 pub(super) fn pct(v: Option<f64>) -> SBuf<24> {
     v.map_or_else(|| sf!(24, "-"), |p| sf!(24, "{p:.0}%"))
 }
@@ -915,7 +904,7 @@ pub(super) fn more_counts(first: usize, shown: usize, n: usize) -> (SBuf<24>, SB
     (if first > 0 { sf!(24, "▲ {first} more") } else { sf!(24, "") }, if below > 0 { sf!(24, "▼ {below} more") } else { sf!(24, "") })
 }
 
-/// The footer while typing a filter, or while one is set.
+/// The footer while typing a filter.
 pub(super) fn filter_hint(f: &Fleet) -> Option<SBuf<96>> {
     if f.filter_edit { Some(sf!(96, "/{}▏ Enter keeps · Esc clears", f.filter)) } else { None }
 }
@@ -1108,9 +1097,7 @@ mod tests {
                 assert!(line(&s, 0).contains("cpu▼"), "{w}x{h}\n{txt}");
                 // the busiest host first: host-23 has 99%
                 assert!(line(&s, 1).contains("host-23") && line(&s, 1).contains("99%"), "{w}x{h}\n{txt}");
-                // (a phone-sized screen leaves the touch dock 3 rows)
-                let vh = view_h(&s);
-                assert_eq!(vh - 2 < 60, line(&s, vh - 1).contains("▼ ") && line(&s, vh - 1).contains("more"), "{w}x{h}\n{txt}");
+                assert_eq!(s.h - 2 < 60, line(&s, s.h - 1).contains("▼ ") && line(&s, s.h - 1).contains("more"), "{w}x{h}\n{txt}");
                 assert_eq!(hits.at(3, 1), Some(Act::Host(23)));
                 assert_eq!(hits.at(1, 0), Some(Act::FleetSort(0)));
             }
@@ -1192,7 +1179,7 @@ mod tests {
         // (60 + 30) / 0.9 = 100 W
         let r = energy_answer(1000, 900, 4, 60.0, 900);
         assert_eq!(period_tag(&r), Some(1000));
-        on_energy(h, &r, 1000);
+        h.energy = Some(energy_of(&h.info, h.interval_s, &r, 1000));
         let e = h.energy.unwrap();
         assert!((e.wh - 100.0).abs() < 1e-6 && (e.covered_s - 3600.0).abs() < 1e-6, "{e:?}");
         let r = prow(h, 1000);
@@ -1202,13 +1189,13 @@ mod tests {
         // another period's energy is not shown for this one
         assert!(prow(h, 2000).kwh.is_none());
         // half-covered buckets count half
-        on_energy(h, &energy_answer(1000, 900, 4, 60.0, 450), 1000);
+        h.energy = Some(energy_of(&h.info, h.interval_s, &energy_answer(1000, 900, 4, 60.0, 450), 1000));
         assert!((h.energy.unwrap().wh - 50.0).abs() < 1e-6);
         // hours sampled every 300 s, before the interval became 1 s, count
         // whole, as the daemon says what each bucket covers
         let mut r = energy_answer(1000, 900, 4, 60.0, 3);
         r.series[0].secs = vec![900; 4];
-        on_energy(h, &r, 1000);
+        h.energy = Some(energy_of(&h.info, h.interval_s, &r, 1000));
         assert!((h.energy.unwrap().wh - 100.0).abs() < 1e-6);
         // the cards' history query carries no tag
         let mut plain = energy_answer(1000, 1, 4, 60.0, 1);

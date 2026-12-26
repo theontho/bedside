@@ -141,7 +141,7 @@ fn disk_rates_use_the_real_device_at_privacy_2() {
     let mut s = Screen::default();
     s.resize(160, 50);
     st.draw(&mut s);
-    let all = (0..50).map(|y| s.back[y * 160..(y + 1) * 160].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n");
+    let all = frame_text(&s);
     assert!(all.contains("disk1"), "{all}");
     assert!(!all.contains("nvme0n1"), "{all}");
     assert!(all.contains("▼4.0M ▲8.0M"), "{all}");
@@ -149,6 +149,19 @@ fn disk_rates_use_the_real_device_at_privacy_2() {
 
 fn screen_row(s: &Screen, y: usize) -> String {
     s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect()
+}
+
+fn draw_rows(st: &mut State, w: usize, h: usize) -> Vec<String> {
+    let mut s = Screen::default();
+    s.resize(w, h);
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0, "clipped at {w}x{h} focus={:?}", st.focus_panel);
+    (0..h).map(|y| screen_row(&s, y)).collect()
+}
+
+fn draw_txt(st: &mut State, w: usize, h: usize) -> String {
+    draw_rows(st, w, h).join("\n")
 }
 
 fn click(st: &mut State, s: &mut Screen, x: usize, y: usize) -> bool {

@@ -629,14 +629,19 @@ pub(crate) fn power_of<'a>(info: &'a Info, look: Look) -> Power<'a> {
     if let Some(cpuw) = look("p.cpu") {
         p.add("CPU", Some(cpuw), None);
         p.add("GPU", look("p.gpu"), None);
-        if let Some(w) = look("p.npu").filter(|&w| w > 0.05) {
+        let ane = look("p.ane");
+        if let Some(a) = ane.filter(|&w| w > 0.05) {
+            p.add("ANE", Some(a), None);
+        }
+        let npu = look("p.npu");
+        if let Some(w) = npu.filter(|&w| w > 0.05) {
             p.add("NPU", Some(w), None);
         }
         let dram = look("p.dram");
         if dram.is_some() {
             p.add("DRAM", dram, None);
         }
-        p.total = Some(cpuw + look("p.gpu").unwrap_or(0.0) + look("p.ane").unwrap_or(0.0) + look("p.npu").unwrap_or(0.0) + dram.unwrap_or(0.0));
+        p.total = Some(cpuw + look("p.gpu").unwrap_or(0.0) + ane.unwrap_or(0.0) + npu.unwrap_or(0.0) + dram.unwrap_or(0.0));
         p.label = "chip";
         return p;
     }
@@ -756,7 +761,7 @@ impl<'c> State<'c> {
             if v.len() >= MAX {
                 break;
             }
-            if !FIXED.contains(&name.as_str()) {
+            if !v.contains(&name.as_str()) {
                 v.push(name);
             }
         }
@@ -831,7 +836,7 @@ impl<'c> State<'c> {
         let whole_measured = matches!(pw.label, "whole Mac" | "system" | "battery");
         let whole_wall = whole_measured || pw.estimated;
         let base = self.info.num("baseline_watts").unwrap_or(30.0);
-        let eff = self.info.num("psu_efficiency").unwrap_or(0.9);
+        let eff = self.info.num("psu_efficiency").unwrap_or(0.9).max(0.1);
         let wall = if whole_wall { t } else { (t + base) / eff };
         let approx = if whole_measured { "" } else { "≈" };
         let tag = if whole_measured { "" } else { " wall est." };

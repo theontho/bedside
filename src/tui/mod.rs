@@ -50,7 +50,6 @@ pub mod portsview;
 pub mod storageview;
 pub mod term;
 
-use app::*;
 pub use app::{ZOOM_LEVELS, dump_size, main};
 use conn::*;
 use draw::*;
@@ -795,15 +794,15 @@ impl<'c> State<'c> {
     }
 
     /// The CPU model, or `[btop] custom_cpu_name`, or "CPU" at privacy 2.
-    fn cpu_model(&self) -> Cow<'_, str> {
+    fn cpu_model(&self) -> &str {
         if self.privacy >= 2 {
-            return Cow::Borrowed("CPU");
+            return "CPU";
         }
         let custom = &self.look.text().custom_cpu_name;
         if !custom.is_empty() {
-            return Cow::Borrowed(custom);
+            return custom;
         }
-        Cow::Borrowed(self.info.get("cpu").unwrap_or("CPU"))
+        self.info.get("cpu").unwrap_or("CPU")
     }
 
     /// GPU `gi`'s model as the daemon names it, or None at privacy 2 (which

@@ -9,7 +9,7 @@ pub(super) struct CardLayout {
 }
 
 impl CardLayout {
-    pub(super) fn for_live(h: &FHost, in_w: usize, in_h: usize) -> Self {
+    pub(super) fn for_live(h: &FHost, in_w: usize, in_h: usize, cx: &Ctx) -> Self {
         let d = &h.dir;
         let ng_all = gpus_of(&h.info).count();
         // rows by priority: CPU, RAM, info, first GPU, more GPUs
@@ -29,7 +29,7 @@ impl CardLayout {
         let graph_w = if graph_h > 0 {
             in_w
         } else {
-            let right = d.get("t.cpu").map_or_else(|| sf!(16, ""), |c| sf!(16, "{c:.0}°C"));
+            let right = d.get("t.cpu").map_or_else(|| sf!(16, ""), |c| cx.temp(c));
             meter_row_spark_width(in_w, "CPU", &right)
         };
         CardLayout { ram_on, info_on, want_gpu, graph_h, graph_w }
@@ -67,7 +67,7 @@ pub(super) fn host_box(
     let fresh_live = !warn && &*sl == "live";
     // beside the name: without the reason when that does not fit
     let sl_tag = if r.w >= x + ulen(&sl) + 4 { &*sl } else { sl.split(':').next().unwrap_or("") };
-    let span_ms = h.card_span_ms(in_.r.w, in_.r.h, cx.o.graph_symbol.cols());
+    let span_ms = h.card_span_ms(in_.r.w, in_.r.h, cx);
     // the last live values of a host shown from its copy are stale
     let live = h.have && !h.copy_shown();
     let pw = if live { crate::tui::power_badge(&power_of(&h.info, &|n| h.dir.get(n))) } else { None };
@@ -237,7 +237,7 @@ pub(super) fn body(
     let d = &h.dir;
     let gpus: Vec<_> = gpus_of(&h.info).collect();
     let ng_all = gpus.len();
-    let CardLayout { ram_on, info_on, want_gpu, graph_h, .. } = CardLayout::for_live(h, in_.r.w, in_.r.h);
+    let CardLayout { ram_on, info_on, want_gpu, graph_h, .. } = CardLayout::for_live(h, in_.r.w, in_.r.h, cx);
     let mut y = 0;
     let (last_t, iv_ms) = h.hover_time_anchor();
     // spare rows: CPU history above the meters, GPU mirrored below it
@@ -247,16 +247,12 @@ pub(super) fn body(
         let mirror = want_gpu > 0 && gh >= 4;
         // a divider row between CPU (growing up) and GPU (growing down) when
         // there is room, so an idle GPU half does not read as empty CPU space
-        let divider = mirror;
-        let body_h = if divider { gh - 1 } else { gh };
-        let up_h = if mirror { body_h - body_h / 2 } else { gh };
-        let down_y = if divider { up_h + 1 } else { up_h };
+        let up_h = if mirror { (gh - 1) - (gh - 1) / 2 } else { gh };
         let o = graph::Opts { grad: cx.th.cpu, ..graph::Opts::default() };
         in_.graph_at(s, 0, 0, w, up_h, &h.h_cpu, o);
         if mirror {
+            let down_y = up_h + 1;
             in_.graph_at(s, 0, down_y, w, gh - down_y, &h.h_gpu[0], graph::Opts { dir: graph::Dir::Down, ..o });
-        }
-        if divider {
             for x in 0..w {
                 in_.put(s, x, up_h, '─', st_(cx.th.div_line));
             }
@@ -265,11 +261,8 @@ pub(super) fn body(
                 in_.text(s, w - 8, up_h, " gpu ▼ ", cx.gtext());
             }
         } else {
-            // labels over the graph's left edge
+            // label over the graph's left edge
             in_.text(s, 0, 0, "cpu", cx.gtext());
-            if mirror {
-                in_.text(s, 0, gh - 1, "gpu", cx.gtext());
-            }
         }
         let kind = GraphKind::FleetCard(h.idx);
         if let Some(gz) = graphs.as_deref_mut() {
@@ -284,7 +277,7 @@ pub(super) fn body(
     }
     // CPU ■■■■■■ 42% ⣀⣤⣶ 66°C
     {
-        let right = d.get("t.cpu").map_or_else(|| sf!(16, ""), |c| sf!(16, "{c:.0}°C"));
+        let right = d.get("t.cpu").map_or_else(|| sf!(16, ""), |c| cx.temp(c));
         let row_g = in_.sub(0, y, in_.r.w, 1);
         if let Some((sx, sw)) = meter_row(s, row_g, "CPU", d.get("cpu"), &h.h_cpu, &right, cx.th.cpu) {
             let kind = GraphKind::FleetCpuSpark(h.idx);
@@ -472,7 +465,7 @@ pub(super) fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
         parts.push((sf!(48, "disk {u:.0}%"), st, high));
     }
     if let Some(c) = tmax {
-        parts.push((sf!(48, "max {c:.0}°C"), Style::PLAIN, false));
+        parts.push((sf!(48, "max {}", cx.temp(c)), Style::PLAIN, false));
     }
     if let Some(l) = d.get("load1") {
         parts.push((sf!(48, "load {l:.1}"), Style::PLAIN, false));

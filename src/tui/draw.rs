@@ -76,31 +76,13 @@ fn above_dock<R>(s: &mut Screen, f: impl FnOnce(&mut Screen) -> R) -> R {
     r
 }
 
-/// The way back from a sub-view: the touch dock on a phone, else the
-/// footer's "j back".
-fn subview_back(cx: &btop::Ctx, s: &mut Screen, back: u8, hits: &mut Hits) {
-    if sub_dock(s) {
-        let lbl = [back];
-        btop::draw_subview_dock(cx, s, std::str::from_utf8(&lbl).unwrap_or("?"), "BACK", back, hits);
-    } else if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq(std::iter::once(back as char).chain(" back".chars())) {
-        hits.add(0, s.h - 1, 6, 1, Act::Key(back));
-    }
-}
-
-/// A sub-view's title line: "host · ports", and " · cached 12s ago" while
-/// it shows a cached answer (`cached_at` != 0). Returns the columns used.
-pub(crate) fn view_title(s: &mut Screen, host: &str, view: &str, cached_at: i64) -> usize {
+/// A sub-view's title line: "host · ports". Returns the columns used.
+pub(crate) fn view_title(s: &mut Screen, host: &str, view: &str) -> usize {
     let w = s.w;
     let hl = s.text(0, 0, host, Style::BOLD, w);
-    let mut x = hl + s.text(hl, 0, view, Style::DIM, w.saturating_sub(hl));
-    if cached_at != 0 {
-        let a = (sys::now() - cached_at).max(0);
-        x += s.text(x, 0, &sf!(48, " · cached {a}s ago"), Style::DIM, w.saturating_sub(x));
-    }
-    x
+    hl + s.text(hl, 0, view, Style::DIM, w.saturating_sub(hl))
 }
 
-/// A rule across the screen on row y with a bold title: "── running 2 ───".
 /// The shortest window that still gets the dev bar: below it every row
 /// goes to the view.
 const DEV_BAR_MIN_H: usize = 6;
@@ -224,7 +206,11 @@ impl State<'_> {
             }
             let (host, conn) = (self.host_name(), self.conn.is_some() || self.local.is_some());
             above_dock(s, |s| self.ports.draw(cx, s, &host, conn));
-            subview_back(cx, s, b'b', &mut self.hits);
+            if sub_dock(s) {
+                btop::draw_subview_dock(cx, s, "b", "BACK", b'b', &mut self.hits);
+            } else if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq("b back".chars()) {
+                self.hits.add(0, s.h - 1, 6, 1, Act::Key(b'b'));
+            }
             return true;
         }
         btop::draw(self, cx, s);
@@ -240,7 +226,6 @@ impl State<'_> {
             // stays editable
             if let Some(h) = self.live_only_storage() {
                 self.storage.memory = Some(h);
-                self.storage.base = None;
                 self.storage.choice = None;
                 self.storage.input = None;
             }
@@ -249,7 +234,7 @@ impl State<'_> {
         } else if self.overlay == Overlay::Hosts {
             let rows = self.hosts_rows(cx.privacy);
             self.hosts_view.sync_sel(&rows);
-            hostsview::draw(&self.hosts_view, &rows, cx, s, &mut hits);
+            hostsview::draw(&mut self.hosts_view, &rows, cx, s, &mut hits);
         } else if self.overlay == Overlay::Help {
             self.help_rows = btop::draw_help_overlay(self, cx, s, &mut hits);
         } else if let Some(p) = self.proc_page.as_ref().filter(|_| cx.privacy == 0) {
@@ -358,7 +343,7 @@ impl State<'_> {
             return;
         }
         let m = self.mode.name();
-        let mode = if self.offset > 0 { sf!(32, "{m} -{}h", self.offset.div_euclid(3600)) } else { sf!(32, "{m}") };
+        let mode = if self.offset > 0 { sf!(32, "{m} {}", fmt_offset(self.offset)) } else { sf!(32, "{m}") };
         let ivl = if cx.o.update_ms > 0 { btheme::rate_label(cx.o.update_ms, self.interval_s) } else { sf!(32, "{}s", self.interval_s) };
         let sync = if self.net_sync { "s unsync" } else { "s sync" };
         let panels_hint = if btop::kind_of(self.scr_w, self.scr_h) != btop::Kind::Ticker { "1-8 panels" } else { "" };

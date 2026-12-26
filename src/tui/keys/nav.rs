@@ -57,7 +57,7 @@ impl<'c> State<'c> {
                 }
                 return true;
             }
-            if self.overlay == Overlay::Proc && !matches!(a, b'A' | b'B' | b'H' | b'F') {
+            if matches!(self.overlay, Overlay::Proc | Overlay::Menu) && !matches!(a, b'A' | b'B' | b'H' | b'F') {
                 return false;
             }
             if self.fleet_keys() && matches!(a, b'A'..=b'D') {
@@ -132,6 +132,9 @@ impl<'c> State<'c> {
         }
         if self.overlay == Overlay::Proc {
             return self.proc_page.as_mut().is_some_and(|p| p.nav(n));
+        }
+        if matches!(self.overlay, Overlay::Help | Overlay::Storage) {
+            return false;
         }
         if self.view == View::Ports {
             return self.ports.nav(n);
@@ -276,7 +279,10 @@ impl<'c> State<'c> {
     /// Drag scrolling: the fleet by whole card rows, the page or the process
     /// list (when the drag started on it) by lines.
     pub(super) fn drag_by(&mut self, d: isize, p: &mut Press) -> bool {
-        if self.view == View::Fleet {
+        if matches!(self.overlay, Overlay::Help | Overlay::Storage) {
+            return false;
+        }
+        if self.fleet_keys() {
             let Some(f) = self.fleet.as_ref() else { return false };
             p.acc += d;
             let rh = f.drag_row_h() as isize;
@@ -457,12 +463,10 @@ impl<'c> State<'c> {
         if n >= 2 {
             // Skip manually disconnected hosts when cycling via Tab, unless
             // every other host is disconnected.
-            for step in 1..=n {
+            for step in 1..n {
                 let idx = (self.host_i + step) % n;
-                if idx == 0 || !self.hosts[idx].disconnected || step == n {
-                    if idx != self.host_i {
-                        self.switch_host(idx);
-                    }
+                if idx == 0 || !self.hosts[idx].disconnected {
+                    self.switch_host(idx);
                     return;
                 }
             }
@@ -472,12 +476,10 @@ impl<'c> State<'c> {
     pub(super) fn prev_host(&mut self) {
         let n = self.hosts.len();
         if n >= 2 {
-            for step in 1..=n {
+            for step in 1..n {
                 let idx = (self.host_i + n - step) % n;
-                if idx == 0 || !self.hosts[idx].disconnected || step == n {
-                    if idx != self.host_i {
-                        self.switch_host(idx);
-                    }
+                if idx == 0 || !self.hosts[idx].disconnected {
+                    self.switch_host(idx);
                     return;
                 }
             }

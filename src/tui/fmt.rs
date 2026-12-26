@@ -131,7 +131,19 @@ pub(crate) fn ulen(s: &str) -> usize {
     term::str_width(s)
 }
 
-/// The first `n` codepoints of `s` (labels cut to a column width).
+/// Human-readable positive scrollback offset (`-30s`, `-30m`, `-1h30m`, `-2h`).
+pub(crate) fn fmt_offset(off: i64) -> SBuf<16> {
+    if off < 60 {
+        sf!(16, "-{off}s")
+    } else if off < 3600 {
+        sf!(16, "-{}m", off / 60)
+    } else {
+        let h = off / 3600;
+        let m = (off % 3600) / 60;
+        if m == 0 { sf!(16, "-{h}h") } else { sf!(16, "-{h}h{m}m") }
+    }
+}
+
 /// The longest prefix of `s` that takes at most `n` terminal cells.
 pub(super) fn cut(s: &str, n: usize) -> &str {
     if s.is_ascii() {

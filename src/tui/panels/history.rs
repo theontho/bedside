@@ -73,26 +73,31 @@ fn draw_top_history_snapshot(st: &mut State, cx: &btop::Ctx, s: &mut Screen, in_
     let w_ = in_.r.w;
     let h_ = in_.r.h - 1;
     let per_core = cx.o.proc_per_core;
-    let mut rows = st.top_hist[ni].procs.clone();
+    let mut rows: Vec<&crate::proto::top_procs::TopProc> = st.top_hist[ni].procs.iter().collect();
     rows.sort_by(|a, b| top_proc_score(st.pv.hist_sort, b).total_cmp(&top_proc_score(st.pv.hist_sort, a)));
     st.pv.view_len = rows.len();
     if st.pv.scroll > st.pv.max_scroll() {
         st.pv.scroll = st.pv.max_scroll();
     }
+    let show_pid = w_ >= 31;
+    let show_mem = w_ >= 22;
     let show_user = cx.privacy == 0 && w_ >= 64;
     let show_gpu = w_ >= 48 && (st.pv.hist_sort == 3 || st.top_hist.iter().any(|sn| sn.procs.iter().any(|p| p.gpu.is_some())));
     let show_disk = w_ >= 44;
-    let fixed = 8 + usize::from(show_user) * 10 + 7 + 8 + usize::from(show_disk) * 8 + usize::from(show_gpu) * 7;
-    let nw = w_.saturating_sub(fixed).max(8);
+    let fixed =
+        usize::from(show_pid) * 8 + usize::from(show_user) * 10 + 7 + usize::from(show_mem) * 8 + usize::from(show_disk) * 8 + usize::from(show_gpu) * 7;
+    let nw = w_.saturating_sub(fixed);
 
     let mut x = 0;
-    in_.text(s, x, 0, "Pid", cx.title_st());
-    x += 8;
+    if show_pid {
+        in_.text(s, x, 0, "Pid", cx.title_st());
+        x += 8;
+    }
     if show_user {
         in_.text(s, x, 0, "User", cx.title_st());
         x += 10;
     }
-    in_.text(s, x, 0, "Command", cx.title_st());
+    in_.text(s, x, 0, cut("Command", nw.saturating_sub(1)), cx.title_st());
     x += nw;
     if show_gpu {
         in_.text_r(s, x + 7, 0, "Gpu%", cx.title_st());
@@ -102,14 +107,19 @@ fn draw_top_history_snapshot(st: &mut State, cx: &btop::Ctx, s: &mut Screen, in_
         in_.text_r(s, x + 8, 0, "Disk/s", cx.title_st());
         x += 8;
     }
-    in_.text_r(s, x + 8, 0, "Mem", cx.title_st());
-    in_.text_r(s, x + 15, 0, "Cpu%", cx.title_st());
+    if show_mem {
+        in_.text_r(s, x + 8, 0, "Mem", cx.title_st());
+        x += 8;
+    }
+    in_.text_r(s, x + 7, 0, "Cpu%", cx.title_st());
 
     for (ri, p) in rows.iter().skip(st.pv.scroll).take(h_).enumerate() {
         let y = 1 + ri;
         let mut rx = 0;
-        in_.text(s, rx, y, &sf!(12, "{}", p.pid), cx.inactive());
-        rx += 8;
+        if show_pid {
+            in_.text(s, rx, y, &sf!(12, "{}", p.pid), cx.inactive());
+            rx += 8;
+        }
         if show_user {
             let u = if p.user.is_empty() { "-" } else { &p.user };
             in_.text(s, rx, y, cut(u, 9), PLAIN);
@@ -124,15 +134,18 @@ fn draw_top_history_snapshot(st: &mut State, cx: &btop::Ctx, s: &mut Screen, in_
             rx += 7;
         }
         if show_disk {
-            let dt = if p.rd.is_none() && p.wr.is_none() { sf!(24, "-") } else { rate(cx, Some((p.rd.unwrap_or(0) + p.wr.unwrap_or(0)) as f64)) };
+            let dt = if p.rd.is_none() && p.wr.is_none() { sf!(24, "-") } else { rate(cx, Some(p.rd.unwrap_or(0).saturating_add(p.wr.unwrap_or(0)) as f64)) };
             in_.text_r(s, rx + 8, y, &dt, PLAIN);
             rx += 8;
         }
-        let mt = p.mem.map_or_else(|| sf!(24, "-"), |m| cx.human(m as f64, ""));
-        in_.text_r(s, rx + 8, y, &mt, PLAIN);
+        if show_mem {
+            let mt = p.mem.map_or_else(|| sf!(24, "-"), |m| cx.human(m as f64, ""));
+            in_.text_r(s, rx + 8, y, &mt, PLAIN);
+            rx += 8;
+        }
         let cpu = adj_hist_cpu(p.cpu, per_core, cores);
         let ct = cpu.map_or_else(|| sf!(10, "-"), |c| sf!(10, "{c:.1}"));
-        in_.text_r(s, rx + 15, y, &ct, cx.pct_style(cpu));
+        in_.text_r(s, rx + 7, y, &ct, cx.pct_style(cpu));
     }
 }
 
@@ -140,9 +153,9 @@ fn draw_top_history_aggregate(st: &mut State, cx: &btop::Ctx, s: &mut Screen, in
     let w_ = in_.r.w;
     let h_ = in_.r.h - 1;
     let per_core = cx.o.proc_per_core;
-    struct AggHist {
-        user: String,
-        name: String,
+    struct AggHist<'a> {
+        user: &'a str,
+        name: &'a str,
         seen: usize,
         cpu_peak: Option<f32>,
         mem_peak: Option<u64>,
@@ -151,14 +164,14 @@ fn draw_top_history_aggregate(st: &mut State, cx: &btop::Ctx, s: &mut Screen, in
         score: f64,
         peak_t: i64,
     }
-    let mut map: HashMap<(String, String), AggHist, sys::FastBuildHasher> = HashMap::default();
+    let mut map: HashMap<(&str, &str), AggHist<'_>, sys::FastBuildHasher> = HashMap::default();
     for snap in &st.top_hist {
         for p in &snap.procs {
-            let key = (p.user.clone(), p.name.clone());
+            let key = (p.user.as_str(), p.name.as_str());
             let sc = top_proc_score(st.pv.hist_sort, p);
             let e = map.entry(key).or_insert_with(|| AggHist {
-                user: p.user.clone(),
-                name: p.name.clone(),
+                user: &p.user,
+                name: &p.name,
                 seen: 0,
                 cpu_peak: None,
                 mem_peak: None,
@@ -187,7 +200,7 @@ fn draw_top_history_aggregate(st: &mut State, cx: &btop::Ctx, s: &mut Screen, in
             }
         }
     }
-    let mut rows: Vec<AggHist> = map.into_values().collect();
+    let mut rows: Vec<AggHist<'_>> = map.into_values().collect();
     rows.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| b.seen.cmp(&a.seen)));
     st.pv.view_len = rows.len();
     if st.pv.scroll > st.pv.max_scroll() {
@@ -198,17 +211,23 @@ fn draw_top_history_aggregate(st: &mut State, cx: &btop::Ctx, s: &mut Screen, in
     let show_seen = w_ >= 60;
     let show_gpu = w_ >= 50 && (st.pv.hist_sort == 3 || st.top_hist.iter().any(|sn| sn.procs.iter().any(|p| p.gpu.is_some())));
     let show_disk = w_ >= 44;
+    let show_mem = w_ >= 22;
     let show_at = w_ >= 38;
-    let fixed =
-        usize::from(show_user) * 10 + usize::from(show_seen) * 5 + usize::from(show_gpu) * 7 + usize::from(show_disk) * 8 + 8 + 7 + usize::from(show_at) * 6;
-    let nw = w_.saturating_sub(fixed).max(8);
+    let fixed = usize::from(show_user) * 10
+        + usize::from(show_seen) * 5
+        + usize::from(show_gpu) * 7
+        + usize::from(show_disk) * 8
+        + usize::from(show_mem) * 8
+        + 7
+        + usize::from(show_at) * 6;
+    let nw = w_.saturating_sub(fixed);
 
     let mut x = 0;
     if show_user {
         in_.text(s, x, 0, "User", cx.title_st());
         x += 10;
     }
-    in_.text(s, x, 0, "Command (peak)", cx.title_st());
+    in_.text(s, x, 0, cut("Command (peak)", nw.saturating_sub(1)), cx.title_st());
     x += nw;
     if show_seen {
         in_.text_r(s, x + 5, 0, "Seen", cx.title_st());
@@ -222,8 +241,10 @@ fn draw_top_history_aggregate(st: &mut State, cx: &btop::Ctx, s: &mut Screen, in
         in_.text_r(s, x + 8, 0, "Disk/s", cx.title_st());
         x += 8;
     }
-    in_.text_r(s, x + 8, 0, "Mem", cx.title_st());
-    x += 8;
+    if show_mem {
+        in_.text_r(s, x + 8, 0, "Mem", cx.title_st());
+        x += 8;
+    }
     in_.text_r(s, x + 7, 0, "Cpu%", cx.title_st());
     x += 7;
     if show_at {
@@ -234,11 +255,11 @@ fn draw_top_history_aggregate(st: &mut State, cx: &btop::Ctx, s: &mut Screen, in
         let y = 1 + ri;
         let mut rx = 0;
         if show_user {
-            let u = if rrow.user.is_empty() { "-" } else { &rrow.user };
+            let u = if rrow.user.is_empty() { "-" } else { rrow.user };
             in_.text(s, rx, y, cut(u, 9), PLAIN);
             rx += 10;
         }
-        let pname = cx.program(if rrow.name.is_empty() { "?" } else { &rrow.name }, "");
+        let pname = cx.program(if rrow.name.is_empty() { "?" } else { rrow.name }, "");
         in_.text(s, rx, y, cut(&pname, nw.saturating_sub(1)), PLAIN);
         rx += nw;
         if show_seen {
@@ -255,9 +276,11 @@ fn draw_top_history_aggregate(st: &mut State, cx: &btop::Ctx, s: &mut Screen, in
             in_.text_r(s, rx + 8, y, &dt, PLAIN);
             rx += 8;
         }
-        let mt = rrow.mem_peak.map_or_else(|| sf!(24, "-"), |m| cx.human(m as f64, ""));
-        in_.text_r(s, rx + 8, y, &mt, PLAIN);
-        rx += 8;
+        if show_mem {
+            let mt = rrow.mem_peak.map_or_else(|| sf!(24, "-"), |m| cx.human(m as f64, ""));
+            in_.text_r(s, rx + 8, y, &mt, PLAIN);
+            rx += 8;
+        }
         let cpu = adj_hist_cpu(rrow.cpu_peak, per_core, cores);
         let ct = cpu.map_or_else(|| sf!(10, "-"), |c| sf!(10, "{c:.1}"));
         in_.text_r(s, rx + 7, y, &ct, cx.pct_style(cpu));
@@ -390,14 +413,15 @@ pub(super) fn draw_cgroups_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r
     let h_ = in_.r.h - 1;
     let show_spark = w_ >= 44;
     let show_disk = w_ >= 38;
-    let show_path = cx.privacy < 2 && w_ >= 64;
+    let show_mem = w_ >= 22;
+    let show_path = cx.privacy == 0 && w_ >= 64;
     let path_w = if show_path { (w_ / 3).min(28) } else { 0 };
     let spark_w = if show_spark { 8 } else { 0 };
-    let fixed = usize::from(show_spark) * (spark_w + 1) + usize::from(show_disk) * 9 + 8 + 7 + path_w;
-    let lw = w_.saturating_sub(fixed).max(8);
+    let fixed = usize::from(show_spark) * (spark_w + 1) + usize::from(show_disk) * 9 + usize::from(show_mem) * 8 + 7 + path_w;
+    let lw = w_.saturating_sub(fixed);
 
     let mut x = 0;
-    in_.text(s, x, 0, "Unit / Cgroup", cx.title_st());
+    in_.text(s, x, 0, cut("Unit / Cgroup", lw.saturating_sub(1)), cx.title_st());
     x += lw;
     if show_spark {
         in_.text(s, x, 0, "History", cx.title_st());
@@ -407,8 +431,10 @@ pub(super) fn draw_cgroups_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r
         in_.text_r(s, x + 9, 0, "Disk/s", cx.title_st());
         x += 9;
     }
-    in_.text_r(s, x + 8, 0, "Mem", cx.title_st());
-    x += 8;
+    if show_mem {
+        in_.text_r(s, x + 8, 0, "Mem", cx.title_st());
+        x += 8;
+    }
     in_.text_r(s, x + 7, 0, "Cpu%", cx.title_st());
     x += 7;
     if show_path {
@@ -428,7 +454,7 @@ pub(super) fn draw_cgroups_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r
             let top = src.max(n).max(100.0);
             for c in 0..spark_w {
                 let sample_i = if n <= spark_w { c } else { c * n / spark_w };
-                let ch = src.at(n, sample_i).map_or(' ', |v| super::super::BLOCKS[((v / top).clamp(0.0, 1.0) * 7.0).round() as usize]);
+                let ch = src.at(n, sample_i).map_or(' ', |v| super::super::BLOCKS[((v / top).clamp(0.0, 1.0) * 8.0).round() as usize]);
                 in_.put(s, rx + c, y, ch, cx.pct_style(rrow.cpu));
             }
             rx += spark_w + 1;
@@ -438,9 +464,11 @@ pub(super) fn draw_cgroups_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r
             in_.text_r(s, rx + 9, y, &dt, PLAIN);
             rx += 9;
         }
-        let mt = rrow.mem.map_or_else(|| sf!(24, "-"), |m| cx.mib(m));
-        in_.text_r(s, rx + 8, y, &mt, PLAIN);
-        rx += 8;
+        if show_mem {
+            let mt = rrow.mem.map_or_else(|| sf!(24, "-"), |m| cx.mib(m));
+            in_.text_r(s, rx + 8, y, &mt, PLAIN);
+            rx += 8;
+        }
         let ct = rrow.cpu.map_or_else(|| sf!(10, "-"), |c| sf!(10, "{c:.1}"));
         in_.text_r(s, rx + 7, y, &ct, cx.pct_style(rrow.cpu));
         rx += 7;

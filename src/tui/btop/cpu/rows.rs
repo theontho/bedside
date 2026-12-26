@@ -237,7 +237,8 @@ pub(in crate::tui::btop) fn gpu_section(st: &State, s: &mut Screen, box_r: Rect,
     graphs.add(g.r.x, g.r.y + 1, w, gh, kind);
     if let Some(col) = st.hover_col(kind, w) {
         graph::draw_crosshair(s, g.r.x, g.r.y + 1, gh, col, cx.th.hi_fg, cx.o.graph_symbol);
-        draw_gpu_hover(&mut HoverCtx { st, cx, s, r: box_r, w, col, hits, graphs }, &row.generic, &src);
+        let target = HoverTarget::Box { r: box_r, col: cx.th.cpu_box, bottom_left_keep: 0, bare_left_keep: 8 };
+        draw_pct_hover(SparkHoverCtx { st, cx, s, target, w, col, hits: Some(hits), graphs: Some(graphs) }, &row.generic, &src);
     }
     let mut y = 1 + gh;
     if mem_on && let Some((u, tt)) = mem {
@@ -295,9 +296,9 @@ pub(in crate::tui::btop) fn cpu_graph(
     }
     let model = st.cpu_model();
     if chip && h >= 3 && st.info.get("cpu").is_some() && model != "CPU" {
-        let mw = ulen(&model);
+        let mw = ulen(model);
         if w >= used + mw + 3 {
-            g.text(s, w - mw - 1, h - 1, &model, cx.gtext());
+            g.text(s, w - mw - 1, h - 1, model, cx.gtext());
         }
     }
 }
@@ -408,7 +409,7 @@ pub(in crate::tui::btop) fn cpu_graph_body(
             draw_cpu_hover(&mut HoverCtx { st, cx, s, r: box_r, w, col, hits, graphs }, up_lbl, &up_src, Some((dn_lbl, dn_src)), left_keep);
         }
     };
-    match bo.cpu_lower {
+    let dn_stat = match bo.cpu_lower {
         btheme::CpuLower::Auto => {
             if !gpu_ms.is_empty() {
                 draw_split(s, hits, &gpu_split_label(st, ng, w, bo.cpu_upper.as_str()), "GPU", &gpu_ms);
@@ -419,26 +420,24 @@ pub(in crate::tui::btop) fn cpu_graph_body(
                 draw_split(s, hits, &lbl, up_lbl, &up_src);
                 return;
             }
+            None
         }
         btheme::CpuLower::Gpu => {
             draw_split(s, hits, &gpu_split_label(st, ng, w, bo.cpu_upper.as_str()), "GPU", &gpu_ms);
             return;
         }
-        other => {
-            let dn_stat = match other {
-                btheme::CpuLower::Total => btheme::CpuStat::Total,
-                btheme::CpuLower::User => btheme::CpuStat::User,
-                btheme::CpuLower::System => btheme::CpuStat::System,
-                btheme::CpuLower::Nice => btheme::CpuStat::Nice,
-                btheme::CpuLower::Iowait => btheme::CpuStat::Iowait,
-                btheme::CpuLower::Irq => btheme::CpuStat::Irq,
-                _ => btheme::CpuStat::Total,
-            };
-            let dn_src = cpu_stat_src(st, dn_stat);
-            let lbl = sf!(40, "{} ▲▼ {}", bo.cpu_upper.as_str(), dn_stat.as_str());
-            draw_split(s, hits, &lbl, cpu_stat_short(dn_stat), &dn_src);
-            return;
-        }
+        btheme::CpuLower::Total => Some(btheme::CpuStat::Total),
+        btheme::CpuLower::User => Some(btheme::CpuStat::User),
+        btheme::CpuLower::System => Some(btheme::CpuStat::System),
+        btheme::CpuLower::Nice => Some(btheme::CpuStat::Nice),
+        btheme::CpuLower::Iowait => Some(btheme::CpuStat::Iowait),
+        btheme::CpuLower::Irq => Some(btheme::CpuStat::Irq),
+    };
+    if let Some(dn_stat) = dn_stat {
+        let dn_src = cpu_stat_src(st, dn_stat);
+        let lbl = sf!(40, "{} ▲▼ {}", bo.cpu_upper.as_str(), dn_stat.as_str());
+        draw_split(s, hits, &lbl, cpu_stat_short(dn_stat), &dn_src);
+        return;
     }
     let up = h.div_ceil(2);
     g.graph_at(s, 0, 0, w, up, &up_src, o);
@@ -527,7 +526,6 @@ pub(in crate::tui::btop) fn core_entry(
     s: &mut Screen,
     box_r: Rect,
     g: Reg,
-    _nc: usize,
     i: usize,
     lw: usize,
     gw: usize,
@@ -597,7 +595,11 @@ pub(in crate::tui::btop) fn core_tiers(st: &State, nc: usize) -> ([(usize, Optio
 /// Core `i`'s compact number and its value.
 pub(in crate::tui::btop) fn core_number(st: &State, i: usize) -> (Option<f64>, crate::tui::SBuf<8>) {
     let v = st.dir.get(&sf!(16, "c.{i}"));
-    (v, sf!(8, "{:.0}", v.unwrap_or(0.0).clamp(0.0, 100.0)))
+    let s = match v {
+        Some(x) => sf!(8, "{:.0}", x.clamp(0.0, 100.0)),
+        None => sf!(8, "-"),
+    };
+    (v, s)
 }
 
 /// Rows of the compact per-core numbers ("E 51 50 │ P 72 53 ..." or
@@ -710,7 +712,7 @@ pub(in crate::tui::btop) fn gpu_line(
         graphs.add(g.r.x + x + 1, g.r.y, 5, 1, kind);
         if let Some(col) = st.hover_col(kind, 5) {
             graph::draw_crosshair(s, g.r.x + x + 1, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
-            draw_gpu_util_spark_hover(SparkHoverCtx { st, cx, s, target, w: 5, col, hits: hits.as_deref_mut(), graphs: Some(graphs) }, &row.generic, &src);
+            draw_pct_hover(SparkHoverCtx { st, cx, s, target, w: 5, col, hits: hits.as_deref_mut(), graphs: Some(graphs) }, &row.generic, &src);
         }
         x += 6;
     }

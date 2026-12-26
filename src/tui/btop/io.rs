@@ -102,7 +102,7 @@ fn dev_health_badge(st: &State, devs: &[&str]) -> Option<(SBuf<32>, bool)> {
             continue;
         }
         if let Some(md_info) = st.info.get2("md.", raw_dev) {
-            let warn = !md_info.ends_with("clean") && md_info != "clean";
+            let warn = !md_info.ends_with("clean");
             if warn || md_warn.is_none() {
                 md_warn = Some((sf!(32, "md {}", md_info), warn));
             }
@@ -168,14 +168,16 @@ pub(super) fn disks_filter_allows(filter: &str, label: &str, mount: &str) -> boo
         Some(r) => (true, r),
         None => (false, f),
     };
+    fn norm(p: &str) -> &str {
+        if p.starts_with('/') { p.trim_end_matches('/') } else { "-" }
+    }
+    // without the mount point in the info: the root by its label
+    let mount = norm(if mount.is_empty() && label == "root" { "/" } else { mount });
     let mut any = false;
     let mut matched = false;
     for tok in rest.split_whitespace() {
         any = true;
-        let path = |p: &str| if p.starts_with('/') { p.trim_end_matches('/').to_string() } else { "-".to_string() };
-        // without the mount point in the info: the root by its label
-        let mount = if mount.is_empty() && label == "root" { "/" } else { mount };
-        if label == tok || tok.starts_with('/') && path(tok) == path(mount) {
+        if label == tok || (tok.starts_with('/') && norm(tok) == mount) {
             matched = true;
             break;
         }
@@ -208,7 +210,7 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
     const MAX_ENTS: usize = 24;
     let mut ents: Vec<DiskEnt> = Vec::new();
     let only_disk = if disks.len() == 1 { Some(disks[0]) } else { None };
-    let filter = st.look.text().disks_filter.clone();
+    let filter = st.look.text().disks_filter.as_str();
     // the disks of filesystems the filter leaves out
     let mut left_out: Vec<&str> = Vec::new();
     for name in &d.names {
@@ -216,7 +218,7 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
             break;
         }
         let Some(label) = name.strip_prefix("fs.").and_then(|x| x.strip_suffix(".size")) else { continue };
-        if !disks_filter_allows(&filter, label, st.info.get2("fs.", label).unwrap_or("")) {
+        if !disks_filter_allows(filter, label, st.info.get2("fs.", label).unwrap_or("")) {
             left_out.extend(dev_list(st, label).unwrap_or("").split(','));
             continue;
         }
@@ -249,26 +251,24 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
         ents.push(e);
     }
     // disks under no listed filesystem get an I/O entry
-    if only_disk.is_none() {
-        for &dev in &disks {
-            if ents.len() == MAX_ENTS {
-                break;
-            }
-            let claimed = ents.iter().any(|e| e.kind == DiskKind::Fs && dev_list(st, &e.label).unwrap_or("").split(',').any(|x| x == dev));
-            if claimed || left_out.contains(&dev) {
-                continue;
-            }
-            let mut e = DiskEnt::new(dev, DiskKind::Bare);
-            e.has_io = true;
-            e.health = dev_health_badge(st, &[dev]);
-            e.ms.push(track(st, &sf!(96, "d.{dev}.u")));
-            e.rd_s.push(track(st, &sf!(96, "d.{dev}.r")));
-            e.wr_s.push(track(st, &sf!(96, "d.{dev}.w")));
-            e.rd = d.get(&sf!(96, "d.{dev}.r")).unwrap_or(0.0);
-            e.wr = d.get(&sf!(96, "d.{dev}.w")).unwrap_or(0.0);
-            e.util = d.get(&sf!(96, "d.{dev}.u"));
-            ents.push(e);
+    for &dev in &disks {
+        if ents.len() == MAX_ENTS {
+            break;
         }
+        let claimed = ents.iter().any(|e| e.kind == DiskKind::Fs && dev_list(st, &e.label).or(only_disk).unwrap_or("").split(',').any(|x| x == dev));
+        if claimed || left_out.contains(&dev) {
+            continue;
+        }
+        let mut e = DiskEnt::new(dev, DiskKind::Bare);
+        e.has_io = true;
+        e.health = dev_health_badge(st, &[dev]);
+        e.ms.push(track(st, &sf!(96, "d.{dev}.u")));
+        e.rd_s.push(track(st, &sf!(96, "d.{dev}.r")));
+        e.wr_s.push(track(st, &sf!(96, "d.{dev}.w")));
+        e.rd = d.get(&sf!(96, "d.{dev}.r")).unwrap_or(0.0);
+        e.wr = d.get(&sf!(96, "d.{dev}.w")).unwrap_or(0.0);
+        e.util = d.get(&sf!(96, "d.{dev}.u"));
+        ents.push(e);
     }
     if ents.is_empty() {
         in_.text(s, 0, 0, "no filesystems", PLAIN);
@@ -326,7 +326,7 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
                         let _ = line.write_str(" · ");
                     }
                     let _ = write!(line, "md {arr}:{v}");
-                    warn |= !v.ends_with("clean") && v != "clean";
+                    warn |= !v.ends_with("clean");
                 }
             }
         }
@@ -344,7 +344,7 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
 fn disk_entry(st: &State, s: &mut Screen, box_r: Rect, g: Reg, e: &DiskEnt, ei: usize, mode: usize, hits: &mut Hits, graphs: &mut GraphZones) {
     let cx = g.cx;
     let w = g.r.w;
-    let lw = ulen(&e.label).clamp(4, 12);
+    let lw = ulen(&e.label).clamp(4, 12).min(w.saturating_sub(5).max(4));
     let pct = (e.size > 0.0).then(|| 100.0 * e.used / e.size);
     let pt = pct_txt(pct, "");
     let label = cut(&e.label, lw);
@@ -367,12 +367,20 @@ fn disk_entry(st: &State, s: &mut Screen, box_r: Rect, g: Reg, e: &DiskEnt, ei: 
         if !badge_shown && matches!(&e.health, Some((_, true))) && w > lw + 26 {
             g.text(s, ulen(label), 0, "!", cx.warn_st());
         }
-        let room = w.saturating_sub(mx + 5 + ulen(&tail) + 1);
+        let tw = ulen(&tail);
+        let pct_end = if w > mx + 5 + tw { w - tw - 1 } else { w };
+        let room = pct_end.saturating_sub(mx + 5);
         if room > 0 {
             g.meter_g(s, mx, 0, room, pct, cx.th.used);
         }
-        g.text_r(s, mx + room + 5, 0, &pt, cx.pct_style(pct));
-        g.text_r(s, w, 0, &tail, PLAIN);
+        if pct_end >= mx + ulen(&pt) {
+            g.text_r(s, pct_end, 0, &pt, cx.pct_style(pct));
+        } else if w > mx {
+            g.text_r(s, w, 0, cut(&pt, w.saturating_sub(mx)), cx.pct_style(pct));
+        }
+        if pct_end < w {
+            g.text_r(s, w, 0, &tail, PLAIN);
+        }
         return;
     }
     // header: "name [ok 8%w] ── ▼1.2M ▲300K ── 1.81T"
@@ -449,7 +457,9 @@ fn io_line(st: &State, s: &mut Screen, box_r: Rect, g: Reg, x0: usize, e: &DiskE
     if !tail.is_empty() && tx > x0 + 1 {
         g.text_r(s, w, 0, &tail, PLAIN);
     }
-    g.text(s, x0 + 1, 0, "IO%", PLAIN);
+    if x0 + 1 < w {
+        g.text(s, x0 + 1, 0, cut("IO%", w.saturating_sub(x0 + 1)), PLAIN);
+    }
     let gx = x0 + 5;
     let gend = if tail.is_empty() { w.saturating_sub(1) } else { tx.saturating_sub(1) };
     if gend > gx + 2 {

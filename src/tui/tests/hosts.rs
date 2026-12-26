@@ -515,29 +515,35 @@ fn rapid_tab_sweeping_across_cached_hosts_preserves_history_and_gap_watermark() 
     assert!(st.hist_upto.unwrap() >= now);
 }
 
-/// Failed (`ERR`) or timed-out initial prefill must recover full live history
-/// cleanly, and a late `COMPACT` reply from a timed-out prefill must never
-/// clobber zoom state.
-#[test]
-fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbers_zoom() {
-    let cfg = Config::default();
-    let mut st = State::new(&cfg);
+fn two_host_prefill_state(cfg: &Config) -> State<'_> {
+    let mut st = State::new(cfg);
     for name in ["local", "pi-shelf"] {
         st.hosts.push(Host { name: name.into(), addr: format!("{name}:9100"), ..Default::default() });
     }
+    st
+}
+
+fn busy_err_frame() -> Vec<u8> {
+    let mut err_f = Vec::new();
+    let at = proto::begin(&mut err_f, resp::ERR);
+    err_f.extend_from_slice(b"Busy");
+    proto::end(&mut err_f, at);
+    err_f
+}
+
+/// Failed (`ERR`) initial prefill must recover full live history on revisit.
+#[test]
+fn failed_initial_prefill_recovers_full_history_on_revisit() {
+    let cfg = Config::default();
+    let mut st = two_host_prefill_state(&cfg);
     let now = sys::now();
 
-    // Part A: initial prefill gets ERR("Busy"), followed by 3 live ticks.
     st.host_i = 1;
     let (mut p, since) = attach_host_pipe(&mut st);
     assert!(since.is_none());
     send_host_greeting(&mut st, &mut p, "pi-shelf", Some(180), now);
     assert!(recv_query(&mut p).is_some());
-    let mut err_f = Vec::new();
-    let at = proto::begin(&mut err_f, resp::ERR);
-    err_f.extend_from_slice(b"Busy");
-    proto::end(&mut err_f, at);
-    p.send(&err_f).unwrap();
+    p.send(&busy_err_frame()).unwrap();
     assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
     st.drain_frames();
     assert!(st.prefill.is_none());
@@ -570,15 +576,21 @@ fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbe
     assert_eq!(st.h_cpu.len(), HIST);
     assert_eq!(st.h_cpu.at(HIST, 0), Some(19.0));
     assert!(st.hist_upto.is_some());
+}
 
-    // Part B: timed-out initial prefill + post-timeout live ticks + zoom query + late prefill reply.
-    st.cache[1] = None;
-    st.loaded = None;
+/// A late `COMPACT` reply from a timed-out prefill rescues live history
+/// without clobbering zoom state.
+#[test]
+fn timed_out_prefill_late_reply_rescues_live_history_without_clobbering_zoom() {
+    let cfg = Config::default();
+    let mut st = two_host_prefill_state(&cfg);
+    let now = sys::now();
+
     st.host_i = 1;
-    let (mut p3, since3) = attach_host_pipe(&mut st);
-    assert!(since3.is_none());
-    send_host_greeting(&mut st, &mut p3, "pi-shelf", Some(220), now + 10);
-    let (s, e, step) = recv_query(&mut p3).expect("initial query before timeout");
+    let (mut p, since) = attach_host_pipe(&mut st);
+    assert!(since.is_none());
+    send_host_greeting(&mut st, &mut p, "pi-shelf", Some(220), now + 10);
+    let (s, e, step) = recv_query(&mut p).expect("initial query before timeout");
     st.timeout_prefill();
     assert!(st.prefill.is_none());
     assert!(st.late_prefill.is_some());
@@ -588,7 +600,7 @@ fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbe
     for (dt, val) in [(11, 770i32), (12, 880i32)] {
         let mut lf = Vec::new();
         proto::live_frame(&mut lf, (now + dt) * 1000, [val, val].into_iter());
-        p3.send(&lf).unwrap();
+        p.send(&lf).unwrap();
         assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
         st.drain_frames();
     }
@@ -598,11 +610,11 @@ fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbe
     st.on_keys(b"-");
     assert_eq!(st.mode, Mode::H1);
     st.refresh_zoom(100);
-    let (zs, ze, zstep) = recv_query(&mut p3).expect("zoom query");
+    let (zs, ze, zstep) = recv_query(&mut p).expect("zoom query");
 
     // Late prefill reply arrives first: rescues live history, preserves the
     // 3 post-query live samples at the tail, and leaves st.z untouched!
-    send_history(&mut st, &mut p3, s, e, step, 330);
+    send_history(&mut st, &mut p, s, e, step, 330);
     assert_eq!(st.z.n, 0, "late prefill reply must never clobber zoom state");
     assert_eq!(st.h_cpu.len(), HIST, "late prefill reply still backfills live history");
     assert_eq!(st.h_cpu.at(HIST, 0), Some(33.0));
@@ -615,14 +627,28 @@ fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbe
     assert!(st.late_prefill.is_none());
 
     // Actual zoom reply arrives next and populates st.z cleanly.
-    send_history(&mut st, &mut p3, zs, ze, zstep, 550);
+    send_history(&mut st, &mut p, zs, ze, zstep, 550);
     assert!(st.z.n > 0);
     assert_eq!(st.z.cpu[0], 55.0);
+}
 
-    // Part C: failed gap prefill on an already-cached full-ring host must NOT
-    // advance hist_upto via pend_live/live ticks or the full-ring fallback.
+/// Failed gap prefill on an already-cached full-ring host must NOT advance
+/// `hist_upto` via pend_live/live ticks or the full-ring fallback.
+#[test]
+fn failed_gap_prefill_on_cached_host_repairs_via_full_backfill() {
+    let cfg = Config::default();
+    let mut st = two_host_prefill_state(&cfg);
+    let now = sys::now();
+
+    // Seed a complete cached full ring for host 1 first.
+    st.host_i = 1;
+    let (mut p0, _) = attach_host_pipe(&mut st);
+    send_host_greeting(&mut st, &mut p0, "pi-shelf", Some(220), now - 60);
+    let (s0, e0, step0) = recv_query(&mut p0).expect("initial full query");
+    send_history(&mut st, &mut p0, s0, e0, step0, 330);
+    assert_eq!(st.h_cpu.len(), HIST);
+
     let gap_t = now - 60;
-    st.mode = Mode::Live;
     st.hist_upto = Some(gap_t);
     st.cached_at = gap_t;
     st.host_i = 0;
@@ -633,7 +659,7 @@ fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbe
     assert_eq!(st.h_cpu.len(), HIST);
     send_host_greeting(&mut st, &mut p4, "pi-shelf", Some(410), now + 20);
     assert!(recv_query(&mut p4).is_some());
-    p4.send(&err_f).unwrap();
+    p4.send(&busy_err_frame()).unwrap();
     assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
     st.drain_frames();
     assert!(st.hist_upto.is_none(), "failed gap prefill must not advance hist_upto");
@@ -711,15 +737,6 @@ fn hosts_settings_overlay_disconnects_persists_and_skips_in_tab() {
     st.hosts = vec![Host::new("local", "/nonexistent")];
     st.hosts.extend(cfg.hosts.iter().cloned());
     st.have_data = true;
-
-    let draw_txt = |st: &mut State, w: usize, h: usize| {
-        let mut s = Screen::default();
-        s.resize(w, h);
-        s.clipped = 0;
-        st.draw(&mut s);
-        assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
-        s.back.iter().map(|c| c.ch).collect::<String>()
-    };
 
     // Open via `?` -> `H`, verify render at wide & narrow sizes and privacy masking
     assert!(st.on_keys(b"?") && st.overlay == Overlay::Help);
@@ -968,4 +985,73 @@ beta = \"100.64.0.11:7777\"\n",
     assert_eq!(st.hosts_view.sel, 3, "beta returned to row 3 after ungrouping");
     let saved2 = std::fs::read_to_string(&cfg_path).unwrap();
     assert!(!saved2.contains("beta = { addr = \"100.64.0.11:7777\", machine"), "{saved2}");
+}
+
+/// TUI-031 & TUI-032: corrupt gap-prefill reply fails prefill instead of masking the gap,
+/// and `resp::INFO` updates `interval_s` after prefill while preserving `cfg.interval` when omitted.
+#[test]
+fn corrupt_gap_prefill_fails_and_info_updates_interval_safely() {
+    let cfg = Config { interval: 5, ..Config::default() };
+    let mut st = two_host_prefill_state(&cfg);
+    let now = sys::now();
+
+    // TUI-032: INFO omitting `interval=` must NOT clobber cfg.interval (5) down to 1
+    st.host_i = 1;
+    let (mut p, _) = attach_host_pipe(&mut st);
+    assert_eq!(st.interval_s, 5);
+    let mut info_no_ivl = Vec::new();
+    let at = proto::begin(&mut info_no_ivl, resp::INFO);
+    info_no_ivl.extend_from_slice(b"host=pi-shelf\n");
+    proto::end(&mut info_no_ivl, at);
+    p.send(&info_no_ivl).unwrap();
+    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+    assert_eq!(st.interval_s, 5, "INFO without interval must preserve cfg.interval");
+
+    // Finish initial prefill, then receive a post-prefill INFO with interval=10
+    let mut dir = Vec::new();
+    let at = proto::begin(&mut dir, resp::DIRECTORY);
+    dir.extend_from_slice(&1u32.to_le_bytes());
+    dir.extend_from_slice(&2u16.to_le_bytes());
+    proto::str16(&mut dir, "cpu");
+    dir.extend_from_slice(&10u32.to_le_bytes());
+    proto::str16(&mut dir, "c.0");
+    dir.extend_from_slice(&10u32.to_le_bytes());
+    proto::end(&mut dir, at);
+    p.send(&dir).unwrap();
+    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+    let (s0, e0, step0) = recv_query(&mut p).expect("initial full query");
+    send_history(&mut st, &mut p, s0, e0, step0, 200);
+    assert!(st.prefill.is_none());
+
+    let mut info_10 = Vec::new();
+    let at = proto::begin(&mut info_10, resp::INFO);
+    info_10.extend_from_slice(b"host=pi-shelf\ninterval=10\n");
+    proto::end(&mut info_10, at);
+    p.send(&info_10).unwrap();
+    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+    assert_eq!(st.interval_s, 10, "post-prefill INFO must update interval_s");
+
+    // TUI-031: corrupt gap-prefill reply must call fail_prefill() so hist_upto becomes None
+    let gap_t = now - 60;
+    st.hist_upto = Some(gap_t);
+    st.cached_at = gap_t;
+    st.host_i = 0;
+    st.switch_state();
+    st.host_i = 1;
+    let (mut p2, since2) = attach_host_pipe(&mut st);
+    assert_eq!(since2, Some(gap_t));
+    send_host_greeting(&mut st, &mut p2, "pi-shelf", Some(210), now + 10);
+    assert!(recv_query(&mut p2).is_some());
+    let mut corrupt = Vec::new();
+    let at = proto::begin(&mut corrupt, resp::COMPACT);
+    corrupt.extend_from_slice(b"\xff\xffbad");
+    proto::end(&mut corrupt, at);
+    p2.send(&corrupt).unwrap();
+    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+    assert!(st.prefill.is_none());
+    assert!(st.hist_upto.is_none(), "corrupt gap prefill must clear hist_upto via fail_prefill()");
 }

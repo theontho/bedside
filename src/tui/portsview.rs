@@ -47,11 +47,6 @@ pub struct View {
     pub pending: bool,
 }
 
-/// The request: no environment variables.
-pub fn request_frame(b: &mut Vec<u8>) {
-    crate::proto::listening::request_frame(b, &[] as &[&str]);
-}
-
 /// An address as shown: the wildcard and loopback ones as they are, any
 /// other as "addr N" at privacy 1 and above (it can name the host).
 pub fn addr_shown<'a>(cx: &Ctx, a: &IpAddr, text: &'a str) -> Cow<'a, str> {
@@ -105,7 +100,7 @@ impl View {
         }
         self.last_req_ns = now;
         let mut b = Vec::with_capacity(8);
-        request_frame(&mut b);
+        crate::proto::listening::request_frame(&mut b, &[] as &[&str]);
         if cn.send(&b).is_ok() {
             self.pending = true;
         }
@@ -238,10 +233,7 @@ impl View {
             .collect();
         match self.sort {
             Sort::Port => v.sort_by_key(|r| (r.port, r.proto, r.addr, r.pid)),
-            Sort::Program => {
-                let key = |r: &Listener| program(cx, r).to_lowercase();
-                v.sort_by(|a, b| key(a).cmp(&key(b)).then((a.port, a.proto, a.addr, a.pid).cmp(&(b.port, b.proto, b.addr, b.pid))));
-            }
+            Sort::Program => v.sort_by_cached_key(|r| (program(cx, r).to_lowercase(), r.port, r.proto, r.addr, r.pid)),
         }
         if self.rev {
             v.reverse();
@@ -252,7 +244,7 @@ impl View {
     /// `connected`: a daemon (or local reading) to ask.
     pub fn draw(&self, cx: &Ctx, s: &mut Screen, host: &str, connected: bool) {
         let w = s.w;
-        let x = super::view_title(s, host, " · ports", 0);
+        let x = super::view_title(s, host, " · ports");
         let Some(l) = self.data.as_ref() else {
             let msg = match (&self.err, connected) {
                 (Some(e), _) => sf!(160, "cannot list the listening sockets: {}", cx.scrub(e)),

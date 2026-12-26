@@ -399,21 +399,6 @@ pub(super) fn draw_cpu_hover(hc: &mut HoverCtx<'_>, up_lbl: &str, up_src: &dyn S
     }
 }
 
-/// Draw the hover readout for a dedicated GPU box graph.
-pub(super) fn draw_gpu_hover(hc: &mut HoverCtx<'_>, label: &str, src: &dyn Src) {
-    let (st, cx) = (hc.st, hc.cx);
-    let (n, idx) = col_sample_idx(&[src], hc.w, hc.col, cx.o.graph_symbol);
-    let z_bucket = zoom_bucket_at(st, &[src], n, idx);
-    let t_full = sample_time_label(st, cx, n, idx, z_bucket, false);
-    let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
-    let v = read_src(src, n, idx, z_bucket);
-    let vs = fmt_pct_opt(v);
-    let lbl = sf!(16, "{label} ");
-    let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&vs, cx.pct_style(v))];
-    let comp: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), (&vs, cx.pct_style(v))];
-    draw_hover_tag(cx, hc.s, hc.r, cx.th.cpu_box, &[&full, &comp], 0, 8, Some(hc.hits), Some(hc.graphs));
-}
-
 /// Draw the hover readout for the stacked Memory graph.
 pub(super) fn draw_mem_stacked_hover(hc: &mut HoverCtx<'_>, srcs: [&dyn Src; 4], total: f64) {
     let (st, cx) = (hc.st, hc.cx);
@@ -493,21 +478,6 @@ pub(super) fn draw_mem_split_hover(hc: &mut HoverCtx<'_>, label: &str, src: &dyn
         let comp: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), ("-", cx.inactive())];
         draw_hover_tag(cx, hc.s, hc.r, cx.th.mem_box, &[&full, &comp], 0, 8, Some(hc.hits), Some(hc.graphs));
     }
-}
-
-/// Draw the hover readout for the Memory pressure / PSI stall timeline graph.
-pub(super) fn draw_mem_press_hover(hc: &mut HoverCtx<'_>, label: &str, src: &dyn Src) {
-    let (st, cx) = (hc.st, hc.cx);
-    let (n, idx) = col_sample_idx(&[src], hc.w, hc.col, cx.o.graph_symbol);
-    let z_bucket = zoom_bucket_at(st, &[src], n, idx);
-    let t_full = sample_time_label(st, cx, n, idx, z_bucket, false);
-    let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
-    let v = read_src(src, n, idx, z_bucket);
-    let vs = fmt_pct_opt(v);
-    let lbl = sf!(24, "{label} ");
-    let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&vs, cx.pct_style(v))];
-    let comp: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), (&vs, cx.pct_style(v))];
-    draw_hover_tag(cx, hc.s, hc.r, cx.th.mem_box, &[&full, &comp], 0, 8, Some(hc.hits), Some(hc.graphs));
 }
 
 /// Draw the hover readout for the Network mirrored download/upload graph.
@@ -695,8 +665,9 @@ pub(super) fn draw_core_cpu_hover(hc: &mut HoverCtx<'_>, core_lbl: &str, src: &d
     }
 }
 
-/// Draw the hover readout for a GPU row utilization sparkline (`gpu_line`).
-pub(super) fn draw_gpu_util_spark_hover(hc: SparkHoverCtx<'_>, label: &str, src: &dyn Src) {
+/// Draw the hover readout for a single-series percentage graph or sparkline
+/// (dedicated GPU box, memory pressure / PSI timeline, or GPU/NPU row sparkline).
+pub(super) fn draw_pct_hover(hc: SparkHoverCtx<'_>, label: &str, src: &dyn Src) {
     let (st, cx) = (hc.st, hc.cx);
     let (n, idx) = col_sample_idx(&[src], hc.w, hc.col, cx.o.graph_symbol);
     let z_bucket = zoom_bucket_at(st, &[src], n, idx);
@@ -704,7 +675,7 @@ pub(super) fn draw_gpu_util_spark_hover(hc: SparkHoverCtx<'_>, label: &str, src:
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
     let v = read_src(src, n, idx, z_bucket);
     let vs = fmt_pct_opt(v);
-    let lbl = sf!(16, "{label} ");
+    let lbl = sf!(24, "{label} ");
     let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&vs, cx.pct_style(v))];
     let mid: [Seg; 4] = [(&t_comp, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&vs, cx.pct_style(v))];
     let comp: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), (&vs, cx.pct_style(v))];

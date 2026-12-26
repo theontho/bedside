@@ -191,8 +191,10 @@ pub fn parse_key(b: &[u8]) -> (Key<'_>, usize) {
                 match b[i] {
                     0x07 => return (Key::Osc(&b[2..i]), i + 1),
                     0x1b if i + 1 < b.len() => {
-                        let n = if b[i + 1] == b'\\' { i + 2 } else { i + 1 };
-                        return (Key::Osc(&b[2..i]), n);
+                        if b[i + 1] == b'\\' {
+                            return (Key::Osc(&b[2..i]), i + 2);
+                        }
+                        return (Key::Ignored, i);
                     }
                     0x1b => break,
                     _ => i += 1,
@@ -650,5 +652,25 @@ mod tests {
         assert_eq!(h2.items.len(), 1);
         assert_eq!(h2.at(3, 1), Some(Act::Procs));
         assert_eq!(h2.at(3, 2), None);
+    }
+
+    #[test]
+    fn unterminated_osc_preserves_following_escape_sequence() {
+        // TUI-061: an unterminated OSC followed by CSI Up or Alt+q must not eat the next ESC
+        let buf = b"\x1b]foo\x1b[A";
+        let (k1, n1) = parse_key(buf);
+        assert!(matches!(k1, Key::Ignored));
+        assert_eq!(n1, 5);
+        let (k2, n2) = parse_key(&buf[n1..]);
+        assert!(matches!(k2, Key::Csi { params: b"", fin: b'A' }));
+        assert_eq!(n2, 3);
+
+        let alt_q = b"\x1b]bar\x1bq";
+        let (k1, n1) = parse_key(alt_q);
+        assert!(matches!(k1, Key::Ignored));
+        assert_eq!(n1, 5);
+        let (k2, n2) = parse_key(&alt_q[n1..]);
+        assert!(matches!(k2, Key::Ignored));
+        assert_eq!(n2, 2);
     }
 }

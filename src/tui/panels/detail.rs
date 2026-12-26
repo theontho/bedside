@@ -269,18 +269,16 @@ pub(super) fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail, 
         }
     }
     // Line 2: full command line (when privacy == 0)
-    if g.r.h >= 3 {
-        let hidden;
-        let cmd = if cx.privacy > 0 {
-            hidden = sf!(96, "{name} (arguments hidden by privacy mode)");
-            &*hidden
-        } else if !row.args.is_empty() {
-            &row.args
-        } else {
-            name
-        };
-        g.text(s, 0, 2, &cut_ellip(cmd, w), cx.inactive());
-    }
+    let hidden;
+    let cmd = if cx.privacy > 0 {
+        hidden = sf!(96, "{name} (arguments hidden by privacy mode)");
+        &*hidden
+    } else if !row.args.is_empty() {
+        &row.args
+    } else {
+        name
+    };
+    g.text(s, 0, 2, &cut_ellip(cmd, w), cx.inactive());
     let mut y = 3;
     if g.r.h >= 6 {
         // totals since the process started
@@ -300,8 +298,7 @@ pub(super) fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail, 
             None => "open files, sockets and nice: local host only".to_string(),
         };
         let il_parts: Vec<&str> = il.split(" · ").collect();
-        let il_fit = if il_parts.len() > 1 { join_fit(&il_parts, " · ", w) } else { cut_ellip(&il, w).into_owned() };
-        g.text(s, 0, y, &il_fit, cx.gtext());
+        g.text(s, 0, y, &join_fit(&il_parts, " · ", w), cx.gtext());
         y += 1;
     }
     if g.r.h > y + 1 && !d.ports.is_empty() {
@@ -312,8 +309,7 @@ pub(super) fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail, 
     if g.r.h > y + 1 && !d.extras.is_empty() {
         // GPU %, VRAM, and macOS Activity Monitor fields: 12-hour energy, sleep assertions
         let parts: Vec<&str> = d.extras.split(" · ").collect();
-        let fit = if parts.len() > 1 { join_fit(&parts, " · ", w) } else { cut_ellip(d.extras, w).into_owned() };
-        g.text(s, 0, y, &fit, PLAIN);
+        g.text(s, 0, y, &join_fit(&parts, " · ", w), PLAIN);
         y += 1;
     }
     if g.r.h > y {
@@ -410,13 +406,13 @@ pub(super) fn draw_group_detail(
             None => sf!(96, "{} {}", m.pid, mn),
         }
     };
-    let format_members_line = |prefix: &str, slice: &[&procs::Row], total_remaining_after: usize| -> (String, usize) {
+    let format_members_line = |prefix: &str, slice: &[&procs::Row]| -> (String, usize) {
         let mut out = String::from(prefix);
         let mut cur_w = ulen(prefix);
         let mut shown_cnt = 0usize;
         for (i, m) in slice.iter().enumerate() {
             let item = fmt_member(m);
-            let left_after = slice.len().saturating_sub(i + 1) + total_remaining_after;
+            let left_after = slice.len().saturating_sub(i + 1);
             let more_tag = if left_after > 0 { sf!(16, " (+{left_after})") } else { sf!(16, "") };
             let more_w = ulen(&more_tag);
             let sep = if shown_cnt > 0 { " · " } else { "" };
@@ -427,7 +423,9 @@ pub(super) fn draw_group_detail(
                     out.push_str(&item);
                     cur_w += ulen(&item);
                 } else {
-                    let cut_it = cut_ellip(&item, w.saturating_sub(cur_w));
+                    let avail = if budget >= 2 { budget } else { w.saturating_sub(cur_w) };
+                    let cut_it = cut_ellip(&item, avail);
+                    cur_w += ulen(&cut_it);
                     out.push_str(&cut_it);
                     shown_cnt += 1;
                     break;
@@ -442,7 +440,7 @@ pub(super) fn draw_group_detail(
                 break;
             }
         }
-        let hidden = slice.len().saturating_sub(shown_cnt) + total_remaining_after;
+        let hidden = slice.len().saturating_sub(shown_cnt);
         if hidden > 0 {
             let more = sf!(16, " (+{hidden})");
             if cur_w + ulen(&more) <= w {
@@ -453,12 +451,8 @@ pub(super) fn draw_group_detail(
     };
 
     // Line 2: top member PIDs
-    let mut members_shown = 0usize;
-    if g.r.h >= 3 {
-        let (line, n) = format_members_line("pids: ", &grp.members, 0);
-        members_shown = n;
-        g.text(s, 0, 2, &cut_ellip(&line, w), cx.inactive());
-    }
+    let (line, members_shown) = format_members_line("pids: ", &grp.members);
+    g.text(s, 0, 2, &cut_ellip(&line, w), cx.inactive());
     let mut y = 3;
     if g.r.h >= 6 {
         let p_time = sf!(24, "TIME+ {}", row.time.map_or_else(|| sf!(16, "-"), fmt_time));
@@ -471,7 +465,7 @@ pub(super) fn draw_group_detail(
         g.text(s, 0, y, &l, PLAIN);
         y += 1;
         if members_shown < grp.members.len() {
-            let (line, _) = format_members_line("more: ", &grp.members[members_shown..], 0);
+            let (line, _) = format_members_line("more: ", &grp.members[members_shown..]);
             g.text(s, 0, y, &cut_ellip(&line, w), cx.gtext());
         } else {
             let kind = if grp.id.is_cgroup { "cgroup" } else { "program" };
@@ -485,8 +479,7 @@ pub(super) fn draw_group_detail(
     }
     if g.r.h > y + 1 && !extras.is_empty() {
         let parts: Vec<&str> = extras.split(" · ").collect();
-        let fit = if parts.len() > 1 { join_fit(&parts, " · ", w) } else { cut_ellip(extras, w).into_owned() };
-        g.text(s, 0, y, &fit, PLAIN);
+        g.text(s, 0, y, &join_fit(&parts, " · ", w), PLAIN);
         y += 1;
     }
     if g.r.h > y {

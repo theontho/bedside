@@ -243,9 +243,8 @@ fn detail_card_shows_totals_inspector_and_prompts() {
     st.pv.selected_pid = Some(me);
     st.pv.detail = true;
     st.draw(&mut s);
-    let dump = |s: &Screen| (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n");
-    assert!(screen_has(&s, "TIME+ 1:23.50"), "{}", dump(&s));
-    assert!(screen_has(&s, if sys::IS_WINDOWS { " handles" } else { "fds (" }), "{}", dump(&s));
+    assert!(screen_has(&s, "TIME+ 1:23.50"), "{}", frame_text(&s));
+    assert!(screen_has(&s, if sys::IS_WINDOWS { " handles" } else { "fds (" }), "{}", frame_text(&s));
     assert!(hit_of(&st, Act::Key(b'X')).is_some());
     st.on_keys(b"X");
     st.draw(&mut s);
@@ -474,11 +473,9 @@ fn ports_view_and_detail_card_ports_keys() {
     assert!(!st.want_ports());
 }
 
-#[test]
-fn fleet_hover_interactions_scroll_clear_click_privacy_and_noop_redraw() {
-    let cfg = Config::default();
+fn fleet_hover_state(cfg: &Config) -> State<'_> {
     let hosts: Vec<Host> = (0..4).map(|i| Host { name: format!("node-{i}"), addr: format!("127.0.0.1:{}", 9000 + i), ..Default::default() }).collect();
-    let mut st = State::new(&cfg);
+    let mut st = State::new(cfg);
     st.hosts = hosts;
     st.build = crate::sys::Build { dev: true, label: "feat/hover", bar: "feat/hover - abc1234", ..crate::sys::BUILD };
     let now = sys::now();
@@ -489,6 +486,13 @@ fn fleet_hover_interactions_scroll_clear_click_privacy_and_noop_redraw() {
     }
     st.fleet = Some(Box::new(fl));
     st.view = View::Fleet;
+    st
+}
+
+#[test]
+fn fleet_hover_motion_scroll_and_esc_clear() {
+    let cfg = Config::default();
+    let mut st = fleet_hover_state(&cfg);
 
     // Mobile-card viewport (50x26, with touch dock + dev bar) scrolls 4 cards (1 card per screen,
     // full mirrored CPU/GPU main graph on each card)!
@@ -502,13 +506,13 @@ fn fleet_hover_interactions_scroll_clear_click_privacy_and_noop_redraw() {
     assert!(z0.y >= 1, "dev bar must shift Fleet graph zones down by 1 row");
     assert!(st.graphs.items.iter().all(|z| z.kind != GraphKind::FleetCard(3)), "host 3 must be scrolled off-screen initially");
 
-    // 1. Moving outside all Fleet graphs when not hovered triggers NO redraw.
+    // Moving outside all Fleet graphs when not hovered triggers NO redraw.
     assert!(!st.on_keys(b"\x1b[<35;1;1M")); // dev bar row 0
     assert_eq!(st.hover, None);
     assert!(!st.on_keys(format!("\x1b[<35;1;{}M", s.h).as_bytes())); // footer row
     assert_eq!(st.hover, None);
 
-    // 2. Moving onto Host 0 graph triggers redraw; moving vertically in same column is a no-op!
+    // Moving onto Host 0 graph triggers redraw; moving vertically in same column is a no-op!
     let col = z0.w / 2;
     let mx = z0.x + col + 1;
     let my1 = z0.y + 1;
@@ -519,12 +523,12 @@ fn fleet_hover_interactions_scroll_clear_click_privacy_and_noop_redraw() {
     assert!(st.on_keys(format!("\x1b[<35;{};{my1}M", mx + 1).as_bytes()));
     assert_eq!(st.hover, Some(GraphHover { kind: GraphKind::FleetCard(0), col: col + 1 }));
 
-    // 3. Leaving all graphs clears hover cleanly (and moving again outside is a no-op).
+    // Leaving all graphs clears hover cleanly (and moving again outside is a no-op).
     assert!(st.on_keys(b"\x1b[<35;1;1M"));
     assert_eq!(st.hover, None);
     assert!(!st.on_keys(b"\x1b[<35;2;1M"));
 
-    // 4. Wheel scroll scrolls Fleet cards AND clears stale hover; newly scrolled-in card is pixel-accurate!
+    // Wheel scroll scrolls Fleet cards AND clears stale hover; newly scrolled-in card is pixel-accurate!
     assert!(st.on_keys(format!("\x1b[<35;{mx};{my1}M").as_bytes()));
     assert!(st.hover.is_some());
     assert!(st.on_keys(b"\x1b[<65;10;5M"), "wheel down scrolls Fleet cards");
@@ -538,16 +542,26 @@ fn fleet_hover_interactions_scroll_clear_click_privacy_and_noop_redraw() {
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let scrolled_txt: String = (0..s.h).map(|y| fleet::tests::screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+    let scrolled_txt = frame_text(&s);
     let expect_cpu = format!("CPU {:.0}%", 20.0 + scrolled_first as f64 * 15.0);
     assert!(scrolled_txt.contains("┆ ") && scrolled_txt.contains(&expect_cpu), "scrolled Fleet card hover expected {expect_cpu}:\n{scrolled_txt}");
 
-    // 5. Esc clears Fleet hover.
+    // Esc clears Fleet hover.
     assert!(st.on_esc());
     assert_eq!(st.hover, None);
+}
 
-    // 6. View-mode switches (`v` cards <-> table, `e` periods) and `?` modal clear hover.
-    assert!(st.on_keys(format!("\x1b[<35;{};{}M", vis_z.x + 1, vis_z.y + 1).as_bytes()));
+#[test]
+fn fleet_hover_clears_on_view_switches_privacy_and_help_modal() {
+    let cfg = Config::default();
+    let mut st = fleet_hover_state(&cfg);
+    let mut s = Screen::default();
+    s.resize(130, 14);
+    st.draw(&mut s);
+
+    // Period view switch clears hover and has no graphs.
+    let z0 = st.graphs.items.iter().copied().find(|z| matches!(z.kind, GraphKind::FleetCard(_))).expect("card graph");
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", z0.x + 1, z0.y + 1).as_bytes()));
     assert!(st.hover.is_some());
     assert!(st.on_keys(b"e"), "switch to period view");
     assert_eq!(st.hover, None);
@@ -556,14 +570,12 @@ fn fleet_hover_interactions_scroll_clear_click_privacy_and_noop_redraw() {
     assert!(st.on_keys(b"e"), "back to cards");
 
     // Switch to table view (`v`) on a wide screen with `cpu history` sparklines.
-    s.resize(130, 14);
     st.draw(&mut s);
     let tz_card = st.graphs.items.iter().copied().find(|z| matches!(z.kind, GraphKind::FleetCard(_))).expect("card graph before v");
     assert!(st.on_keys(format!("\x1b[<35;{};{}M", tz_card.x + 1, tz_card.y + 1).as_bytes()));
     assert!(st.hover.is_some());
     assert!(st.on_keys(b"v"));
     assert_eq!(st.hover, None, "`v` layout switch must clear hover");
-    // Ensure table mode is active (`v` from Cards goes to Auto; press `v` again if Auto picked Cards).
     st.draw(&mut s);
     if !st.fleet.as_ref().unwrap().table_on {
         assert!(st.on_keys(b"v"));
@@ -577,7 +589,7 @@ fn fleet_hover_interactions_scroll_clear_click_privacy_and_noop_redraw() {
     assert!(st.on_keys(b"p"));
     assert_eq!(st.privacy, 1);
     st.draw(&mut s);
-    let priv_txt: String = (0..s.h).map(|y| fleet::tests::screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+    let priv_txt = frame_text(&s);
     assert!(priv_txt.contains("host 1") && !priv_txt.contains("gpu-box"), "privacy mode in Fleet table hover:\n{priv_txt}");
     assert!(st.on_keys(b"pp")); // cycle back to privacy 0
     assert_eq!(st.privacy, 0);
@@ -590,10 +602,13 @@ fn fleet_hover_interactions_scroll_clear_click_privacy_and_noop_redraw() {
     assert_eq!(st.hover, None);
     assert!(st.on_keys(b"?"));
     assert!(st.overlay != Overlay::Help);
+}
 
-    // 7. Clicking a hovered Fleet card still opens that host and clears hover.
-    st.fleet.as_mut().unwrap().layout = fleet::table::Layout::Cards;
-    st.fleet.as_mut().unwrap().scroll = 0;
+#[test]
+fn fleet_hover_click_on_hovered_card_opens_host() {
+    let cfg = Config::default();
+    let mut st = fleet_hover_state(&cfg);
+    let mut s = Screen::default();
     s.resize(160, 26);
     st.draw(&mut s);
     let card1 = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(1)).expect("host 1 card graph");
@@ -701,17 +716,8 @@ fn solo_panel_zoom_works_for_every_panel_and_preserves_panel_toggles() {
     fake_panels(&mut st);
     let saved_toggles = st.panel_show;
 
-    let draw_at = |st: &mut State, w: usize, h: usize| {
-        let mut s = Screen::default();
-        s.resize(w, h);
-        s.clipped = 0;
-        st.draw(&mut s);
-        assert_eq!(s.clipped, 0, "clipped at {w}x{h} focus={:?}", st.focus_panel);
-        (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
-    };
-
     // Click `⁶proc` title tag on dashboard to zoom full-screen
-    let _dash = draw_at(&mut st, 160, 40);
+    let _dash = draw_txt(&mut st, 160, 40);
     let proc_hit = hit_of(&st, Act::FocusPanel(btop::BOX_PROCS)).expect("proc title hit");
     let mut s = Screen::default();
     s.resize(160, 40);
@@ -733,7 +739,7 @@ fn solo_panel_zoom_works_for_every_panel_and_preserves_panel_toggles() {
         assert!(st.on_keys(&[k]), "key {}", k as char);
         assert_eq!(st.focus_panel, Some(expected));
         for (w, h) in [(160, 40), (90, 24), (44, 36)] {
-            let txt = draw_at(&mut st, w, h);
+            let txt = draw_txt(&mut st, w, h);
             assert!(txt.contains(btop::BOX_NAMES[expected]), "panel {} missing at {w}x{h}", btop::BOX_NAMES[expected]);
         }
     }
@@ -762,15 +768,6 @@ fn solo_sensors_scrolls_filters_sorts_and_respects_privacy() {
     }
     payload.push_str("fans\tSystem Fan\trpm\t1800\t5000\n");
     st.pv.on_sensors(payload.as_bytes());
-
-    let draw_txt = |st: &mut State, w: usize, h: usize| {
-        let mut s = Screen::default();
-        s.resize(w, h);
-        s.clipped = 0;
-        st.draw(&mut s);
-        assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
-        (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
-    };
 
     // Zoom into `⁷sensors`
     assert!(st.on_keys(b"M") && st.on_keys(b"7"));
@@ -815,15 +812,6 @@ fn solo_panel_review_edge_cases_mobile_filter_menu_and_unavailable_host() {
     let mut st = fake_state(&cfg, true);
     fake_panels(&mut st);
     st.pv.on_sensors(b"t=1\n\ncpu\tCPU Die\tC\t52.0\t-\nfans\tSystem Fan\trpm\t1800\t5000\n");
-
-    let draw_txt = |st: &mut State, w: usize, h: usize| {
-        let mut s = Screen::default();
-        s.resize(w, h);
-        s.clipped = 0;
-        st.draw(&mut s);
-        assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
-        (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
-    };
 
     // 1) Narrow 44x36 phone: live `/fan▏` prompt stays visible over the touch dock while typing,
     // and `/fan` stays visible in the top border after pressing Enter.
@@ -889,15 +877,6 @@ fn solo_sensors_groups_and_simple_detailed_mode() {
     );
     st.pv.on_sensors(payload.as_bytes());
 
-    let draw_txt = |st: &mut State, w: usize, h: usize| {
-        let mut s = Screen::default();
-        s.resize(w, h);
-        s.clipped = 0;
-        st.draw(&mut s);
-        assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
-        (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
-    };
-
     // Enter solo sensors: Simple mode hides repetitive buck/rail/zone/numbered-PMU noise
     // while keeping Peak/Total/Core/Fan sensors.
     assert!(st.on_keys(b"M") && st.on_keys(b"7"));
@@ -951,15 +930,6 @@ fn solo_cpu_net_and_proc_expanded_layouts() {
         first.gpu = Some(23.5);
         first.threads = 14;
     }
-
-    let draw_txt = |st: &mut State, w: usize, h: usize| {
-        let mut s = Screen::default();
-        s.resize(w, h);
-        s.clipped = 0;
-        st.draw(&mut s);
-        assert_eq!(s.clipped, 0, "clipped at {w}x{h} focus={:?}", st.focus_panel);
-        (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
-    };
 
     // 1) Solo `¹cpu`: telemetry strip renders cleanly at wide size and never clips when narrow
     assert!(st.on_keys(b"M") && st.on_keys(b"1"));
@@ -1037,15 +1007,6 @@ fn solo_net_ifaces_includes_vpn_virtual_non_overlapping_and_paged() {
     assert_eq!(der.rx, Some((1024.0 + 2048.0) * 1024.0));
     assert_eq!(der.tx, Some((512.0 + 256.0) * 1024.0));
 
-    let draw_rows = |st: &mut State, w: usize, h: usize| -> Vec<String> {
-        let mut s = Screen::default();
-        s.resize(w, h);
-        s.clipped = 0;
-        st.draw(&mut s);
-        assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
-        (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect()
-    };
-
     assert!(st.on_keys(b"M") && st.on_keys(b"4"));
 
     // 2) Non-overlapping columns at critical widths: box width 64 => tbl.r.w = 62,
@@ -1110,4 +1071,38 @@ fn solo_net_ifaces_includes_vpn_virtual_non_overlapping_and_paged() {
     st.privacy = 2;
     let p2_priv = draw_rows(&mut st, 90, 20).join("\n");
     assert!(p2_priv.contains("▸ nic8") && !p2_priv.contains("nic1"), "{p2_priv}");
+}
+
+/// TUI-078: Privacy level 1 in `draw_cgroups_box` must mask cgroup labels AND omit raw
+/// cgroup paths instead of printing `rrow.path` alongside `group 1`.
+#[test]
+fn cgroups_box_hides_raw_path_at_privacy_1() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, true);
+    fake_panels(&mut st);
+    let mut info = st.info.as_str().to_string();
+    info.push_str("cg.secret-db=/system.slice/docker-secret-db-99.scope\n");
+    st.info.set(info.as_bytes());
+    let mut names: Vec<(&str, u32)> = st.dir.names.iter().zip(&st.dir.scales).map(|(n, &sc)| (n.as_str(), sc)).collect();
+    names.extend([("cg.secret-db.cpu", 10), ("cg.secret-db.mem", 1)]);
+    let owned: Vec<(String, u32)> = names.into_iter().map(|(n, sc)| (n.to_string(), sc)).collect();
+    let old = st.dir.vals.clone();
+    st.dir.set_all(owned.iter().map(|(n, sc)| (n.as_str(), *sc)));
+    st.dir.vals[..old.len()].copy_from_slice(&old);
+    let ci = st.dir.names.iter().position(|n| n == "cg.secret-db.cpu").unwrap();
+    let mi = st.dir.names.iter().position(|n| n == "cg.secret-db.mem").unwrap();
+    st.dir.vals[ci] = 420;
+    st.dir.vals[mi] = 512;
+    st.tracks.sync(&st.dir.names);
+    st.pv.units_mode = true;
+    st.focus_panel = Some(btop::BOX_PROCS);
+
+    st.privacy = 0;
+    let p0 = draw_txt(&mut st, 120, 24);
+    assert!(p0.contains("secret-db") && p0.contains("/system.slice/docker-secret"), "privacy 0 should show cgroup path:\n{p0}");
+
+    st.privacy = 1;
+    let p1 = draw_txt(&mut st, 120, 24);
+    assert!(p1.contains("group 1"), "privacy 1 should show anonymized group label:\n{p1}");
+    assert!(!p1.contains("secret-db") && !p1.contains("/system.slice") && !p1.contains("docker-secret"), "privacy 1 leaked raw cgroup path:\n{p1}");
 }

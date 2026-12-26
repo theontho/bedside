@@ -224,14 +224,6 @@ pub(crate) fn draw(
     f.grid = g;
     f.scroll = g.first;
     let metas = group_meta(f, &order);
-    let vis: Vec<(GroupMeta, &FHost, Option<String>)> = order
-        .iter()
-        .enumerate()
-        .map(|(i, &hi)| {
-            let sib = (!f.hosts[hi].is_live()).then(|| f.sibling_online(hi)).flatten().map(|si| f.hosts[si].label(cx.privacy).into_owned());
-            (metas[i], &f.hosts[hi], sib)
-        })
-        .collect();
     let mut y = 0;
     for vi in 0..g.vis {
         let ri = g.first + vi;
@@ -241,8 +233,22 @@ pub(crate) fn draw(
         let mut x = 0;
         for ci in 0..in_row {
             let bw = s.w / in_row + usize::from(ci < s.w % in_row);
-            let (meta, h, ref sib) = vis[first + ci];
-            host_box(cx, s, Rect { x, y, w: bw, h: bh }, h, sib.as_deref(), meta, f.cursor == Some(h.idx), hover, hits.as_deref_mut(), graphs.as_deref_mut());
+            let slot = first + ci;
+            let hi = order[slot];
+            let h = &f.hosts[hi];
+            let sib = (!h.is_live()).then(|| f.sibling_online(hi)).flatten().map(|si| f.hosts[si].label(cx.privacy));
+            host_box(
+                cx,
+                s,
+                Rect { x, y, w: bw, h: bh },
+                h,
+                sib.as_deref(),
+                metas[slot],
+                f.cursor == Some(h.idx),
+                hover,
+                hits.as_deref_mut(),
+                graphs.as_deref_mut(),
+            );
             if let Some(ht) = hits.as_deref_mut() {
                 ht.add(x, y, bw, bh, Act::Host(h.idx));
             }

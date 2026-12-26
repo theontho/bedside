@@ -467,7 +467,10 @@ pub(super) fn import_into(text: &str, conf: &str, low_color: bool, p: Option<&Pa
     o.low_color |= low_color;
     let vals: Vec<_> = values(&o, &to).into_iter().zip(before).filter(|(new, old)| new != old).map(|(new, _)| new).collect();
     let text = set_options(text, &vals);
-    p.map_or_else(|| text.clone(), |p| set_palette(&text, p))
+    match p {
+        Some(p) => set_palette(&text, p),
+        None => text,
+    }
 }
 
 /// `bedside import-btop [--from PATH] [--theme NAME|PATH] [--config PATH] [--dry-run]`:

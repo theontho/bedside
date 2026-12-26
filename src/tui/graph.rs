@@ -85,11 +85,6 @@ fn mix(a: u8, b: u8, k: f64) -> u8 {
 /// btop's default cpu gradient: green → yellow → red.
 pub const DEFAULT_GRAD: Grad = Grad { s: Ink::rgb(0x77, 0xca, 0x9b), m: Ink::rgb(0xcb, 0xc0, 0x6c), e: Ink::rgb(0xdc, 0x4c, 0x4c) };
 
-#[cfg(test)]
-pub fn gradient(frac: f64) -> Ink {
-    DEFAULT_GRAD.at(frac)
-}
-
 /// Background of graph areas (opt-in): a dim grey.
 pub const BG: Ink = Ink::rgb(0x24, 0x26, 0x2b);
 /// Unfilled meter cells (btop's default meter_bg).
@@ -215,8 +210,7 @@ pub fn draw(s: &mut Screen, x: usize, y: usize, w: usize, h: usize, src: &dyn Sr
         for cx in 0..w {
             let v = src.at(w, cx);
             let lv = level_n(v, o.top, h * per_row);
-            let val_fg =
-                if o.color == ColorBy::Value && lv > 0 { o.grad.at(if o.top > 0.0 { v.unwrap_or(0.0) as f64 / o.top } else { 0.0 }) } else { Ink::Default };
+            let val_fg = if o.color == ColorBy::Value && lv > 0 { o.grad.at(v.unwrap_or(0.0) as f64 / o.top) } else { Ink::Default };
             for r in 0..h {
                 let base = if o.dir == Dir::Up { (h - 1 - r) * per_row } else { r * per_row };
                 let f = lv.saturating_sub(base).min(per_row);
@@ -256,7 +250,7 @@ pub fn draw(s: &mut Screen, x: usize, y: usize, w: usize, h: usize, src: &dyn Sr
         let lr = level(vr, o.top, h);
         let val_fg = if o.color == ColorBy::Value && (ll > 0 || lr > 0) {
             let vmax = (vl.unwrap_or(0.0) as f64).max(vr.unwrap_or(0.0) as f64);
-            o.grad.at(if o.top > 0.0 { vmax / o.top } else { 0.0 })
+            o.grad.at(vmax / o.top)
         } else {
             Ink::Default
         };
@@ -398,16 +392,16 @@ mod tests {
 
     #[test]
     fn gradient_endpoints_and_quantization() {
-        let (r0, g0, _) = gradient(0.0).rgb8();
-        let (r1, g1, _) = gradient(1.0).rgb8();
+        let (r0, g0, _) = DEFAULT_GRAD.at(0.0).rgb8();
+        let (r1, g1, _) = DEFAULT_GRAD.at(1.0).rgb8();
         assert!(g0 > r0 && r1 > g1);
-        let (r, g, _) = gradient(0.5).rgb8();
+        let (r, g, _) = DEFAULT_GRAD.at(0.5).rgb8();
         assert!(r > 0xc0 && g >= 0xc0);
-        assert_eq!(gradient(0.5001), gradient(0.5));
-        assert_eq!(gradient(0.0), Ink::rgb(0x77, 0xca, 0x9b));
-        assert_eq!(gradient(0.5), Ink::rgb(0xcb, 0xc0, 0x6c));
-        assert_eq!(gradient(-3.0), gradient(0.0));
-        assert_eq!(gradient(7.0), gradient(1.0));
+        assert_eq!(DEFAULT_GRAD.at(0.5001), DEFAULT_GRAD.at(0.5));
+        assert_eq!(DEFAULT_GRAD.at(0.0), Ink::rgb(0x77, 0xca, 0x9b));
+        assert_eq!(DEFAULT_GRAD.at(0.5), Ink::rgb(0xcb, 0xc0, 0x6c));
+        assert_eq!(DEFAULT_GRAD.at(-3.0), DEFAULT_GRAD.at(0.0));
+        assert_eq!(DEFAULT_GRAD.at(7.0), DEFAULT_GRAD.at(1.0));
     }
 
     #[test]

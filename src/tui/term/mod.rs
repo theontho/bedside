@@ -258,10 +258,10 @@ impl Screen {
     pub fn text(&mut self, x: usize, y: usize, s: &str, st: Style, maxw: usize) -> usize {
         let mut n = 0;
         for ch in s.chars() {
-            if n >= maxw {
-                break;
-            }
             if (ch as u32) < 0x7f {
+                if n >= maxw {
+                    break;
+                }
                 self.put(x + n, y, ch, st);
                 n += 1;
                 continue;
@@ -273,10 +273,16 @@ impl Screen {
                     }
                 }
                 1 => {
+                    if n >= maxw {
+                        break;
+                    }
                     self.put(x + n, y, ch, st);
                     n += 1;
                 }
                 _ => {
+                    if n >= maxw {
+                        break;
+                    }
                     if n + 2 > maxw || x + n + 2 > self.w {
                         self.put(x + n, y, '…', st);
                         n += 1;
@@ -397,8 +403,9 @@ impl Screen {
         }
     }
 
-    #[inline]
-    fn sgr_tc(out: &mut Vec<u8>, st: Style, truecolor: bool, low_color: bool) {
+    pub fn sgr(out: &mut Vec<u8>, st: Style) {
+        let truecolor = TRUECOLOR.load(Ordering::Relaxed);
+        let low_color = LOW_COLOR.load(Ordering::Relaxed);
         out.extend_from_slice(b"\x1b[0");
         if st.bold {
             out.extend_from_slice(b";1");
@@ -409,10 +416,6 @@ impl Screen {
         Self::ink_sgr(out, st.fg, false, truecolor, low_color);
         Self::ink_sgr(out, st.bg, true, truecolor, low_color);
         out.push(b'm');
-    }
-
-    pub fn sgr(out: &mut Vec<u8>, st: Style) {
-        Self::sgr_tc(out, st, TRUECOLOR.load(Ordering::Relaxed), LOW_COLOR.load(Ordering::Relaxed));
     }
 
     /// The SGR sequence from style `cur` to `to`: only what differs.
@@ -505,7 +508,7 @@ impl Screen {
                     Self::sgr_diff(&mut o, cur, st, truecolor, low_color);
                     cur = st;
                 }
-                if b.ch == ' ' && WIN_FILL && b.st.bg != Ink::Default {
+                if b.ch == ' ' && WIN_FILL && st.bg != Ink::Default {
                     // Windows' console host skips plain spaces it thinks are
                     // blank and clears with erase sequences, which terminals
                     // without "background colour erase" (bce) leave in their
@@ -949,6 +952,13 @@ mod tests {
             assert_eq!(row.trim_end(), want);
         }
         assert_eq!(compose('\u{30c3}', '\u{3099}'), None, "small tsu has no voiced form");
+        // TUI-096: trailing combining marks still compose when maxw equals exact display width
+        for (text, maxw, want) in [("Cafe\u{301}", 4, "Café"), ("\u{304b}\u{3099}", 2, "が"), ("\u{1112}\u{1161}\u{11ab}", 2, "한")] {
+            s.clear();
+            assert_eq!(s.text(0, 0, text, Style::PLAIN, maxw), maxw);
+            let row: String = s.back.iter().map(|c| c.ch).filter(|&c| c != WIDE_TAIL).collect();
+            assert_eq!(row.trim_end(), want, "{text:?} at maxw={maxw}");
+        }
         for (_, pairs) in COMPOSED.iter().chain(&COMPOSED_LOW) {
             assert_eq!(pairs.chars().count() % 2, 0, "{pairs}");
             assert!(pairs.chars().all(|c| char_width(c) == 1), "{pairs}");

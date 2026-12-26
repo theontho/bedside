@@ -150,7 +150,10 @@ fn draw_sensors_compact(s: &mut Screen, r: Rect, in_: Reg, ents: &[Reading], spa
         let col_i = gi / in_.r.h;
         let g = col_reg(col_i);
         let y = gi % in_.r.h;
-        let best = by_urgency(&ents[sp.first..sp.first + sp.n]).first().map(|i| sp.first + i).filter(|&e| ents[e].number().is_some());
+        let best = by_urgency(&ents[sp.first..sp.first + sp.n])
+            .into_iter()
+            .map(|i| sp.first + i)
+            .find(|&e| ents[e].number().is_some() || ents[e].text().is_some_and(is_drive_warn));
         let val = best.map(|e| (unit_text(cx, &ents[e]), value_style(cx, &ents[e])));
         let vw = val.as_ref().map_or(0, |(v, _)| ulen(v).min(g.r.w));
         let name_room = g.r.w.saturating_sub(vw + usize::from(vw > 0));
@@ -681,17 +684,16 @@ fn sensors_box_solo(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
         }
     }
     st.pv.sensor_groups = group_pills.iter().map(|(g, _)| g.clone()).collect();
-    let active_group = st.pv.sensor_group.clone().filter(|g| group_pills.iter().any(|(pg, _)| pg == g));
-    st.pv.sensor_group = active_group.clone();
+    st.pv.sensor_group = st.pv.sensor_group.take().filter(|g| group_pills.iter().any(|(pg, _)| pg == g));
     let ents = &st.pv.ents;
     let total_all = ents.len();
-    let (lines, total_matched) = build_solo_sensor_lines(ents, active_group.as_deref(), &needle, show_all, sort, cx.privacy);
+    let (lines, total_matched) = build_solo_sensor_lines(ents, st.pv.sensor_group.as_deref(), &needle, show_all, sort, cx.privacy);
 
     draw_solo_sensor_border_tags(cx, s, r, col, &mut st.hits, &st.pv.sensor_filter, sort, detailed, hidden_detailed, total_matched, total_all);
 
     let show_pills = group_pills.len() > 1 && in_.r.h >= 4;
     if show_pills {
-        draw_solo_sensor_pills(cx, s, in_, &mut st.hits, &group_pills, visible_total, active_group.as_deref());
+        draw_solo_sensor_pills(cx, s, in_, &mut st.hits, &group_pills, visible_total, st.pv.sensor_group.as_deref());
     }
 
     let pill_h = usize::from(show_pills);

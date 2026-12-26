@@ -50,6 +50,21 @@ impl View {
         self.sel_host = Some(rows[self.sel].idx);
     }
 
+    fn sync_scroll(&mut self, len: usize) {
+        let room = self.scroll.room();
+        if room == 0 {
+            return;
+        }
+        let max = len.saturating_sub(room);
+        let mut first = self.scroll.first.min(max);
+        if self.sel < first {
+            first = self.sel;
+        } else if self.sel >= first + room {
+            first = self.sel + 1 - room;
+        }
+        self.scroll.first = first;
+    }
+
     pub(crate) fn select(&mut self, delta: isize, rows: &[RowInfo]) {
         if rows.is_empty() {
             self.sel = 0;
@@ -58,9 +73,9 @@ impl View {
         }
         self.sync_sel(rows);
         let len = rows.len();
-        let cur = self.sel.min(len - 1) as isize;
-        self.sel = (cur + delta).rem_euclid(len as isize) as usize;
+        self.sel = (self.sel as isize + delta).rem_euclid(len as isize) as usize;
         self.sel_host = Some(rows[self.sel].idx);
+        self.sync_scroll(len);
     }
 
     pub(crate) fn nav(&mut self, n: Nav, rows: &[RowInfo]) -> bool {
@@ -69,7 +84,7 @@ impl View {
         }
         self.sync_sel(rows);
         let len = rows.len();
-        let old = self.sel.min(len - 1);
+        let old = self.sel;
         let page = self.scroll.room().max(1);
         self.sel = match n {
             Nav::Up => old.saturating_sub(1),
@@ -80,6 +95,7 @@ impl View {
             Nav::End => len - 1,
         };
         self.sel_host = Some(rows[self.sel].idx);
+        self.sync_scroll(len);
         self.sel != old
     }
 }
@@ -234,7 +250,7 @@ fn layout_cols(w: usize, privacy: u8) -> Cols {
 /// Draw the centered `H` Hosts settings modal over `s`, registering click/tap
 /// hit targets on every remote host row so desktop and phone/Rex users can
 /// disconnect or reconnect with one click/tap.
-pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &mut Hits) {
+pub(crate) fn draw(v: &mut View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &mut Hits) {
     hits.clear();
     if s.w < 24 || s.h < 8 {
         return;
@@ -291,6 +307,7 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
     } else if list_h > 0 && sel >= first + list_h {
         first = sel + 1 - list_h;
     }
+    v.scroll.first = first;
 
     if rows.is_empty() && list_h > 0 {
         in_.text(s, 2, y0, "no remote hosts configured in [hosts]", Style { bg, ..cx.gtext() });
@@ -432,12 +449,15 @@ fn tail_fit(text: &str, room: usize) -> &str {
     let mut start = text.len();
     let mut acc = 0;
     for (idx, ch) in text.char_indices().rev() {
-        let cw = unicode_char_width(ch);
+        let cw = super::term::char_width(ch);
         if acc + cw > room {
             break;
         }
         acc += cw;
         start = idx;
+    }
+    while start < text.len() && text[start..].chars().next().is_some_and(|c| super::term::char_width(c) == 0) {
+        start += text[start..].chars().next().map_or(1, char::len_utf8);
     }
     &text[start..]
 }
@@ -550,11 +570,6 @@ fn fit_status(status: &str, room: usize) -> &str {
     cut(status, room)
 }
 
-fn unicode_char_width(c: char) -> usize {
-    let mut buf = [0u8; 4];
-    ulen(c.encode_utf8(&mut buf)).max(1)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,7 +676,7 @@ mod tests {
 
     #[test]
     fn standby_status_renders_unclipped_on_wide_and_medium_widths() {
-        let v = View::default();
+        let mut v = View::default();
         let rows = sample_rows();
         let cx = Ctx::DEFAULT;
 
@@ -670,7 +685,7 @@ mod tests {
             let mut s = Screen::default();
             s.resize(sw, sh);
             let mut hits = Hits::default();
-            draw(&v, &rows, &cx, &mut s, &mut hits);
+            draw(&mut v, &rows, &cx, &mut s, &mut hits);
             assert_eq!(s.clipped, 0, "{sw}x{sh}");
             let out = screen_lines(&s).join("\n");
             assert!(out.contains("Address"), "{sw}x{sh}:\n{out}");
@@ -689,7 +704,7 @@ mod tests {
             let mut s = Screen::default();
             s.resize(80, 24);
             let mut hits = Hits::default();
-            draw(&v, &rows, &cx, &mut s, &mut hits);
+            draw(&mut v, &rows, &cx, &mut s, &mut hits);
             assert_eq!(s.clipped, 0, "80x24");
             let out = screen_lines(&s).join("\n");
             assert!(out.contains("Address"), "80x24:\n{out}");
@@ -705,7 +720,7 @@ mod tests {
             let mut s = Screen::default();
             s.resize(sw, sh);
             let mut hits = Hits::default();
-            draw(&v, &rows, &cx, &mut s, &mut hits);
+            draw(&mut v, &rows, &cx, &mut s, &mut hits);
             assert_eq!(s.clipped, 0, "{sw}x{sh}");
             let out = screen_lines(&s).join("\n");
             assert!(!out.contains("Address"), "{sw}x{sh}:\n{out}");
@@ -732,7 +747,7 @@ mod tests {
         let mut s = Screen::default();
         s.resize(104, 24);
         let mut hits = Hits::default();
-        draw(&View { sel: 1, ..View::default() }, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
+        draw(&mut View { sel: 1, ..View::default() }, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
         assert_eq!(s.clipped, 0);
         let out = screen_lines(&s).join("\n");
         assert!(out.contains("┌ ubu-box [ws · 3 OS]"), "{out}");
@@ -747,7 +762,7 @@ mod tests {
         v_scroll.scroll.first = 2;
         s.resize(100, 9);
         s.clear();
-        draw(&v_scroll, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
+        draw(&mut v_scroll, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
         assert_eq!(s.clipped, 0);
         let scrolled = screen_lines(&s).join("\n");
         assert!(scrolled.contains("├ arch-box [ws · 3 OS]"), "scrolled split cluster keeps badge:\n{scrolled}");
@@ -766,7 +781,7 @@ mod tests {
             s.resize(100, 24);
             s.clear();
             let priv_cx = Ctx { privacy, ..Ctx::DEFAULT };
-            draw(&View::default(), &priv_rows, &priv_cx, &mut s, &mut hits);
+            draw(&mut View::default(), &priv_rows, &priv_cx, &mut s, &mut hits);
             assert_eq!(s.clipped, 0);
             let pout = screen_lines(&s).join("\n");
             assert!(!pout.contains("ws") && !pout.contains("lone-hw") && !pout.contains("Address"), "privacy {privacy} leaked:\n{pout}");
@@ -779,7 +794,7 @@ mod tests {
 
     #[test]
     fn narrow_and_privacy_layouts_do_not_overlap() {
-        let v = View::default();
+        let mut v = View::default();
         let rows = sample_rows();
 
         // Narrow/mobile widths stay clean, clipped == 0, and preserve column separation.
@@ -787,7 +802,7 @@ mod tests {
             let mut s = Screen::default();
             s.resize(sw, sh);
             let mut hits = Hits::default();
-            draw(&v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
+            draw(&mut v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
             assert_eq!(s.clipped, 0, "{sw}x{sh}");
             let out = screen_lines(&s).join("\n");
             assert!(out.contains("Host"), "{sw}x{sh}:\n{out}");
@@ -801,7 +816,7 @@ mod tests {
         s.resize(100, 24);
         let mut hits = Hits::default();
         let priv_cx = Ctx { privacy: 1, ..Ctx::DEFAULT };
-        draw(&v, &rows, &priv_cx, &mut s, &mut hits);
+        draw(&mut v, &rows, &priv_cx, &mut s, &mut hits);
         assert_eq!(s.clipped, 0);
         let out = screen_lines(&s).join("\n");
         assert!(!out.contains("Address"), "{out}");
@@ -819,14 +834,14 @@ mod tests {
             mac.status = "live (!HELPER)".into();
             mac.warn = true;
         }
-        let v = View::default();
+        let mut v = View::default();
 
         // Wide & medium widths show `m group` footer hint and render `live (!HELPER)` unclipped.
         for (sw, sh) in [(100, 24), (56, 20)] {
             let mut s = Screen::default();
             s.resize(sw, sh);
             let mut hits = Hits::default();
-            draw(&v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
+            draw(&mut v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
             assert_eq!(s.clipped, 0, "{sw}x{sh}");
             let out = screen_lines(&s).join("\n");
             assert!(out.contains("m group"), "missing m group footer at {sw}x{sh}:\n{out}");
@@ -840,18 +855,18 @@ mod tests {
             let mut s = Screen::default();
             s.resize(36, 16);
             let mut hits = Hits::default();
-            draw(&v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
+            draw(&mut v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
             assert_eq!(s.clipped, 0);
             let out = screen_lines(&s).join("\n");
             assert!(!out.contains("m group"), "very narrow footer omits m group:\n{out}");
         }
 
         // Edit mode draws inline prompt + edit footer, disables row toggle hits, and hides raw draft at privacy >= 1.
-        let v_edit = View { sel: 1, sel_host: Some(1), edit_machine: Some((1, "secret-box".into())), ..View::default() };
+        let mut v_edit = View { sel: 1, sel_host: Some(1), edit_machine: Some((1, "secret-box".into())), ..View::default() };
         let mut s = Screen::default();
         s.resize(84, 20);
         let mut hits = Hits::default();
-        draw(&v_edit, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
+        draw(&mut v_edit, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
         assert_eq!(s.clipped, 0);
         let edit_out = screen_lines(&s).join("\n");
         assert!(edit_out.contains("group (lin-minipc): secret-box▏"), "{edit_out}");
@@ -860,7 +875,7 @@ mod tests {
 
         s.clear();
         hits.clear();
-        draw(&v_edit, &rows, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, &mut hits);
+        draw(&mut v_edit, &rows, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, &mut hits);
         assert_eq!(s.clipped, 0);
         let priv_edit = screen_lines(&s).join("\n");
         assert!(!priv_edit.contains("secret-box"), "privacy >= 1 must never render raw draft:\n{priv_edit}");
@@ -871,12 +886,12 @@ mod tests {
             row(0, "local", "/tmp/bedside.sock", "", "local", false, true, true),
             row(1, "production-windows-workstation", "100.64.0.10:7777", "", "live", false, false, true),
         ];
-        let v_long = View { sel: 1, sel_host: Some(1), edit_machine: Some((1, "gpu-box".into())), ..View::default() };
+        let mut v_long = View { sel: 1, sel_host: Some(1), edit_machine: Some((1, "gpu-box".into())), ..View::default() };
         for (sw, sh) in [(36, 16), (24, 14)] {
             let mut ns = Screen::default();
             ns.resize(sw, sh);
             let mut nhits = Hits::default();
-            draw(&v_long, &long_rows, &Ctx::DEFAULT, &mut ns, &mut nhits);
+            draw(&mut v_long, &long_rows, &Ctx::DEFAULT, &mut ns, &mut nhits);
             assert_eq!(ns.clipped, 0, "{sw}x{sh}");
             let nout = screen_lines(&ns).join("\n");
             assert!(nout.contains("gpu-box▏"), "draft + cursor must stay visible with long hostname at {sw}x{sh}:\n{nout}");
@@ -902,12 +917,12 @@ mod tests {
         assert_eq!(rows[2].cluster, ClusterPos::Last);
 
         let cx = Ctx::DEFAULT;
-        let v = View::default();
+        let mut v = View::default();
         for (sw, sh, expect) in [(100, 24, "live (!DISK)"), (56, 20, "live (!DISK)"), (32, 16, "!DISK"), (24, 12, "!DISK")] {
             let mut s = Screen::default();
             s.resize(sw, sh);
             let mut hits = Hits::default();
-            draw(&v, &rows, &cx, &mut s, &mut hits);
+            draw(&mut v, &rows, &cx, &mut s, &mut hits);
             assert_eq!(s.clipped, 0, "{sw}x{sh}");
             let out = screen_lines(&s).join("\n");
             assert!(out.contains(expect), "missing {expect} at {sw}x{sh}:\n{out}");
@@ -955,5 +970,32 @@ mod tests {
             let s = tail_fit(cjk, room);
             assert!(ulen(s) <= room, "room={room} produced {s:?} (width {})", ulen(s));
         }
+        // TUI-059: combining marks stay attached to their base character and never orphan at start
+        assert_eq!(tail_fit("ae\u{0301}", 1), "e\u{0301}");
+        assert_eq!(tail_fit("ae\u{0301}x", 1), "x");
+        assert_eq!(tail_fit("ae\u{0301}x", 2), "e\u{0301}x");
+    }
+
+    #[test]
+    fn hosts_scroll_first_persists_when_stepping_up() {
+        // TUI-057: scrolling past list_h updates scroll.first so pressing Up keeps the viewport steady
+        let rows: Vec<RowInfo> = (0..12).map(|i| row(i, &format!("h{i}"), "10.0.0.1:7777", "", "live", false, i == 0, true)).collect();
+        let mut v = View::default();
+        let mut s = Screen::default();
+        s.resize(80, 10); // list_h = 3
+        let mut hits = Hits::default();
+        draw(&mut v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
+        for _ in 0..6 {
+            v.select(1, &rows);
+            draw(&mut v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
+        }
+        assert_eq!(v.sel, 6);
+        let first_at_6 = v.scroll.first;
+        assert!(first_at_6 > 0);
+        // Stepping up by 1 must keep the viewport anchored instead of jumping upward with sel
+        v.select(-1, &rows);
+        draw(&mut v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
+        assert_eq!(v.sel, 5);
+        assert_eq!(v.scroll.first, first_at_6);
     }
 }

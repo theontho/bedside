@@ -230,15 +230,14 @@ impl Auto {
     pub fn drawn(&self, light: bool, background: bool) -> Theme {
         let mut t = self.theme(light);
         if !background {
-            let base = preset(if light { self.light } else { self.dark }).unwrap_or(DEFAULT_THEME);
             let keep = |k: &str| self.overrides.iter().any(|(o, _)| o == k);
             if !keep("main_bg") {
                 t.main_bg = Ink::Default;
             }
-            if !keep("main_fg") && t.main_fg == base.main_fg {
+            if !keep("main_fg") {
                 t.main_fg = Ink::Default;
             }
-            if !keep("title") && t.title == base.title {
+            if !keep("title") {
                 t.title = Ink::Default;
             }
         }

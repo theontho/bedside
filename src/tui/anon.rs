@@ -174,10 +174,18 @@ fn path_start(word: &str) -> Option<usize> {
         }
     }
     if let Some(h) = home()
-        && let Some(i) = word.find(h)
-        && word[i + h.len()..].chars().next().is_none_or(|c| c == '/' || c == '\\')
+        && !h.is_empty()
     {
-        see(i);
+        let step = h.chars().next().map_or(1, char::len_utf8);
+        let mut from = 0;
+        while let Some(k) = word[from..].find(h) {
+            let i = from + k;
+            if word[i + h.len()..].chars().next().is_none_or(|c| c == '/' || c == '\\') {
+                see(i);
+                break;
+            }
+            from = i + step;
+        }
     }
     // "/root" alone, at the end of the text or of a clause
     let mut from = 0;
@@ -260,6 +268,12 @@ mod tests {
         }
         assert!(a.scrub(2, ":\\Users\\zq").starts_with("path "));
         assert!(in_home("/root/x") && in_home("/root") && !in_home("/rootfs") && !in_home("/usr/home"));
+        // TUI-001: a non-boundary $HOME prefix earlier in the string must not skip a later $HOME path
+        if let Some(h) = home() {
+            let sample = format!("prefix {h}2: {h}/secret-file");
+            let scrubbed = a.scrub(1, &sample);
+            assert!(!scrubbed.contains("secret-file"), "failed to scrub later $HOME path: {scrubbed}");
+        }
         // cgroups / units: verbatim at 0, stable "group N" at 1 and 2
         assert_eq!(a.cgroup(0, "docker:a1b2c3d4e5f6"), "docker:a1b2c3d4e5f6");
         assert_eq!(a.cgroup(1, "docker:a1b2c3d4e5f6"), "group 1");

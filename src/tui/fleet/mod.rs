@@ -448,8 +448,7 @@ impl Fleet {
     /// Active health alert `(card_badge, table_state_badge)` for live host `idx`,
     /// or `None` when healthy or offline.
     pub(crate) fn host_health_alert(&self, idx: usize) -> Option<(&'static str, &'static str)> {
-        let h = self.hosts.get(idx)?;
-        if h.is_live() { health_alert(h) } else { None }
+        health_alert(self.hosts.get(idx)?)
     }
 
     /// Status summary `(text, is_live, is_warn)` for the Hosts settings overlay.
@@ -732,7 +731,7 @@ impl Fleet {
             if pfds.is_empty() && !opening {
                 break;
             }
-            super::poll_fds(&mut pfds, if opening { 5 } else { 100 });
+            sys::poll(&mut pfds, if opening { 5 } else { 100 });
             self.handle(&pfds);
         }
     }
@@ -782,7 +781,7 @@ impl Fleet {
             if pfds.is_empty() {
                 break;
             }
-            super::poll_fds(&mut pfds, 100);
+            sys::poll(&mut pfds, 100);
             self.handle(&pfds);
             self.set_sub(sub);
         }
@@ -1103,7 +1102,7 @@ pub(crate) mod tests {
         while (f.hosts[0].state != HostState::Down || f.hosts[1].state != HostState::Down) && sys::mono_ns() < until {
             pfds.clear();
             f.fds(&mut pfds);
-            super::super::poll_fds(&mut pfds, 20);
+            sys::poll(&mut pfds, 20);
             f.handle(&pfds);
             f.tick();
         }
@@ -1161,7 +1160,7 @@ pub(crate) mod tests {
         for _ in 0..32 {
             h.backoff_ms = 5000;
             let t0 = sys::mono_ns();
-            h.schedule();
+            h.schedule_with_sibling(false);
             let ms = (h.reconnect_at_ns - t0) / 1_000_000;
             assert!((10_000..=12_600).contains(&ms), "{ms}");
             waits.insert(ms / 10);
@@ -1366,7 +1365,7 @@ pub(crate) mod tests {
                     }
                     // a hint is clickable exactly when it is shown whole
                     assert_eq!(foot.contains("f host view"), hits.has(Act::Key(b'f')));
-                    if (sc >= g.first && sc > 0) || !g.scrolls() {
+                    if !g.scrolls() || g.below(n) == 0 {
                         break;
                     }
                     sc += 1;
@@ -1408,24 +1407,81 @@ pub(crate) mod tests {
             let anon = crate::tui::anon::Anon::new();
             let cx = Ctx { privacy: lvl, anon: &anon, ..Ctx::DEFAULT };
             let mut frames = Vec::new();
-            for (w, h) in [(260, 40), (60, 40)] {
+            for (what, w, h, layout) in [("cards", 260, 40, table::Layout::Cards), ("table", 60, 40, table::Layout::Table)] {
                 s.resize(w, h);
                 s.clear();
                 f.sub = Sub::Cards;
-                f.layout = if w > 100 { table::Layout::Cards } else { table::Layout::Table };
+                f.layout = layout;
                 draw(&mut f, &cx, &mut s, "", None, None, None);
-                frames.push(("cards", (0..s.h).map(|y| screen_line(&s, y) + "\n").collect::<String>()));
+                frames.push((what, (0..s.h).map(|y| screen_line(&s, y) + "\n").collect::<String>()));
             }
             // the cards name each host's busiest program
             assert!(frames[0].1.contains("top "), "{}", frames[0].1);
             for (what, all) in &frames {
-                assert_eq!(all.contains("zq"), lvl == 0 && (*what != "cards" || all.contains("top ")), "{what} at privacy {lvl}:\n{all}");
+                if *what == "cards" {
+                    assert_eq!(all.contains("zq"), lvl == 0, "{what} at privacy {lvl}:\n{all}");
+                } else {
+                    assert!(!all.contains("zq"), "{what} at privacy {lvl}:\n{all}");
+                }
                 assert!(lvl == 0 || !all.contains("/home/u"), "{what} at privacy {lvl}:\n{all}");
-            }
-            if lvl > 0 {
-                assert!(frames[0].1.contains("host 1") && !frames[0].1.contains("gpu-box"), "{}", frames[0].1);
+                if lvl > 0 {
+                    assert!(all.contains("host 1") && !all.contains("gpu-box"), "{what} at privacy {lvl}:\n{all}");
+                } else {
+                    assert!(all.contains("gpu-box"), "{what} at privacy {lvl}:\n{all}");
+                }
             }
         }
+    }
+
+    /// TUI-038, TUI-046, TUI-050: Fleet cards honor temp_scale (°F), fleet period grand total
+    /// propagates `watts_est`, and narrow copy_shown multi-boot cells suppress the group badge.
+    #[test]
+    fn fleet_card_temp_scale_period_total_est_and_copy_badge() {
+        // TUI-038: Fahrenheit temp_scale on Fleet cards (65°C == 149°F)
+        let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1")]));
+        fake_host(&mut f, 0, b'g');
+        let h0 = &mut f.hosts[0];
+        let idx = h0.dir.names.len();
+        h0.dir.names.push("t.cpu".into());
+        h0.dir.scales.push(1);
+        h0.dir.vals.push(65);
+        h0.dir.map.insert("t.cpu".into(), idx);
+        let opts = crate::tui::btheme::Opts { temp_scale: crate::tui::btheme::TempScale::Fahrenheit, ..crate::tui::btheme::Opts::default() };
+        let anon = crate::tui::anon::Anon::new();
+        let cx = Ctx::new(&crate::tui::btheme::DEFAULT_THEME, &opts, 0, &anon);
+        let mut s = Screen::default();
+        s.resize(80, 20);
+        f.layout = table::Layout::Cards;
+        draw(&mut f, &cx, &mut s, "", None, None, None);
+        let txt: String = (0..s.h).map(|y| screen_line(&s, y) + "\n").collect();
+        assert!(txt.contains("149°F") && !txt.contains("65°C"), "Fleet card must honor Fahrenheit temp_scale:\n{txt}");
+
+        // TUI-046: fleet_period_total propagates watts_est when any host is estimated
+        let fl_est = Fleet::new(&hosts(&[("a", "127.0.0.1:1"), ("b", "127.0.0.1:2")]));
+        let rows = vec![
+            (0, period::PRow { kwh: Some(0.1), watts: Some(100.0), watts_est: true, gpu_only: false, cost: Some(0.02), cur: "$".into(), hours: Some(1.0) }),
+            (1, period::PRow { kwh: Some(0.1), watts: Some(100.0), watts_est: false, gpu_only: false, cost: Some(0.02), cur: "$".into(), hours: Some(1.0) }),
+        ];
+        let (tot, n_host, one_cur) = period::fleet_period_total(&fl_est, &rows);
+        assert_eq!(n_host, 2);
+        assert!(one_cur);
+        assert!(tot.watts_est, "fleet_period_total must propagate watts_est when any host is estimated");
+
+        // TUI-050: narrow copy_shown multi-boot cell must not fall through to render `[ws]` badge
+        let mut hs = hosts(&[("lin-ws", "127.0.0.1:1"), ("win-ws", "127.0.0.1:2")]);
+        hs[0].machine = "ws".into();
+        hs[1].machine = "ws".into();
+        let mut fc = Fleet::new(&hs);
+        fc.hosts[0].state = HostState::Down;
+        fc.hosts[0].copy = Some(Box::new(CopyView { pulled: 100, until: 100, period: 0 }));
+        assert!(fc.hosts[0].copy_shown());
+        let meta = group_meta(&fc, &[0, 1])[0];
+        let mut cs = Screen::default();
+        cs.resize(30, 2);
+        // cw = 13: "▸ ┌ lin-ws" takes 10 cols, leaving 3 cols (< 7 for " (copy)", >= 4 for " [ws]"? Try cw = 15: 5 cols left, fits " [ws]"!)
+        table::host_cell(&Ctx::DEFAULT, &mut cs, 0, 15, &fc.hosts[0], false, false, meta, true);
+        let row_txt = screen_line(&cs, 0);
+        assert!(!row_txt.contains("[ws]"), "narrow copy_shown row fell through to multi-boot badge: {row_txt:?}");
     }
 
     #[test]

@@ -564,6 +564,7 @@ impl PanelState {
             return false;
         }
         match k {
+            3 => return false,
             b'\r' | b'\n' => {
                 self.filter_edit = false;
                 self.scroll = 0;
@@ -712,8 +713,6 @@ mod view;
 pub(crate) use detail::*;
 use history::*;
 pub use proc_box::*;
-#[allow(unused_imports)]
-use view::*;
 
 #[cfg(test)]
 use sensors::by_urgency;

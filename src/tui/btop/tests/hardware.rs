@@ -574,48 +574,92 @@ fn pi4_modeled_power_renders_squiggly_estimate_indicators() {
     assert!(txt.contains("at ≈3.2W wall est."), "expected cost line without +30W baseline:\n{txt}");
 }
 
-#[test]
-fn windows_arm64_x2_renders_ep_clusters_igpu_power_and_npu_row() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    st.info.set(
-        b"os=windows\nhost=zenbook\ncpu=Snapdragon X2 Elite X2E88100\ncores=18\ncores.e=6\n\
-gpu.g0=Qualcomm(R) Adreno(TM) X2-90 GPU\ngpu_series.g0=qualcomm,g0.u,g0.mem,g0.memt,p.gpu,\n\
-npu=Qualcomm Hexagon NPU\n",
-    );
-    let mut series: Vec<(&str, u32, i64)> = vec![
-        ("cpu", 10, 145),
-        ("cpu.e", 1, 25),
-        ("cpu.p", 1, 8),
-        ("cpu.max", 10, 610),
-        ("cpu.mhz", 1, 3200),
-        ("load1", 100, 210),
+const X2_PARITY_INFO: &[u8] = b"os=windows\nhost=win-zenbook\ncpu=Snapdragon X2 Elite X2E88100\ncores=18\ncores.e=6\ncores.types=EEEEEEPPPPPPPPPPPP\n\
+gpu.g0=Qualcomm Adreno X2-90\ngpu_series.g0=qualcomm,g0.u,g0.mem,g0.memt,p.gpu,g0.t\n\
+npu=Qualcomm Hexagon NPU\n";
+
+fn seed_x2_elite(
+    st: &mut State,
+    info: &[u8],
+    overrides: &[(&'static str, u32, i64)],
+    core_e: i64,
+    core_p: i64,
+    track_pushes: usize,
+) -> Vec<(&'static str, u32, i64)> {
+    const CORES: [&str; 18] =
+        ["c.0", "c.1", "c.2", "c.3", "c.4", "c.5", "c.6", "c.7", "c.8", "c.9", "c.10", "c.11", "c.12", "c.13", "c.14", "c.15", "c.16", "c.17"];
+    st.info.set(info);
+    let mut series: Vec<(&'static str, u32, i64)> = vec![
+        ("cpu", 10, 30),
+        ("cpu.e", 1, core_e),
+        ("cpu.p", 1, core_p),
+        ("cpu.max", 10, 90),
+        ("cpu.mhz", 1, 2200),
+        ("load1", 100, 175),
         ("mem.total", 1, 16007),
-        ("mem.used", 1, 9000),
-        ("mem.avail", 1, 7007),
-        ("g0.u", 1, 18),
-        ("g0.mem", 1, 205),
+        ("mem.used", 1, 10000),
+        ("mem.avail", 1, 6007),
+        ("g0.u", 1, 0),
+        ("g0.mem", 1, 147),
         ("g0.memt", 1, 8131),
-        ("npu.u", 1, 42),
-        ("npu.mem", 1, 474),
+        ("npu.u", 1, 0),
+        ("npu.mem", 1, 591),
         ("npu.memt", 1, 8003),
-        ("p.sys", 10, 82),
-        ("p.cpu", 10, 18),
-        ("p.gpu", 10, 9),
-        ("p.npu", 10, 12),
-        ("p.dram", 10, 4),
+        ("p.sys", 10, 31),
+        ("p.cpu", 10, 7),
     ];
-    let core_names: Vec<String> = (0..18).map(|i| format!("c.{i}")).collect();
-    for (i, cn) in core_names.iter().enumerate() {
-        series.push((cn.as_str(), 1, if i < 6 { 25 } else { 8 }));
+    for &(k, sc, v) in overrides {
+        if let Some(slot) = series.iter_mut().find(|s| s.0 == k) {
+            *slot = (k, sc, v);
+        } else {
+            series.push((k, sc, v));
+        }
+    }
+    for (i, &cn) in CORES.iter().enumerate() {
+        series.push((cn, 1, if i < 6 { core_e } else { core_p }));
     }
     st.dir.set_all(series.iter().map(|&(n, sc, _)| (n, sc)));
     for (i, &(_, _, v)) in series.iter().enumerate() {
         st.dir.vals[i] = v;
     }
     st.tracks.sync(&st.dir.names);
-    let dir = &st.dir;
-    st.tracks.push(&|n| dir.get(n));
+    for _ in 0..track_pushes {
+        let dir = &st.dir;
+        st.tracks.push(&|n| dir.get(n));
+    }
+    series
+}
+
+#[test]
+fn windows_arm64_x2_renders_ep_clusters_igpu_power_and_npu_row() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    seed_x2_elite(
+        &mut st,
+        b"os=windows\nhost=zenbook\ncpu=Snapdragon X2 Elite X2E88100\ncores=18\ncores.e=6\n\
+gpu.g0=Qualcomm(R) Adreno(TM) X2-90 GPU\ngpu_series.g0=qualcomm,g0.u,g0.mem,g0.memt,p.gpu,\n\
+npu=Qualcomm Hexagon NPU\n",
+        &[
+            ("cpu", 10, 145),
+            ("cpu.max", 10, 610),
+            ("cpu.mhz", 1, 3200),
+            ("load1", 100, 210),
+            ("mem.used", 1, 9000),
+            ("mem.avail", 1, 7007),
+            ("g0.u", 1, 18),
+            ("g0.mem", 1, 205),
+            ("npu.u", 1, 42),
+            ("npu.mem", 1, 474),
+            ("p.sys", 10, 82),
+            ("p.cpu", 10, 18),
+            ("p.gpu", 10, 9),
+            ("p.npu", 10, 12),
+            ("p.dram", 10, 4),
+        ],
+        25,
+        8,
+        1,
+    );
 
     let mut s = Screen::default();
     for (w, h) in [(160, 44), (100, 28), (50, 32), (24, 20), (16, 12)] {
@@ -649,53 +693,25 @@ npu=Qualcomm Hexagon NPU\n",
 fn windows_arm64_x2_parity_shows_gpu_subline_temp_sparkline_and_npu_temp() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.info.set(
-        b"os=windows\nhost=win-zenbook\ncpu=Snapdragon X2 Elite X2E88100\ncores=18\ncores.e=6\ncores.types=EEEEEEPPPPPPPPPPPP\n\
-gpu.g0=Qualcomm Adreno X2-90\ngpu_series.g0=qualcomm,g0.u,g0.mem,g0.memt,p.gpu,g0.t\n\
-npu=Qualcomm Hexagon NPU\n",
+    seed_x2_elite(
+        &mut st,
+        X2_PARITY_INFO,
+        &[
+            ("cpu.e.mhz", 1, 2500),
+            ("cpu.p.mhz", 1, 2000),
+            ("t.cpu", 1, 48),
+            ("g0.t", 1, 47),
+            ("g0.sm", 1, 310),
+            ("g0.dec", 1, 0),
+            ("t.npu", 1, 52),
+            ("p.gpu", 10, 0),
+            ("p.npu", 10, 0),
+            ("p.dram", 10, 1),
+        ],
+        7,
+        1,
+        8,
     );
-    let mut series: Vec<(&str, u32, i64)> = vec![
-        ("cpu", 10, 30),
-        ("cpu.e", 1, 7),
-        ("cpu.p", 1, 1),
-        ("cpu.max", 10, 90),
-        ("cpu.mhz", 1, 2200),
-        ("cpu.e.mhz", 1, 2500),
-        ("cpu.p.mhz", 1, 2000),
-        ("load1", 100, 175),
-        ("t.cpu", 1, 48),
-        ("mem.total", 1, 16007),
-        ("mem.used", 1, 10000),
-        ("mem.avail", 1, 6007),
-        ("g0.u", 1, 0),
-        ("g0.mem", 1, 147),
-        ("g0.memt", 1, 8131),
-        ("g0.t", 1, 47),
-        ("g0.sm", 1, 310),
-        ("g0.dec", 1, 0),
-        ("npu.u", 1, 0),
-        ("npu.mem", 1, 591),
-        ("npu.memt", 1, 8003),
-        ("t.npu", 1, 52),
-        ("p.sys", 10, 31),
-        ("p.cpu", 10, 7),
-        ("p.gpu", 10, 0),
-        ("p.npu", 10, 0),
-        ("p.dram", 10, 1),
-    ];
-    let core_names: Vec<String> = (0..18).map(|i| format!("c.{i}")).collect();
-    for (i, cn) in core_names.iter().enumerate() {
-        series.push((cn.as_str(), 1, if i < 6 { 7 } else { 1 }));
-    }
-    st.dir.set_all(series.iter().map(|&(n, sc, _)| (n, sc)));
-    for (i, &(_, _, v)) in series.iter().enumerate() {
-        st.dir.vals[i] = v;
-    }
-    st.tracks.sync(&st.dir.names);
-    for _ in 0..8 {
-        let dir = &st.dir;
-        st.tracks.push(&|n| dir.get(n));
-    }
 
     let mut s = Screen::default();
     // Tall 2-column layout (in_r.h >= 16: matches Zenbook terminal where GPU detail subline fits)
@@ -935,54 +951,29 @@ fn solo_net_table_columns_never_overlap_across_supported_widths() {
 fn cpu_cluster_temps_render_cleanly_across_widths_and_hide_when_per_core_temps_exist() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.info.set(
-        b"os=windows\nhost=win-zenbook\ncpu=Snapdragon X2 Elite X2E88100\ncores=18\ncores.e=6\ncores.types=EEEEEEPPPPPPPPPPPP\n\
-gpu.g0=Qualcomm Adreno X2-90\ngpu_series.g0=qualcomm,g0.u,g0.mem,g0.memt,p.gpu,g0.t\n\
-npu=Qualcomm Hexagon NPU\n",
+    let series = seed_x2_elite(
+        &mut st,
+        X2_PARITY_INFO,
+        &[
+            ("cpu", 10, 80),
+            ("cpu.nbusy", 1, 0),
+            ("cpu.e.mhz", 1, 2500),
+            ("cpu.p.mhz", 1, 2000),
+            ("load1", 100, 120),
+            ("load5", 100, 95),
+            ("load15", 100, 80),
+            ("t.cpu", 1, 82),
+            ("t.cpu.e", 1, 35),
+            ("t.cpu.p", 1, 82),
+            ("thermal", 1, 0),
+            ("g0.t", 1, 41),
+            ("t.npu", 1, 40),
+            ("p.sys", 10, 34),
+        ],
+        7,
+        1,
+        4,
     );
-    let mut series: Vec<(&str, u32, i64)> = vec![
-        ("cpu", 10, 80),
-        ("cpu.e", 1, 7),
-        ("cpu.p", 1, 1),
-        ("cpu.max", 10, 90),
-        ("cpu.nbusy", 1, 0),
-        ("cpu.mhz", 1, 2200),
-        ("cpu.e.mhz", 1, 2500),
-        ("cpu.p.mhz", 1, 2000),
-        ("load1", 100, 120),
-        ("load5", 100, 95),
-        ("load15", 100, 80),
-        ("t.cpu", 1, 82),
-        ("t.cpu.e", 1, 35),
-        ("t.cpu.p", 1, 82),
-        ("thermal", 1, 0),
-        ("mem.total", 1, 16007),
-        ("mem.used", 1, 10000),
-        ("mem.avail", 1, 6007),
-        ("g0.u", 1, 0),
-        ("g0.mem", 1, 147),
-        ("g0.memt", 1, 8131),
-        ("g0.t", 1, 41),
-        ("npu.u", 1, 0),
-        ("npu.mem", 1, 591),
-        ("npu.memt", 1, 8003),
-        ("t.npu", 1, 40),
-        ("p.sys", 10, 34),
-        ("p.cpu", 10, 7),
-    ];
-    let core_names: Vec<String> = (0..18).map(|i| format!("c.{i}")).collect();
-    for (i, cn) in core_names.iter().enumerate() {
-        series.push((cn.as_str(), 1, if i < 6 { 7 } else { 1 }));
-    }
-    st.dir.set_all(series.iter().map(|&(n, sc, _)| (n, sc)));
-    for (i, &(_, _, v)) in series.iter().enumerate() {
-        st.dir.vals[i] = v;
-    }
-    st.tracks.sync(&st.dir.names);
-    for _ in 0..4 {
-        let dir = &st.dir;
-        st.tracks.push(&|n| dir.get(n));
-    }
 
     let mut s = Screen::default();
     // Sweep desktop and narrow dashboard widths: zero clipping everywhere; desktop views show bottom border tag
@@ -1163,4 +1154,189 @@ npu=Qualcomm Hexagon NPU\n",
     let no_ct = screen_lines(&s).join("\n");
     assert!(no_ct.contains("E 7% P 1% · max E0 9%"), "expected summary without cluster temps when coretemp=false:\n{no_ct}");
     assert!(!no_ct.contains("E 7% 35°C"), "must hide cluster temps when coretemp=false:\n{no_ct}");
+}
+
+/// TUI-085: `draw_sensors_compact` must preserve top-urgency `Value::Text` drive/RAID
+/// warnings instead of filtering them out with `number().is_some()`.
+#[test]
+fn compact_sensors_box_shows_drive_raid_text_warnings() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.info.set(b"host=nas\nos=linux\ncpu=Test CPU\ncores=4\nsensors=1\n");
+    st.pv.on_sensors(b"t=1\n\ncpu\tCPU\tC\t51.0\t-\ndrives\tmd0\ttext\tDEGRADED\t-\ndrives\tnvme0\tC\t42.0\t-\n");
+    // Compact sensors box height (3 inner rows with 2 groups forces compact mode)
+    let mut s = Screen::default();
+    s.resize(44, 5);
+    s.clipped = 0;
+    let cx = Ctx::DEFAULT;
+    crate::tui::panels::sensors_box(&mut st, &cx, &mut s, Rect { x: 0, y: 0, w: 44, h: 5 }, false);
+    assert_eq!(s.clipped, 0);
+    let out = screen_lines(&s).join("\n");
+    assert!(out.contains("drives") && out.contains("DEGRADED"), "compact sensors box dropped DEGRADED warning:\n{out}");
+}
+
+/// Regression suite covering TUI-017, TUI-018, TUI-019, TUI-021, TUI-023,
+/// TUI-067, TUI-068, TUI-070, TUI-076, TUI-079, TUI-082, TUI-084.
+#[test]
+fn btop_and_panel_bug_regressions() {
+    let cfg = Config::default();
+
+    // TUI-017: single-disk host with no filesystems shows bare disk I/O entry, not "no filesystems"
+    {
+        let mut st = State::new(&cfg);
+        st.have_data = true;
+        st.hosts.push(Host::new("local", ""));
+        st.info.set(b"host=raw\nos=linux\ncpu=Test\ncores=2\n");
+        st.dir.set_all([("cpu", 1), ("d.nvme0n1.u", 1), ("d.nvme0n1.r", 1), ("d.nvme0n1.w", 1)].into_iter());
+        st.dir.vals.copy_from_slice(&[10, 25, 1024, 512]);
+        st.tracks.sync(&st.dir.names);
+        let mut s = Screen::default();
+        s.resize(60, 12);
+        s.clipped = 0;
+        let cx = Ctx::DEFAULT;
+        io::disk_box(&st, &cx, &mut s, Rect { x: 0, y: 0, w: 60, h: 10 }, &mut Hits::default(), &mut GraphZones::default());
+        assert_eq!(s.clipped, 0);
+        let out = screen_lines(&s).join("\n");
+        assert!(out.contains("nvme0n1") && !out.contains("no filesystems"), "{out}");
+    }
+
+    // TUI-018: narrow mode==1 disk rows never clip on long labels
+    {
+        let mut st = State::new(&cfg);
+        st.have_data = true;
+        st.hosts.push(Host::new("local", ""));
+        st.info.set(b"host=narrow\nos=linux\ncpu=Test\ncores=2\n");
+        st.dir.set_all(
+            [
+                ("fs.verylonglabel.size", 1),
+                ("fs.verylonglabel.used", 1),
+                ("fs.secondlabel.size", 1),
+                ("fs.secondlabel.used", 1),
+                ("fs.thirdlabel.size", 1),
+                ("fs.thirdlabel.used", 1),
+                ("fs.fourthlabel.size", 1),
+                ("fs.fourthlabel.used", 1),
+            ]
+            .into_iter(),
+        );
+        st.dir.vals.copy_from_slice(&[1000, 50, 1000, 50, 1000, 50, 1000, 50]);
+        let mut s = Screen::default();
+        s.resize(16, 7);
+        s.clipped = 0;
+        let cx = Ctx { bare: true, ..Ctx::DEFAULT };
+        io::disk_box(&st, &cx, &mut s, Rect { x: 0, y: 0, w: 16, h: 6 }, &mut Hits::default(), &mut GraphZones::default());
+        assert_eq!(s.clipped, 0, "narrow disk mode==1 clipped:\n{}", screen_lines(&s).join("\n"));
+    }
+
+    // TUI-019: psi.mem without psi.io does not fabricate "io 0%"
+    {
+        let mut st = fake_state(&cfg, false);
+        with_series(&mut st, &[("psi.mem", 12.0, 1)]);
+        let mut s = Screen::default();
+        s.resize(80, 14);
+        let cx = Ctx::DEFAULT;
+        mem::mem_box(&st, &cx, &mut s, Rect { x: 0, y: 0, w: 80, h: 14 }, &mut Hits::default(), &mut GraphZones::default());
+        let out = screen_lines(&s).join("\n");
+        assert!(out.contains("memory pressure 12% stalled") && !out.contains("io 0%"), "{out}");
+    }
+
+    // TUI-021: Windows mem_split plots Compressed (mem.comp) instead of empty Zram
+    {
+        let mut st = fake_state(&cfg, false);
+        st.info.set(b"host=win\nos=windows\ncpu=Test\ncores=4\n");
+        st.mem_split = true;
+        with_series(&mut st, &[("mem.comp", 512.0, 1)]);
+        let mut s = Screen::default();
+        s.resize(80, 20);
+        let cx = Ctx::DEFAULT;
+        mem::mem_box(&st, &cx, &mut s, Rect { x: 0, y: 0, w: 80, h: 20 }, &mut Hits::default(), &mut GraphZones::default());
+        let out = screen_lines(&s).join("\n");
+        assert!(out.contains("Compressed:") && !out.contains("Zram:"), "{out}");
+    }
+
+    // TUI-023: zero power total / zero power limit never renders NaN%
+    {
+        let mut st = State::new(&cfg);
+        st.have_data = true;
+        st.hosts.push(Host::new("local", ""));
+        st.info.set(b"host=zero\nos=linux\ncpu=Test\ncores=2\ngpu.g0=RTX\n");
+        st.dir.set_all([("p.pkg", 10), ("g0.pw", 10), ("g0.pl", 10)].into_iter());
+        st.dir.vals.copy_from_slice(&[0, 0, 0]);
+        let mut s = Screen::default();
+        s.resize(60, 10);
+        s.clipped = 0;
+        let cx = Ctx::DEFAULT;
+        let pw = st.power(&|n| st.dir.get(n));
+        power_box(&st, &cx, &mut s, Rect { x: 0, y: 0, w: 60, h: 10 }, &pw, &mut Hits::default(), &mut GraphZones::default());
+        assert_eq!(s.clipped, 0);
+        let out = screen_lines(&s).join("\n");
+        assert!(!out.contains("NaN") && !out.contains("inf"), "power_box rendered NaN/inf:\n{out}");
+    }
+
+    // TUI-067: p.cpu chip-power branch includes ANE in parts
+    {
+        let mut info = crate::tui::Info::default();
+        info.set(b"os=macos\n");
+        let pw = crate::tui::power_of(&info, &|n| match n {
+            "p.cpu" => Some(5.0),
+            "p.gpu" => Some(2.0),
+            "p.ane" => Some(1.5),
+            _ => None,
+        });
+        assert_eq!(pw.total, Some(8.5));
+        assert!(pw.parts.iter().any(|p| p.label == "ANE" && p.w == Some(1.5)));
+    }
+
+    // TUI-068: State::graph_names has no duplicates
+    {
+        let st = fake_state(&cfg, false);
+        let names = st.graph_names();
+        let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
+        assert_eq!(names.len(), unique.len(), "duplicate graph_names: {names:?}");
+    }
+
+    // TUI-070: cost_line clamps psu_efficiency=0 instead of producing inf/NaN
+    {
+        let mut st = fake_state(&cfg, false);
+        st.info.set(b"host=x\nprice_per_kwh=0.25\npsu_efficiency=0\nbaseline_watts=30\n");
+        let pw = crate::tui::power_of(&st.info, &|n| if n == "p.pkg" { Some(50.0) } else { None });
+        let line = st.cost_line(&pw).expect("cost_line");
+        assert!(!line.contains("inf") && !line.contains("NaN"), "{line}");
+    }
+
+    // TUI-082: wide CJK characters in process filter edit fit inside narrow box without vanishing
+    {
+        let mut st = fake_state(&cfg, false);
+        st.pv.filter_edit = true;
+        st.pv.filter = "日本語テスト".into();
+        let mut s = Screen::default();
+        s.resize(24, 12);
+        s.clipped = 0;
+        let cx = Ctx::DEFAULT;
+        crate::tui::panels::proc_box(&mut st, &cx, &mut s, Rect { x: 0, y: 0, w: 24, h: 12 }, false);
+        assert_eq!(s.clipped, 0);
+        let top_row = screen_lines(&s)[0].clone();
+        assert!(top_row.contains("/…") && top_row.contains('_'), "CJK filter badge vanished:\n{top_row}");
+    }
+
+    // TUI-084: opening proc detail pane clamps scroll using the shrunk table height on the same frame
+    {
+        let mut st = fake_state(&cfg, false);
+        let mut payload = String::from("sort=cpu\nkeys=cpu,mem\n\n");
+        for i in 1..=20 {
+            let _ = writeln!(payload, "{i}\tu\t{:.1}\t1000\t0\t0\t-\t-\t1\tproc{i}\tproc{i}", 21.0 - i as f64);
+        }
+        st.pv.on_procs(payload.as_bytes());
+        st.pv.visible = 15; // stale previous-frame visible count before detail pane opens
+        st.pv.scroll = 0;
+        st.pv.selected_pid = Some(13); // row index 12 (visible when visible=15, off-screen once detail shrinks table)
+        st.pv.detail = true;
+        let mut s = Screen::default();
+        s.resize(80, 17);
+        s.clipped = 0;
+        let cx = Ctx::DEFAULT;
+        crate::tui::panels::proc_box(&mut st, &cx, &mut s, Rect { x: 0, y: 0, w: 80, h: 17 }, false);
+        assert_eq!(s.clipped, 0);
+        assert!(st.pv.scroll + st.pv.visible > 12, "selected row 12 off-screen: scroll={} visible={}", st.pv.scroll, st.pv.visible);
+    }
 }

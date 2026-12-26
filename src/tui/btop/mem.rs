@@ -79,7 +79,11 @@ pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
         if cx.bare {
             tag_r(cx, s, r, r.w - 1, 0, cx.th.mem_box, &[(&sf!(24, "psi {pm:.0}%"), cx.warn_st())], false);
         } else {
-            border_text(cx, s, r, 2, r.h - 1, &sf!(64, " memory pressure {pm:.0}% stalled · io {:.0}% ", d.get("psi.io").unwrap_or(0.0)), cx.warn_st());
+            let txt = match d.get("psi.io") {
+                Some(io) => sf!(64, " memory pressure {pm:.0}% stalled · io {io:.0}% "),
+                None => sf!(64, " memory pressure {pm:.0}% stalled "),
+            };
+            border_text(cx, s, r, 2, r.h - 1, &txt, cx.warn_st());
         }
     } else if let Some((lbl, warn)) = crate::tui::mem_press_label(d.get("mem.press.pct"), d.get("mem.press")) {
         let pst = if warn { cx.warn_st() } else { cx.gtext() };
@@ -204,7 +208,7 @@ pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
         && ph > 0
     {
         let y = ly + 1 + gh;
-        let top = top.unwrap_or_else(|| graph::nice_top((src.max(2 * in_.r.w) as f64).max(10.0)));
+        let top = top.unwrap_or_else(|| graph::nice_top((src.max(in_.r.w * cx.o.graph_symbol.cols()) as f64).max(10.0)));
         in_.graph_at(
             s,
             0,
@@ -220,7 +224,8 @@ pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
         graphs.add(in_.r.x, in_.r.y + y, in_.r.w, ph, GraphKind::MemPress);
         if let Some(col) = st.hover_col(GraphKind::MemPress, in_.r.w) {
             graph::draw_crosshair(s, in_.r.x, in_.r.y + y, ph, col, cx.th.hi_fg, cx.o.graph_symbol);
-            draw_mem_press_hover(&mut HoverCtx { st, cx, s, r, w: in_.r.w, col, hits, graphs }, label, &src);
+            let target = HoverTarget::Box { r, col: cx.th.mem_box, bottom_left_keep: 0, bare_left_keep: 8 };
+            draw_pct_hover(SparkHoverCtx { st, cx, s, target, w: in_.r.w, col, hits: Some(hits), graphs: Some(graphs) }, label, &src);
         }
     }
 }
@@ -373,8 +378,11 @@ fn mem_split(st: &State, s: &mut Screen, box_r: Rect, in_: Reg, total: f64, hits
     let cx = in_.cx;
     let d = &st.dir;
     let mac = st.info.get("os") == Some("macos");
+    let has_comp = st.info.get("os") == Some("windows") || (d.has("mem.comp") && !d.has("zram.mem"));
     let items: &[(&str, &str)] = if mac {
         &[("App", "mem.app"), ("Wired", "mem.wired"), ("Compressed", "mem.comp"), ("Cached", "mem.cache"), ("Free", "mem.free")]
+    } else if has_comp {
+        &[("Used", "mem.app"), ("Kernel", "mem.wired"), ("Compressed", "mem.comp"), ("Cached", "mem.cache"), ("Free", "mem.free"), ("Available", "mem.avail")]
     } else {
         &[("Used", "mem.app"), ("Kernel", "mem.wired"), ("Zram", "zram.mem"), ("Cached", "mem.cache"), ("Free", "mem.free"), ("Available", "mem.avail")]
     };

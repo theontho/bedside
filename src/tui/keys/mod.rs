@@ -186,17 +186,21 @@ impl<'c> State<'c> {
                     }
                     continue;
                 }
-                Key::Csi { params, fin } if btheme::scheme_report_light(params, fin).is_some() => {
+                Key::Csi { params, fin } => {
                     i += len;
-                    self.scheme_reports = true;
-                    // a terminal that hides its background (Rex) may call
-                    // itself dark while it draws light: macOS knows better
-                    if !self.os_scheme || self.bg_known {
-                        changed |= btheme::scheme_report_light(params, fin).is_some_and(|l| self.look.set_light(l));
+                    if let Some(l) = btheme::scheme_report_light(params, fin) {
+                        self.scheme_reports = true;
+                        // a terminal that hides its background (Rex) may call
+                        // itself dark while it draws light: macOS knows better
+                        if !self.os_scheme || self.bg_known {
+                            changed |= self.look.set_light(l);
+                        }
+                    } else {
+                        changed |= self.on_sequence(pk);
                     }
                     continue;
                 }
-                Key::Csi { .. } | Key::Ss3(_) => {
+                Key::Ss3(_) => {
                     i += len;
                     changed |= self.on_sequence(pk);
                     continue;
@@ -220,6 +224,12 @@ impl<'c> State<'c> {
             Overlay::Hosts => return self.hosts_key(k),
             Overlay::Help => return self.help_key(k),
             Overlay::Menu if matches!(k, b'f' | b'F' | b'\t' | b'b' | b'B' | b'?' | b'L') => self.overlay = Overlay::None,
+            Overlay::Menu if matches!(k, b'o' | b'G') => {
+                let was_edit = std::mem::replace(&mut self.pv.filter_edit, false);
+                let handled = self.pv.on_key(k, &self.info);
+                self.pv.filter_edit = was_edit;
+                return handled;
+            }
             Overlay::Menu | Overlay::None => {}
         }
         // the fleet's cards, table and period view: sort keys, `/`
@@ -249,7 +259,7 @@ impl<'c> State<'c> {
         }
         // the ports view: sort keys, and the filter takes every key
         // while it is typed
-        if self.view == View::Ports && self.ports.on_key(k) {
+        if self.overlay == Overlay::None && self.view == View::Ports && self.ports.on_key(k) {
             return true;
         }
         // full-screen solo `⁷sensors`: `/` filter, `s` sort, `j`/`k` scroll
@@ -262,7 +272,8 @@ impl<'c> State<'c> {
             self.hover = None;
             return true;
         }
-        if self.pv.want_procs
+        if self.overlay == Overlay::None
+            && self.pv.want_procs
             && self.view == View::Host
             && let Some(changed) = self.on_proc_panel_key(k)
         {

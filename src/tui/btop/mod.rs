@@ -358,7 +358,7 @@ fn power_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, pw: &Power, hits: &m
         }
         y += gh;
     }
-    let mut reference = pw.total.unwrap_or(1.0);
+    let mut reference = pw.total.unwrap_or(0.0);
     let mut lw = 4;
     for pt in &pw.parts {
         reference = reference.max(pt.w.unwrap_or(0.0));
@@ -373,13 +373,15 @@ fn power_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, pw: &Power, hits: &m
             continue;
         };
         let share = match (pt.limit, pw.total) {
-            (Some(l), _) => sf!(40, "{} of {l:.0}W", watts_est_str(w, pw.estimated)),
-            (None, Some(_)) => sf!(40, "{} {:3.0}%", watts_est_str(w, pw.estimated), 100.0 * w / reference),
+            (Some(l), _) if l > 0.0 => sf!(40, "{} of {l:.0}W", watts_est_str(w, pw.estimated)),
+            (None, Some(_)) if reference > 0.0 => sf!(40, "{} {:3.0}%", watts_est_str(w, pw.estimated), 100.0 * w / reference),
             _ => sf!(40, "{}", watts_est_str(w, pw.estimated)),
         };
         let rw = ulen(&share);
+        let denom = pt.limit.filter(|&l| l > 0.0).unwrap_or(reference);
         if g.r.w > lw + 1 + rw + 2 {
-            g.meter_at(s, lw + 1, 0, g.r.w - lw - 1 - rw - 1, Some(100.0 * w / pt.limit.unwrap_or(reference)));
+            let pct = (denom > 0.0).then(|| (100.0 * w / denom).clamp(0.0, 100.0));
+            g.meter_at(s, lw + 1, 0, g.r.w - lw - 1 - rw - 1, pct);
         }
         g.text_r(s, g.r.w, 0, &share, PLAIN);
     }

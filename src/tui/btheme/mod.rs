@@ -619,7 +619,8 @@ impl Look {
     pub fn save_current(&mut self, dst: &Path) -> io::Result<()> {
         let own = if self.following() { self.base.o } else { self.opts };
         let keys = changed_opts(&self.saved, &own);
-        let picked = self.picked.then(|| if self.auto.is_some() { "auto" } else { preset_of(&self.theme).unwrap_or("default") });
+        let (auto, theme) = if self.following() { (&self.base.auto, &self.base.theme) } else { (&self.auto, &self.theme) };
+        let picked = self.picked.then(|| if auto.is_some() { "auto" } else { preset_of(theme).unwrap_or("default") });
         if keys.is_empty() && picked.is_none() {
             return Ok(());
         }

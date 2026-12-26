@@ -122,14 +122,25 @@ impl Parser<'_> {
             }
             if self.it.peek() == Some(&'-') {
                 self.it.next();
-                match *self.it.peek()? {
-                    ']' => ranges.extend([(c, c), ('-', '-')]),
-                    hi if hi >= c => {
-                        self.it.next();
-                        ranges.push((c, hi));
+                let hi = match *self.it.peek()? {
+                    ']' => {
+                        ranges.extend([(c, c), ('-', '-')]);
+                        continue;
                     }
-                    _ => return None,
+                    '\\' => {
+                        self.it.next();
+                        let (r, inverse) = escape(self.it.next()?)?;
+                        if inverse || r.len() != 1 || r[0].0 != r[0].1 {
+                            return None;
+                        }
+                        r[0].0
+                    }
+                    _ => self.it.next()?,
+                };
+                if hi < c {
+                    return None;
                 }
+                ranges.push((c, hi));
             } else {
                 ranges.push((c, c));
             }
@@ -165,10 +176,6 @@ fn insert(prog: &mut Vec<Step>, at: usize, s: Step) {
         }
     }
     prog.insert(at, s);
-}
-
-fn lower(c: char) -> char {
-    c.to_lowercase().next().unwrap_or(c)
 }
 
 impl Regex {
@@ -221,8 +228,9 @@ impl Regex {
 
 /// Whether `c`, in either case, is in `ranges`.
 fn holds(ranges: &[(char, char)], c: char) -> bool {
+    let lo = c.to_lowercase().next().unwrap_or(c);
     let up = c.to_uppercase().next().unwrap_or(c);
-    ranges.iter().any(|&(a, b)| [c, lower(c), up].iter().any(|x| (a..=b).contains(x)))
+    ranges.iter().any(|&(a, b)| [c, lo, up].iter().any(|x| (a..=b).contains(x)))
 }
 
 /// A typed filter, ready to match.
@@ -295,12 +303,17 @@ mod tests {
             (r"^\d\d\.\w+\s\D$", &["12.ab x"], &["12xab x", "12.ab 1"]),
             (r"^[\d.]+$", &["1.2"], &["1a"]),
             ("^É", &["été"], &["ete"]),
+            // TUI-087: escaped character-class range RHS
+            (r"^[A-\\]+$", &[r"AZ\["], &["0", "]"]),
+            (r"^[0-\]]+$", &["09AZ[]"], &["^"]),
+            (r"^[!-\-]+$", &["!#-"], &["a", "0"]),
+            (r"^[a-\}]+$", &["az{}"], &["0", "~"]),
         ] {
             let r = Regex::new(re).unwrap_or_else(|| panic!("{re}"));
             yes.iter().for_each(|t| assert!(r.is_match(t), "{re} on {t:?}"));
             no.iter().for_each(|t| assert!(!r.is_match(t), "{re} on {t:?}"));
         }
-        for bad in ["(", ")", "a)", "(a", "[", "[a", "[]", "*", "+a", "a|*", "\\", "\\b", "[z-a]", "[\\D]"] {
+        for bad in ["(", ")", "a)", "(a", "[", "[a", "[]", "*", "+a", "a|*", "\\", "\\b", "[z-a]", "[\\D]", r"[0-\d]"] {
             assert!(Regex::new(bad).is_none(), "{bad}");
         }
         // linear, also where backtracking would not end

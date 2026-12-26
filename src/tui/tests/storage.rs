@@ -82,9 +82,7 @@ fn ensure_spacious_storage_fs(st: &mut State) {
         let ch = crate::storageplan::Choice::current(input);
         let st_cur = crate::storageplan::plan(input, &ch).effective();
         input.set_current(&st_cur);
-        let c = crate::storageplan::Choice::current(input);
-        st.storage.base = Some(c);
-        st.storage.choice = Some(c);
+        st.storage.choice = Some(crate::storageplan::Choice::current(input));
     }
 }
 
@@ -131,10 +129,9 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     s.resize(100, 30);
     s.clear();
     st.draw(&mut s);
-    let text = |s: &Screen| (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n");
     // raw's 30 d by hand (90M) under ★auto: it keeps them, the others share the rest
-    assert!(screen_has(&s, "disk limit ‹ 256M ★auto ›") && screen_has(&s, "★ 512M recommended"), "{}", text(&s));
-    assert!(screen_has(&s, "30 days") && screen_has(&s, "90 MiB") && screen_has(&s, " set "), "raw: 3 MiB a day, 30 d by hand\n{}", text(&s));
+    assert!(screen_has(&s, "disk limit ‹ 256M ★auto ›") && screen_has(&s, "★ 512M recommended"), "{}", frame_text(&s));
+    assert!(screen_has(&s, "30 days") && screen_has(&s, "90 MiB") && screen_has(&s, " set "), "raw: 3 MiB a day, 30 d by hand\n{}", frame_text(&s));
     assert!(st.hits.has(Act::StorageNotch(0)) && st.hits.has(Act::StorageNotch(NO_LIMIT)) && st.hits.has(Act::StorageRow(1)));
     // ← from auto (256M) is 128M, every row halved; a tap on a notch picks it
     let before = st.storage.plan().unwrap().rows.map(|r| r.proj);
@@ -145,7 +142,7 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     assert!(st.act(Act::StorageNotch(3)));
     s.clear();
     st.draw(&mut s);
-    assert!(screen_has(&s, "disk limit ‹ 64M ›") && screen_has(&s, "unsaved"), "{}", text(&s));
+    assert!(screen_has(&s, "disk limit ‹ 64M ›") && screen_has(&s, "unsaved"), "{}", frame_text(&s));
     // a drag along the slider from the first notch to the 1G one
     let at = |st: &State, a: Act| st.hits.items.iter().find(|h| h.act == a).map(|h| (h.x + h.w / 2 + 1, h.y + 1)).unwrap();
     let (x0, y0) = at(&st, Act::StorageNotch(0));
@@ -161,12 +158,16 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     assert_eq!(p.total, Some(((sum / (1 << 20) as f64).ceil() as u64) << 20));
     s.clear();
     st.draw(&mut s);
-    assert!(screen_has(&s, "(set by every minute ") && screen_has(&s, "unsaved"), "{}", text(&s));
+    assert!(screen_has(&s, "(set by every minute ") && screen_has(&s, "unsaved"), "{}", frame_text(&s));
     // Enter: the summary; Esc goes back to editing, q would discard it all
     assert!(st.on_keys(b"\r") && st.storage.confirm);
     s.clear();
     st.draw(&mut s);
-    assert!(screen_has(&s, "apply to gpu-box:") && screen_has(&s, "disk limit: 256M ★auto → ") && screen_has(&s, "every minute: "), "summary\n{}", text(&s));
+    assert!(
+        screen_has(&s, "apply to gpu-box:") && screen_has(&s, "disk limit: 256M ★auto → ") && screen_has(&s, "every minute: "),
+        "summary\n{}",
+        frame_text(&s)
+    );
     assert!(st.hits.has(Act::Key(b'y')));
     assert!(st.on_esc() && !st.storage.confirm && st.overlay == Overlay::Storage);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n", "nothing written yet");
@@ -251,9 +252,8 @@ fn storage_page_opens_on_auto_and_the_limit_scales_the_rows() {
     ensure_spacious_storage_fs(&mut st);
     let mut s = Screen::default();
     s.resize(100, 18);
-    let text = |s: &Screen| (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n");
     st.draw(&mut s);
-    let default = text(&s);
+    let default = frame_text(&s);
     assert!(screen_has(&s, "disk limit ‹ 256M ★auto ›") && screen_has(&s, "auto caps at 256M (512M recommended for "), "{default}");
     assert!(screen_has(&s, "7 days") && screen_has(&s, "a limit, not reserved") && screen_has(&s, "goes back"), "{default}");
     assert_eq!(st.storage.choice.unwrap().total, Total::Auto);
@@ -263,12 +263,12 @@ fn storage_page_opens_on_auto_and_the_limit_scales_the_rows() {
     assert!(st.act(Act::StorageNotch(10)));
     s.clear();
     st.draw(&mut s);
-    let eight = text(&s);
+    let eight = frame_text(&s);
     assert!(screen_has(&s, "1 year") && screen_has(&s, "50 years") && screen_has(&s, "every row at its ceiling"), "{eight}");
     assert!(st.on_keys(b"\r"));
     s.clear();
     st.draw(&mut s);
-    let review = text(&s);
+    let review = frame_text(&s);
     assert!(screen_has(&s, "goes back 7 days → 1 year;"), "{review}");
     // back, then a on the limit: ★auto again
     assert!(st.on_esc() && st.on_keys(b"a"));
@@ -308,47 +308,5 @@ fn storage_page_of_a_live_only_daemon_is_read_only() {
             assert!(st.hits.has(Act::Key(b'q')));
             assert!(st.on_keys(b"q") && st.overlay != Overlay::Storage);
         }
-    }
-}
-
-/// The renders for the PR: auto, a row edit by days and by size, the
-/// limit 256M → 1G → 128M, at 80 and 60 columns.
-/// `BEDSIDE_PRINT_RENDERS=1` prints them.
-#[cfg(feature = "storage")]
-#[test]
-fn storage_page_renders() {
-    let (_dir, cfg) = storage_cfg("tui-storage-renders");
-    let mut st = fake_state(&cfg, false);
-    assert!(st.on_keys(b"?S"));
-    let mut s = Screen::default();
-    let text = |s: &Screen| {
-        (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>().trim_end().to_string()).collect::<Vec<_>>().join("\n")
-    };
-    let mut out = Vec::new();
-    let mut shot = |st: &mut State, s: &mut Screen, w: usize, what: &str| {
-        s.resize(w, 17);
-        s.clear();
-        st.draw(s);
-        out.push(format!("--- {what} ({w} columns)\n{}", text(s)));
-    };
-    shot(&mut st, &mut s, 80, "default: ★auto");
-    shot(&mut st, &mut s, 60, "default: ★auto");
-    assert!(st.on_keys(b"j+"));
-    shot(&mut st, &mut s, 80, "every 2 s goes back one notch further (a days edit)");
-    assert!(st.on_keys(b"\t+"));
-    shot(&mut st, &mut s, 80, "then its uses one notch up (a size edit)");
-    shot(&mut st, &mut s, 60, "then its uses one notch up (a size edit)");
-    assert!(st.on_keys(b"a"));
-    st.storage.select(-4);
-    assert!(st.on_keys(b"a"));
-    shot(&mut st, &mut s, 80, "a, then a on the limit: ★auto again");
-    assert!(st.act(Act::StorageNotch(7)));
-    shot(&mut st, &mut s, 80, "disk limit 256M → 1G");
-    assert!(st.act(Act::StorageNotch(4)));
-    shot(&mut st, &mut s, 80, "then → 128M");
-    assert!(st.act(Act::StorageNotch(0)));
-    shot(&mut st, &mut s, 80, "then → 8M: stops at the minimum");
-    if std::env::var_os("BEDSIDE_PRINT_RENDERS").is_some() {
-        println!("{}", out.join("\n\n"));
     }
 }

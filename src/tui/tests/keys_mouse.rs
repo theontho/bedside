@@ -564,8 +564,6 @@ fn graph_hover_clears_on_esc_host_switch_zoom_pan_and_modal() {
     assert_eq!(st.hover, None);
 }
 
-/// TUI-5: until a window's history arrives, the graphs' label says so and
-/// no energy or cost is given under its name.
 /// F-17: the host's marks are asked for with a zoomed window, and shown on
 /// its CPU graph; what a note says is hidden at privacy 1.
 #[test]
@@ -615,11 +613,13 @@ fn marks_show_on_the_zoomed_cpu_graph() {
     st.privacy = 1;
     let t = draw(&mut st);
     assert!(t.contains('▾') && !t.contains("new kernel"));
-    // another host's connection starts without them
+    // in Live mode mark_at reports nothing
     st.mode = Mode::Live;
     assert!(st.mark_at(40, 80).is_none());
 }
 
+/// TUI-5: until a window's history arrives, the graphs' label says so and
+/// no energy or cost is given under its name.
 #[test]
 fn a_zoomed_window_is_marked_until_its_own_history_arrives() {
     let cfg = Config::default();
@@ -844,4 +844,134 @@ fn a_pause_in_the_samples_is_a_gap_in_the_graphs() {
     }
     // a daemon that does not say its interval: as before
     assert_eq!(missed(&Info::default(), 1000, 5000), 0);
+}
+
+/// TUI-063: Overlay::Menu must not leak keys to hidden process prompts/filters
+/// or the ports view behind the full-screen menu.
+#[test]
+fn touch_menu_blocks_hidden_proc_and_ports_prompts_and_keys() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    fake_panels(&mut st);
+    st.pv.want_procs = true;
+
+    // 1) Hidden proc filter + signal menu behind Overlay::Menu
+    st.pv.filter_edit = true;
+    st.pv.filter = "rust".into();
+    st.pv.sig_menu = Some(42);
+    st.overlay = Overlay::Menu;
+
+    // Tapping `p` (PRIVACY) toggles privacy instead of typing 'p' into hidden filter
+    assert!(st.act(Act::Key(b'p')));
+    assert_eq!(st.privacy, 1);
+    assert_eq!(st.pv.filter, "rust");
+    assert_eq!(st.pv.sig_menu, Some(42));
+
+    // Tapping `+` / `-` (ZOOM) zooms instead of arming a hidden process renice confirmation
+    assert!(st.act(Act::Key(b'-')));
+    assert_eq!(st.mode, Mode::H1);
+    assert!(st.pv.kill_confirm.is_none());
+
+    // Tapping `o` (PROC SCOPE) / `G` (PROC GROUP) toggles settings cleanly without mutating filter
+    let scope_before = st.pv.scope_mine;
+    let grp_before = st.pv.grouped;
+    assert!(st.act(Act::Key(b'o')));
+    assert_ne!(st.pv.scope_mine, scope_before);
+    assert_eq!(st.pv.filter, "rust");
+    assert!(st.act(Act::Key(b'G')));
+    assert_ne!(st.pv.grouped, grp_before);
+    assert_eq!(st.pv.filter, "rust");
+
+    // Non-menu process keys (`K`, `X`, `t`, `j`, `k`, `/`) do not leak behind Overlay::Menu
+    st.pv.filter_edit = false;
+    st.pv.sig_menu = None;
+    let tree_before = st.pv.tree;
+    assert!(!st.on_keys(b"t"));
+    assert_eq!(st.pv.tree, tree_before);
+    assert!(!st.on_keys(b"/"));
+    assert!(!st.pv.filter_edit);
+    assert!(!st.on_keys(b"X"));
+    assert!(st.pv.sig_menu.is_none());
+
+    // 2) Hidden ports filter behind Overlay::Menu
+    st.view = View::Ports;
+    st.ports.filter_edit = true;
+    st.ports.filter = "ssh".into();
+    assert!(st.act(Act::Key(b'p')));
+    assert_eq!(st.privacy, 2);
+    assert_eq!(st.ports.filter, "ssh");
+    assert!(!st.on_keys(b"n"));
+    assert_eq!(st.ports.filter, "ssh");
+}
+
+/// TUI-064: Overlay::Help and Overlay::Storage block CSI nav keys and mouse drags
+/// from scrolling underlying views; Overlay::Menu blocks Left/Right/Shift-Tab.
+#[test]
+fn overlays_block_csi_nav_drags_and_menu_horizontal_keys() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.hosts.push(Host { name: "remote".into(), addr: "127.0.0.1:9999".into(), ..Default::default() });
+    st.view = View::Ports;
+    st.ports.scroll.layout(50, 10);
+    st.ports.scroll.first = 10;
+
+    for ov in [Overlay::Help, Overlay::Storage] {
+        st.overlay = ov;
+        assert!(!st.on_keys(b"\x1b[5~"), "PgUp leaked through {ov:?}");
+        assert!(!st.on_keys(b"\x1b[6~"), "PgDn leaked through {ov:?}");
+        assert!(!st.on_keys(b"\x1b[1;2A"), "Shift+Up leaked through {ov:?}");
+        assert!(!st.on_keys(b"\x1b[1;2B"), "Shift+Down leaked through {ov:?}");
+        // Mouse press + drag must not scroll ports behind modal
+        let _ = st.on_keys(b"\x1b[<0;5;5M\x1b[<32;5;2M\x1b[<0;5;2m");
+        assert_eq!(st.ports.scroll.first, 10, "drag scrolled ports behind {ov:?}");
+    }
+
+    // Overlay::Menu blocks Left/Right/Shift-Tab
+    st.view = View::Host;
+    st.mode = Mode::H1;
+    st.offset = 3600;
+    st.overlay = Overlay::Menu;
+    assert!(!st.on_keys(b"\x1b[D"));
+    assert!(!st.on_keys(b"\x1b[C"));
+    assert!(!st.on_keys(b"\x1b[Z"));
+    assert_eq!(st.offset, 3600);
+    assert_eq!(st.host_i, 0);
+}
+
+/// TUI-036 & TUI-028: sub-hour zoom scrollback offsets show `-30m` instead of `-0h`
+/// in both the zoomed footer and the touch menu history header.
+#[test]
+fn subhour_scroll_offset_formats_minutes_in_footer_and_touch_menu() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.mode = Mode::H1;
+    st.offset = 1800; // 30 minutes
+    let mut s = Screen::default();
+    s.resize(120, 30);
+    st.draw(&mut s);
+    let foot = screen_row(&s, s.h - 1);
+    assert!(foot.contains("1h -30m") && !foot.contains("-0h"), "footer: {foot}");
+
+    st.overlay = Overlay::Menu;
+    s.resize(44, 36);
+    s.clear();
+    st.draw(&mut s);
+    let menu = frame_text(&s);
+    assert!(menu.contains("HISTORY · 1h -30m") && !menu.contains("-0h"), "touch menu:\n{menu}");
+}
+
+/// TUI-080 & TUI-111: Ctrl+C quits while editing the process filter, and an extreme
+/// negative `history.oldest.*` timestamp does not overflow in `history_reach`.
+#[test]
+fn ctrl_c_quits_in_proc_filter_and_negative_oldest_saturates() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    fake_panels(&mut st);
+    st.pv.want_procs = true;
+    st.pv.filter_edit = true;
+    assert!(st.on_keys(&[3]));
+    assert!(st.quit, "Ctrl+C must quit even while editing process filter");
+
+    st.hist_oldest = Some(i64::MIN);
+    assert!(st.history_reach() > 0);
 }

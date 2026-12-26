@@ -79,11 +79,12 @@ impl<'c> State<'c> {
         // and the window's label. Not while the history fill-in waits for
         // its answer: an older daemon answers `E`, which would end it.
         if !self.hist_asked && self.prefill.is_none() {
-            self.hist_asked = true;
             let mut b = Vec::new();
             proto::changes::request_frame(&mut b, &proto::changes::Cursor::NONE);
-            if let Some(cn) = self.conn.as_mut() {
-                let _ = cn.send(&b);
+            if let Some(cn) = self.conn.as_mut()
+                && cn.send(&b).is_ok()
+            {
+                self.hist_asked = true;
             }
         }
         let span = self.mode.span();
@@ -101,8 +102,9 @@ impl<'c> State<'c> {
             proto::top_procs::request_frame(&mut b, end - span, end);
         }
         // the answer arrives through drain_frames -> on_result
-        if let Some(cn) = self.conn.as_mut() {
-            let _ = cn.send(&b);
+        if let Some(cn) = self.conn.as_mut()
+            && cn.send(&b).is_ok()
+        {
             self.z_out = self.z_out.saturating_add(1);
         }
     }
@@ -201,7 +203,7 @@ impl<'c> State<'c> {
     /// the daemon said (`on_changes`), else the longest retention.
     pub(super) fn history_reach(&self) -> i64 {
         if let Some(o) = self.hist_oldest {
-            return (sys::now() - o).max(0);
+            return sys::now().saturating_sub(o).max(0);
         }
         self.retention_reach()
     }
@@ -211,9 +213,9 @@ impl<'c> State<'c> {
     /// info): beyond it there is never data.
     fn retention_reach(&self) -> i64 {
         let t = &self.cfg.tiers;
-        let reported = ["raw", "1m", "15m"]
+        let reported = ["store.raw", "store.1m", "store.15m"]
             .iter()
-            .filter_map(|n| self.info.get(&format!("store.{n}")).and_then(crate::budget::parse_info))
+            .filter_map(|k| self.info.get(k).and_then(crate::budget::parse_info))
             .map(|u| u.retention)
             .max()
             .unwrap_or(0);

@@ -204,9 +204,6 @@ fn wrap(text: &str, w: usize) -> Vec<String> {
             out.push(word.to_string());
         }
     }
-    if out.is_empty() {
-        out.push(String::new());
-    }
     out
 }
 

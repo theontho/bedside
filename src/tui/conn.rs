@@ -95,7 +95,7 @@ impl<'c> State<'c> {
             last_t: self.last_t,
             interval_s: self.interval_s,
             dir: std::mem::take(&mut self.dir),
-            info: self.info.clone(),
+            info: std::mem::take(&mut self.info),
             tracks: std::mem::take(&mut self.tracks),
             h_cpu: self.h_cpu.clone(),
             h_gpu: self.h_gpu.clone(),
@@ -515,11 +515,12 @@ impl<'c> State<'c> {
         }
     }
 
-    /// Apply a decoded history prefill reply to the live rings. Returns `true`
-    /// when a full backfill replaced the rings with historical buckets.
-    fn apply_prefill_frame(&mut self, full: bool, end: i64, payload: &[u8]) -> bool {
+    /// Apply a decoded history prefill reply to the live rings. Returns
+    /// `None` on decode failure, `Some(true)` when a full backfill replaced
+    /// the rings with historical buckets, and `Some(false)` otherwise.
+    fn apply_prefill_frame(&mut self, full: bool, end: i64, payload: &[u8]) -> Option<bool> {
         let Ok(f) = proto::decode_history(payload) else {
-            return false;
+            return None;
         };
         let has_any = f.series.iter().any(|sr| (0..f.nb as usize).any(|k| sr.avg(k).is_some()));
         if full {
@@ -529,7 +530,7 @@ impl<'c> State<'c> {
                 // Keep any live samples already collected rather than
                 // overwriting them with an all-empty history answer.
                 self.hist_upto = Some(end);
-                return false;
+                return Some(false);
             }
         }
         for i in 0..f.nb as usize {
@@ -549,7 +550,7 @@ impl<'c> State<'c> {
             }
         }
         self.hist_upto = Some(end);
-        full && has_any
+        Some(full && has_any)
     }
 
     /// Apply a late full prefill reply that arrived after `timeout_prefill()`,
@@ -570,7 +571,7 @@ impl<'c> State<'c> {
                 self.tracks.hist.iter().map(|h| h.tail(k)).collect::<Vec<_>>(),
             )
         });
-        if self.apply_prefill_frame(true, lp.end, payload)
+        if self.apply_prefill_frame(true, lp.end, payload) == Some(true)
             && let Some((cpu, gpu, watts, ram, rx, tx, tracks)) = saved
         {
             for v in cpu {
@@ -605,8 +606,11 @@ impl<'c> State<'c> {
     /// The history query's answer.
     fn prefill_answer(&mut self, payload: &[u8]) {
         let (full, end) = self.prefill.as_ref().map_or_else(|| (false, sys::now()), |pf| (pf.since.is_none(), pf.end));
-        self.apply_prefill_frame(full, end, payload);
-        self.end_prefill();
+        if self.apply_prefill_frame(full, end, payload).is_some() {
+            self.end_prefill();
+        } else {
+            self.fail_prefill();
+        }
     }
 
     /// Prefill failed (send error, daemon `ERR`, or timeout): mark the live
@@ -655,9 +659,11 @@ impl<'c> State<'c> {
                 resp::INFO => {
                     self.info.set(&p);
                     self.info_req_ns = sys::mono_ns().max(1);
+                    if let Some(ivl) = self.info.num("interval") {
+                        self.interval_s = ivl.clamp(1.0, 3600.0) as u32;
+                    }
                     if let Some(pf) = self.prefill.as_mut() {
                         pf.info = true;
-                        self.interval_s = self.info.num("interval").unwrap_or(1.0).clamp(1.0, 3600.0) as u32;
                         self.prefill_step();
                     }
                 }

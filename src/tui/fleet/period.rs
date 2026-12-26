@@ -191,7 +191,8 @@ pub(super) fn fleet_period_total(f: &Fleet, rows: &[(usize, PRow)]) -> (PRow, us
         }
     }
 
-    (PRow { kwh, watts: watts_sum, watts_est: false, gpu_only: false, cost, cur, hours: None }, n_host, one_cur)
+    let watts_est = full_entries.iter().any(|(_, r)| r.watts_est);
+    (PRow { kwh, watts: watts_sum, watts_est, gpu_only: false, cost, cur, hours: None }, n_host, one_cur)
 }
 
 /// Desired width of a multi-boot rollup row's label in the host column.
@@ -224,7 +225,7 @@ pub(super) fn rollup_label(privacy: u8, machine: &str, group_ord: usize, member_
 /// physical-machine rollup rows for multi-boot groups), the fleet's totals and
 /// the footer.
 pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, mut hits: Option<&mut Hits>) {
-    let (w, hh) = (s.w, view_h(s));
+    let (w, hh) = (s.w, s.h);
     if w < 8 || hh == 0 {
         return;
     }
@@ -233,7 +234,7 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
     f.refresh_copies(Some(days));
     let rows = porder(f, cx.privacy, days, now);
     let items = period_items(f, &rows);
-    let tx = super::super::view_title(s, "fleet", " · energy, cost · ", 0);
+    let tx = super::super::view_title(s, "fleet", " · energy, cost · ");
     s.text(tx, 0, &period_label(days), cx.hi_st(), w.saturating_sub(tx));
     let footer = hh >= 4;
     let head = hh >= 3;
@@ -610,5 +611,3 @@ pub(super) fn step_col<C: Copy + PartialEq>(cur: Option<C>, all: &[C], back: boo
     let j = if back { (i + n - 1) % n } else { (i + 1) % n };
     (j > 0).then(|| all[j - 1])
 }
-
-// ------------------------------------------------------------- tests

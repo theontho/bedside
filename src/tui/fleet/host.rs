@@ -105,7 +105,8 @@ impl FHost {
 
     /// Visible graph timespan in milliseconds for a card with inner area
     /// `in_w` × `in_h`, or `None` when no graph or CPU sparkline is drawn.
-    pub(super) fn card_span_ms(&self, in_w: usize, in_h: usize, symbol_cols: usize) -> Option<u64> {
+    pub(super) fn card_span_ms(&self, in_w: usize, in_h: usize, cx: &Ctx) -> Option<u64> {
+        let symbol_cols = cx.o.graph_symbol.cols();
         if in_w == 0 || in_h == 0 || symbol_cols == 0 {
             return None;
         }
@@ -120,7 +121,7 @@ impl FHost {
         if !self.have {
             return None;
         }
-        let lay = CardLayout::for_live(self, in_w, in_h);
+        let lay = CardLayout::for_live(self, in_w, in_h, cx);
         if lay.graph_w == 0 {
             return None;
         }
@@ -148,10 +149,6 @@ impl FHost {
     /// True when the host is manually disconnected.
     pub(crate) fn is_disconnected(&self) -> bool {
         self.disconnected || self.state == HostState::Disconnected
-    }
-
-    pub(super) fn schedule(&mut self) {
-        self.schedule_with_sibling(false);
     }
 
     pub(super) fn schedule_with_sibling(&mut self, sibling_live: bool) {
@@ -182,7 +179,7 @@ impl FHost {
     pub(super) fn lost(&mut self) {
         self.conn = None;
         self.info_req_ns = 0;
-        self.schedule();
+        self.schedule_with_sibling(false);
     }
 
     /// The daemon refused the handshake: tried again after a long wait when
@@ -336,7 +333,7 @@ pub(super) fn drain(h: &mut FHost) -> Got {
                     match table::period_tag(&r) {
                         Some(start) => {
                             h.pending &= !table::PEND_ENERGY;
-                            table::on_energy(h, &r, start);
+                            h.energy = Some(table::energy_of(&h.info, h.interval_s, &r, start));
                         }
                         None => on_result(h, &r),
                     }
@@ -452,10 +449,8 @@ pub(super) fn load_copy(root: &std::path::Path, h: &mut FHost, period: Option<i6
 pub(super) fn push_hist(h: &mut FHost) {
     let d = &h.dir;
     h.h_cpu.push(d.get("cpu"));
-    let gpu_u: Vec<Option<f64>> = gpus_of(&h.info).map(|g| d.get(&sf!(32, "{}.u", g.prefix))).collect();
-    for (i, hg) in h.h_gpu.iter_mut().enumerate() {
-        hg.push(gpu_u.get(i).copied().flatten());
-    }
+    let mut gpus = gpus_of(&h.info);
+    h.h_gpu.iter_mut().for_each(|hg| hg.push(gpus.next().and_then(|g| d.get(&sf!(32, "{}.u", g.prefix)))));
     h.h_ram.push(ram_pct(&|n| d.get(n)));
     h.h_watts.push(power_of(&h.info, &|n| d.get(n)).total);
 }

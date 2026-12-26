@@ -132,8 +132,20 @@ pub(super) fn draw_proc_border_tags(
             } else if max_f >= 4 {
                 // Keep the tail while typing so the user sees what they just entered.
                 let keep = max_f - 3; // "/…<tail>_"
-                let tail: String = pv.filter.chars().rev().take(keep).collect::<Vec<_>>().into_iter().rev().collect();
-                sf!(56, "/…{tail}_")
+                let mut start = pv.filter.len();
+                let mut acc = 0;
+                for (idx, ch) in pv.filter.char_indices().rev() {
+                    let cw = super::super::term::char_width(ch);
+                    if acc + cw > keep {
+                        break;
+                    }
+                    acc += cw;
+                    start = idx;
+                }
+                while start < pv.filter.len() && pv.filter[start..].chars().next().is_some_and(|c| super::super::term::char_width(c) == 0) {
+                    start += pv.filter[start..].chars().next().map_or(1, char::len_utf8);
+                }
+                sf!(56, "/…{}_", &pv.filter[start..])
             } else {
                 sf!(56, "/_")
             }
@@ -218,41 +230,29 @@ pub(super) fn draw_proc_border_tags(
         hits.add(r.x + end - w, r.y, w, 1, Act::Key(SORT_KEYS[i]));
         end -= w;
     }
-    if has_cgroups {
-        let full: [Seg; 2] = [("U", cx.hi_st()), ("nits", cx.inactive())];
-        let short: [Seg; 1] = [("U", cx.hi_st())];
+    let mut draw_tag = |key: u8, ks: &str, rest: &str, rest_st: crate::tui::Style, short_st: crate::tui::Style| -> bool {
+        let full: [Seg; 2] = [(ks, cx.hi_st()), (rest, rest_st)];
+        let short: [Seg; 1] = [(ks, short_st)];
         let segs: &[Seg] = if end > left_end + btop::tag_width(&full) {
             &full
         } else if end > left_end + btop::tag_width(&short) {
             &short
         } else {
-            &[]
+            return false;
         };
-        if !segs.is_empty() {
-            let w = btop::tag_r(cx, s, r, end, 0, col, segs, false);
-            if w > 0 {
-                hits.add(r.x + end - w, r.y, w, 1, Act::Key(b'U'));
-                end -= w;
-            }
+        let w = btop::tag_r(cx, s, r, end, 0, col, segs, false);
+        if w == 0 {
+            return false;
         }
+        hits.add(r.x + end - w, r.y, w, 1, Act::Key(key));
+        end -= w;
+        true
+    };
+    if has_cgroups {
+        draw_tag(b'U', "U", "nits", cx.inactive(), cx.hi_st());
     }
     if info.serves_top_procs() {
-        let full: [Seg; 2] = [("-", cx.hi_st()), ("hist", cx.inactive())];
-        let short: [Seg; 1] = [("-", cx.hi_st())];
-        let segs: &[Seg] = if end > left_end + btop::tag_width(&full) {
-            &full
-        } else if end > left_end + btop::tag_width(&short) {
-            &short
-        } else {
-            &[]
-        };
-        if !segs.is_empty() {
-            let w = btop::tag_r(cx, s, r, end, 0, col, segs, false);
-            if w > 0 {
-                hits.add(r.x + end - w, r.y, w, 1, Act::Key(b'-'));
-                end -= w;
-            }
-        }
+        draw_tag(b'-', "-", "hist", cx.inactive(), cx.hi_st());
     }
     // Tappable `Grp`, `tree` and `own` (scope) tags when room permits, lit
     // like `Io` and `sync`; only the key letter when the name won't fit.
@@ -260,21 +260,10 @@ pub(super) fn draw_proc_border_tags(
     for (name, on) in [("Grp", pv.grouped), ("tree", pv.tree), ("own", pv.scope_mine)] {
         let (ks, rest) = name.split_at(1);
         let rest_st = if on { cx.title_st() } else { cx.inactive() };
-        let full: [Seg; 2] = [(ks, cx.hi_st()), (rest, rest_st)];
-        let short: [Seg; 1] = [(ks, if on { cx.hi_st() } else { cx.inactive() })];
-        let segs: &[Seg] = if end > left_end + btop::tag_width(&full) {
-            &full
-        } else if end > left_end + btop::tag_width(&short) {
-            &short
-        } else {
-            break;
-        };
-        let w = btop::tag_r(cx, s, r, end, 0, col, segs, false);
-        if w == 0 {
+        let short_st = if on { cx.hi_st() } else { cx.inactive() };
+        if !draw_tag(ks.as_bytes()[0], ks, rest, rest_st, short_st) {
             break;
         }
-        hits.add(r.x + end - w, r.y, w, 1, Act::Key(ks.as_bytes()[0]));
-        end -= w;
     }
 }
 
@@ -675,19 +664,9 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, 
             }
         }
         pv.view_len = glines.len();
-        if let Some(ref sg) = pv.selected_group
-            && let Some(pos) = glines.iter().position(|it| matches!(it, GroupLine::Header { group_idx, .. } if groups[*group_idx].id == *sg))
-        {
-            clamp_scroll_to(&mut pv.scroll, pv.visible, pos);
-        }
     } else {
         pv.view_pids.extend(view.iter().map(|vr| vr.row.pid));
         pv.view_len = view.len();
-        if let Some(spid) = pv.selected_pid
-            && let Some(pos) = pv.view_pids.iter().position(|&p| p == spid)
-        {
-            clamp_scroll_to(&mut pv.scroll, pv.visible, pos);
-        }
     }
     let partial_total = pv.partial_total_procs();
     let (mut table_in, proc_hover) = draw_proc_detail_pane(
@@ -719,6 +698,14 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, 
         return;
     }
     pv.visible = h_ - 1;
+    let sel_pos = if grouped {
+        pv.selected_group.as_ref().and_then(|sg| glines.iter().position(|it| matches!(it, GroupLine::Header { group_idx, .. } if groups[*group_idx].id == *sg)))
+    } else {
+        pv.selected_pid.and_then(|spid| pv.view_pids.iter().position(|&p| p == spid))
+    };
+    if let Some(pos) = sel_pos {
+        clamp_scroll_to(&mut pv.scroll, pv.visible, pos);
+    }
     if pv.scroll > pv.max_scroll() {
         pv.scroll = pv.max_scroll();
     }
