@@ -1429,6 +1429,13 @@ mod tests {
                                 _ => {}
                             }
                             if dvfs_state_active(&st) {
+                                match kind {
+                                    ChanKind::CpuDvfsE => o.cpu_e_busy += res,
+                                    ChanKind::CpuDvfsP => o.cpu_p_busy += res,
+                                    ChanKind::CpuDvfsS => o.cpu_s_busy += res,
+                                    ChanKind::CpuDvfsM => o.cpu_m_busy += res,
+                                    _ => {}
+                                }
                                 if let Some(&mhz) = table.get(active_idx) {
                                     match kind {
                                         ChanKind::CpuDvfsE => {
