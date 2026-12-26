@@ -29,7 +29,6 @@ const MAX_MOUNTS: usize = 512;
 const LABEL_MAX: usize = 80;
 /// The block-device list (`fs.X.dev`) is kept to PATH_MAX bytes (about 100
 /// disk names).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const DEVS_MAX: usize = PATH_MAX;
 
 #[derive(Default)]
@@ -228,7 +227,7 @@ impl Fs {
                     // away or was relabelled) gets a numeric suffix
                     let mut label = pk.label.clone();
                     let mut k = 2;
-                    while self.entries.iter().any(|e| e.label == label) {
+                    while self.entries.iter().any(|e| e.label == label) || reg.find(&format!("fs.{label}.used")).is_some() {
                         label = suffixed(&pk.label, k);
                         k += 1;
                     }
@@ -252,8 +251,6 @@ impl Fs {
                     {
                         e.devs = win::devs(pk.mount);
                     }
-                    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-                    let _ = &mut e;
                     self.entries.push(e);
                     self.entries.len() - 1
                 }
@@ -351,7 +348,7 @@ fn unique_labels(ps: &mut [Pick]) {
         // find every clashing pick first, then lengthen them together
         let hit: Vec<bool> = (0..ps.len()).map(|i| !ps[i].zfs && (0..ps.len()).any(|j| j != i && ps[i].label == ps[j].label)).collect();
         if !hit.contains(&true) {
-            return;
+            break;
         }
         for (p, h) in ps.iter_mut().zip(&hit) {
             if *h {
@@ -439,11 +436,6 @@ fn unescape(s: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
-#[cfg(target_os = "linux")]
-#[allow(dead_code)]
-fn list() -> Vec<Mnt> {
-    linux::list()
-}
 #[cfg(windows)]
 fn list() -> Vec<Mnt> {
     win::list()
@@ -633,7 +625,6 @@ fn folder_only(names: &[u16]) -> Option<String> {
 
 /// Add `disk` to the comma-separated list unless it is there (or the list
 /// is full: DEVS_MAX bytes, about 100 disk names).
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 fn append_disk(out: &mut String, disk: &str) {
     if out.split(',').any(|x| x == disk) {
         return;
@@ -671,13 +662,6 @@ mod linux {
 
     const TYPES: [&str; 15] =
         ["ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "zfs", "ntfs3", "ntfs", "exfat", "fuseblk", "vfat", "jfs", "reiserfs"];
-
-    #[allow(dead_code)]
-    pub(super) fn list() -> Vec<Mnt> {
-        // the mount table can be large (containers, snaps): read it whole
-        let Ok(raw) = std::fs::read("/proc/self/mounts") else { return Vec::new() };
-        parse_mounts(&String::from_utf8_lossy(&raw), |p, _| statfs(p))
-    }
 
     /// Read `/proc/self/mounts` once and return both measured local filesystems
     /// and every mount point (for resolving `home_fs`).
@@ -1222,6 +1206,30 @@ mod tests {
         let mnts: Vec<Mnt> = ["/dev/sda1", "/dev/sdb1", "/dev/sdc1", "/dev/sdd1"].iter().map(|k| mnt(k, "/data", false, 2, 1, 1)).collect();
         let labels: Vec<String> = pick_all(&mnts).into_iter().map(|p| p.label).collect();
         assert_eq!(labels, ["data", "data-2", "data-3", "data-4"]);
+    }
+
+    #[test]
+    fn zfs_pool_label_collisions_get_numeric_suffixes() {
+        let mnts = vec![mnt("tank.2", "/tank2", true, 2, 1, 1), mnt("tank_2", "/tank_2", true, 2, 1, 1)];
+        let labels: Vec<String> = pick_all(&mnts).into_iter().map(|p| p.label).collect();
+        assert_eq!(labels, ["tank_2", "tank_2-2"]);
+    }
+
+    #[test]
+    fn evicted_fs_label_is_not_reused_by_new_device() {
+        let mut fs = Fs::default();
+        let mut reg = Registry::new();
+        let mut mnts: Vec<Mnt> = (0..MAX_FS).map(|i| mnt(&format!("/dev/sd{i}"), &format!("/mnt/vol{i}"), false, 2, 1, 1)).collect();
+        let all: Vec<String> = mnts.iter().map(|m| m.mount.clone()).collect();
+        fs.refresh_in(&mut reg, &mnts, "", &all);
+        let old_id = reg.find("fs.vol0.used").unwrap();
+
+        // Replace /dev/sd0 (unmounted) with a brand new device at the same mount path.
+        mnts[0] = mnt("/dev/new0", "/mnt/vol0", false, 2, 1, 1);
+        fs.refresh_in(&mut reg, &mnts, "", &all);
+        let new_entry = fs.entries.iter().find(|e| e.key == "/dev/new0").unwrap();
+        assert_eq!(new_entry.label, "vol0-2");
+        assert_ne!(new_entry.used_id, old_id);
     }
 
     #[cfg(target_os = "macos")]

@@ -122,7 +122,7 @@ pub(super) fn card_pci(drm_root: &Path, card: &str) -> String {
 pub(super) fn drm_cards(root: &str) -> Vec<(String, u64)> {
     let mut v = sensors::hwmon_sig(root);
     v.retain(|(n, _)| n.strip_prefix("card").is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit())));
-    v.sort_by_key(|(n, _)| (n.len(), n.clone()));
+    v.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
     v
 }
 
@@ -360,7 +360,7 @@ pub(super) fn discover_media_codec_in(v4l_root: &Path) -> Option<(std::path::Pat
         if !is_video_codec_name(vname.trim()) {
             continue;
         }
-        let dev = std::fs::canonicalize(base.join("device")).ok()?;
+        let Ok(dev) = std::fs::canonicalize(base.join("device")) else { continue };
         let act = dev.join("power/runtime_active_time");
         let susp = dev.join("power/runtime_suspended_time");
         if act.exists() && susp.exists() {
@@ -375,7 +375,7 @@ pub(super) struct CoolingState {
     pub(super) label: String,
     pub(super) cur_file: File,
     pub(super) max_state: u64,
-    pub(super) last_cur: u64,
+    pub(super) last_cur: Option<u64>,
 }
 
 pub(super) fn friendly_cooling_label(ty: &str) -> Option<String> {
@@ -410,7 +410,7 @@ pub(super) fn discover_cooling_devices_in(thermal_root: &Path) -> Vec<CoolingSta
             continue;
         }
         let Some(cur_file) = open(base.join("cur_state")) else { continue };
-        out.push(CoolingState { label, cur_file, max_state, last_cur: 0 });
+        out.push(CoolingState { label, cur_file, max_state, last_cur: None });
     }
     out
 }

@@ -203,9 +203,8 @@ struct CgEntry {
     id_mem: Option<u32>,
     id_r: Option<u32>,
     id_w: Option<u32>,
-    prev_cpu_usec: Option<u64>,
-    prev_io: Option<(u64, u64)>,
-    prev_ns: u64,
+    prev_cpu: Option<(u64, u64)>,
+    prev_io: Option<(u64, u64, u64)>,
     active: bool,
 }
 
@@ -289,9 +288,8 @@ impl CgroupSeries {
             id_mem: None,
             id_r: None,
             id_w: None,
-            prev_cpu_usec: None,
+            prev_cpu: None,
             prev_io: None,
-            prev_ns: 0,
             active: false,
         });
     }
@@ -347,26 +345,25 @@ impl CgroupSeries {
             let dir = self.cgroup_root.join(rel);
             if !dir.is_dir() {
                 entry.active = false;
-                entry.prev_cpu_usec = None;
+                entry.prev_cpu = None;
                 entry.prev_io = None;
-                entry.prev_ns = 0;
                 continue;
             }
-            let dt_s = if entry.prev_ns > 0 && now_ns > entry.prev_ns { (now_ns - entry.prev_ns) as f64 / 1e9 } else { 0.0 };
             let mut any_metric = false;
 
             if let Ok(cpu_text) = std::fs::read_to_string(dir.join("cpu.stat")) {
                 let st = parse_cpu_stat(&cpu_text);
-                if st.usage_us > 0 || entry.prev_cpu_usec.is_some() {
-                    if let Some(prev) = entry.prev_cpu_usec
-                        && dt_s > 0.0
+                if st.usage_us > 0 || entry.prev_cpu.is_some() {
+                    if let Some((prev, prev_ns)) = entry.prev_cpu
+                        && now_ns > prev_ns
                         && st.usage_us >= prev
                     {
+                        let dt_s = (now_ns - prev_ns) as f64 / 1e9;
                         let pct = ((st.usage_us - prev) as f64 / (dt_s * 1e6) * 100.0).min(100_000.0);
                         let id = *entry.id_cpu.get_or_insert_with(|| reg.add(&format!("cg.{}.cpu", entry.label), 10));
                         s.set_f(id, 10, pct);
                     }
-                    entry.prev_cpu_usec = Some(st.usage_us);
+                    entry.prev_cpu = Some((st.usage_us, now_ns));
                     any_metric = true;
                 }
             }
@@ -382,11 +379,12 @@ impl CgroupSeries {
             if let Ok(io_text) = std::fs::read_to_string(dir.join("io.stat")) {
                 let (rbytes, wbytes) = parse_io_stat(&io_text);
                 if rbytes > 0 || wbytes > 0 || entry.prev_io.is_some() {
-                    if let Some((pr, pw)) = entry.prev_io
-                        && dt_s > 0.0
+                    if let Some((pr, pw, prev_ns)) = entry.prev_io
+                        && now_ns > prev_ns
                         && rbytes >= pr
                         && wbytes >= pw
                     {
+                        let dt_s = (now_ns - prev_ns) as f64 / 1e9;
                         let r_kib = (rbytes - pr) as f64 / (dt_s * 1024.0);
                         let w_kib = (wbytes - pw) as f64 / (dt_s * 1024.0);
                         let id_r = *entry.id_r.get_or_insert_with(|| reg.add(&format!("cg.{}.r", entry.label), 1));
@@ -394,17 +392,12 @@ impl CgroupSeries {
                         s.set_f(id_r, 1, r_kib);
                         s.set_f(id_w, 1, w_kib);
                     }
-                    entry.prev_io = Some((rbytes, wbytes));
+                    entry.prev_io = Some((rbytes, wbytes, now_ns));
                     any_metric = true;
                 }
             }
 
-            if any_metric || entry.configured {
-                entry.prev_ns = now_ns.max(1);
-                entry.active = true;
-            } else {
-                entry.active = false;
-            }
+            entry.active = any_metric || entry.configured;
         }
     }
 
@@ -419,26 +412,40 @@ impl CgroupSeries {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::store::TmpDir;
 
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    #[test]
+    fn failed_cpu_or_io_read_does_not_inflate_next_rate() {
+        let root = TmpDir::new("cg-per-counter-ts");
+        let u = root.0.join("system.slice/worker.service");
+        std::fs::create_dir_all(&u).unwrap();
+        std::fs::write(u.join("cpu.stat"), "usage_usec 1000000\n").unwrap();
+        std::fs::write(u.join("memory.current"), (64u64 << 20).to_string()).unwrap();
+        std::fs::write(u.join("io.stat"), "8:0 rbytes=102400 wbytes=204800\n").unwrap();
 
-    struct TmpDir(PathBuf);
+        let cfg = Cgroups { paths: vec!["/system.slice/worker.service".into()], every: 10, ..Default::default() };
+        let mut cs = CgroupSeries::new_at(root.0.clone(), cfg);
+        let mut reg = Registry::new();
 
-    impl TmpDir {
-        fn new(prefix: &str) -> Self {
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let p = std::env::temp_dir().join(format!("bedside-cgseries-{prefix}-{}-{seq}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&p);
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-    }
+        // Tick 1 (t=10s): prime CPU & IO baselines.
+        let mut s1 = Sample::new();
+        cs.sample(&mut reg, &mut s1, 10_000_000_000);
 
-    impl Drop for TmpDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+        // Tick 2 (t=20s): cpu.stat and io.stat temporarily missing while memory.current succeeds.
+        std::fs::remove_file(u.join("cpu.stat")).unwrap();
+        std::fs::remove_file(u.join("io.stat")).unwrap();
+        let mut s2 = Sample::new();
+        cs.sample(&mut reg, &mut s2, 20_000_000_000);
+
+        // Tick 3 (t=30s): 20s elapsed since baseline; +20s CPU = 100.0%, +204800 B read = 10 KiB/s.
+        std::fs::write(u.join("cpu.stat"), "usage_usec 21000000\n").unwrap();
+        std::fs::write(u.join("io.stat"), "8:0 rbytes=307200 wbytes=409600\n").unwrap();
+        let mut s3 = Sample::new();
+        cs.sample(&mut reg, &mut s3, 30_000_000_000);
+
+        assert_eq!(reg.find("cg.worker.cpu").map(|id| s3.get(id)), Some(1000));
+        assert_eq!(reg.find("cg.worker.r").map(|id| s3.get(id)), Some(10));
+        assert_eq!(reg.find("cg.worker.w").map(|id| s3.get(id)), Some(10));
     }
 
     #[test]

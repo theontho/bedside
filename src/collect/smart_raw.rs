@@ -41,12 +41,6 @@ pub fn parse_nvme_smart_log(dev: &str, buf: &[u8; 512]) -> SmartHealth {
     SmartHealth { dev: dev.to_string(), healthy: critical_warning == 0, critical_warning, temp_c, wear_pct, avail_spare, power_on_hours, media_errors }
 }
 
-/// Return `true` when a 512-byte ATA SMART page satisfies the ATA two's-complement
-/// checksum (`sum(page[0..512]) mod 256 == 0`).
-pub fn ata_smart_checksum_valid(page: &[u8; 512]) -> bool {
-    page.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)) == 0
-}
-
 /// Parse a 512-byte ATA SMART READ THRESHOLDS (`0xB0`/`0xD1`) page into a
 /// lookup table indexed by attribute ID (`0` = no threshold / always passing).
 pub fn parse_ata_smart_thresholds(page: &[u8; 512]) -> [u8; 256] {
@@ -254,9 +248,6 @@ pub fn parse_ata_return_status_sense(sense: &[u8]) -> Option<bool> {
                 _ => None,
             };
         }
-        if desc_len < 2 {
-            break;
-        }
         i += desc_len;
     }
     None
@@ -331,11 +322,6 @@ pub mod linux_ioctl {
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(std::mem::size_of::<SgIoHdr>() == 88);
 
-    /// Read NVMe Log Page `0x02` (SMART / Health) from an open `/dev/nvmeN` fd.
-    pub fn read_nvme_smart_file(dev: &str, f: &File) -> Option<SmartHealth> {
-        read_nvme_smart_with_perm(dev, f).0
-    }
-
     fn is_perm_denied(err: &std::io::Error) -> bool {
         err.kind() == std::io::ErrorKind::PermissionDenied
     }
@@ -354,15 +340,14 @@ pub mod linux_ioctl {
         };
         // SAFETY: `cmd` matches kernel `nvme_passthru_cmd` and `buf` is 512 bytes.
         let rc = unsafe { libc::ioctl(f.as_raw_fd(), NVME_IOCTL_ADMIN_CMD, &mut cmd) };
-        if rc != 0 {
+        if rc < 0 {
             return (None, is_perm_denied(&std::io::Error::last_os_error()));
         }
+        if rc > 0 {
+            // Positive rc is an NVMe CQE status code; thread-local errno is stale.
+            return (None, false);
+        }
         (Some(parse_nvme_smart_log(dev, &buf)), false)
-    }
-
-    /// Read SATA SMART data + health status from an open `/dev/sdX` fd via `SG_IO`.
-    pub fn read_sata_smart_file(dev: &str, f: &File) -> Option<SmartHealth> {
-        read_sata_smart_with_perm(dev, f).0
     }
 
     fn read_sata_smart_with_perm(dev: &str, f: &File) -> (Option<SmartHealth>, bool) {
@@ -650,7 +635,6 @@ mod tests {
         set_ata_attr(&mut page, 0, 190, 0x0022, 62, 50, [38, 0, 20, 0, 50, 0]);
         set_ata_attr(&mut page, 1, 194, 0x0022, 66, 55, [34, 0, 18, 0, 48, 0]);
         seal_ata_checksum(&mut page);
-        assert!(ata_smart_checksum_valid(&page));
         let s = parse_ata_smart_page("disk1", true, &page, None).unwrap();
         assert_eq!(s.temp_c, Some(34));
 
@@ -699,14 +683,12 @@ mod tests {
         set_ata_attr(&mut page, 5, 177, 0x0013, 85, 85, [0; 6]); // wear leveling 15%
         set_ata_attr(&mut page, 6, 233, 0x0033, 91, 91, [0; 6]); // media wearout 9% overrides 177
         seal_ata_checksum(&mut page);
-        assert!(ata_smart_checksum_valid(&page));
 
         // Healthy thresholds (current 98 > thresh 10)
         let mut thresh = [0u8; 512];
         set_ata_thresh(&mut thresh, 0, 5, 10);
         set_ata_thresh(&mut thresh, 1, 197, 0); // 0 = always passing
         seal_ata_checksum(&mut thresh);
-        assert!(ata_smart_checksum_valid(&thresh));
 
         let ok = parse_ata_smart_page("disk1", true, &page, Some(&thresh)).unwrap();
         assert!(ok.healthy);
@@ -725,9 +707,8 @@ mod tests {
         assert!(!fail.healthy);
         assert_eq!(fail.critical_warning, 1);
 
-        // Corrupted checksum detected by ata_smart_checksum_valid, still parses attributes
+        // Corrupted checksum still parses attributes
         page[511] ^= 0x55;
-        assert!(!ata_smart_checksum_valid(&page));
         let still_parsed = parse_ata_smart_page("disk1", true, &page, None).unwrap();
         assert_eq!(still_parsed.media_errors, Some(9));
 

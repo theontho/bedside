@@ -464,10 +464,6 @@ fn gpu_util(g: &nvml::Stats, load: Option<&File>) -> Option<i64> {
     jetson_percent(load?)
 }
 
-fn exists(p: &str) -> bool {
-    Path::new(p).exists()
-}
-
 impl Linux {
     /// Active NVIDIA NVML handle, for per-process GPU queries.
     pub fn nvml(&self) -> Option<&Nvml> {
@@ -980,7 +976,7 @@ mod tests {
         put(root, "card1/device/hwmon/hwmon4/power1_max", "190000000\n");
         put(root, "card1/device/hwmon/hwmon4/temp1_input", "54400\n");
 
-        let found = parse::discover_intel_gpus(root);
+        let found = parse::discover_intel_gpus_in(root, &sys::list_dir(root));
         assert_eq!(found.len(), 2);
         let mut reg = Registry::new();
         let mut gpus: Vec<IntelGpuState> = found.iter().enumerate().filter_map(|(i, p)| open_intel_gpu(p, i, &mut reg)).collect();
@@ -1337,7 +1333,7 @@ mod tests {
             let p = if apu { "a1" } else { "a0" };
             let mut ids = [0u32; 10];
             for (k, n) in ["u", "vram", "vramt", "gtt", "gttt", "pw", "", "", "", "t"].iter().enumerate() {
-                if !n.is_empty() {
+                if !n.is_empty() && !(apu && k == 5) {
                     ids[k] = reg.add(&format!("{p}.{n}"), if k == 5 { 10 } else { 1 });
                 }
             }
@@ -1596,29 +1592,37 @@ mod tests {
     }
 
     #[test]
-    fn snapdragon_extras_codec_cooling_devfreq_pd_and_load_threads() {
-        // 1. /proc/loadavg thread count parsing
+    fn loadavg_thread_count_parses() {
         let (l, thr) = parse::parse_load_threads("0.42 0.38 0.35 2/842 12345\n").unwrap();
         assert_eq!(l, [0.42, 0.38, 0.35]);
         assert_eq!(thr, Some(842));
+    }
 
-        // 2. Thermal throttle ratio mapping (0..=4)
+    #[test]
+    fn thermal_level_ratio_tiers() {
         assert_eq!(thermal_level_from_ratio(0.0), 0);
         assert_eq!(thermal_level_from_ratio(0.1), 1);
         assert_eq!(thermal_level_from_ratio(0.3), 2);
         assert_eq!(thermal_level_from_ratio(0.6), 3);
         assert_eq!(thermal_level_from_ratio(0.9), 4);
+    }
 
-        // 3. Qualcomm Iris video codec runtime-PM discovery
+    #[test]
+    fn discover_media_codec_skips_broken_symlink() {
         let vtmp = crate::store::TmpDir::new("iris-v4l");
         let dev = vtmp.0.join("aa00000.video-codec");
         put(&dev, "power/runtime_active_time", "1000\n");
         put(&dev, "power/runtime_suspended_time", "9000\n");
+        // Earlier video node with dangling `device` symlink must not abort discovery.
+        put(&vtmp.0, "v4l/video15/name", "qcom-iris-encoder\n");
+        std::os::unix::fs::symlink(vtmp.0.join("missing-device"), vtmp.0.join("v4l/video15/device")).unwrap();
         put(&vtmp.0, "v4l/video16/name", "qcom-iris-decoder\n");
         std::os::unix::fs::symlink(&dev, vtmp.0.join("v4l/video16/device")).unwrap();
         assert!(discover_media_codec_in(&vtmp.0.join("v4l")).is_some());
+    }
 
-        // 4. Cooling device discovery
+    #[test]
+    fn discover_cooling_devices_maps_labels() {
         let ctmp = crate::store::TmpDir::new("cooling");
         put(&ctmp.0, "cooling_device0/type", "cpufreq-cpu0\n");
         put(&ctmp.0, "cooling_device0/cur_state", "2\n");
@@ -1634,8 +1638,10 @@ mod tests {
         assert_eq!(cool[0].label, "CPU cluster 0 throttle");
         assert_eq!(cool[1].label, "GPU throttle");
         assert_eq!(cool[2].label, "Wi-Fi throttle");
+    }
 
-        // 5. Devfreq (DDR/LLCC/DDR-QoS), backlight, governor, charge limit, and USB-C PD sensors
+    #[test]
+    fn linux_extra_sensors_devfreq_backlight_pd_and_hid() {
         let stmp = crate::store::TmpDir::new("extra-sensors");
         put(&stmp.0, "devfreq/ddr/cur_freq", "2736000000\n");
         put(&stmp.0, "devfreq/ddr/max_freq", "4761000000\n");

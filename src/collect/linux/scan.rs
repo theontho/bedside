@@ -45,10 +45,7 @@ impl Linux {
     }
 
     pub(super) fn read_cpu_name(&mut self) {
-        if let Some(f) = open("/proc/stat") {
-            let mut b = vec![0u8; 65536];
-            self.boot_time = pread_all(&f, &mut b).and_then(|t| parse::parse_btime(&String::from_utf8_lossy(t)));
-        }
+        self.boot_time = read_text(&self.f_stat, &mut self.buf).and_then(parse::parse_btime);
         let text = File::open("/proc/cpuinfo").ok().and_then(|f| {
             let mut b = vec![0u8; 16384];
             pread_all(&f, &mut b).map(|t| String::from_utf8_lossy(t).into_owned())
@@ -311,15 +308,19 @@ impl Linux {
             sensors::write_row(out, "gpu", "Video codec", "%", mc.last_pct.map(|v| v as f64), Some(100.0));
         }
         if !self.cooling.is_empty() {
+            let mut any_readable = false;
             let mut any_throttled = false;
             for c in &self.cooling {
-                if c.last_cur > 0 {
-                    any_throttled = true;
-                    let pct = ((c.last_cur as f64 / c.max_state as f64) * 100.0).clamp(0.0, 100.0);
-                    sensors::write_row(out, "soc", &c.label, "%", Some(pct), Some(100.0));
+                if let Some(cur) = c.last_cur {
+                    any_readable = true;
+                    if cur > 0 {
+                        any_throttled = true;
+                        let pct = ((cur as f64 / c.max_state as f64) * 100.0).clamp(0.0, 100.0);
+                        sensors::write_row(out, "soc", &c.label, "%", Some(pct), Some(100.0));
+                    }
                 }
             }
-            if !any_throttled {
+            if any_readable && !any_throttled {
                 sensors::write_text(out, "soc", "Thermal throttle", "none");
             }
         }
@@ -340,7 +341,7 @@ impl Linux {
         }
         for name in blocks {
             const SKIP: [&str; 8] = ["loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd"];
-            if SKIP.iter().any(|p| name.starts_with(p)) || !exists(&format!("/sys/block/{name}/device")) {
+            if SKIP.iter().any(|p| name.starts_with(p)) || !Path::new(&format!("/sys/block/{name}/device")).exists() {
                 continue;
             }
             if let Some(d) = self.disks.iter_mut().find(|d| d.name == *name) {
@@ -553,7 +554,7 @@ impl Linux {
             }
             const NAMES: [&str; 10] = ["u", "vram", "vramt", "gtt", "gttt", "pw", "", "", "", "t"];
             for (k, n) in NAMES.iter().enumerate() {
-                if !n.is_empty() {
+                if !n.is_empty() && !(a.apu && k == 5) {
                     a.ids[k] = reg.add(&format!("a{i}.{n}"), if k == 5 { 10 } else { 1 });
                 }
             }
@@ -599,6 +600,4 @@ impl Linux {
             self.msm_scan = Some(MsmGpuScan::new());
         }
     }
-
-    // ------------------------------------------------------------ sampling
 }

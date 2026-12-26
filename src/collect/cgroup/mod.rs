@@ -80,7 +80,7 @@ fn count_merged_ranges(ranges: &mut [(u32, u32)]) -> Option<usize> {
         }
     }
     count = count.saturating_add((cur.1 - cur.0) as usize + 1);
-    (count > 0).then_some(count)
+    Some(count)
 }
 
 /// Parse a Linux CPU list (such as `cpuset.cpus.effective`, e.g. `"0-3,8,10-11"`).
@@ -491,7 +491,7 @@ pub fn strip_inner_systemd_slice(relpath: &str) -> String {
             break;
         }
     }
-    if end == 0 { "/".to_string() } else { format!("/{}", segs[..end].join("/")) }
+    format!("/{}", segs[..end].join("/"))
 }
 
 /// Whether a NUL-separated `/proc/1/environ` buffer contains a non-empty
@@ -722,7 +722,9 @@ mod tests {
     #[test]
     fn nested_hierarchy_finds_tightest_limits() {
         let tmp = crate::store::TmpDir::new("cg-hier");
-        let cg = tmp.0.join("cgroup");
+        let (fs, proc, cg) = (tmp.0.join("fs"), tmp.0.join("proc"), tmp.0.join("cgroup"));
+        std::fs::create_dir_all(&fs).unwrap();
+        put(&cg, "cgroup.controllers", "cpu memory\n");
         // Host root has no memory.max/cpu.max; pod slice has tighter memory (2 GiB),
         // burstable slice has 8 GiB, container leaf has tighter CPU (1.5 cores) and "max" memory.
         put(&cg, "kubepods.slice/memory.max", "max\n");
@@ -737,12 +739,14 @@ mod tests {
         put(&cg, "kubepods.slice/kubepods-burstable.slice/pod-123/cri-containerd-abc.scope/cpuset.cpus.effective", "0-3\n");
 
         let rel = "/kubepods.slice/kubepods-burstable.slice/pod-123/cri-containerd-abc.scope";
+        put(&proc, "1/cgroup", &format!("0::{rel}\n"));
         let chain = resolve_cgroup_ancestors(&cg, rel).unwrap();
         assert_eq!(chain.len(), 5);
         assert!(chain[0].ends_with("cri-containerd-abc.scope"));
         assert_eq!(chain.last().unwrap(), &cg);
 
-        let lim = read_limits_from_ancestors(&chain);
+        let found = ContainerCgroup::detect_at(&fs, &proc, &cg).unwrap();
+        let lim = found.limits();
         assert_eq!(lim.mem_max, Some(2u64 << 30));
         assert_eq!(lim.swap_max, Some(0));
         assert_eq!(lim.cpu_max, Some(1.5));

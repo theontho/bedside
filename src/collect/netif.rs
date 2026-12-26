@@ -100,7 +100,7 @@ pub fn engine_bridge(name: &str) -> bool {
 /// run: named ones first, engine bridges last, within the caps.
 pub fn admit(known: &[String], mut found: Vec<String>) -> Vec<String> {
     found.retain(|n| !known.contains(n));
-    found.sort_by_key(|n| (engine_bridge(n), n.clone()));
+    found.sort_by(|a, b| (engine_bridge(a), a.as_str()).cmp(&(engine_bridge(b), b.as_str())));
     let (mut total, mut engine) = (known.len(), known.iter().filter(|n| engine_bridge(n)).count());
     found.retain(|n| {
         let eng = engine_bridge(n);

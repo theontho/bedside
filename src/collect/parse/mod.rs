@@ -390,14 +390,6 @@ pub fn parse_vmstat(text: &str) -> VmStat {
 
 // ---------------------------------------------------------------- pressure
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Pressure {
-    pub some_us: Option<u64>,
-    pub full_us: Option<u64>,
-    pub some_avg10: Option<f64>,
-}
-
 /// Extract `(some_us, full_us)` `total=` counters from /proc/pressure/* without
 /// paying `f64::from_str` for unused `avg10=` fields on the 1 Hz hot path.
 pub fn parse_pressure_totals(text: &str) -> (Option<u64>, Option<u64>) {
@@ -418,34 +410,6 @@ pub fn parse_pressure_totals(text: &str) -> (Option<u64>, Option<u64>) {
         *target = total;
     }
     (some_us, full_us)
-}
-
-/// /proc/pressure/* or a cgroup's *.pressure.
-#[cfg(test)]
-pub fn parse_pressure(text: &str) -> Pressure {
-    let mut p = Pressure::default();
-    for line in text.split('\n') {
-        let mut f = fields(line);
-        let Some(kind) = f.next() else { continue };
-        let mut total = None;
-        let mut avg10 = None;
-        for kv in f {
-            if let Some(v) = kv.strip_prefix("total=") {
-                total = parse_u64(v);
-            } else if kind == "some"
-                && let Some(v) = kv.strip_prefix("avg10=")
-            {
-                avg10 = v.parse().ok();
-            }
-        }
-        if kind == "some" {
-            p.some_us = total;
-            p.some_avg10 = avg10;
-        } else if kind == "full" {
-            p.full_us = total;
-        }
-    }
-    p
 }
 
 /// Stalled milliseconds per second between two PSI `total=` readings
@@ -664,19 +628,19 @@ procs_blocked 1
 
     #[test]
     fn psi_totals_give_exact_stall_ms_per_second() {
-        let (a, b) = (parse_pressure(PSI_CPU_T0), parse_pressure(PSI_CPU_T1));
+        let (a, b) = (parse_pressure_totals(PSI_CPU_T0), parse_pressure_totals(PSI_CPU_T1));
         // 125 000 us stalled over 1 s = 125 ms/s (avg10 says 2.31%)
-        assert_eq!(stall_ms_per_s(a.some_us, b.some_us, 1.0), Some(125.0));
-        assert_eq!(stall_ms_per_s(a.full_us, b.full_us, 1.0), Some(0.0));
-        let (a, b) = (parse_pressure(PSI_IO_T0), parse_pressure(PSI_IO_T1));
+        assert_eq!(stall_ms_per_s(a.0, b.0, 1.0), Some(125.0));
+        assert_eq!(stall_ms_per_s(a.1, b.1, 1.0), Some(0.0));
+        let (a, b) = (parse_pressure_totals(PSI_IO_T0), parse_pressure_totals(PSI_IO_T1));
         // over 2 s: 480 ms and 390 ms stalled
-        assert_eq!(stall_ms_per_s(a.some_us, b.some_us, 2.0), Some(240.0));
-        assert_eq!(stall_ms_per_s(a.full_us, b.full_us, 2.0), Some(195.0));
+        assert_eq!(stall_ms_per_s(a.0, b.0, 2.0), Some(240.0));
+        assert_eq!(stall_ms_per_s(a.1, b.1, 2.0), Some(195.0));
         // first reading, kernels without "full", a reset counter, no time
-        assert_eq!(stall_ms_per_s(None, b.some_us, 1.0), None);
-        assert_eq!(stall_ms_per_s(a.some_us, None, 1.0), None);
-        assert_eq!(stall_ms_per_s(b.some_us, a.some_us, 1.0), None);
-        assert_eq!(stall_ms_per_s(a.some_us, b.some_us, 0.0), None);
+        assert_eq!(stall_ms_per_s(None, b.0, 1.0), None);
+        assert_eq!(stall_ms_per_s(a.0, None, 1.0), None);
+        assert_eq!(stall_ms_per_s(b.0, a.0, 1.0), None);
+        assert_eq!(stall_ms_per_s(a.0, b.0, 0.0), None);
         // jitter: 1.2 s of stall reported over a 1 s tick is capped
         assert_eq!(stall_ms_per_s(Some(0), Some(1_200_000), 1.0), Some(1000.0));
     }
@@ -808,15 +772,15 @@ Percpu:            10000 kB
 
     #[test]
     fn pressure_vmstat_arc_mmstat_load() {
-        let p = parse_pressure(
-            "some avg10=1.50 avg60=0.80 avg300=0.10 total=123456
+        assert_eq!(
+            parse_pressure_totals(
+                "some avg10=1.50 avg60=0.80 avg300=0.10 total=123456
 full avg10=0.00 avg60=0.00 avg300=0.00 total=789
 ",
+            ),
+            (Some(123456), Some(789))
         );
-        assert_eq!(p.some_us, Some(123456));
-        assert_eq!(p.full_us, Some(789));
-        assert!((p.some_avg10.unwrap() - 1.5).abs() < 1e-9);
-        assert!(parse_pressure("some avg10=0.00 avg60=0.00 avg300=0.00 total=5\n").full_us.is_none());
+        assert_eq!(parse_pressure_totals("some avg10=0.00 avg60=0.00 avg300=0.00 total=5\n"), (Some(5), None));
         assert_eq!(parse_vmstat("nr_free_pages 1\npswpin 10\npswpout 20\npgmajfault 30\n").pswpout, 20);
         let a = parse_arcstats(
             "13 1 0x01 123 33456 1234 5678
@@ -829,12 +793,16 @@ size                            4    2147483648
         assert_eq!(a.size, 2147483648);
         assert_eq!(a.misses, 10);
         assert_eq!(parse_mm_stat("4096 1024 2048 0 2048 0 0 0 0\n").unwrap()[0], 4096);
+        assert_eq!(parse_mm_stat("only two"), None);
         let l = parse_load("2.50 1.00 0.50 2/300 1234\n").unwrap();
         assert!((l[0] - 2.5).abs() < 1e-9);
         assert!((l[2] - 0.5).abs() < 1e-9);
+        assert_eq!(parse_load_threads("1.25 0.75 0.50 2/987 43210\n"), Some(([1.25, 0.75, 0.50], Some(987))));
+        assert_eq!(parse_load_threads("0.10 0.20 0.30"), Some(([0.10, 0.20, 0.30], None)));
         assert_eq!(parse_btime("cpu 1 2 3\nbtime 1700000000\nprocesses 5\n"), Some(1700000000));
         let mhz = parse_cpuinfo_mhz("processor\t: 0\ncpu MHz\t\t: 2000.000\nprocessor\t: 1\ncpu MHz\t\t: 4000.000\n").unwrap();
         assert!((mhz - 3000.0).abs() < 1e-9);
+        assert_eq!(parse_cpuinfo_mhz("processor\t: 0\n"), None);
         assert_eq!(core_label("Core 7\n"), Some(7));
         assert_eq!(core_label("Package id 0\n"), None);
     }
@@ -887,6 +855,13 @@ size                            4    2147483648
         assert!((s.cpu - 6.0).abs() < 1e-9);
         assert!(s.gfx.is_none());
         assert_eq!(s.socket, Some(15.0));
+        // Corrupt 0xFFFF CPU power or wrong revision -> None.
+        let mut bad = b;
+        bad[42..44].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        assert!(parse_gpu_metrics_v2(&bad).is_none());
+        let mut wrong_rev = b;
+        wrong_rev[2] = 1;
+        assert!(parse_gpu_metrics_v2(&wrong_rev).is_none());
     }
 
     #[test]
@@ -1170,7 +1145,7 @@ size                            4    2147483648
         put_fixture(&tmp.0, "card2/device/tile0/gt0/freq0/act_freq", "2000\n");
         std::os::unix::fs::symlink(tmp.0.join("drv/xe"), tmp.0.join("card2/device/driver")).unwrap();
 
-        let gpus = discover_intel_gpus(&tmp.0);
+        let gpus = discover_intel_gpus_in(&tmp.0, &crate::sys::list_dir(&tmp.0));
         assert_eq!(gpus.len(), 2);
         assert_eq!((gpus[0].card.as_str(), gpus[0].driver), ("card0", IntelDriver::I915));
         assert_eq!((gpus[1].card.as_str(), gpus[1].driver), ("card2", IntelDriver::Xe));
@@ -1220,9 +1195,15 @@ size                            4    2147483648
 
     #[test]
     fn pressure_totals_diskstat_and_netdev_fast_paths_match_full_parsers() {
-        for text in [PSI_CPU_T0, PSI_IO_T1, "some avg10=0.00 avg60=0.00 avg300=0.00 total=5\n", "some avg10=bad total=99\nfull total=12\n", "garbage\n", ""] {
-            let full = parse_pressure(text);
-            assert_eq!(parse_pressure_totals(text), (full.some_us, full.full_us), "{text:?}");
+        for (text, want) in [
+            (PSI_CPU_T0, (Some(81236548), Some(0))),
+            (PSI_IO_T1, (Some(9480000), Some(7390000))),
+            ("some avg10=0.00 avg60=0.00 avg300=0.00 total=5\n", (Some(5), None)),
+            ("some avg10=bad total=99\nfull total=12\n", (Some(99), Some(12))),
+            ("garbage\n", (None, None)),
+            ("", (None, None)),
+        ] {
+            assert_eq!(parse_pressure_totals(text), want, "{text:?}");
         }
 
         // Large /proc/stat with a multi-kilobyte intr line skipped cleanly

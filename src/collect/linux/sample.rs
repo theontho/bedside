@@ -145,16 +145,18 @@ impl Linux {
                 }
             }
             if !self.cooling.is_empty() {
-                let mut max_ratio = 0.0f64;
+                let mut max_ratio: Option<f64> = None;
                 for c in &mut self.cooling {
-                    let cur = read_u64(&c.cur_file).unwrap_or(0).min(c.max_state);
-                    c.last_cur = cur;
-                    let r = cur as f64 / c.max_state as f64;
-                    if r > max_ratio {
-                        max_ratio = r;
+                    if let Some(raw) = read_u64(&c.cur_file) {
+                        let cur = raw.min(c.max_state);
+                        c.last_cur = Some(cur);
+                        let r = cur as f64 / c.max_state as f64;
+                        max_ratio = Some(max_ratio.map_or(r, |m| m.max(r)));
+                    } else {
+                        c.last_cur = None;
                     }
                 }
-                self.thermal_last = Some(thermal_level_from_ratio(max_ratio));
+                self.thermal_last = max_ratio.map(thermal_level_from_ratio);
             }
             if self.vcio.mode != vcio::Mode::None {
                 self.vcio_last = self.vcio.read(now_ns);
@@ -247,8 +249,6 @@ impl Linux {
         }
         sample_wifi(&mut self.wifi, &wifi_ifaces[..n_wifi], reg, s, slow_tick);
     }
-
-    // Wi-Fi is sampled via `sample_wifi(&mut self.wifi, reg, s, slow_tick)` below.
 
     pub(super) fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample, buf: &mut [u8], dt: f64, rate: Option<f64>) {
         let id = &mut self.id;
@@ -359,8 +359,6 @@ impl Linux {
                     s.set_f(id.cpu, 10, c.busy);
                     s.set_f(id.usr, 1, c.usr);
                     s.set_f(id.sys, 1, c.sys);
-                    s.set_f(id.iow, 1, 0.0);
-                    s.set_f(id.nice, 1, 0.0);
                 }
             }
         }

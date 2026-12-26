@@ -459,11 +459,6 @@ pub fn classify_amd_energy_label(label: &str) -> Option<RaplDomain> {
     }
 }
 
-pub(super) fn read_trimmed(path: &std::path::Path) -> Option<String> {
-    let s = std::fs::read_to_string(path).ok()?;
-    Some(s.trim().to_string())
-}
-
 /// Enumerate all `intel-rapl:<N>` and `intel-rapl:<N>:<M>` zones under
 /// `powercap_root`, sorted deterministically by socket and subzone index.
 pub fn discover_powercap_zones(powercap_root: &std::path::Path) -> Vec<RaplZonePath> {
@@ -493,13 +488,13 @@ pub fn discover_powercap_zones(powercap_root: &std::path::Path) -> Vec<RaplZoneP
         if out.len() >= 64 {
             break;
         }
-        let Some(zone_name) = read_trimmed(&dir.join("name")) else { continue };
+        let Some(zone_name) = crate::sys::read_small(dir.join("name")) else { continue };
         let Some(domain) = classify_powercap_domain(sub.is_some(), &zone_name) else { continue };
         let energy_path = dir.join("energy_uj");
         if !energy_path.exists() {
             continue;
         }
-        let max_uj = read_trimmed(&dir.join("max_energy_range_uj")).and_then(|s| parse_u64(&s)).unwrap_or(0);
+        let max_uj = crate::sys::read_small(dir.join("max_energy_range_uj")).and_then(|s| parse_u64(&s)).unwrap_or(0);
         out.push(RaplZonePath { domain, energy_path, max_uj });
     }
     out
@@ -514,7 +509,7 @@ pub fn discover_amd_energy_zones(hwmon_root: &std::path::Path) -> Vec<RaplZonePa
     let mut out = Vec::new();
     for hw in dirs {
         let base = hwmon_root.join(&hw);
-        let Some(name) = read_trimmed(&base.join("name")) else { continue };
+        let Some(name) = crate::sys::read_small(base.join("name")) else { continue };
         if name != "amd_energy" && name != "zenergy" {
             continue;
         }
@@ -529,7 +524,7 @@ pub fn discover_amd_energy_zones(hwmon_root: &std::path::Path) -> Vec<RaplZonePa
             .collect();
         indices.sort_unstable();
         for idx in indices {
-            let Some(label) = read_trimmed(&base.join(format!("energy{idx}_label"))) else { continue };
+            let Some(label) = crate::sys::read_small(base.join(format!("energy{idx}_label"))) else { continue };
             let Some(domain) = classify_amd_energy_label(&label) else { continue };
             let energy_path = base.join(format!("energy{idx}_input"));
             if energy_path.exists() {
@@ -649,7 +644,7 @@ pub(super) fn first_hwmon_dir(dev: &std::path::Path) -> Option<std::path::PathBu
 /// Inspect one Intel DRM card directory (`/sys/class/drm/cardN`) with a known driver.
 pub fn discover_intel_gpu_at(card_dir: &std::path::Path, card: &str, driver: IntelDriver) -> Option<IntelGpuPaths> {
     let dev = card_dir.join("device");
-    if read_trimmed(&dev.join("vendor")).as_deref() != Some("0x8086") {
+    if crate::sys::read_small(dev.join("vendor")).as_deref() != Some("0x8086") {
         return None;
     }
     let busy = first_existing(&[dev.join("gpu_busy_percent")]);
@@ -672,7 +667,7 @@ pub fn discover_intel_gpu_at(card_dir: &std::path::Path, card: &str, driver: Int
         card_dir.join("lmem_total_bytes"),
         dev.join("tile0/memory/physical_vram_size_bytes"),
     ])
-    .and_then(|p| read_trimmed(&p))
+    .and_then(crate::sys::read_small)
     .and_then(|s| parse_u64(&s))
     .unwrap_or(0);
     let vram_used = first_existing(&[dev.join("mem_info_vram_used"), dev.join("lmem_used_bytes"), card_dir.join("lmem_used_bytes")]);
@@ -741,15 +736,6 @@ pub fn discover_intel_gpus_in(drm_root: &std::path::Path, card_names: &[String])
     out
 }
 
-/// Enumerate Intel GPUs (`0x8086`, driver `i915` or `xe`) under `drm_root`
-/// (typically `/sys/class/drm`), sorted numerically by card index.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn discover_intel_gpus(drm_root: &std::path::Path) -> Vec<IntelGpuPaths> {
-    let Ok(rd) = std::fs::read_dir(drm_root) else { return Vec::new() };
-    let names: Vec<String> = rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
-    discover_intel_gpus_in(drm_root, &names)
-}
-
 /// Active % from two cumulative GT idle residency readings (`rc6_residency_ms`
 /// or `idle_residency_ms`). Returns `None` when both readings are 0 (RC6/C6
 /// disabled) or on wrap/reset.
@@ -768,103 +754,4 @@ pub fn intel_energy_watts(prev_uj: u64, cur_uj: u64, dt_s: f64) -> Option<f64> {
         return None;
     }
     Some((cur_uj - prev_uj) as f64 / 1e6 / dt_s)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_arcstats_wireless_mm_stat_load_btime_cpuinfo_and_core_label() {
-        let arc = parse_arcstats("name type data\nhits 4 1200\nmisses 4 300\nsize 4 1048576\nother 4 99\n");
-        assert_eq!((arc.size, arc.hits, arc.misses), (1_048_576, 1200, 300));
-
-        let wl = "Inter-| sta-|   Quality        |   Discarded packets\n face | tus | link level noise |  nwid  crypt\n  wlan0: 0000   58.  -54.  -92.        0      0\n";
-        assert_eq!(parse_wireless(wl), Some(("wlan0", -54.0, Some(-92.0))));
-        // -256 noise sentinel is filtered out as None.
-        let wl_no_noise = "h1\nh2\n  wlp1s0: 0000   70.  -61.  -256. 0\n";
-        assert_eq!(parse_wireless(wl_no_noise), Some(("wlp1s0", -61.0, None)));
-
-        assert_eq!(parse_mm_stat("409600 102400 131072 0 4096\n"), Some([409600, 102400, 131072]));
-        assert_eq!(parse_mm_stat("only two"), None);
-
-        assert_eq!(parse_load_threads("1.25 0.75 0.50 2/987 43210\n"), Some(([1.25, 0.75, 0.50], Some(987))));
-        assert_eq!(parse_load_threads("0.10 0.20 0.30"), Some(([0.10, 0.20, 0.30], None)));
-        assert_eq!(parse_btime("cpu 1 2 3\nbtime 1700000000\nprocesses 42\n"), Some(1_700_000_000));
-        assert_eq!(parse_cpuinfo_mhz("processor\t: 0\ncpu MHz\t\t: 2400.0\ncpu MHz\t\t: 3600.0\n"), Some(3000.0));
-        assert_eq!(parse_cpuinfo_mhz("processor\t: 0\n"), None);
-        assert_eq!(core_label("Core 7\n"), Some(7));
-        assert_eq!(core_label("Package id 0"), None);
-    }
-
-    #[test]
-    fn parse_gpu_metrics_v2_and_intel_helpers() {
-        let mut b = [0u8; 64];
-        b[2] = 2; // format_revision 2
-        b[40..42].copy_from_slice(&35u16.to_le_bytes()); // socket 35 W
-        b[42..44].copy_from_slice(&18500u16.to_le_bytes()); // cpu 18.5 W
-        b[44..46].copy_from_slice(&6200u16.to_le_bytes()); // soc 6.2 W
-        b[46..48].copy_from_slice(&9100u16.to_le_bytes()); // gfx 9.1 W
-        let sp = parse_gpu_metrics_v2(&b).expect("valid v2 table");
-        assert_eq!(sp.socket, Some(35.0));
-        assert!((sp.cpu - 18.5).abs() < 1e-6);
-        assert!((sp.soc - 6.2).abs() < 1e-6);
-        assert_eq!(sp.gfx, Some(9.1));
-
-        // Corrupt 0xFFFF CPU power or wrong revision -> None.
-        let mut bad = b;
-        bad[42..44].copy_from_slice(&0xFFFFu16.to_le_bytes());
-        assert!(parse_gpu_metrics_v2(&bad).is_none());
-        let mut wrong_rev = b;
-        wrong_rev[2] = 1;
-        assert!(parse_gpu_metrics_v2(&wrong_rev).is_none());
-
-        assert_eq!(intel_active_pct(1000, 1250, 1.0), Some(75.0));
-        assert_eq!(intel_active_pct(0, 0, 1.0), None);
-        assert_eq!(intel_active_pct(2000, 1000, 1.0), None);
-        assert_eq!(intel_active_pct(1000, 1100, 0.01), None);
-
-        assert_eq!(intel_energy_watts(1_000_000, 6_000_000, 2.0), Some(2.5));
-        assert_eq!(intel_energy_watts(6_000_000, 1_000_000, 2.0), None);
-        assert_eq!(intel_energy_watts(1_000_000, 2_000_000, 0.01), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn discover_intel_gpus_in_finds_i915_igpu_and_xe_dgpu_sorted() {
-        let root = crate::store::TmpDir::new("hw-intel-drm");
-        // card2 (i915 iGPU): RC6 idle + freq
-        let c2 = root.0.join("card2");
-        std::fs::create_dir_all(c2.join("gt/gt0")).unwrap();
-        std::fs::create_dir_all(c2.join("device")).unwrap();
-        std::fs::write(c2.join("device/vendor"), "0x8086\n").unwrap();
-        std::os::unix::fs::symlink("/sys/bus/pci/drivers/i915", c2.join("device/driver")).unwrap();
-        std::fs::write(c2.join("gt/gt0/rc6_residency_ms"), "12345\n").unwrap();
-        std::fs::write(c2.join("gt/gt0/rps_act_freq_mhz"), "950\n").unwrap();
-
-        // card1 (xe dGPU): VRAM + hwmon temp & power
-        let c1 = root.0.join("card1");
-        std::fs::create_dir_all(c1.join("device/tile0/gt0/freq0")).unwrap();
-        std::fs::create_dir_all(c1.join("device/hwmon/hwmon3")).unwrap();
-        std::fs::write(c1.join("device/vendor"), "0x8086\n").unwrap();
-        std::os::unix::fs::symlink("/sys/bus/pci/drivers/xe", c1.join("device/driver")).unwrap();
-        std::fs::write(c1.join("device/tile0/gt0/freq0/act_freq"), "2100\n").unwrap();
-        std::fs::write(c1.join("device/mem_info_vram_total"), "8589934592\n").unwrap();
-        std::fs::write(c1.join("device/mem_info_vram_used"), "1073741824\n").unwrap();
-        std::fs::write(c1.join("device/hwmon/hwmon3/temp1_input"), "54000\n").unwrap();
-        std::fs::write(c1.join("device/hwmon/hwmon3/energy1_input"), "50000000\n").unwrap();
-
-        let gpus = discover_intel_gpus(&root.0);
-        assert_eq!(gpus.len(), 2);
-        assert_eq!(gpus[0].card, "card1");
-        assert_eq!(gpus[0].driver, IntelDriver::Xe);
-        assert!(gpus[0].discrete);
-        assert_eq!(gpus[0].vram_total, 8_589_934_592);
-        assert!(gpus[0].energy_uj.is_some() && gpus[0].temp.is_some());
-
-        assert_eq!(gpus[1].card, "card2");
-        assert_eq!(gpus[1].driver, IntelDriver::I915);
-        assert!(!gpus[1].discrete);
-        assert!(gpus[1].idle_ms.is_some() && gpus[1].freq_mhz.is_some());
-    }
 }

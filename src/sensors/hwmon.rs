@@ -434,7 +434,7 @@ pub fn temp_sources(root: &str) -> TempSources {
     let mut nvme_n = 0;
     let chips: Vec<(String, String)> = hwmon_dirs(root)
         .into_iter()
-        .filter_map(|hw| Some((read_trim(&format!("{root}/{hw}/name"))?, hw)))
+        .filter_map(|hw| Some((crate::sys::read_small(format!("{root}/{hw}/name"))?, hw)))
         .filter(|(name, _)| !is_skipped_hwmon_chip(name))
         .collect();
     let packages = cpu_packages(root, &chips);
@@ -494,19 +494,12 @@ pub(super) fn cpu_packages(root: &str, chips: &[(String, String)]) -> std::colle
     out
 }
 
-pub(super) fn read_trim(path: &str) -> Option<String> {
-    let mut s = std::fs::read_to_string(path).ok()?;
-    let t = s.trim_end_matches(['\n', ' ']).len();
-    s.truncate(t);
-    Some(s)
-}
-
 pub(super) const ORIN_RAILS: [&str; 3] = ["ina3221 VDD_GPU_SOC", "ina3221 VDD_CPU_CV", "ina3221 VIN_SYS_5V0"];
 
 pub fn thermal_zone(root: &str, kind: &str) -> Option<String> {
     crate::sys::list_dir(root).into_iter().filter(|d| d.starts_with("thermal_zone")).find_map(|d| {
         let base = format!("{root}/{d}");
-        (read_trim(&format!("{base}/type")).as_deref() == Some(kind)).then(|| format!("{base}/temp"))
+        (crate::sys::read_small(format!("{base}/type")).as_deref() == Some(kind)).then(|| format!("{base}/temp"))
     })
 }
 
@@ -528,8 +521,8 @@ impl Hwmon {
     }
 
     pub(super) fn scan_chip(&mut self, hw: &str) {
-        let root = self.root.clone();
-        let Some(chip_raw) = read_trim(&format!("{root}/{hw}/name")) else { return };
+        let root = self.root.as_str();
+        let Some(chip_raw) = crate::sys::read_small(format!("{root}/{hw}/name")) else { return };
         if is_skipped_hwmon_chip(&chip_raw) {
             return;
         }
@@ -583,7 +576,7 @@ impl Hwmon {
             };
             let board = group == "board" && kind == Kind::Temp;
             let pre = KIND_PREFIX[kind as usize];
-            let raw_label = read_trim(&format!("{dir}/{pre}{n}_label"));
+            let raw_label = crate::sys::read_small(format!("{dir}/{pre}{n}_label"));
             let label = if let Some(nice) = friendly_hwmon_label(&chip, raw_label.as_deref(), kind, n, &self.core_labels) {
                 nice
             } else {
@@ -599,8 +592,10 @@ impl Hwmon {
                 Kind::Fan | Kind::In | Kind::Curr => "max",
                 Kind::Power => "cap",
             };
-            let max =
-                read_trim(&format!("{dir}/{pre}{n}_{max_name}")).and_then(|m| m.parse::<f64>().ok()).filter(|&m| m > 0.0).map(|m| m / KIND_DIV[kind as usize]);
+            let max = crate::sys::read_small(format!("{dir}/{pre}{n}_{max_name}"))
+                .and_then(|m| m.parse::<f64>().ok())
+                .filter(|&m| m > 0.0)
+                .map(|m| m / KIND_DIV[kind as usize]);
             if is_ina2xx && kind == Kind::Power && n == 1 && self.ina_power.is_none() {
                 self.ina_power = Some(self.items.len());
             }
@@ -773,10 +768,10 @@ impl BatteryFile {
         let mut names = crate::sys::list_dir(root);
         names.sort_unstable();
         names.into_iter().find_map(|name| {
-            if read_trim(&format!("{root}/{name}/type"))? != "Battery" {
+            if crate::sys::read_small(format!("{root}/{name}/type"))? != "Battery" {
                 return None;
             }
-            if read_trim(&format!("{root}/{name}/scope")).as_deref() == Some("Device") {
+            if crate::sys::read_small(format!("{root}/{name}/scope")).as_deref() == Some("Device") {
                 return None;
             }
             let f = BatteryFile::open_at(root, &name)?;

@@ -50,35 +50,6 @@ impl CgroupLimits {
     }
 }
 
-/// Walk `ancestors` (leaf to root) and compute the tightest finite limits.
-#[cfg(test)]
-pub fn read_limits_from_ancestors(ancestors: &[PathBuf]) -> CgroupLimits {
-    let mut lim = CgroupLimits::default();
-    for dir in ancestors {
-        if let Ok(s) = std::fs::read_to_string(dir.join("memory.max"))
-            && let Some(v) = parse_cgroup_bytes_limit(&s).filter(|&v| v > 0)
-        {
-            lim.mem_max = Some(lim.mem_max.map_or(v, |cur| cur.min(v)));
-        }
-        if let Ok(s) = std::fs::read_to_string(dir.join("memory.swap.max"))
-            && let Some(v) = parse_cgroup_bytes_limit(&s)
-        {
-            lim.swap_max = Some(lim.swap_max.map_or(v, |cur| cur.min(v)));
-        }
-        if let Ok(s) = std::fs::read_to_string(dir.join("cpu.max"))
-            && let Some(v) = parse_cpu_max(&s)
-        {
-            lim.cpu_max = Some(lim.cpu_max.map_or(v, |cur| cur.min(v)));
-        }
-    }
-    if let Some(leaf) = ancestors.first()
-        && let Ok(s) = std::fs::read_to_string(leaf.join("cpuset.cpus.effective"))
-    {
-        lim.cpuset_cpus = parse_cpuset_count(&s);
-    }
-    lim
-}
-
 /// Container memory breakdown in MiB derived from cgroup v2 `memory.max`,
 /// `memory.current`, and `memory.stat`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

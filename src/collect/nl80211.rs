@@ -147,7 +147,7 @@ pub fn survey_cca_pct(prev: Option<(u64, u64)>, cur: (u64, u64), elapsed_ms: u64
         Some((pa, pb)) if act > pa && busy >= pb && (act - pa) >= min_cum_delta && (busy - pb) <= (act - pa) => (act - pa, busy - pb),
         _ => (act, busy),
     };
-    (da > 0).then(|| ((db as f64 / da as f64) * 100.0).clamp(0.0, 100.0))
+    Some(((db as f64 / da as f64) * 100.0).clamp(0.0, 100.0))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -360,11 +360,13 @@ pub fn parse_station_reply(reply: &[u8], family_id: u16, expect_seq: u32, out: &
     status == MsgStatus::Done
 }
 
-/// Extract active channel frequency and width from an `NL80211_CMD_GET_INTERFACE` reply.
-pub fn parse_interface_reply(reply: &[u8], family_id: u16, expect_seq: u32) -> Option<WifiChannel> {
+/// Extract active channel frequency and width from one datagram of an
+/// `NL80211_CMD_GET_INTERFACE` reply into `out`. Returns `true` when the
+/// matching reply (or error/done) has been seen.
+pub fn parse_interface_reply(reply: &[u8], family_id: u16, expect_seq: u32, out: &mut Option<WifiChannel>) -> bool {
     let mut freq = None;
     let mut width = None;
-    let _ = parse_nl_messages(reply, expect_seq, |msg_type, attrs| {
+    let status = parse_nl_messages(reply, expect_seq, |msg_type, attrs| {
         if msg_type != family_id {
             return;
         }
@@ -376,7 +378,10 @@ pub fn parse_interface_reply(reply: &[u8], family_id: u16, expect_seq: u32) -> O
             }
         }
     });
-    freq.filter(|&f| f > 0).map(|freq_mhz| WifiChannel { freq_mhz, width_mhz: width })
+    if let Some(ch) = freq.filter(|&f| f > 0).map(|freq_mhz| WifiChannel { freq_mhz, width_mhz: width }) {
+        *out = Some(ch);
+    }
+    status == MsgStatus::Done
 }
 
 fn parse_survey_info(attrs: &[u8]) -> (bool, WifiSurvey) {
@@ -535,8 +540,14 @@ impl Nl80211 {
             return None;
         }
         let mut buf = [0u8; 4096];
-        let n = self.recv_once(&mut buf)?;
-        parse_interface_reply(&buf[..n], self.family_id, seq)
+        let mut out = None;
+        for _ in 0..16 {
+            let Some(n) = self.recv_once(&mut buf) else { break };
+            if parse_interface_reply(&buf[..n], self.family_id, seq, &mut out) {
+                break;
+            }
+        }
+        out
     }
 
     /// Query the in-use channel survey (noise floor and busy/active airtime)
@@ -665,11 +676,19 @@ mod tests {
     #[test]
     fn parse_interface_channel_and_survey_in_use() {
         let family = 34u16;
+        let stale_reply = finish_genl_msg(family, 0, 20, 7, |buf| {
+            push_nla(buf, NL80211_ATTR_WIPHY_FREQ, &2412u32.to_ne_bytes());
+        });
         let iface_reply = finish_genl_msg(family, 0, 21, 7, |buf| {
             push_nla(buf, NL80211_ATTR_WIPHY_FREQ, &5765u32.to_ne_bytes());
             push_nla(buf, NL80211_ATTR_CHANNEL_WIDTH, &NL80211_CHAN_WIDTH_80.to_ne_bytes());
         });
-        let ch = parse_interface_reply(&iface_reply, family, 21).unwrap();
+        let mut ch = None;
+        // Stale packet with wrong seq leaves status as More so the caller keeps reading.
+        assert!(!parse_interface_reply(&stale_reply, family, 21, &mut ch));
+        assert!(ch.is_none());
+        assert!(parse_interface_reply(&iface_reply, family, 21, &mut ch));
+        let ch = ch.unwrap();
         assert_eq!(ch, WifiChannel { freq_mhz: 5765, width_mhz: Some(80) });
         assert_eq!(ch.format_short().as_deref(), Some("5g153/80"));
         assert_eq!(WifiChannel { freq_mhz: 2437, width_mhz: Some(20) }.format_short().as_deref(), Some("2g6/20"));
