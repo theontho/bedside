@@ -97,7 +97,7 @@ impl WinWifi {
             return None;
         }
         // SAFETY: dll is a live wlanapi.dll module; signatures match wlanapi.h.
-        let fns = unsafe {
+        let fns = (|| unsafe {
             Some(WlanFns {
                 open_handle: sym(dll, c"WlanOpenHandle")?,
                 close_handle: sym(dll, c"WlanCloseHandle")?,
@@ -105,7 +105,7 @@ impl WinWifi {
                 enum_interfaces: sym(dll, c"WlanEnumInterfaces")?,
                 query_interface: sym(dll, c"WlanQueryInterface")?,
             })
-        };
+        })();
         match fns {
             Some(f) => {
                 self.dll = dll;
@@ -154,9 +154,16 @@ impl WinWifi {
             return None;
         }
         let _list_guard = WlanMem { free: fns.free_memory, ptr: list_ptr.cast() };
-        // SAFETY: list_ptr is non-null and holds dwNumberOfItems entries.
+        // SAFETY: list_ptr is non-null and holds dwNumberOfItems entries; addr_of!
+        // avoids constructing an &[WlanInterfaceInfo; 1] reference over ANYSIZE_ARRAY.
         let num = (unsafe { (*list_ptr).num_items } as usize).min(64);
-        let items = unsafe { std::slice::from_raw_parts((*list_ptr).items.as_ptr(), num) };
+        let items = if num == 0 {
+            &[]
+        } else {
+            let base = unsafe { std::ptr::addr_of!((*list_ptr).items).cast::<WlanInterfaceInfo>() };
+            // SAFETY: list_ptr holds `num` initialized WlanInterfaceInfo entries.
+            unsafe { std::slice::from_raw_parts(base, num) }
+        };
 
         for iface in items {
             if iface.state != WLAN_INTERFACE_STATE_CONNECTED {
@@ -363,14 +370,14 @@ impl WinBatteryReader {
             return None;
         }
         // SAFETY: dll is setupapi.dll; signatures match SetupAPI.h.
-        let fns = unsafe {
+        let fns = (|| unsafe {
             Some(SetupApiFns {
                 get_class_devs: sym(dll, c"SetupDiGetClassDevsW")?,
                 enum_interfaces: sym(dll, c"SetupDiEnumDeviceInterfaces")?,
                 get_detail: sym(dll, c"SetupDiGetDeviceInterfaceDetailW")?,
                 destroy_list: sym(dll, c"SetupDiDestroyDeviceInfoList")?,
             })
-        };
+        })();
         match fns {
             Some(f) => {
                 self.dll = dll;
@@ -613,7 +620,7 @@ pub(crate) fn query_power_policy() -> (Option<String>, Option<&'static str>) {
         // SAFETY: valid GUID out-pointer.
         if unsafe { f(&mut raw) } == 0 {
             let g = Guid::new(raw.d1, raw.d2, raw.d3, raw.d4);
-            power_mode_name(&g, false)
+            power_mode_name(&g)
         } else {
             None
         }

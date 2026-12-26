@@ -216,7 +216,6 @@ fn poll_sata_smart(disks: &[SataDiskTarget], include_rot: bool, helper: &mut cra
         winsensors::merge_sata_partial_and_helper(&mut out, partial, helper_items);
         if ok { "" } else { "SATA SMART requires Administrator or bedside-helper ('bedside service enable --helper')" }
     } else {
-        winsensors::merge_sata_partial_and_helper(&mut out, partial, None);
         ""
     };
     SataPollResult { items: out, note_smart, helper_connected: helper.connected(), included_rot: include_rot }
@@ -809,18 +808,6 @@ impl Win {
 mod sample;
 use sample::*;
 
-/// True for a Hyper-V synthetic NIC that teams with an SR-IOV / MANA VF.
-#[cfg(test)]
-fn is_hyperv_master(desc: &str) -> bool {
-    desc.to_ascii_lowercase().starts_with("microsoft hyper-v network adapter")
-}
-
-/// True for an Azure / Hyper-V SR-IOV VF adapter sharing a Hyper-V master's MAC.
-#[cfg(test)]
-fn is_paired_vf(desc: &str, len: u32, addr: &[u8], hyperv_macs: &[&[u8]]) -> bool {
-    !is_hyperv_master(desc) && mac_bytes(len, addr).is_some_and(|m| hyperv_macs.contains(&m))
-}
-
 /// Update suppression state on a cached interface, clearing `seen` and `prev`
 /// so a VF that pairs after initial discovery stops reporting immediately and
 /// does not emit a stale delta if unpaired later.
@@ -866,16 +853,25 @@ mod tests {
 
     #[test]
     fn skips_azure_vf_adapter_sharing_hyperv_mac() {
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
         let mac = [0x70, 0xA8, 0xA5, 0x24, 0x9B, 0x4C, 0, 0];
         let other = [0x70, 0xA8, 0xA5, 0x24, 0x9B, 0x4D, 0, 0];
         let zero = [0u8; 6];
         let masters: [&[u8]; 1] = [&mac[..6]];
-        assert!(!is_paired_vf("Microsoft Hyper-V Network Adapter", 6, &mac, &masters));
-        assert!(is_paired_vf("Microsoft Azure Network Adapter", 6, &mac, &masters));
-        assert!(is_paired_vf("Mellanox ConnectX-5 Virtual Function", 6, &mac, &masters));
-        assert!(!is_paired_vf("Microsoft Azure Network Adapter", 6, &other, &masters));
-        assert!(!is_paired_vf("Microsoft Azure Network Adapter", 6, &zero, &[&zero]));
-        assert!(!is_paired_vf("Intel(R) Ethernet Controller", 6, &mac, &[]));
+        let hv = wide("Microsoft Hyper-V Network Adapter");
+        let hv2 = wide("Microsoft Hyper-V Network Adapter #2");
+        let azure = wide("Microsoft Azure Network Adapter");
+        let mlx = wide("Mellanox ConnectX-5 Virtual Function");
+        let intel = wide("Intel(R) Ethernet Controller");
+        assert!(is_hyperv_master_wide(&hv));
+        assert!(is_hyperv_master_wide(&hv2));
+        assert!(!is_paired_vf_wide(&hv, 6, &mac, &masters));
+        assert!(!is_paired_vf_wide(&hv2, 6, &mac, &masters));
+        assert!(is_paired_vf_wide(&azure, 6, &mac, &masters));
+        assert!(is_paired_vf_wide(&mlx, 6, &mac, &masters));
+        assert!(!is_paired_vf_wide(&azure, 6, &other, &masters));
+        assert!(!is_paired_vf_wide(&azure, 6, &zero, &[&zero]));
+        assert!(!is_paired_vf_wide(&intel, 6, &mac, &[]));
 
         let mut cached = Net {
             luid: 42,
@@ -897,14 +893,6 @@ mod tests {
         assert_eq!(cached.prev, None);
         set_net_suppressed(&mut cached, false);
         assert!(!cached.suppressed);
-
-        // Zero-alloc UTF-16 VF detection matches the UTF-8 helper
-        let hv_w: Vec<u16> = "Microsoft Hyper-V Network Adapter #2\0".encode_utf16().collect();
-        let vf_w: Vec<u16> = "Microsoft Azure Network Adapter\0".encode_utf16().collect();
-        assert!(is_hyperv_master_wide(&hv_w));
-        assert!(!is_paired_vf_wide(&hv_w, 6, &mac, &masters));
-        assert!(is_paired_vf_wide(&vf_w, 6, &mac, &masters));
-        assert!(!is_paired_vf_wide(&vf_w, 6, &other, &masters));
     }
 
     /// Cost of each call on the real machine (cargo test -- --ignored).

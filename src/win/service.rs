@@ -129,18 +129,30 @@ pub fn stop_on_event(name: &str) {
     let w = super::wide(name);
     // SAFETY: w is NUL-terminated; default access (this user, the system).
     let h = unsafe { CreateEventW(null_mut(), 1, 0, w.as_ptr()) };
-    // SAFETY: no arguments.
-    if h.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        // somebody else's event is not one to obey
+    if h.is_null() {
         return;
     }
-    let h = h as usize;
-    let _ = std::thread::Builder::new().name("stop-event".into()).spawn(move || {
-        // SAFETY: h stays open for the life of the process.
-        if unsafe { WaitForSingleObject(h as HANDLE, INFINITE) } == 0 {
-            crate::daemon::request_stop();
-        }
-    });
+    // SAFETY: no arguments.
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // somebody else's event is not one to obey; close our handle so we do not pin it
+        // SAFETY: h is a live handle returned by CreateEventW above.
+        unsafe { CloseHandle(h) };
+        return;
+    }
+    let h_raw = h as usize;
+    if std::thread::Builder::new()
+        .name("stop-event".into())
+        .spawn(move || {
+            // SAFETY: h stays open for the life of the process.
+            if unsafe { WaitForSingleObject(h_raw as HANDLE, INFINITE) } == 0 {
+                crate::daemon::request_stop();
+            }
+        })
+        .is_err()
+    {
+        // SAFETY: thread did not start; close handle so stop_daemon does not stall on an unlistened event.
+        unsafe { CloseHandle(h) };
+    }
 }
 
 /// Ask the daemon that waits for the event `name` to stop, then wait up to

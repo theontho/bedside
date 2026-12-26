@@ -13,9 +13,7 @@ impl Win {
                 .collect();
             dirty = true;
         }
-        let sata_targets: Vec<SataDiskTarget> =
-            self.disks.iter().filter(|d| d.is_sata).map(|d| SataDiskTarget { num: d.num, name: d.name.clone(), rotational: d.rotational }).collect();
-        let has_sata = !sata_targets.is_empty();
+        let has_sata = self.disks.iter().any(|d| d.is_sata);
         if !has_sata {
             if !self.sata_smart.is_empty() || !self.storage_health.note_smart.is_empty() || self.sata_helper_connected {
                 self.sata_smart.clear();
@@ -30,7 +28,9 @@ impl Win {
             if include_rot {
                 self.last_sata_rot_ns = now_ns.max(1);
             }
-            if sata_targets.iter().any(|t| include_rot || !t.rotational) {
+            if self.disks.iter().any(|d| d.is_sata && (include_rot || !d.rotational)) {
+                let sata_targets: Vec<SataDiskTarget> =
+                    self.disks.iter().filter(|d| d.is_sata).map(|d| SataDiskTarget { num: d.num, name: d.name.clone(), rotational: d.rotational }).collect();
                 self.sata_poller.request(sata_targets, include_rot);
             }
         }
@@ -60,9 +60,9 @@ impl Win {
                     combined.push(item.clone());
                 }
             }
-            self.storage_health.set_smart(reg, combined, false);
+            self.storage_health.update_smart(reg, combined, false);
         }
-        self.storage_health.record_sample(s);
+        self.storage_health.write_sample(s);
     }
 
     /// Read every CPU's times into `cur`; how many there are.
@@ -626,7 +626,13 @@ impl Win {
         for d in &mut self.disks {
             if medium_tick && d.temp_supported != Some(false) {
                 let mut slot = d.temps.take().unwrap_or_default();
-                let ok = d.with_handle(|h| winsensors::query_drive_temps_into(h, &mut slot)).unwrap_or(false);
+                let ok = match d.with_handle(|h| winsensors::query_drive_temps_into(h, &mut slot)) {
+                    Some(ok) => ok,
+                    None => {
+                        slot.sensors.clear();
+                        false
+                    }
+                };
                 d.temps = Some(slot);
                 if ok {
                     d.temp_supported = Some(true);

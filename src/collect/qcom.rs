@@ -7,11 +7,10 @@
 //! minute by stat signature and spawns only when a candidate binary appears or
 //! changes (e.g. `setcap`). A helper that dies restarts with doubling backoff.
 
+use super::helper::{HelperRetry, LineHelper, helper_paths};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 /// Qualcomm Always-On XO timer frequency (19.2 MHz) used by `qcom_stats`.
 pub const XO_HZ: f64 = 19_200_000.0;
@@ -31,118 +30,9 @@ pub struct QcomReading {
     pub gem_res_bytes: Option<u64>,
 }
 
-struct Helper {
-    child: Child,
-    to: ChildStdin,
-    from: ChildStdout,
-    pending: Vec<u8>,
-    line: Vec<u8>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Sig {
-    dev: u64,
-    ino: u64,
-    mode: u32,
-    size: u64,
-    mtime: (i64, i64),
-    ctime: (i64, i64),
-}
-
-fn sig(p: &Path) -> Option<Sig> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(p).ok()?;
-    Some(Sig { dev: m.dev(), ino: m.ino(), mode: m.mode(), size: m.size(), mtime: (m.mtime(), m.mtime_nsec()), ctime: (m.ctime(), m.ctime_nsec()) })
-}
-
-const RETRY_NS: u64 = 60_000_000_000;
-const RESTART_MAX_NS: u64 = 3_600_000_000_000;
-const STABLE_NS: u64 = 600_000_000_000;
-const STOP_MS: u64 = 50;
+const HELPER_TIMEOUT_MS: u64 = 500;
+const HELPER_MAX_LINE: usize = 65536;
 const NO_HELPER: &str = "Qualcomm debugfs is root-only; install bedside-read with cap_dac_read_search (see INSTALL.md)";
-
-fn helper_paths() -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::fs::read_link("/proc/self/exe")
-        && let Some(dir) = exe.parent()
-    {
-        paths.push(dir.join("bedside-read"));
-    }
-    paths.push(PathBuf::from("/usr/local/bin/bedside-read"));
-    paths.push(PathBuf::from("/usr/bin/bedside-read"));
-    paths
-}
-
-impl Helper {
-    fn spawn(path: &Path) -> Option<Helper> {
-        let mut child = Command::new(path).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-        let to = child.stdin.take()?;
-        let from = child.stdout.take()?;
-        Some(Helper { child, to, from, pending: Vec::with_capacity(128), line: Vec::with_capacity(128) })
-    }
-
-    fn read_line(&mut self) -> Option<&str> {
-        let deadline = crate::sys::mono_ns() + 500_000_000;
-        loop {
-            if let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
-                self.line.clear();
-                self.line.extend_from_slice(&self.pending[..nl]);
-                let rem = self.pending.len() - (nl + 1);
-                self.pending.copy_within(nl + 1.., 0);
-                self.pending.truncate(rem);
-                let s = std::str::from_utf8(&self.line).ok()?;
-                return Some(s.trim_matches([' ', '\r']));
-            }
-            if self.pending.len() >= 65536 {
-                return None;
-            }
-            let rem_ns = deadline.saturating_sub(crate::sys::mono_ns());
-            if rem_ns == 0 {
-                return None;
-            }
-            let timeout_ms = rem_ns.div_ceil(1_000_000).min(500) as libc::c_int;
-            let mut pfd = libc::pollfd { fd: self.from.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            // SAFETY: pfd is one valid pollfd.
-            let pr = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-            if pr < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return None;
-            }
-            if pr == 0 {
-                return None;
-            }
-            let mut b = [0u8; 512];
-            match self.from.read(&mut b) {
-                Ok(0) => return None,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return None,
-                Ok(k) => self.pending.extend_from_slice(&b[..k]),
-            }
-        }
-    }
-
-    fn request(&mut self, cmd: &[u8]) -> Option<&str> {
-        self.to.write_all(cmd).ok()?;
-        self.read_line()
-    }
-
-    fn stop(mut self) {
-        drop(self.to);
-        drop(self.from);
-        // SAFETY: child is our own unreaped child process.
-        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
-        for _ in 0..STOP_MS / 2 {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        let _ = self.child.kill();
-        let _ = std::thread::Builder::new().name("qcom-reap".into()).spawn(move || self.child.wait());
-    }
-}
 
 /// Parse `v1 cdsp:<ticks> gem_res:<bytes>` or `v1 -` from `bedside-read`.
 /// Returns `None` if the line is malformed (not `v1 ...`).
@@ -258,19 +148,12 @@ pub struct QcomDebug {
     pub has_gem: bool,
     cdsp_file: Option<File>,
     gem_file: Option<File>,
-    helper: Option<Helper>,
+    helper: Option<LineHelper>,
     helper_cdsp: bool,
     helper_gem: bool,
-    helper_path: Option<PathBuf>,
     prev_cdsp: Option<(u64, u64)>,
     gem_res_bytes: Option<u64>,
-    want_helper: bool,
-    paths: Vec<PathBuf>,
-    sigs: Vec<Option<Sig>>,
-    next_check_ns: u64,
-    restart_at_ns: Option<u64>,
-    backoff_ns: u64,
-    started_ns: u64,
+    retry: HelperRetry,
 }
 
 impl QcomDebug {
@@ -285,16 +168,9 @@ impl QcomDebug {
             helper: None,
             helper_cdsp: false,
             helper_gem: false,
-            helper_path: None,
             prev_cdsp: None,
             gem_res_bytes: None,
-            want_helper: false,
-            paths: Vec::new(),
-            sigs: Vec::new(),
-            next_check_ns: 0,
-            restart_at_ns: None,
-            backoff_ns: RETRY_NS,
-            started_ns: 0,
+            retry: HelperRetry::new(),
         }
     }
 
@@ -304,16 +180,13 @@ impl QcomDebug {
         if !has_qcom {
             return Self::new_inactive();
         }
-        Self::new_at(Path::new("/sys/kernel/debug/qcom_stats/cdsp"), Path::new("/sys/kernel/debug/dri"), helper_paths(), now_ns)
+        Self::new_at(Path::new("/sys/kernel/debug/qcom_stats/cdsp"), Path::new("/sys/kernel/debug/dri"), helper_paths("bedside-read"), now_ns)
     }
 
     pub(crate) fn new_at(cdsp_path: &Path, dri_root: &Path, helper_candidates: Vec<PathBuf>, now_ns: u64) -> Self {
         let mut q = Self::new_inactive();
         let cdsp_file = File::open(cdsp_path).ok().filter(|f| read_direct_cdsp(f).is_some());
-        let gem_file = discover_msm_gem(dri_root).and_then(|p| File::open(p).ok()).filter(|f| {
-            let mut cloned = f.try_clone().ok();
-            cloned.as_mut().and_then(read_direct_gem).is_some()
-        });
+        let gem_file = discover_msm_gem(dri_root).and_then(|p| File::open(p).ok()).and_then(|mut f| read_direct_gem(&mut f).is_some().then_some(f));
         q.has_cdsp = cdsp_file.is_some();
         q.has_gem = gem_file.is_some();
         q.cdsp_file = cdsp_file;
@@ -330,91 +203,60 @@ impl QcomDebug {
         q
     }
 
-    fn use_helpers(&mut self, mut paths: Vec<PathBuf>, now_ns: u64) {
-        self.want_helper = true;
-        let mut seen = Vec::new();
-        paths.retain(|p| {
-            let new = !seen.contains(p);
-            seen.push(p.clone());
-            new
-        });
-        self.sigs = vec![None; paths.len()];
-        self.paths = paths;
-        self.next_check_ns = now_ns + RETRY_NS;
-        if !self.spawn_helper(now_ns) && self.mode == Mode::None {
+    fn use_helpers(&mut self, paths: Vec<PathBuf>, now_ns: u64) {
+        let need_cdsp = self.cdsp_file.is_none();
+        let need_gem = self.gem_file.is_none();
+        if let Some(found) = self.retry.init(paths, now_ns, |p| Self::probe_helper(p, need_cdsp, need_gem)) {
+            self.install_helper(found, now_ns);
+        } else if self.mode == Mode::None {
             self.problem = NO_HELPER;
         }
     }
 
-    fn spawn_helper(&mut self, now_ns: u64) -> bool {
-        use std::os::unix::fs::PermissionsExt;
-        self.sigs = self.paths.iter().map(|p| sig(p)).collect();
-        for i in 0..self.paths.len() {
-            let p = self.paths[i].clone();
-            let executable = std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-            if executable && self.try_helper(&p, now_ns) {
-                self.started_ns = now_ns;
-                self.problem = "";
-                return true;
-            }
-        }
-        false
-    }
-
-    fn try_helper(&mut self, path: &Path, now_ns: u64) -> bool {
-        let Some(mut h) = Helper::spawn(path) else { return false };
+    fn probe_helper(path: &Path, want_cdsp: bool, want_gem: bool) -> Option<(LineHelper, Option<u64>, Option<u64>)> {
+        let mut h = LineHelper::spawn(path, HELPER_TIMEOUT_MS, HELPER_MAX_LINE, "qcom-reap")?;
         let Some(resp) = h.request(b"q\n") else {
             h.stop();
-            return false;
+            return None;
         };
         let Some((cdsp, gem)) = parse_v1(resp) else {
             h.stop();
-            return false;
+            return None;
         };
-        let need_cdsp = self.cdsp_file.is_none() && cdsp.is_some();
-        let need_gem = self.gem_file.is_none() && gem.is_some();
-        if !need_cdsp && !need_gem {
+        let got_cdsp = cdsp.filter(|_| want_cdsp);
+        let got_gem = gem.filter(|_| want_gem);
+        if got_cdsp.is_none() && got_gem.is_none() {
             h.stop();
-            return false;
+            return None;
         }
-        self.helper_cdsp = need_cdsp;
-        self.helper_gem = need_gem;
-        self.has_cdsp = self.cdsp_file.is_some() || need_cdsp;
-        self.has_gem = self.gem_file.is_some() || need_gem;
-        if need_cdsp {
-            self.prev_cdsp = cdsp.map(|t| (t, now_ns));
+        Some((h, got_cdsp, got_gem))
+    }
+
+    fn install_helper(&mut self, (h, got_cdsp, got_gem): (LineHelper, Option<u64>, Option<u64>), now_ns: u64) {
+        self.helper_cdsp = got_cdsp.is_some();
+        self.helper_gem = got_gem.is_some();
+        self.has_cdsp = self.cdsp_file.is_some() || self.helper_cdsp;
+        self.has_gem = self.gem_file.is_some() || self.helper_gem;
+        if let Some(t) = got_cdsp {
+            self.prev_cdsp = Some((t, now_ns));
         }
-        if need_gem {
-            self.gem_res_bytes = gem;
+        if let Some(g) = got_gem {
+            self.gem_res_bytes = Some(g);
         }
         self.helper = Some(h);
-        self.helper_path = Some(path.to_path_buf());
         self.mode = Mode::Helper;
-        true
+        self.problem = "";
     }
 
     /// Re-check for a newly installed or `setcap`'d `bedside-read` at most once
     /// per minute, or restart a dead helper with exponential backoff.
     pub fn retry(&mut self, now_ns: u64) -> bool {
-        if !self.want_helper || self.helper.is_some() || now_ns < self.next_check_ns {
-            return false;
-        }
-        self.next_check_ns = now_ns + RETRY_NS;
-        let restart_due = self.restart_at_ns.is_some_and(|t| now_ns >= t);
-        let changed = self.paths.iter().zip(&self.sigs).any(|(p, s)| sig(p) != *s);
-        if !restart_due && !changed {
-            return false;
-        }
-        if self.spawn_helper(now_ns) {
-            self.restart_at_ns = None;
-            if let Some(p) = &self.helper_path {
-                crate::elog!("Qualcomm debugfs: using {}", p.display());
-            }
+        let running = self.helper.is_some();
+        let need_cdsp = self.cdsp_file.is_none();
+        let need_gem = self.gem_file.is_none();
+        if let Some(found) = self.retry.retry(now_ns, running, "Qualcomm debugfs", |p| Self::probe_helper(p, need_cdsp, need_gem)) {
+            self.install_helper(found, now_ns);
             return true;
-        }
-        if restart_due {
-            self.plan_restart(now_ns);
-            self.backoff_ns = (self.backoff_ns * 2).min(RESTART_MAX_NS);
         }
         false
     }
@@ -435,16 +277,7 @@ impl QcomDebug {
         self.has_gem = self.gem_file.is_some();
         self.mode = if self.has_cdsp || self.has_gem { Mode::Direct } else { Mode::None };
         self.problem = "bedside-read helper stopped answering";
-        if now_ns.saturating_sub(self.started_ns) >= STABLE_NS {
-            self.backoff_ns = RETRY_NS;
-        }
-        crate::elog!("Qualcomm debugfs: bedside-read stopped answering; restarting it within {} s", self.backoff_ns / 1_000_000_000);
-        self.plan_restart(now_ns);
-        self.backoff_ns = (self.backoff_ns * 2).min(RESTART_MAX_NS);
-    }
-
-    fn plan_restart(&mut self, now_ns: u64) {
-        self.restart_at_ns = Some(now_ns + self.backoff_ns - RETRY_NS);
+        self.retry.on_died(now_ns, "Qualcomm debugfs", "bedside-read");
     }
 
     /// Sample CDSP sleep residency every tick (~0.04 ms) and global GEM resident
@@ -503,36 +336,10 @@ impl QcomDebug {
     }
 }
 
-impl Drop for QcomDebug {
-    fn drop(&mut self) {
-        if let Some(h) = self.helper.take() {
-            h.stop();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::helper::write_test_script;
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        let p = dir.join(name);
-        let body = body.replacen('\n', "\n[ \"$1\" = probe ] && exit 0\n", 1);
-        std::fs::write(&p, body).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match std::process::Command::new(&p).arg("probe").status() {
-                Ok(st) if st.success() => break,
-                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && std::time::Instant::now() < until => {
-                    std::thread::sleep(std::time::Duration::from_millis(5))
-                }
-                other => panic!("fake helper {} does not run: {other:?}", p.display()),
-            }
-        }
-        p
-    }
 
     #[test]
     fn cdsp_busy_math_handles_idle_partial_busy_and_reset() {
@@ -591,7 +398,7 @@ mod tests {
     #[test]
     fn helper_protocol_and_clean_shutdown() {
         let tmp = crate::store::TmpDir::new("qcom-helper");
-        let script = write_script(
+        let script = write_test_script(
             &tmp.0,
             "fake-read",
             "#!/bin/sh\nn=0\nwhile read -r cmd; do\n  n=$((n+1))\n  if [ \"$cmd\" = \"q\" ]; then\n    echo \"v1 cdsp:$((100000000 + n * 9600000)) gem_res:622157824\"\n  elif [ \"$cmd\" = \"qn\" ]; then\n    echo \"v1 cdsp:$((100000000 + n * 9600000))\"\n  else\n    echo \"v1 gem_res:700000000\"\n  fi\ndone\n",
@@ -599,7 +406,7 @@ mod tests {
         let mut q = QcomDebug::new_at(&tmp.0.join("missing"), &tmp.0.join("nodri"), vec![script], 1_000_000_000);
         assert_eq!(q.mode, Mode::Helper);
         assert!(q.has_cdsp && q.has_gem);
-        let pid = q.helper.as_ref().unwrap().child.id() as libc::pid_t;
+        let pid = q.helper.as_ref().unwrap().pid() as libc::pid_t;
         // Probe initialized baseline at t=1s (n=1 -> 109.6M); next sample at t=2s (n=2 -> 119.2M, delta 9.6M -> 50%)
         let r = q.sample(2_000_000_000, false);
         assert!((r.npu_busy_pct.unwrap() - 50.0).abs() < 0.01, "{:?}", r.npu_busy_pct);
@@ -613,7 +420,7 @@ mod tests {
         let tmp = crate::store::TmpDir::new("qcom-hybrid");
         let cdsp = tmp.0.join("cdsp");
         std::fs::write(&cdsp, "Count: 1\nAccumulated Duration: 100000000\n").unwrap();
-        let script = write_script(&tmp.0, "fake-gem-helper", "#!/bin/sh\nwhile read -r cmd; do\n  echo \"v1 gem_res:512000000\"\ndone\n");
+        let script = write_test_script(&tmp.0, "fake-gem-helper", "#!/bin/sh\nwhile read -r cmd; do\n  echo \"v1 gem_res:512000000\"\ndone\n");
         // Direct CDSP readable, GEM missing directly -> helper supplies GEM while CDSP stays direct.
         let mut q = QcomDebug::new_at(&cdsp, &tmp.0.join("nodri"), vec![script], 1_000_000_000);
         assert_eq!(q.mode, Mode::Helper);

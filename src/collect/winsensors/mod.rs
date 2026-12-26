@@ -150,7 +150,7 @@ pub(crate) fn combine_batteries(mut all: Vec<Battery>, ps: Option<SystemPowerFal
     if all.len() < 2 {
         return all.pop();
     }
-    let sum = |f: fn(&Battery) -> Option<f64>| all.iter().map(f).collect::<Option<Vec<f64>>>().map(|v| v.iter().sum::<f64>());
+    let sum = |f: fn(&Battery) -> Option<f64>| all.iter().map(f).sum::<Option<f64>>();
     let max = |f: fn(&Battery) -> Option<f64>| all.iter().filter_map(f).fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))));
     let (full_wh, design_wh) = (sum(|b| b.full_wh).filter(|&w| w > 0.0), sum(|b| b.design_wh).filter(|&w| w > 0.0));
     let left_wh = sum(|b| Some(b.full_wh? * b.pct? / 100.0));
@@ -511,7 +511,6 @@ pub(crate) struct DriveTempSensor {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DriveTemps {
     pub critical_c: Option<f64>,
-    pub warning_c: Option<f64>,
     pub sensors: Vec<DriveTempSensor>,
 }
 
@@ -571,12 +570,10 @@ pub(crate) fn parse_storage_temperature_descriptor_into(bytes: &[u8], out: &mut 
     const ENTRY: usize = std::mem::size_of::<StorageTemperatureInfo>();
     out.sensors.clear();
     out.critical_c = None;
-    out.warning_c = None;
     if bytes.len() < HDR {
         return false;
     }
     out.critical_c = valid_drive_threshold(le_i16(bytes, 8));
-    out.warning_c = valid_drive_threshold(le_i16(bytes, 10));
     let info_count = le_u16(bytes, 12) as usize;
     let avail = (bytes.len() - HDR) / ENTRY;
     let count = info_count.min(avail).min(MAX_DRIVE_TEMP_SENSORS);
@@ -791,7 +788,6 @@ mod tests {
         let buf = make_temp_descriptor(85, 80, 3, &[(0, 42, 80), (1, 51, 82), (2, STORAGE_TEMPERATURE_VALUE_NOT_REPORTED, 0)]);
         let parsed = parse_storage_temperature_descriptor(&buf).unwrap();
         assert_eq!(parsed.critical_c, Some(85.0));
-        assert_eq!(parsed.warning_c, Some(80.0));
         assert_eq!(parsed.primary_temp(), Some(42.0));
         assert_eq!(parsed.sensors.len(), 2);
 
@@ -1132,27 +1128,7 @@ mod tests {
         assert!(sata_rotational_from_seek_penalty(Some(&sp[..8])));
     }
 
-    #[test]
-    fn sata_ioctl_builders_parsers_and_combine() {
-        // Verify SENDCMDINPARAMS bytes for strictly read-only commands
-        let in_attr = build_smart_cmd_in_params(2, SmartReadCmd::ReadAttributes);
-        assert_eq!(u32::from_le_bytes(in_attr[0..4].try_into().unwrap()), 512);
-        assert_eq!(in_attr[4], SMART_READ_ATTRIBUTES);
-        assert_eq!(in_attr[7], SMART_CYL_LOW);
-        assert_eq!(in_attr[8], SMART_CYL_HI);
-        assert_eq!(in_attr[9], 0xA0);
-        assert_eq!(in_attr[10], SMART_CMD);
-        assert_eq!(in_attr[12], 2);
-
-        let in_th = build_smart_cmd_in_params(1, SmartReadCmd::ReadThresholds);
-        assert_eq!(u32::from_le_bytes(in_th[0..4].try_into().unwrap()), 512);
-        assert_eq!(in_th[4], SMART_READ_THRESHOLDS);
-
-        let in_st = build_smart_cmd_in_params(1, SmartReadCmd::ReturnStatus);
-        assert_eq!(u32::from_le_bytes(in_st[0..4].try_into().unwrap()), 0);
-        assert_eq!(in_st[4], SMART_RETURN_STATUS);
-
-        // Build valid SMART_RCV_DRIVE_DATA response with attributes
+    fn sample_sata_rcv_buf() -> Vec<u8> {
         let mut rcv = vec![0u8; SEND_CMD_OUT_HDR_SIZE + 512];
         rcv[0..4].copy_from_slice(&512u32.to_le_bytes());
         rcv[4] = 0; // SMART_NO_ERROR
@@ -1176,17 +1152,54 @@ mod tests {
         let s3 = attr_base + 36;
         rcv[s3] = 231;
         rcv[s3 + 3] = 94;
+        rcv
+    }
 
+    #[test]
+    fn sata_smart_cmd_in_params_read_only() {
+        let in_attr = build_smart_cmd_in_params(2, SmartReadCmd::ReadAttributes);
+        assert_eq!(u32::from_le_bytes(in_attr[0..4].try_into().unwrap()), 512);
+        assert_eq!(in_attr[4], SMART_READ_ATTRIBUTES);
+        assert_eq!(in_attr[7], SMART_CYL_LOW);
+        assert_eq!(in_attr[8], SMART_CYL_HI);
+        assert_eq!(in_attr[9], 0xA0);
+        assert_eq!(in_attr[10], SMART_CMD);
+        assert_eq!(in_attr[12], 2);
+
+        let in_th = build_smart_cmd_in_params(1, SmartReadCmd::ReadThresholds);
+        assert_eq!(u32::from_le_bytes(in_th[0..4].try_into().unwrap()), 512);
+        assert_eq!(in_th[4], SMART_READ_THRESHOLDS);
+
+        let in_st = build_smart_cmd_in_params(1, SmartReadCmd::ReturnStatus);
+        assert_eq!(u32::from_le_bytes(in_st[0..4].try_into().unwrap()), 0);
+        assert_eq!(in_st[4], SMART_RETURN_STATUS);
+    }
+
+    #[test]
+    fn sata_smart_rcv_drive_data_and_predict_failure_parsers() {
+        let rcv = sample_sata_rcv_buf();
         let attrs = parse_smart_rcv_drive_data(&rcv).unwrap();
         assert_eq!(attrs[2], 194);
 
         // Driver error or truncated SMART_RCV_DRIVE_DATA rejected
         let mut rcv_err = rcv.clone();
-        rcv_err[4] = 3; // driver error
+        rcv_err[4] = 3;
         assert_eq!(parse_smart_rcv_drive_data(&rcv_err), None);
         assert_eq!(parse_smart_rcv_drive_data(&rcv[..100]), None);
 
-        // SMART_SEND_DRIVE_COMMAND RETURN_SMART_STATUS responses
+        // IOCTL_STORAGE_PREDICT_FAILURE response (healthy + vendor page)
+        let mut pf = vec![0u8; 516];
+        pf[0..4].copy_from_slice(&0u32.to_le_bytes());
+        pf[4..516].copy_from_slice(attrs);
+        let (pf_ok, pf_vendor) = parse_storage_predict_failure(&pf).unwrap();
+        assert!(pf_ok);
+        assert!(pf_vendor.is_some());
+        assert_eq!(parse_storage_predict_failure(&pf[..3]), None);
+        assert_eq!(parse_storage_predict_failure(&pf[..4]), Some((true, None)));
+    }
+
+    #[test]
+    fn sata_smart_return_status_parser() {
         let mut st_buf = [0u8; 24];
         st_buf[19] = 0x4F;
         st_buf[20] = 0xC2;
@@ -1197,18 +1210,17 @@ mod tests {
         st_buf[4] = 1; // driver error
         assert_eq!(parse_smart_return_status(&st_buf), None);
         assert_eq!(parse_smart_return_status(&st_buf[..20]), None);
+    }
 
-        // IOCTL_STORAGE_PREDICT_FAILURE response (healthy + vendor page)
+    #[test]
+    fn sata_smart_combine_precedence_and_thresholds() {
+        let rcv = sample_sata_rcv_buf();
+        let attrs = parse_smart_rcv_drive_data(&rcv).unwrap();
         let mut pf = vec![0u8; 516];
-        pf[0..4].copy_from_slice(&0u32.to_le_bytes()); // PredictFailure = 0
         pf[4..516].copy_from_slice(attrs);
-        let (pf_ok, pf_vendor) = parse_storage_predict_failure(&pf).unwrap();
-        assert!(pf_ok);
-        assert!(pf_vendor.is_some());
-        assert_eq!(parse_storage_predict_failure(&pf[..3]), None);
-        assert_eq!(parse_storage_predict_failure(&pf[..4]), Some((true, None)));
+        let (_, pf_vendor) = parse_storage_predict_failure(&pf).unwrap();
 
-        // Combine: SMART_RCV_DRIVE_DATA + RETURN_SMART_STATUS + PREDICT_FAILURE
+        // SMART_RCV_DRIVE_DATA + RETURN_SMART_STATUS + PREDICT_FAILURE
         let sh = combine_win_sata_smart("disk1", Some(attrs), None, Some(true), Some((true, pf_vendor))).unwrap();
         assert!(sh.healthy);
         assert_eq!(sh.critical_warning, 0);
@@ -1216,18 +1228,18 @@ mod tests {
         assert_eq!(sh.wear_pct, Some(6));
         assert_eq!(sh.media_errors, Some(3));
 
-        // Combine: IOCTL_STORAGE_PREDICT_FAILURE failing overrides passing RETURN_SMART_STATUS
+        // IOCTL_STORAGE_PREDICT_FAILURE failing overrides passing RETURN_SMART_STATUS
         let sh_pf_fail = combine_win_sata_smart("disk1", Some(attrs), None, Some(true), Some((false, None))).unwrap();
         assert!(!sh_pf_fail.healthy);
         assert_eq!(sh_pf_fail.critical_warning, 1);
 
-        // Combine: SMART_RCV_DRIVE_DATA absent, falls back to IOCTL_STORAGE_PREDICT_FAILURE VendorSpecific
+        // SMART_RCV_DRIVE_DATA absent, falls back to IOCTL_STORAGE_PREDICT_FAILURE VendorSpecific
         let sh_fb = combine_win_sata_smart("disk1", None, None, None, Some((true, pf_vendor))).unwrap();
         assert!(sh_fb.healthy);
         assert_eq!(sh_fb.temp_c, Some(37));
         assert_eq!(sh_fb.media_errors, Some(3));
 
-        // Combine: threshold pre-fail trips health failure
+        // Threshold pre-fail trips health failure
         let mut th = [0u8; 512];
         th[2] = 5;
         th[3] = 95; // attr 5 cur=95 <= thresh=95 with pre-fail bit set
@@ -1235,13 +1247,13 @@ mod tests {
         assert!(!sh_th_fail.healthy);
         assert_eq!(sh_th_fail.critical_warning, 1);
 
-        // Combine: PredictFailure only (empty VendorSpecific) still emits health
+        // PredictFailure only (empty VendorSpecific) still emits health
         let sh_min = combine_win_sata_smart("disk1", None, None, None, Some((false, Some(&[0u8; 512])))).unwrap();
         assert!(!sh_min.healthy);
         assert_eq!(sh_min.critical_warning, 1);
         assert_eq!(sh_min.temp_c, None);
 
-        // Combine: threshold-only health check (no RETURN_SMART_STATUS / PREDICT_FAILURE)
+        // Threshold-only health check (no RETURN_SMART_STATUS / PREDICT_FAILURE)
         let mut th_pass = [0u8; 512];
         th_pass[2] = 5;
         th_pass[3] = 10; // cur 95 > thresh 10 -> passing
@@ -1249,14 +1261,15 @@ mod tests {
         assert!(sh_th_pass.healthy);
         assert_eq!(sh_th_pass.temp_c, Some(37));
 
-        // Combine: bare attribute page with zero health assessment (no status, no predict, no thresholds) -> None
+        // Bare attribute page with zero health assessment -> None
         assert_eq!(combine_win_sata_smart("disk1", Some(attrs), None, None, None), None);
         assert_eq!(combine_win_sata_smart("disk1", Some(attrs), Some(&[0u8; 512]), None, None), None);
-
-        // Combine: nothing succeeded -> None
         assert_eq!(combine_win_sata_smart("disk1", None, None, None, None), None);
+    }
 
-        // Merge: direct Partial failing PredictFailure must not be masked by a cached healthy helper entry
+    #[test]
+    fn sata_smart_merge_partial_and_helper() {
+        // Direct Partial failing PredictFailure must not be masked by a cached healthy helper entry
         let direct_fail = crate::collect::smart_raw::SmartHealth { dev: "disk1".into(), healthy: false, critical_warning: 1, ..Default::default() };
         let helper_cached_ok = crate::collect::smart_raw::SmartHealth {
             dev: "disk1".into(),
@@ -1276,7 +1289,7 @@ mod tests {
         assert_eq!(merged[0].0.temp_c, Some(37));
         assert_eq!(merged[0].0.media_errors, Some(3));
 
-        // Merge: when helper is unavailable, Partial result is preserved as fallback
+        // When helper is unavailable, Partial result is preserved as fallback
         let mut fallback = Vec::new();
         merge_sata_partial_and_helper(&mut fallback, vec![(direct_fail, false)], None);
         assert_eq!(fallback.len(), 1);
@@ -1669,10 +1682,9 @@ mod tests {
         let unknown = Guid::new(0x1111_2222, 0x3333, 0x4444, [5; 8]);
         assert_eq!(power_plan_name(&balanced), Some("Balanced"));
         assert_eq!(power_plan_name(&unknown), None);
-        assert_eq!(power_mode_name(&best_perf, false), Some("Best Performance"));
-        assert_eq!(power_mode_name(&efficiency, false), Some("Best Power Efficiency"));
-        assert_eq!(power_mode_name(&best_perf, true), Some("Energy Saver"));
-        assert_eq!(power_mode_name(&unknown, false), None);
+        assert_eq!(power_mode_name(&best_perf), Some("Best Performance"));
+        assert_eq!(power_mode_name(&efficiency), Some("Best Power Efficiency"));
+        assert_eq!(power_mode_name(&unknown), None);
     }
 
     #[test]

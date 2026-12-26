@@ -78,17 +78,6 @@ pub struct PROCESS_MEMORY_COUNTERS_EX {
     pub PrivateUsage: usize,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct IO_COUNTERS {
-    pub ReadOperationCount: u64,
-    pub WriteOperationCount: u64,
-    pub OtherOperationCount: u64,
-    pub ReadTransferCount: u64,
-    pub WriteTransferCount: u64,
-    pub OtherTransferCount: u64,
-}
-
 /// NtQuerySystemInformation(SystemProcessorPerformanceInformation): one per
 /// logical processor, 100 ns units; KernelTime includes IdleTime.
 #[repr(C)]
@@ -486,11 +475,7 @@ pub const STD_INPUT_HANDLE: u32 = -10i32 as u32;
 pub const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 pub const STD_ERROR_HANDLE: u32 = -12i32 as u32;
 pub const ENABLE_PROCESSED_INPUT: u32 = 0x1;
-pub const ENABLE_LINE_INPUT: u32 = 0x2;
-pub const ENABLE_ECHO_INPUT: u32 = 0x4;
 pub const ENABLE_WINDOW_INPUT: u32 = 0x8;
-pub const ENABLE_MOUSE_INPUT: u32 = 0x10;
-pub const ENABLE_QUICK_EDIT_MODE: u32 = 0x40;
 pub const ENABLE_EXTENDED_FLAGS: u32 = 0x80;
 pub const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x200;
 pub const ENABLE_PROCESSED_OUTPUT: u32 = 0x1;
@@ -505,8 +490,6 @@ pub const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 pub const SYNCHRONIZE: u32 = 0x0010_0000;
 pub const WAIT_OBJECT_0: u32 = 0;
-pub const WAIT_TIMEOUT: u32 = 0x102;
-pub const STILL_ACTIVE: u32 = 259;
 
 // files
 pub const GENERIC_READ: u32 = 0x8000_0000;
@@ -514,7 +497,6 @@ pub const FILE_SHARE_READ: u32 = 1;
 pub const FILE_SHARE_WRITE: u32 = 2;
 pub const FILE_SHARE_DELETE: u32 = 4;
 pub const OPEN_EXISTING: u32 = 3;
-pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
 /// GetFileInformationByHandle's answer (FILETIMEs as two DWORDs each).
 #[repr(C)]
@@ -532,12 +514,10 @@ pub struct BY_HANDLE_FILE_INFORMATION {
     pub nFileIndexLow: u32,
 }
 pub const DRIVE_FIXED: u32 = 3;
-pub const DRIVE_REMOVABLE: u32 = 2;
 
 // registry
 pub const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002_usize as HKEY;
 pub const RRF_RT_REG_SZ: u32 = 0x2;
-pub const RRF_RT_REG_DWORD: u32 = 0x10;
 pub const KEY_READ: u32 = 0x0002_0019;
 pub const REG_BINARY: u32 = 3;
 
@@ -548,17 +528,8 @@ pub const ComputerNameDnsHostname: u32 = 1;
 pub const AF_INET: i32 = 2;
 pub const AF_INET6: i32 = 23;
 pub const SOCK_STREAM: i32 = 1;
-pub const SOCK_DGRAM: i32 = 2;
-pub const SOL_SOCKET: i32 = 0xffff;
-pub const SO_REUSEADDR: i32 = 4;
-pub const IPPROTO_IP: i32 = 0;
-pub const IP_MULTICAST_IF: i32 = 9;
-pub const FIONBIO: i32 = 0x8004_667E_u32 as i32;
 pub const WSA_FLAG_OVERLAPPED: u32 = 0x01;
 pub const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
-pub const WSAEWOULDBLOCK: i32 = 10035;
-pub const WSAEINPROGRESS: i32 = 10036;
-pub const SOMAXCONN: i32 = 0x7fff_ffff;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -579,14 +550,6 @@ pub struct sockaddr_in6 {
     pub sin6_scope_id: u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct WSAPOLLFD {
-    pub fd: isize,
-    pub events: i16,
-    pub revents: i16,
-}
-
 pub type CtrlHandler = unsafe extern "system" fn(u32) -> BOOL;
 
 #[link(name = "kernel32")]
@@ -604,12 +567,9 @@ unsafe extern "system" {
     pub fn LocalFree(p: *mut c_void) -> *mut c_void;
     pub fn GetThreadTimes(h: HANDLE, c: *mut FILETIME, e: *mut FILETIME, k: *mut FILETIME, u: *mut FILETIME) -> BOOL;
     pub fn GetProcessTimes(h: HANDLE, c: *mut FILETIME, e: *mut FILETIME, k: *mut FILETIME, u: *mut FILETIME) -> BOOL;
-    pub fn GetSystemTimes(idle: *mut FILETIME, kernel: *mut FILETIME, user: *mut FILETIME) -> BOOL;
-    pub fn GetSystemTimeAsFileTime(t: *mut FILETIME);
     pub fn GlobalMemoryStatusEx(m: *mut MEMORYSTATUSEX) -> BOOL;
     pub fn K32GetPerformanceInfo(p: *mut PERFORMANCE_INFORMATION, cb: u32) -> BOOL;
     pub fn K32GetProcessMemoryInfo(h: HANDLE, p: *mut PROCESS_MEMORY_COUNTERS_EX, cb: u32) -> BOOL;
-    pub fn GetProcessIoCounters(h: HANDLE, io: *mut IO_COUNTERS) -> BOOL;
     pub fn GetActiveProcessorCount(group: u16) -> u32;
     pub fn GetActiveProcessorGroupCount() -> u16;
     pub fn GetSystemCpuSetInformation(info: *mut c_void, buf_len: u32, ret_len: *mut u32, proc: HANDLE, flags: u32) -> BOOL;
@@ -619,10 +579,8 @@ unsafe extern "system" {
     pub fn DuplicateHandle(src_proc: HANDLE, src: HANDLE, dst_proc: HANDLE, dst: *mut HANDLE, access: u32, inherit: BOOL, opts: u32) -> BOOL;
     pub fn GetFinalPathNameByHandleW(h: HANDLE, buf: *mut u16, len: u32, flags: u32) -> u32;
     pub fn TerminateProcess(h: HANDLE, code: u32) -> BOOL;
-    pub fn GetExitCodeProcess(h: HANDLE, code: *mut u32) -> BOOL;
     pub fn GetPriorityClass(h: HANDLE) -> u32;
     pub fn SetPriorityClass(h: HANDLE, class: u32) -> BOOL;
-    pub fn QueryFullProcessImageNameW(h: HANDLE, flags: u32, buf: *mut u16, n: *mut u32) -> BOOL;
     pub fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
     pub fn GetSystemPowerStatus(s: *mut SYSTEM_POWER_STATUS) -> BOOL;
     pub fn GetCurrentThreadId() -> u32;
@@ -659,13 +617,9 @@ unsafe extern "system" {
     pub fn SetConsoleOutputCP(cp: u32) -> BOOL;
     pub fn GetConsoleTitleW(buf: *mut u16, n: u32) -> u32;
     pub fn SetConsoleTitleW(title: *const u16) -> BOOL;
-    pub fn GetConsoleCP() -> u32;
-    pub fn SetConsoleCP(cp: u32) -> BOOL;
     pub fn SetConsoleCtrlHandler(h: Option<CtrlHandler>, add: BOOL) -> BOOL;
-    pub fn GetFileType(h: HANDLE) -> u32;
     pub fn ReadFile(h: HANDLE, buf: *mut u8, n: u32, read: *mut u32, ov: *mut c_void) -> BOOL;
     pub fn WriteFile(h: HANDLE, buf: *const u8, n: u32, written: *mut u32, ov: *mut c_void) -> BOOL;
-    pub fn FileTimeToLocalFileTime(ft: *const FILETIME, local: *mut FILETIME) -> BOOL;
     pub fn GetDynamicTimeZoneInformation(info: *mut DYNAMIC_TIME_ZONE_INFORMATION) -> u32;
 }
 
@@ -725,12 +679,6 @@ unsafe extern "system" {
     pub fn WSASocketW(af: i32, ty: i32, proto: i32, info: *mut c_void, g: u32, flags: u32) -> SOCKET;
     pub fn bind(s: SOCKET, addr: *const c_void, len: i32) -> i32;
     pub fn listen(s: SOCKET, backlog: i32) -> i32;
-    pub fn accept(s: SOCKET, addr: *mut c_void, len: *mut i32) -> SOCKET;
-    pub fn connect(s: SOCKET, addr: *const c_void, len: i32) -> i32;
-    pub fn closesocket(s: SOCKET) -> i32;
-    pub fn ioctlsocket(s: SOCKET, cmd: i32, arg: *mut u32) -> i32;
-    pub fn setsockopt(s: SOCKET, level: i32, name: i32, val: *const c_void, len: i32) -> i32;
-    pub fn WSAPoll(fds: *mut WSAPOLLFD, n: u32, timeout: i32) -> i32;
 }
 
 pub const TOKEN_QUERY: u32 = 0x0008;

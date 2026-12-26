@@ -8,7 +8,9 @@ pub(crate) fn wide_eq_ascii_ci(wide: &[u16], target_lower: &[u8]) -> bool {
 // ---------------------------------------------------------------- ACPI DSDT/SSDT ThermalZone _STR & iStat-style names
 
 /// Decode an ACPI AML `PkgLength` starting at `aml[off]`, returning
-/// `(header_bytes, pkg_len)` bounded by `aml.len() - off`.
+/// `(header_bytes, pkg_len)`. Only `header_bytes <= aml.len() - off` and
+/// `pkg_len >= header_bytes` are checked; callers must clamp or bounds-check
+/// `pkg_len` against the enclosing buffer.
 pub(super) fn aml_pkg_len(aml: &[u8], off: usize) -> Option<(usize, usize)> {
     let lead = *aml.get(off)?;
     let extra = (lead >> 6) as usize;
@@ -440,7 +442,6 @@ pub(crate) fn format_win_services(names: Vec<String>) -> Option<String> {
     let mut out = String::from("svc:");
     for (idx, name) in clean.iter().enumerate() {
         let rem = clean.len() - idx;
-        let sep = if idx == 0 { "" } else { "," };
         if idx == 0 {
             let room = MAX_LEN - out.len();
             let take = crate::sys::str_prefix(name, room);
@@ -452,8 +453,8 @@ pub(crate) fn format_win_services(names: Vec<String>) -> Option<String> {
         }
         // Leave room for `,+N` suffix if additional services remain after this one.
         let tail_reserve = if rem > 1 { 6 } else { 0 };
-        if out.len() + sep.len() + name.len() + tail_reserve <= MAX_LEN {
-            out.push_str(sep);
+        if out.len() + 1 + name.len() + tail_reserve <= MAX_LEN {
+            out.push(',');
             out.push_str(name);
         } else {
             let suffix = format!(",+{rem}");
@@ -489,12 +490,8 @@ pub(crate) fn power_plan_name(g: &Guid) -> Option<&'static str> {
     }
 }
 
-/// Windows 10/11 Power Mode (effective overlay scheme GUID) + Energy Saver flag
-/// -> friendly display name.
-pub(crate) fn power_mode_name(g: &Guid, energy_saver: bool) -> Option<&'static str> {
-    if energy_saver {
-        return Some("Energy Saver");
-    }
+/// Windows 10/11 Power Mode (effective overlay scheme GUID) -> friendly display name.
+pub(crate) fn power_mode_name(g: &Guid) -> Option<&'static str> {
     const ZERO: Guid = Guid::new(0, 0, 0, [0; 8]);
     // Balanced: 381b4222-f694-41f0-9685-ff5bb260df2e
     const BALANCED: Guid = Guid::new(0x381b_4222, 0xf694, 0x41f0, [0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e]);

@@ -10,9 +10,9 @@ use std::os::windows::io::FromRawSocket;
 fn startup() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let mut data = [0u8; 512];
-        // SAFETY: data is larger than WSADATA.
-        unsafe { WSAStartup(0x0202, data.as_mut_ptr()) };
+        let mut data = [0u64; 64];
+        // SAFETY: data is 512 bytes and 8-byte aligned (larger than WSADATA, alignof == 8).
+        unsafe { WSAStartup(0x0202, data.as_mut_ptr().cast()) };
     });
 }
 

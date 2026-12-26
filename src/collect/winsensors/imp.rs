@@ -402,12 +402,6 @@ pub(crate) fn scan_sata_smart(filter: SataScanFilter) -> Vec<(crate::collect::sm
     out
 }
 
-/// Whether the disk behind `h` is one people unplug (`unpluggable`).
-#[allow(dead_code)]
-pub(crate) fn on_removable_bus(h: HANDLE) -> bool {
-    query_disk_bus_info(h).removable
-}
-
 /// Query `NtQuerySystemInformation(SystemPerformanceInformation)` for
 /// hard page fault and pagefile write counters (no administrator rights).
 pub(crate) fn query_sys_perf_info(buf: &mut Vec<u64>) -> Option<SysPerfCounters> {

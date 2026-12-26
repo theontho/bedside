@@ -5,7 +5,7 @@ use crate::win::ffi::*;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const PIPE_ACCESS_DUPLEX: u32 = 3;
@@ -98,14 +98,14 @@ fn make_event() -> io::Result<Handle> {
 
 /// Global stop flag and wake event for SCM / Ctrl-C shutdown.
 static STOP: AtomicBool = AtomicBool::new(false);
-static STOP_EVENT: AtomicUsize = AtomicUsize::new(0);
+static STOP_EVENT: Mutex<Option<Arc<Handle>>> = Mutex::new(None);
 
 pub(crate) fn request_stop() {
     STOP.store(true, Ordering::Release);
-    let h = STOP_EVENT.load(Ordering::Acquire) as HANDLE;
-    if !h.is_null() {
-        // SAFETY: h is a live manual-reset event stored for the helper's lifetime.
-        unsafe { SetEvent(h) };
+    let ev = STOP_EVENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(h) = ev {
+        // SAFETY: `h` is an owned `Arc<Handle>` to a live manual-reset event.
+        unsafe { SetEvent(h.0) };
     }
 }
 
@@ -470,20 +470,20 @@ fn serve_client(
     }
 }
 
-fn run_loop(pipe_name: &str, allow_local_users: bool, pawnio: bool, on_ready: impl FnOnce()) -> io::Result<()> {
+fn run_loop(pipe_name: &str, pawnio: bool, on_ready: impl FnOnce()) -> io::Result<()> {
     crate::win::enable_efficiency_mode();
     STOP.store(false, Ordering::Release);
     let stop = Arc::new(make_event()?);
-    STOP_EVENT.store(stop.0 as usize, Ordering::Release);
+    *STOP_EVENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop.clone());
     struct ResetStop;
     impl Drop for ResetStop {
         fn drop(&mut self) {
-            STOP_EVENT.store(0, Ordering::Release);
+            *STOP_EVENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
     let _reset = ResetStop;
 
-    let sd = Sd::for_helper(allow_local_users)?;
+    let sd = Sd::for_helper(true)?;
     let mut cur = create_instance(pipe_name, &sd, true)?;
     let state = Arc::new(HelperState { perf: Mutex::new(PerfState::new()), smart: Mutex::new(SmartState::default()), power: Arc::default() });
     if pawnio {
@@ -564,12 +564,12 @@ pub fn run(pipe: Option<&str>, windows_service: bool, pawnio: bool) -> io::Resul
     }
     let name = pipe.map(bedside_client::transport::pipe_name).unwrap_or_else(pipe_path);
     if windows_service {
-        return crate::win::service::run_named_service(crate::service::WIN_HELPER_SERVICE, request_stop, move |ready| run_loop(&name, true, pawnio, ready));
+        return crate::win::service::run_named_service(crate::service::WIN_HELPER_SERVICE, request_stop, move |ready| run_loop(&name, pawnio, ready));
     }
     // SAFETY: ctrl_handler matches CtrlHandler signature.
     unsafe { SetConsoleCtrlHandler(Some(ctrl_handler), 1) };
     crate::elog!("win-helper listening on {name}");
-    run_loop(&name, true, false, || {})
+    run_loop(&name, false, || {})
 }
 
 /// Check that the helper pipe belongs to `SYSTEM` (`S-1-5-18`) or

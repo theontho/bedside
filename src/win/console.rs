@@ -146,68 +146,68 @@ pub fn on_ctrl_event(f: fn()) {
 /// a console (a pipe, a file) is copied as it is. The thread ends when the
 /// socket is closed or input ends (then `keys` is closed: EOF).
 pub fn spawn_reader(mut keys: LocalStream, wake: std::net::TcpStream) {
-    std::thread::Builder::new()
-        .name("console-input".into())
-        .spawn(move || {
-            let hi = handle(STD_INPUT_HANDLE);
-            if mode(hi).is_none() {
-                let mut buf = [0u8; 256];
-                loop {
-                    let mut n = 0u32;
-                    // SAFETY: buf holds 256 bytes.
-                    if unsafe { ReadFile(hi, buf.as_mut_ptr(), buf.len() as u32, &mut n, std::ptr::null_mut()) } == 0 || n == 0 {
-                        return;
-                    }
-                    if keys.write_all(&buf[..n as usize]).is_err() {
-                        return;
-                    }
-                }
-            }
-            let mut recs = [INPUT_RECORD::default(); 64];
-            let mut out = Vec::with_capacity(256);
-            let mut high: u16 = 0;
+    if let Err(e) = std::thread::Builder::new().name("console-input".into()).spawn(move || {
+        let hi = handle(STD_INPUT_HANDLE);
+        if mode(hi).is_none() {
+            let mut buf = [0u8; 256];
             loop {
                 let mut n = 0u32;
-                // SAFETY: recs holds 64 records.
-                if unsafe { ReadConsoleInputW(hi, recs.as_mut_ptr(), recs.len() as u32, &mut n) } == 0 {
+                // SAFETY: buf holds 256 bytes.
+                if unsafe { ReadFile(hi, buf.as_mut_ptr(), buf.len() as u32, &mut n, std::ptr::null_mut()) } == 0 || n == 0 {
                     return;
                 }
-                out.clear();
-                let mut resized = false;
-                for r in &recs[..n as usize] {
-                    match r.EventType {
-                        KEY_EVENT if r.bKeyDown != 0 && r.UnicodeChar != 0 => {
-                            let c = r.UnicodeChar;
-                            let mut units = [0u16; 2];
-                            let k = if (0xD800..0xDC00).contains(&c) {
-                                high = c;
-                                continue;
-                            } else if (0xDC00..0xE000).contains(&c) && high != 0 {
-                                units = [high, c];
-                                high = 0;
-                                2
-                            } else {
-                                units[0] = c;
-                                1
-                            };
-                            for ch in char::decode_utf16(units[..k].iter().copied()).flatten() {
-                                let mut b = [0u8; 4];
-                                for _ in 0..r.wRepeatCount.max(1) {
-                                    out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
-                                }
-                            }
-                        }
-                        WINDOW_BUFFER_SIZE_EVENT => resized = true,
-                        _ => {}
-                    }
-                }
-                if !out.is_empty() && keys.write_all(&out).is_err() {
+                if keys.write_all(&buf[..n as usize]).is_err() {
                     return;
-                }
-                if resized {
-                    let _ = (&wake).write(b"r");
                 }
             }
-        })
-        .expect("spawn console reader");
+        }
+        let mut recs = [INPUT_RECORD::default(); 64];
+        let mut out = Vec::with_capacity(256);
+        let mut high: u16 = 0;
+        loop {
+            let mut n = 0u32;
+            // SAFETY: recs holds 64 records.
+            if unsafe { ReadConsoleInputW(hi, recs.as_mut_ptr(), recs.len() as u32, &mut n) } == 0 {
+                return;
+            }
+            out.clear();
+            let mut resized = false;
+            for r in &recs[..n as usize] {
+                match r.EventType {
+                    KEY_EVENT if r.bKeyDown != 0 && r.UnicodeChar != 0 => {
+                        let c = r.UnicodeChar;
+                        let mut units = [0u16; 2];
+                        let k = if (0xD800..0xDC00).contains(&c) {
+                            high = c;
+                            continue;
+                        } else if (0xDC00..0xE000).contains(&c) && high != 0 {
+                            units = [high, c];
+                            high = 0;
+                            2
+                        } else {
+                            high = 0;
+                            units[0] = c;
+                            1
+                        };
+                        for ch in char::decode_utf16(units[..k].iter().copied()).flatten() {
+                            let mut b = [0u8; 4];
+                            for _ in 0..r.wRepeatCount.max(1) {
+                                out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
+                            }
+                        }
+                    }
+                    WINDOW_BUFFER_SIZE_EVENT => resized = true,
+                    _ => {}
+                }
+            }
+            if !out.is_empty() && keys.write_all(&out).is_err() {
+                return;
+            }
+            if resized {
+                let _ = (&wake).write(b"r");
+            }
+        }
+    }) {
+        crate::elog!("console reader failed to start: {e}");
+    }
 }

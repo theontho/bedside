@@ -15,6 +15,8 @@
 pub mod cgroup;
 pub mod cgroup_series;
 pub mod fs;
+#[cfg(unix)]
+pub(crate) mod helper;
 pub mod netif;
 pub mod nl80211;
 pub mod parse;

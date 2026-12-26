@@ -93,7 +93,6 @@ pub struct StorageHealth {
     helper: linux_helper::SmartHelperClient,
 }
 
-// `ZfsPool`, `MdArray`, and `SmartEntry` implement Default via explicit impls where needed.
 impl Default for ZfsPool {
     fn default() -> Self {
         ZfsPool { raw_name: String::new(), name: String::new(), state_name: "UNKNOWN", state: 7 }
@@ -345,7 +344,8 @@ impl StorageHealth {
         }
     }
 
-    fn update_smart(&mut self, reg: &mut Registry, items: Vec<(SmartHealth, bool)>, keep_rotational: bool) {
+    /// Replace cached SMART entries.
+    pub fn update_smart(&mut self, reg: &mut Registry, items: Vec<(SmartHealth, bool)>, keep_rotational: bool) {
         for e in &mut self.smart {
             if !(keep_rotational && e.rotational) {
                 e.seen = false;
@@ -394,7 +394,7 @@ impl StorageHealth {
     }
 
     /// Emit all cached storage-health series into `s`.
-    fn write_sample(&self, s: &mut Sample) {
+    pub fn write_sample(&self, s: &mut Sample) {
         for e in self.zfs.iter().filter(|e| e.seen) {
             s.set(e.id_state, e.pool.state);
         }
@@ -419,19 +419,6 @@ impl StorageHealth {
                 s.set(e.id_health, e.unhealthy);
             }
         }
-    }
-
-    /// Replace cached SMART entries (used when a platform collector merges
-    /// synchronous NVMe reads with an asynchronous SATA background poller).
-    #[cfg(any(windows, test))]
-    pub fn set_smart(&mut self, reg: &mut Registry, items: Vec<(SmartHealth, bool)>, keep_rotational: bool) {
-        self.update_smart(reg, items, keep_rotational);
-    }
-
-    /// Emit all cached storage-health series into `s`.
-    #[cfg(any(windows, test))]
-    pub fn record_sample(&self, s: &mut Sample) {
-        self.write_sample(s);
     }
 
     /// Refresh due arrays/SMART via `read_smart(include_rotational)` and write
@@ -556,101 +543,19 @@ impl StorageHealth {
 
 #[cfg(target_os = "linux")]
 mod linux_helper {
+    use super::super::helper::{FileSig, LineHelper, file_sig, helper_paths};
     use super::{SmartHealth, parse_smart_helper_line};
-    use std::io::{Read, Write};
-    use std::os::fd::AsRawFd;
-    use std::path::{Path, PathBuf};
-    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::path::PathBuf;
 
     const RETRY_NS: u64 = 300_000_000_000;
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct Sig {
-        dev: u64,
-        ino: u64,
-        mode: u32,
-        size: u64,
-        ctime: (i64, i64),
-    }
-
-    fn sig(p: &Path) -> Option<Sig> {
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::metadata(p).ok()?;
-        Some(Sig { dev: m.dev(), ino: m.ino(), mode: m.mode(), size: m.size(), ctime: (m.ctime(), m.ctime_nsec()) })
-    }
-
-    fn helper_paths() -> Vec<PathBuf> {
-        let mut paths = Vec::new();
-        if let Ok(exe) = std::fs::read_link("/proc/self/exe")
-            && let Some(dir) = exe.parent()
-        {
-            paths.push(dir.join("bedside-smart"));
-        }
-        paths.push(PathBuf::from("/usr/local/bin/bedside-smart"));
-        paths.push(PathBuf::from("/usr/bin/bedside-smart"));
-        paths
-    }
-
-    struct ChildProc {
-        child: Child,
-        to: ChildStdin,
-        from: ChildStdout,
-        pending: Vec<u8>,
-        line: Vec<u8>,
-    }
-
-    impl ChildProc {
-        fn spawn(path: &Path) -> Option<Self> {
-            let mut child = Command::new(path).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-            let to = child.stdin.take()?;
-            let from = child.stdout.take()?;
-            Some(ChildProc { child, to, from, pending: Vec::with_capacity(256), line: Vec::with_capacity(256) })
-        }
-
-        fn read_line(&mut self) -> Option<&str> {
-            let deadline = crate::sys::mono_ns() + 1_000_000_000;
-            loop {
-                if let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
-                    self.line.clear();
-                    self.line.extend_from_slice(&self.pending[..nl]);
-                    let rem = self.pending.len() - (nl + 1);
-                    self.pending.copy_within(nl + 1.., 0);
-                    self.pending.truncate(rem);
-                    return std::str::from_utf8(&self.line).ok().map(|s| s.trim_matches([' ', '\r']));
-                }
-                if self.pending.len() >= 65536 {
-                    return None;
-                }
-                let rem_ns = deadline.saturating_sub(crate::sys::mono_ns());
-                if rem_ns == 0 {
-                    return None;
-                }
-                let ms = (rem_ns / 1_000_000).clamp(1, 1000) as i32;
-                let mut pfd = crate::sys::PollFd { fd: self.from.as_raw_fd(), events: crate::sys::POLLIN, revents: 0 };
-                if crate::sys::poll(std::slice::from_mut(&mut pfd), ms) <= 0 {
-                    return None;
-                }
-                let mut tmp = [0u8; 4096];
-                match self.from.read(&mut tmp) {
-                    Ok(0) | Err(_) => return None,
-                    Ok(n) => self.pending.extend_from_slice(&tmp[..n]),
-                }
-            }
-        }
-    }
-
-    impl Drop for ChildProc {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
+    const HELPER_TIMEOUT_MS: u64 = 1000;
+    const HELPER_MAX_LINE: usize = 65536;
 
     #[derive(Default)]
     pub struct SmartHelperClient {
-        proc: Option<ChildProc>,
+        proc: Option<LineHelper>,
         paths: Vec<PathBuf>,
-        sigs: Vec<Option<Sig>>,
+        sigs: Vec<Option<FileSig>>,
         next_check_ns: u64,
     }
 
@@ -658,9 +563,7 @@ mod linux_helper {
         pub fn query(&mut self, now_ns: u64, include_rotational: bool) -> Option<Vec<SmartHealth>> {
             let cmd = if include_rotational { b"S\n" } else { b"s\n" };
             if let Some(p) = &mut self.proc {
-                if p.to.write_all(cmd).is_ok()
-                    && p.to.flush().is_ok()
-                    && let Some(line) = p.read_line()
+                if let Some(line) = p.request(cmd)
                     && let Some(items) = parse_smart_helper_line(line)
                     && !items.is_empty()
                 {
@@ -670,14 +573,14 @@ mod linux_helper {
                 self.sigs.clear();
             }
             if self.paths.is_empty() {
-                self.paths = helper_paths();
+                self.paths = helper_paths("bedside-smart");
                 self.sigs = vec![None; self.paths.len()];
             }
             if self.next_check_ns != 0 && now_ns < self.next_check_ns {
                 return None;
             }
             self.next_check_ns = now_ns.saturating_add(RETRY_NS);
-            let cur_sigs: Vec<Option<Sig>> = self.paths.iter().map(|p| sig(p)).collect();
+            let cur_sigs: Vec<Option<FileSig>> = self.paths.iter().map(|p| file_sig(p)).collect();
             if cur_sigs == self.sigs && self.sigs.iter().any(Option::is_some) {
                 return None;
             }
@@ -686,10 +589,8 @@ mod linux_helper {
                 if !p.exists() {
                     continue;
                 }
-                let Some(mut cp) = ChildProc::spawn(p) else { continue };
-                if cp.to.write_all(cmd).is_ok()
-                    && cp.to.flush().is_ok()
-                    && let Some(line) = cp.read_line()
+                let Some(mut cp) = LineHelper::spawn(p, HELPER_TIMEOUT_MS, HELPER_MAX_LINE, "smart-reap") else { continue };
+                if let Some(line) = cp.request(cmd)
                     && let Some(items) = parse_smart_helper_line(line)
                     && !items.is_empty()
                 {
@@ -792,9 +693,9 @@ unused devices: <none>
         assert_eq!(sh.smart_temp("nvme0"), Some(41));
         assert_eq!(sh.smart_temp("disk1"), None);
 
-        // Verify direct set_smart + record_sample path used by Windows async SMART poller
+        // Verify direct update_smart + write_sample path used by Windows async SMART poller
         let mut s2 = Sample::new();
-        sh.set_smart(
+        sh.update_smart(
             &mut reg,
             vec![(
                 SmartHealth {
@@ -811,14 +712,14 @@ unused devices: <none>
             )],
             false,
         );
-        sh.record_sample(&mut s2);
+        sh.write_sample(&mut s2);
         assert_eq!(reg.find("d.disk1.health").map(|id| s2.get(id)), Some(0));
         assert_eq!(reg.find("d.disk1.wear").map(|id| s2.get(id)), Some(5));
         assert_eq!(reg.find("d.disk1.err").map(|id| s2.get(id)), Some(0));
         assert_eq!(sh.smart_temp("disk1"), Some(36));
         assert_eq!(sh.smart_temp("nvme0"), None);
         // Restore nvme0 entry so assertions below remain unchanged
-        sh.set_smart(
+        sh.update_smart(
             &mut reg,
             vec![(
                 SmartHealth {

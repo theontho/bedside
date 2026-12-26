@@ -377,13 +377,6 @@ pub(crate) fn is_nvml_covered_adapter(vendor_id: u32, pci: Option<(u32, u32)>, n
     vendor_id == VENDOR_NVIDIA
 }
 
-/// True when a DXGI adapter is already covered: either its LUID was already
-/// seen in this DXGI enumeration, or NVML is active and already reports it.
-#[cfg(test)]
-pub(crate) fn is_duplicate_adapter(vendor_id: u32, luid: u64, pci: Option<(u32, u32)>, seen_luids: &[u64], nvml_active: bool, nvml_pci: &[(u32, u32)]) -> bool {
-    seen_luids.contains(&luid) || is_nvml_covered_adapter(vendor_id, pci, nvml_active, nvml_pci)
-}
-
 /// Merge WDDM per-process GPU statistics into a process row that may already
 /// carry NVML data. Never overwrites a real NVML `gpu` % or `gpu_mem` value.
 pub(crate) fn merge_win_gpu_proc(
@@ -810,27 +803,21 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_nvml_and_repeated_dxgi_adapters() {
+    fn deduplicates_nvml_covered_adapters() {
         let nvml_pci = [(1, 0), (8, 0)];
-        let seen = [0x1111_0001u64];
 
-        // Repeated LUID in DXGI enumeration is skipped
-        assert!(is_duplicate_adapter(VENDOR_AMD, 0x1111_0001, Some((3, 0)), &seen, false, &[]));
-        // Distinct LUID is kept
-        assert!(!is_duplicate_adapter(VENDOR_AMD, 0x1111_0002, Some((3, 0)), &seen, false, &[]));
-
-        // When NVML is active: NVIDIA adapter matching nvml_pci is skipped, while
+        // When NVML is active: NVIDIA adapter matching nvml_pci is covered, while
         // a second NVIDIA adapter with a distinct valid PCI address not in nvml_pci is kept.
-        assert!(is_duplicate_adapter(VENDOR_NVIDIA, 0x2222, Some((1, 0)), &[], true, &nvml_pci));
-        assert!(!is_duplicate_adapter(VENDOR_NVIDIA, 0x2224, Some((9, 0)), &[], true, &nvml_pci));
+        assert!(is_nvml_covered_adapter(VENDOR_NVIDIA, Some((1, 0)), true, &nvml_pci));
+        assert!(!is_nvml_covered_adapter(VENDOR_NVIDIA, Some((9, 0)), true, &nvml_pci));
         // When PCI address is unavailable, fall back to NVIDIA vendor dedup
-        assert!(is_duplicate_adapter(VENDOR_NVIDIA, 0x2223, None, &[], true, &nvml_pci));
+        assert!(is_nvml_covered_adapter(VENDOR_NVIDIA, None, true, &nvml_pci));
         // Non-NVIDIA iGPU on the same hybrid laptop is kept alongside NVML dGPU
-        assert!(!is_duplicate_adapter(VENDOR_INTEL, 0x3333, Some((0, 2)), &[], true, &nvml_pci));
-        assert!(!is_duplicate_adapter(VENDOR_AMD, 0x3334, Some((0, 0)), &[], true, &[(0, 0)]));
+        assert!(!is_nvml_covered_adapter(VENDOR_INTEL, Some((0, 2)), true, &nvml_pci));
+        assert!(!is_nvml_covered_adapter(VENDOR_AMD, Some((0, 0)), true, &[(0, 0)]));
 
         // When NVML is NOT active: NVIDIA adapter falls back to DXGI/D3DKMT
-        assert!(!is_duplicate_adapter(VENDOR_NVIDIA, 0x2222, Some((1, 0)), &[], false, &[]));
+        assert!(!is_nvml_covered_adapter(VENDOR_NVIDIA, Some((1, 0)), false, &[]));
     }
 
     #[test]

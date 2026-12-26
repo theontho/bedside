@@ -248,13 +248,6 @@ impl Readings {
         self.gpu_temp
     }
 
-    /// Hottest active NPU thermal zone (when firmware identifies one via ACPI `_STR`,
-    /// e.g. Snapdragon X2 Elite `TZ11` = `"NSP Thermal Zone"`).
-    #[cfg(test)]
-    pub(super) fn npu_temp(&self) -> Option<f64> {
-        self.npu_temp
-    }
-
     /// Hottest active CPU cluster thermal zone per tier `[E, P, S]`, matched
     /// against `clusters.cluster_tiers` using ACPI `_STR` `"CPU Cluster N"`
     /// indices. Multiple hardware clusters sharing a tier (e.g. Snapdragon X2
@@ -1185,7 +1178,7 @@ mod tests {
         r.update(FIRST, ORDER, false);
         r.update(SECOND, ORDER, false);
         assert!(r.gpu_temp().is_some(), "expected GPU temp from TZ6");
-        assert!(r.npu_temp().is_some(), "expected NPU temp from TZ11");
+        assert!(r.npu_temp.is_some(), "expected NPU temp from TZ11");
         let (mut zreg, mut zsamp) = (Registry::new(), Sample::new());
         r.record(&mut zreg, &mut zsamp);
         let t_npu = zreg.find("t.npu").map(|id| zsamp.get(id));
@@ -1217,7 +1210,7 @@ mod tests {
         // must stop publishing stale temperatures and throttling levels.
         r.clear_zones();
         assert_eq!(r.gpu_temp(), None);
-        assert_eq!(r.npu_temp(), None);
+        assert_eq!(r.npu_temp, None);
         let mut reg = Registry::new();
         let mut samp = Sample::new();
         r.record(&mut reg, &mut samp);

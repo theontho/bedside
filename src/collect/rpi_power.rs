@@ -98,14 +98,10 @@ impl PeriphState {
     }
 }
 
-fn read_trim(path: &Path) -> Option<String> {
-    let s = std::fs::read_to_string(path).ok()?;
-    Some(s.trim().to_string())
-}
-
 /// Probe active onboard Raspberry Pi 4 peripherals under `sys_root`
 /// (normally `/sys`), without privileges or subprocesses.
 pub fn probe_peripherals_in(sys_root: &Path) -> PeriphState {
+    use crate::sys::read_small;
     let mut p = PeriphState::default();
 
     // Wired Ethernet PHY (BCM54213PE): linked at 1 Gbps draws ~0.50 W idle,
@@ -116,8 +112,8 @@ pub fn probe_peripherals_in(sys_root: &Path) -> PeriphState {
             let Ok(name) = entry.file_name().into_string() else { continue };
             let dir = entry.path();
             if name.starts_with("eth") || name.starts_with("end") || name.starts_with("enp") {
-                if read_trim(&dir.join("carrier")).as_deref() == Some("1") {
-                    let speed: u32 = read_trim(&dir.join("speed")).and_then(|s| s.parse().ok()).unwrap_or(1000);
+                if read_small(dir.join("carrier")).as_deref() == Some("1") {
+                    let speed: u32 = read_small(dir.join("speed")).and_then(|s| s.parse().ok()).unwrap_or(1000);
                     let w = if speed >= 1000 {
                         0.50
                     } else if speed >= 100 {
@@ -127,7 +123,7 @@ pub fn probe_peripherals_in(sys_root: &Path) -> PeriphState {
                     };
                     p.eth_base_w = p.eth_base_w.max(w);
                 }
-            } else if (name.starts_with("wlan") || name.starts_with("wlp")) && read_trim(&dir.join("operstate")).as_deref() == Some("up") {
+            } else if (name.starts_with("wlan") || name.starts_with("wlp")) && read_small(dir.join("operstate")).as_deref() == Some("up") {
                 p.wifi_base_w = 0.25;
             }
         }
@@ -142,9 +138,9 @@ pub fn probe_peripherals_in(sys_root: &Path) -> PeriphState {
         if let Ok(rd) = std::fs::read_dir(&rfkill_dir) {
             for entry in rd.flatten() {
                 let d = entry.path();
-                if read_trim(&d.join("type")).as_deref() == Some("bluetooth") {
-                    let soft = read_trim(&d.join("soft")).as_deref() == Some("1");
-                    let hard = read_trim(&d.join("hard")).as_deref() == Some("1");
+                if read_small(d.join("type")).as_deref() == Some("bluetooth") {
+                    let soft = read_small(d.join("soft")).as_deref() == Some("1");
+                    let hard = read_small(d.join("hard")).as_deref() == Some("1");
                     if soft || hard {
                         bt_blocked = true;
                     }
@@ -161,7 +157,7 @@ pub fn probe_peripherals_in(sys_root: &Path) -> PeriphState {
     if let Ok(rd) = std::fs::read_dir(&drm_dir) {
         for entry in rd.flatten() {
             let Ok(name) = entry.file_name().into_string() else { continue };
-            if name.contains("HDMI") && read_trim(&entry.path().join("status")).as_deref() == Some("connected") {
+            if name.contains("HDMI") && read_small(entry.path().join("status")).as_deref() == Some("connected") {
                 p.hdmi_count = p.hdmi_count.saturating_add(1);
             }
         }
@@ -253,11 +249,10 @@ pub fn estimate(inp: &Pi4Input) -> Pi4Estimate {
 
 #[cfg(unix)]
 pub mod client {
+    use super::super::helper::{HelperRetry, LineHelper, helper_paths};
     use super::super::vcio_raw::{VcioReading, parse_helper_line};
-    use std::io::{Read, Write};
-    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::fd::RawFd;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Mode {
@@ -266,117 +261,9 @@ pub mod client {
         Helper,
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct Sig {
-        dev: u64,
-        ino: u64,
-        mode: u32,
-        size: u64,
-        mtime: (i64, i64),
-        ctime: (i64, i64),
-    }
-
-    fn sig(p: &Path) -> Option<Sig> {
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::metadata(p).ok()?;
-        Some(Sig { dev: m.dev(), ino: m.ino(), mode: m.mode(), size: m.size(), mtime: (m.mtime(), m.mtime_nsec()), ctime: (m.ctime(), m.ctime_nsec()) })
-    }
-
-    const RETRY_NS: u64 = 60_000_000_000;
-    const RESTART_MAX_NS: u64 = 3_600_000_000_000;
-    const STABLE_NS: u64 = 600_000_000_000;
-    const STOP_MS: u64 = 50;
+    const HELPER_TIMEOUT_MS: u64 = 500;
+    const HELPER_MAX_LINE: usize = 4096;
     pub const NO_HELPER: &str = "vcio restricted; add user to video group or install bedside-vcio with cap_dac_override (see INSTALL.md)";
-
-    fn helper_paths() -> Vec<PathBuf> {
-        let mut paths = Vec::new();
-        if let Ok(exe) = std::fs::read_link("/proc/self/exe")
-            && let Some(dir) = exe.parent()
-        {
-            paths.push(dir.join("bedside-vcio"));
-        }
-        paths.push(PathBuf::from("/usr/local/bin/bedside-vcio"));
-        paths
-    }
-
-    struct Helper {
-        child: Child,
-        to: ChildStdin,
-        from: ChildStdout,
-        pending: Vec<u8>,
-        line: Vec<u8>,
-    }
-
-    impl Helper {
-        fn spawn(path: &Path) -> Option<Helper> {
-            let mut child = Command::new(path).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-            let to = child.stdin.take()?;
-            let from = child.stdout.take()?;
-            Some(Helper { child, to, from, pending: Vec::with_capacity(128), line: Vec::with_capacity(128) })
-        }
-
-        fn read_line(&mut self) -> Option<&str> {
-            let deadline = crate::sys::mono_ns() + 500_000_000;
-            loop {
-                if let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
-                    self.line.clear();
-                    self.line.extend_from_slice(&self.pending[..nl]);
-                    let rem = self.pending.len() - (nl + 1);
-                    self.pending.copy_within(nl + 1.., 0);
-                    self.pending.truncate(rem);
-                    let s = std::str::from_utf8(&self.line).ok()?;
-                    return Some(s.trim_matches([' ', '\r']));
-                }
-                if self.pending.len() >= 4096 {
-                    return None;
-                }
-                let rem_ns = deadline.saturating_sub(crate::sys::mono_ns());
-                if rem_ns == 0 {
-                    return None;
-                }
-                let timeout_ms = rem_ns.div_ceil(1_000_000).min(500) as libc::c_int;
-                let mut pfd = libc::pollfd { fd: self.from.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-                // SAFETY: pfd is one valid pollfd.
-                let pr = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-                if pr < 0 {
-                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return None;
-                }
-                if pr == 0 {
-                    return None;
-                }
-                let mut b = [0u8; 256];
-                match self.from.read(&mut b) {
-                    Ok(0) => return None,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => return None,
-                    Ok(k) => self.pending.extend_from_slice(&b[..k]),
-                }
-            }
-        }
-
-        fn request(&mut self) -> Option<&str> {
-            self.to.write_all(b"v\n").ok()?;
-            self.read_line()
-        }
-
-        fn stop(mut self) {
-            drop(self.to);
-            drop(self.from);
-            // SAFETY: pid is our own unreaped child.
-            unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
-            for _ in 0..STOP_MS / 2 {
-                if !matches!(self.child.try_wait(), Ok(None)) {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-            let _ = self.child.kill();
-            let _ = std::thread::Builder::new().name("vcio-reap".into()).spawn(move || self.child.wait());
-        }
-    }
 
     /// VideoCore mailbox client: direct `/dev/vcio` ioctl when readable
     /// (`video` group), else via the optional `bedside-vcio` helper.
@@ -384,33 +271,13 @@ pub mod client {
         pub mode: Mode,
         pub problem: &'static str,
         fd: RawFd,
-        helper: Option<Helper>,
-        helper_path: Option<PathBuf>,
-        want_helper: bool,
-        paths: Vec<PathBuf>,
-        sigs: Vec<Option<Sig>>,
-        next_check_ns: u64,
-        restart_at_ns: Option<u64>,
-        backoff_ns: u64,
-        started_ns: u64,
+        helper: Option<LineHelper>,
+        retry: HelperRetry,
     }
 
     impl Vcio {
         pub fn new_inactive() -> Self {
-            Vcio {
-                mode: Mode::None,
-                problem: "",
-                fd: -1,
-                helper: None,
-                helper_path: None,
-                want_helper: false,
-                paths: Vec::new(),
-                sigs: Vec::new(),
-                next_check_ns: 0,
-                restart_at_ns: None,
-                backoff_ns: RETRY_NS,
-                started_ns: 0,
-            }
+            Vcio { mode: Mode::None, problem: "", fd: -1, helper: None, retry: HelperRetry::new() }
         }
 
         /// Probe `/dev/vcio` directly, falling back to `bedside-vcio` if
@@ -431,84 +298,58 @@ pub mod client {
                     v
                 }
                 Err(e) if e == libc::EACCES || e == libc::EPERM => {
-                    v.use_helpers(helper_paths(), now_ns);
+                    v.use_helpers(helper_paths("bedside-vcio"), now_ns);
                     v
                 }
                 Err(_) => v,
             }
         }
 
-        pub fn use_helpers(&mut self, mut paths: Vec<PathBuf>, now_ns: u64) {
-            self.want_helper = true;
-            let mut seen = Vec::new();
-            paths.retain(|p| {
-                let new = !seen.contains(p);
-                seen.push(p.clone());
-                new
-            });
-            self.sigs = vec![None; paths.len()];
-            self.paths = paths;
-            self.next_check_ns = now_ns + RETRY_NS;
-            if !self.spawn_helper(now_ns) {
+        pub fn use_helpers(&mut self, paths: Vec<PathBuf>, now_ns: u64) {
+            if let Some(h) = self.retry.init(paths, now_ns, Self::probe_helper) {
+                self.install_helper(h);
+            } else {
                 self.problem = NO_HELPER;
             }
         }
 
-        fn spawn_helper(&mut self, now_ns: u64) -> bool {
-            use std::os::unix::fs::PermissionsExt;
-            self.sigs = self.paths.iter().map(|p| sig(p)).collect();
-            for i in 0..self.paths.len() {
-                let p = self.paths[i].clone();
-                let executable = std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-                if executable && self.try_helper(&p) {
-                    self.started_ns = now_ns;
-                    self.problem = "";
-                    return true;
-                }
-            }
-            false
-        }
-
-        pub fn try_helper(&mut self, path: &Path) -> bool {
-            let Some(mut h) = Helper::spawn(path) else { return false };
-            let Some(resp) = h.request() else {
+        fn probe_helper(path: &Path) -> Option<LineHelper> {
+            let mut h = LineHelper::spawn(path, HELPER_TIMEOUT_MS, HELPER_MAX_LINE, "vcio-reap")?;
+            let Some(resp) = h.request(b"v\n") else {
                 h.stop();
-                return false;
+                return None;
             };
             let Some(r) = parse_helper_line(resp) else {
                 h.stop();
-                return false;
+                return None;
             };
             if !r.any() {
                 h.stop();
-                return false;
+                return None;
             }
+            Some(h)
+        }
+
+        fn install_helper(&mut self, h: LineHelper) {
             self.helper = Some(h);
-            self.helper_path = Some(path.to_path_buf());
             self.mode = Mode::Helper;
+            self.problem = "";
+        }
+
+        #[cfg(test)]
+        pub fn try_helper(&mut self, path: &Path) -> bool {
+            let Some(h) = Self::probe_helper(path) else {
+                return false;
+            };
+            self.install_helper(h);
             true
         }
 
         pub fn retry(&mut self, now_ns: u64) -> bool {
-            if !self.want_helper || self.mode != Mode::None || now_ns < self.next_check_ns {
-                return false;
-            }
-            self.next_check_ns = now_ns + RETRY_NS;
-            let restart_due = self.restart_at_ns.is_some_and(|t| now_ns >= t);
-            let changed = self.paths.iter().zip(&self.sigs).any(|(p, s)| sig(p) != *s);
-            if !restart_due && !changed {
-                return false;
-            }
-            if self.spawn_helper(now_ns) {
-                self.restart_at_ns = None;
-                if let Some(p) = &self.helper_path {
-                    crate::elog!("Raspberry Pi vcio: using {}", p.display());
-                }
+            let running = self.mode != Mode::None;
+            if let Some(h) = self.retry.retry(now_ns, running, "Raspberry Pi vcio", Self::probe_helper) {
+                self.install_helper(h);
                 return true;
-            }
-            if restart_due {
-                self.plan_restart(now_ns);
-                self.backoff_ns = (self.backoff_ns * 2).min(RESTART_MAX_NS);
             }
             false
         }
@@ -519,16 +360,7 @@ pub mod client {
             }
             self.mode = Mode::None;
             self.problem = "bedside-vcio helper stopped answering";
-            if now_ns.saturating_sub(self.started_ns) >= STABLE_NS {
-                self.backoff_ns = RETRY_NS;
-            }
-            crate::elog!("Raspberry Pi vcio: bedside-vcio stopped answering; restarting within {} s", self.backoff_ns / 1_000_000_000);
-            self.plan_restart(now_ns);
-            self.backoff_ns = (self.backoff_ns * 2).min(RESTART_MAX_NS);
-        }
-
-        fn plan_restart(&mut self, now_ns: u64) {
-            self.restart_at_ns = Some(now_ns + self.backoff_ns - RETRY_NS);
+            self.retry.on_died(now_ns, "Raspberry Pi vcio", "bedside-vcio");
         }
 
         /// Query core rail voltage and PMIC die temperature.
@@ -547,7 +379,7 @@ pub mod client {
                     }
                 }
                 Mode::Helper => {
-                    let Some(resp) = self.helper.as_mut().and_then(Helper::request) else {
+                    let Some(resp) = self.helper.as_mut().and_then(|h| h.request(b"v\n")) else {
                         self.helper_died(now_ns);
                         return VcioReading::default();
                     };
@@ -559,9 +391,7 @@ pub mod client {
 
     impl Drop for Vcio {
         fn drop(&mut self) {
-            if let Some(h) = self.helper.take() {
-                h.stop();
-            }
+            self.helper = None;
             if self.fd >= 0 {
                 // SAFETY: fd is owned by self.
                 unsafe { libc::close(self.fd) };
@@ -716,16 +546,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn vcio_helper_protocol_retry_and_clean_shutdown() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = crate::store::TmpDir::new("vcio-helper");
-        let script = tmp.0.join("fake-vcio");
-        std::fs::write(&script, "#!/bin/sh\n[ \"$1\" = probe ] && exit 0\nwhile read -r line; do\n  echo \"v1 850 41200\"\ndone\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Wait for script to be executable without ETXTBSY.
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::process::Command::new(&script).arg("probe").status().is_err() && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let script = crate::collect::helper::write_test_script(&tmp.0, "fake-vcio", "#!/bin/sh\nwhile read -r line; do\n  echo \"v1 850 41200\"\ndone\n");
 
         let mut v = client::Vcio::new_inactive();
         assert!(v.try_helper(&script));
