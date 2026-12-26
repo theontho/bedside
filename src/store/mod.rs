@@ -21,7 +21,7 @@ pub const COL_MIN: usize = 1;
 pub const COL_AVG: usize = 2;
 pub const COL_MAX: usize = 3;
 pub const COL_SECS: usize = 4;
-const ROLLUP_COLS: usize = 5;
+pub const ROLLUP_COLS: usize = 5;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Tier {
@@ -207,8 +207,12 @@ impl<'a> ChunkReader<'a> {
 
 /// Decode all columns of an entry into `cols` (ncols * slots values, column-major).
 pub fn decode_entry(e: &Entry, cols: &mut [i64], slots: usize, u: &mut Vec<u64>) -> Result<(), Corrupt> {
+    let need = e.ncols.checked_mul(slots).ok_or(Corrupt)?;
+    if slots == 0 || cols.len() < need {
+        return Err(Corrupt);
+    }
     let mut r = Reader::new(e.body);
-    for col in cols[..e.ncols * slots].chunks_mut(slots) {
+    for col in cols[..need].chunks_mut(slots) {
         codec::decode_column(&mut r, col, u)?;
     }
     Ok(())
@@ -416,6 +420,15 @@ mod tests {
         let e2 = cr.next_entry().unwrap().unwrap();
         decode_entry(&e2, &mut out, 3600, &mut u).unwrap();
         assert_eq!(b, out);
+        // COR-082: undersized buffer, zero slots, and ncols*slots overflow return Err(Corrupt).
+        assert!(decode_entry(&e1, &mut out[..3599], 3600, &mut u).is_err());
+        assert!(decode_entry(&e1, &mut out, 0, &mut u).is_err());
+        let big = Entry { name: std::borrow::Cow::Borrowed("x"), scale: 1, ncols: usize::MAX, body: &[] };
+        assert!(decode_entry(&big, &mut out, 2, &mut u).is_err());
+        // COR-085: CRC-valid chunk with huge interval must not OOM in hours_with_data.
+        let mut huge = ChunkWriter::new(Kind::Raw, 1_700_000_000, u32::MAX, 100);
+        huge.add_series(&mut s, "cpu", 10, &[&vec![1i64; 100]]).unwrap();
+        assert!(hours_with_data(&huge.finish()).is_empty());
         assert!(cr.next_entry().unwrap().is_none());
         let mut copy = data.clone();
         copy[40] ^= 0x10;

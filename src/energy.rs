@@ -70,50 +70,8 @@ impl Default for Params {
     }
 }
 
-/// `look(name)` gives the real value of a series; `names` lists the series
-/// present (to find GPU power series).
-#[cfg(test)]
-pub fn wall(look: &dyn Fn(&str) -> Option<f64>, names: &[String], p: Params) -> Option<Wall> {
-    if let Some(w) = look(series::P_SYS) {
-        return Some(Wall { w, method: if p.model { Method::Model } else { Method::System } });
-    }
-    let mut parts: Option<f64> = None;
-    if let Some(w) = look(series::P_MODULE).or_else(|| look(series::P_APU)) {
-        parts = Some(w);
-    } else if let Some(w) = look(series::P_CPU) {
-        parts = Some(
-            w + look(series::P_GPU).unwrap_or(0.0)
-                + look(series::P_ANE).unwrap_or(0.0)
-                + look(series::P_NPU).unwrap_or(0.0)
-                + look(series::P_DRAM).unwrap_or(0.0),
-        );
-    } else {
-        parts = look(series::P_PKG).or(parts);
-        for n in names.iter().filter(|n| is_gpu_power(n)) {
-            if let Some(w) = look(n) {
-                parts = Some(parts.unwrap_or(0.0) + w);
-            }
-        }
-    }
-    if let Some(m) = parts {
-        return Some(Wall { w: (m + p.baseline_watts) / p.psu_efficiency.max(0.1), method: Method::Estimate });
-    }
-    if let Some(bw) = look(series::BATT_W) {
-        if bw < -0.05 {
-            return Some(Wall { w: -bw, method: Method::System });
-        }
-        if let Some((base, slope)) = p.power_est
-            && let Some(cpu) = look(series::CPU)
-        {
-            let gpu = names.iter().find(|n| is_gpu_util(n)).and_then(|n| look(n)).unwrap_or(0.0);
-            return Some(Wall { w: PowerEst::eval_with_gpu(base, slope, p.power_est_gpu, cpu, gpu), method: Method::BatteryModel });
-        }
-    }
-    None
-}
-
 /// Pre-resolved indices into a series slice for zero-allocation, zero-string-lookup
-/// wall power calculation across many buckets (identical rules to `wall`).
+/// wall power calculation across many buckets.
 pub struct WallPlan {
     p_sys: Option<usize>,
     p_module: Option<usize>,
@@ -237,14 +195,17 @@ pub fn is_gpu_util(n: &str) -> bool {
     b.len() >= 4 && matches!(b[0], b'q' | b'g' | b'a' | b'i' | b'm' | b'v') && b[1].is_ascii_digit() && n.ends_with(".u")
 }
 
-/// The series `wall` may read, for a query. On battery-only hosts (no direct
-/// power rail besides `batt.w`), also includes `cpu` (and the primary GPU
-/// utilization series, if any) so battery-calibrated AC estimation works in
-/// `summary`, `export --wall`, and the fleet period view.
+/// The series `WallPlan` may read, for a query. On hosts with `batt.w` and no
+/// primary direct power rail (`p.sys`/`p.module`/`p.apu`/`p.cpu`/`p.pkg` or
+/// discrete GPU power), also includes `cpu` (and the primary GPU utilization
+/// series, if any) so battery-calibrated AC estimation works in `summary`,
+/// `export --wall`, and the fleet period view.
 pub fn inputs(names: &[String]) -> Vec<String> {
     let mut out: Vec<String> = names.iter().filter(|n| is_gpu_power(n) || FIXED.contains(&n.as_str())).cloned().collect();
-    let only_batt = out.len() == 1 && out[0] == series::BATT_W;
-    if only_batt {
+    let has_batt = out.iter().any(|n| n == series::BATT_W);
+    let has_primary =
+        out.iter().any(|n| is_gpu_power(n) || matches!(n.as_str(), series::P_SYS | series::P_MODULE | series::P_APU | series::P_CPU | series::P_PKG));
+    if has_batt && !has_primary {
         if names.iter().any(|n| n == series::CPU) {
             out.push(series::CPU.to_string());
         }
@@ -408,9 +369,12 @@ pub fn answer_secs(r: &crate::proto::RFrame, i: usize, interval: u32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn look<'a>(vals: &'a [(&'a str, f64)]) -> impl Fn(&str) -> Option<f64> + 'a {
-        move |n| vals.iter().find(|v| v.0 == n).map(|v| v.1)
+
+    fn eval_wall(vals: &[(&str, f64)], names: &[String], params: Params) -> Option<Wall> {
+        let plan = WallPlan::new(names, |n| vals.iter().position(|v| v.0 == n), params);
+        plan.eval(|i| Some(vals[i].1))
     }
+
     #[test]
     fn module_is_a_measured_part_and_sys_takes_precedence() {
         let names = inputs(&["p.module".into(), "p.module.5v".into(), "g0.pw".into(), "p.sys".into()]);
@@ -432,53 +396,48 @@ mod tests {
         let params = Params { baseline_watts: 0.0, psu_efficiency: 1.0, ..Params::default() };
         let plan = WallPlan::new(&names, |n| names.iter().position(|x| x == n), params);
         assert_eq!(plan.eval(|i| Some([2.0, 1.0][i])).unwrap().w, 3.0);
-        assert_eq!(wall(&look(&[("p.cpu", 2.0), ("p.npu", 1.0)]), &names, params).unwrap().w, 3.0);
     }
 
     #[test]
     fn wall_rules() {
         let names: Vec<String> = ["p.pkg", "g0.pw", "g0.pl", "cpu"].iter().map(|s| s.to_string()).collect();
-        let a = wall(&look(&[("p.pkg", 70.0), ("g0.pw", 200.0)]), &names, Params { baseline_watts: 30.0, psu_efficiency: 0.75, ..Params::default() }).unwrap();
+        let params = Params { baseline_watts: 30.0, psu_efficiency: 0.75, ..Params::default() };
+        let plan = WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), params);
+        let a = plan.eval(|i| [Some(70.0), Some(200.0), None, Some(10.0)][i]).unwrap();
         assert!((a.w - 400.0).abs() < 1e-9);
         assert_eq!(a.method, Method::Estimate);
-        let b = wall(&look(&[("p.sys", 20.0), ("p.cpu", 5.0)]), &names, Params::default()).unwrap();
+        let b = eval_wall(&[("p.sys", 20.0), ("p.cpu", 5.0)], &names, Params::default()).unwrap();
         assert_eq!(b.method, Method::System);
-        assert!(wall(&look(&[]), &names, Params::default()).is_none());
+        assert!(eval_wall(&[], &names, Params::default()).is_none());
         assert!(!is_gpu_power("g0.pl") && is_gpu_power("a1.pw") && is_gpu_power("i0.pw") && !is_gpu_power("g0foo.pw") && !is_gpu_power("p.gpu"));
-        // WallPlan matches wall() identically
-        let plan = WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), Params { baseline_watts: 30.0, psu_efficiency: 0.75, ..Params::default() });
-        let vals = [Some(70.0), Some(200.0), None, Some(10.0)];
-        let p = plan.eval(|i| vals[i]).unwrap();
-        assert!((p.w - a.w).abs() < 1e-12 && p.method == a.method);
     }
 
     #[test]
     fn battery_discharge_fallback_for_wall_power() {
         let names: Vec<String> = ["cpu", "batt.w"].iter().map(|s| s.to_string()).collect();
         assert_eq!(inputs(&names), ["batt.w", "cpu"]);
+        // COR-036: subordinate rails (p.dram/p.npu/p.gpu/p.ane) without p.cpu
+        // must still select cpu and gpu_u for battery-calibrated AC estimation.
+        let sub_only: Vec<String> = ["batt.w", "p.dram", "p.npu", "cpu", "i0.u"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(inputs(&sub_only), ["batt.w", "p.dram", "p.npu", "cpu", "i0.u"]);
         let plan = WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), Params::default());
         // Discharging: negative batt.w is whole-machine DC draw (no desktop baseline added).
-        let dis = wall(&look(&[("batt.w", -6.5)]), &names, Params::default()).unwrap();
-        assert!((dis.w - 6.5).abs() < 1e-9 && dis.method == Method::System);
         let p_dis = plan.eval(|i| [Some(5.0), Some(-6.5)][i]).unwrap();
         assert!((p_dis.w - 6.5).abs() < 1e-9 && p_dis.method == Method::System);
         // Charging or full on AC without calibration: does not misreport charge rate as system draw.
-        assert!(wall(&look(&[("batt.w", 25.0)]), &names, Params::default()).is_none());
-        assert!(wall(&look(&[("batt.w", 0.0)]), &names, Params::default()).is_none());
         assert!(plan.eval(|i| [Some(5.0), Some(25.0)][i]).is_none());
+        assert!(plan.eval(|i| [Some(5.0), Some(0.0)][i]).is_none());
         // With battery-calibrated power_est, AC buckets estimate whole-machine draw from CPU%.
         let est_params = Params { power_est: Some((4.5, 40.0)), ..Params::default() };
         let est_plan = WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), est_params);
-        let ac_w = wall(&look(&[("cpu", 10.0), ("batt.w", 12.0)]), &names, est_params).unwrap();
-        assert!((ac_w.w - 8.5).abs() < 1e-9 && ac_w.method == Method::BatteryModel && ac_w.method.is_model());
         let p_ac = est_plan.eval(|i| [Some(10.0), Some(12.0)][i]).unwrap();
-        assert!((p_ac.w - 8.5).abs() < 1e-9 && p_ac.method == Method::BatteryModel);
+        assert!((p_ac.w - 8.5).abs() < 1e-9 && p_ac.method == Method::BatteryModel && p_ac.method.is_model());
         // While discharging, exact -batt.w still wins over power_est.
         let p_bat = est_plan.eval(|i| [Some(10.0), Some(-6.2)][i]).unwrap();
         assert!((p_bat.w - 6.2).abs() < 1e-9 && p_bat.method == Method::System);
         // Explicit power rails (p.pkg / p.sys) always take precedence over batt.w.
         let both: Vec<String> = ["p.pkg", "batt.w"].iter().map(|s| s.to_string()).collect();
-        let pkg = wall(&look(&[("p.pkg", 15.0), ("batt.w", -20.0)]), &both, Params { baseline_watts: 5.0, psu_efficiency: 1.0, ..Params::default() }).unwrap();
+        let pkg = eval_wall(&[("p.pkg", 15.0), ("batt.w", -20.0)], &both, Params { baseline_watts: 5.0, psu_efficiency: 1.0, ..Params::default() }).unwrap();
         assert!((pkg.w - 20.0).abs() < 1e-9 && pkg.method == Method::Estimate);
     }
 

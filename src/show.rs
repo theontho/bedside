@@ -24,12 +24,6 @@ const LOOK_BACK: i64 = 7 * 86400;
 pub struct Cols {
     /// every series a row reads, in query order
     pub query: Vec<String>,
-    disk_r: Vec<String>,
-    disk_w: Vec<String>,
-    net_rx: Vec<String>,
-    net_tx: Vec<String>,
-    /// W, °C, % of the first GPU
-    gpu: Option<[String; 3]>,
     /// whole-machine, module or CPU package power
     power: Option<String>,
     press: Press,
@@ -96,6 +90,7 @@ impl Cols {
         .find(|(_, _, u)| has(u))
         .map(|(w, t, u)| {
             let w = if u == "g0.u" && !has(w) && has("p.gpu") { "p.gpu" } else { w };
+            let t = if u == "a0.u" && !has(t) && has("a0.t") { "a0.t" } else { t };
             [w.to_string(), t.to_string(), u.to_string()]
         });
         let power = ["p.sys", "p.module", "p.pkg", "p.apu", "p.cpu", "batt.w"].into_iter().find(|p| has(p)).map(str::to_string);
@@ -108,11 +103,6 @@ impl Cols {
         };
         let mut c = Cols {
             query: Vec::new(),
-            disk_r: pick(".r"),
-            disk_w: pick(".w"),
-            net_rx: net(".rx"),
-            net_tx: net(".tx"),
-            gpu,
             power,
             press,
             idx_stall: None,
@@ -131,18 +121,18 @@ impl Cols {
             q.extend(["stall.mem".to_string(), "stall.io".to_string()]);
             c.idx_stall = Some((s, s + 1));
         }
-        let mut push_range = |list: &[String]| -> Range<usize> {
+        let mut push_range = |list: Vec<String>| -> Range<usize> {
             let s = q.len();
-            q.extend(list.iter().cloned());
+            q.extend(list);
             s..q.len()
         };
-        c.idx_disk_r = push_range(&c.disk_r);
-        c.idx_disk_w = push_range(&c.disk_w);
-        c.idx_net_rx = push_range(&c.net_rx);
-        c.idx_net_tx = push_range(&c.net_tx);
-        if let Some(g) = &c.gpu {
+        c.idx_disk_r = push_range(pick(".r"));
+        c.idx_disk_w = push_range(pick(".w"));
+        c.idx_net_rx = push_range(net(".rx"));
+        c.idx_net_tx = push_range(net(".tx"));
+        if let Some(g) = gpu {
             let s = q.len();
-            q.extend(g.iter().cloned());
+            q.extend(g);
             c.idx_gpu = Some([s, s + 1, s + 2]);
         }
         if let Some(p) = &c.power {
@@ -360,8 +350,8 @@ fn fetch(src: &mut Source, cols: &Cols, start: i64, end: i64) -> io::Result<Vec<
         return Ok(Vec::new());
     }
     let mut rows = Vec::new();
-    report::query_time_sliced(src, &names, start, end, step, |f| {
-        rows.extend(rows_of(&f));
+    report::query_time_sliced_ref(src, &names, start, end, step, |f| {
+        rows.extend(rows_of(f));
         Ok(())
     })?;
     Ok(rows)
@@ -677,8 +667,12 @@ mod tests {
         let kind = |i: &str| (i == "tailscale0").then(|| "tailscale".to_string());
         let c = Cols::new(&all, &kind);
         assert_eq!(c.press, Press::Stall);
-        assert_eq!(c.disk_r, names(&["d.nvme0n1.r", "d.sda.r"]));
-        assert_eq!(c.net_rx, names(&["n.eth0.rx"]), "tunnels and totals are not counted");
+        assert_eq!(&c.query[c.idx_disk_r.clone()], names(&["d.nvme0n1.r", "d.sda.r"]).as_slice());
+        assert_eq!(&c.query[c.idx_net_rx.clone()], names(&["n.eth0.rx"]).as_slice(), "tunnels and totals are not counted");
+        // COR-074: AMD GPU falls back from legacy t.agpu to a0.t.
+        let amd = Cols::new(&names(&["cpu", "a0.pw", "a0.t", "a0.u"]), &|_| None);
+        let [iw, it, iu] = amd.idx_gpu.expect("amd gpu columns");
+        assert_eq!((amd.query[iw].as_str(), amd.query[it].as_str(), amd.query[iu].as_str()), ("a0.pw", "a0.t", "a0.u"));
         assert!(c.query.contains(&"g0.u".to_string()) && c.query.contains(&"p.pkg".to_string()));
         assert_eq!(c.header(), "time      cpu% core% busy     u/s/io%  load availG swapG stall m/io disk r/w MB/s net rx/tx MB/s  tCPU      W   gpu W/°C/%");
         let vals = [

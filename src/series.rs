@@ -82,63 +82,15 @@ impl Sample {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Unit {
-    Pct,
-    Mib,
-    Kibps,
-    Watts,
-    Celsius,
-    Count,
-    Mhz,
-    Load,
-    Rpm,
-    /// stalled milliseconds per second (PSI totals)
-    MsPerS,
-    /// memory / fabric bandwidth (GB/s)
-    GigaBytesPerS,
-}
-
-/// Display unit from a series name (see docs/PROTOCOL.md, "Series").
-pub fn unit_of(name: &str) -> Unit {
-    if matches!(name, bedside_proto::series::LOAD1 | bedside_proto::series::LOAD5 | bedside_proto::series::LOAD15) {
-        return Unit::Load;
-    }
+/// Display unit suffix from a series name (see docs/PROTOCOL.md, "Series").
+pub fn unit_suffix(name: &str) -> &'static str {
     match bedside_proto::series::unit(name) {
-        Some("%") => Unit::Pct,
-        Some("MiB") => Unit::Mib,
-        Some("KiB/s") => Unit::Kibps,
-        Some("W") => Unit::Watts,
-        Some("°C") => Unit::Celsius,
-        Some("MHz") => Unit::Mhz,
-        Some("rpm") => Unit::Rpm,
-        Some("ms/s") => Unit::MsPerS,
-        Some("GB/s") => Unit::GigaBytesPerS,
-        Some(_) => Unit::Count,
-        None => {
-            if name.ends_with(".temp") {
-                Unit::Celsius
-            } else if name.ends_with(".u") || name.ends_with(".mu") {
-                Unit::Pct
-            } else {
-                Unit::Count
-            }
-        }
-    }
-}
-
-pub fn unit_suffix(u: Unit) -> &'static str {
-    match u {
-        Unit::Pct => "%",
-        Unit::Mib => "MiB",
-        Unit::Kibps => "KiB/s",
-        Unit::Watts => "W",
-        Unit::Celsius => "C",
-        Unit::Mhz => "MHz",
-        Unit::Rpm => "rpm",
-        Unit::MsPerS => "ms/s",
-        Unit::GigaBytesPerS => "GB/s",
-        _ => "",
+        Some("°C") => "C",
+        Some(u @ ("%" | "MiB" | "KiB/s" | "W" | "MHz" | "rpm" | "ms/s" | "GB/s")) => u,
+        Some(_) => "",
+        None if name.ends_with(".temp") => "C",
+        None if name.ends_with(".u") || name.ends_with(".mu") => "%",
+        None => "",
     }
 }
 
@@ -280,52 +232,52 @@ mod tests {
         assert_eq!(a, r.add("cpu", 10));
         assert_ne!(a, b);
         assert_eq!(r.generation, 2);
-        assert_eq!(unit_of("c.3"), Unit::Pct);
-        assert_eq!(unit_of("p.pkg"), Unit::Watts);
-        assert_eq!(unit_of("batt.w"), Unit::Watts);
-        assert_eq!(unit_of("fan.0"), Unit::Rpm);
-        assert_eq!(unit_of("t.board"), Unit::Celsius);
-        assert_eq!(unit_of("n.eth0.rx"), Unit::Kibps);
-        assert_eq!(unit_of("n.eth0.rxtot"), Unit::Mib);
-        assert_eq!(unit_of("cpu.mhz"), Unit::Mhz);
-        assert_eq!(unit_of("cpu.e.mhz"), Unit::Mhz);
-        assert_eq!(unit_of("cpu.s.mhz"), Unit::Mhz);
-        assert_eq!(unit_of("cpu.p.mhz"), Unit::Mhz);
-        assert_eq!(unit_of("ane.u"), Unit::Pct);
-        assert_eq!(unit_of("media.enc"), Unit::Pct);
-        assert_eq!(unit_of("media.dec"), Unit::Pct);
-        assert_eq!(unit_of("mem.bw"), Unit::GigaBytesPerS);
-        assert_eq!(unit_of("wifi.cca"), Unit::Pct);
-        assert_eq!(unit_of("m0.clk"), Unit::Mhz);
-        assert_eq!(unit_of("t.c.3"), Unit::Celsius);
-        assert_eq!(unit_of("t.cpu.e"), Unit::Celsius);
-        assert_eq!(unit_of("t.cpu.p"), Unit::Celsius);
-        assert_eq!(unit_of("t.cpu.s"), Unit::Celsius);
-        assert_eq!(unit_of("load15"), Unit::Load);
-        assert_eq!(unit_of("g0.mem"), Unit::Mib);
-        assert_eq!(unit_of("g0.pw"), Unit::Watts);
-        assert_eq!(unit_of("cpu.max"), Unit::Pct);
-        assert_eq!(unit_of("cpu.nbusy"), Unit::Count);
-        assert_eq!(unit_of("stall.io.f"), Unit::MsPerS);
-        assert_eq!(unit_suffix(unit_of("stall.cpu")), "ms/s");
-        assert_eq!(unit_of("mem.press"), Unit::Count);
-        assert_eq!(unit_of("mem.press.pct"), Unit::Pct);
+        assert_eq!(unit_suffix("c.3"), "%");
+        assert_eq!(unit_suffix("p.pkg"), "W");
+        assert_eq!(unit_suffix("batt.w"), "W");
+        assert_eq!(unit_suffix("fan.0"), "rpm");
+        assert_eq!(unit_suffix("t.board"), "C");
+        assert_eq!(unit_suffix("n.eth0.rx"), "KiB/s");
+        assert_eq!(unit_suffix("n.eth0.rxtot"), "MiB");
+        assert_eq!(unit_suffix("cpu.mhz"), "MHz");
+        assert_eq!(unit_suffix("cpu.e.mhz"), "MHz");
+        assert_eq!(unit_suffix("cpu.s.mhz"), "MHz");
+        assert_eq!(unit_suffix("cpu.p.mhz"), "MHz");
+        assert_eq!(unit_suffix("ane.u"), "%");
+        assert_eq!(unit_suffix("media.enc"), "%");
+        assert_eq!(unit_suffix("media.dec"), "%");
+        assert_eq!(unit_suffix("mem.bw"), "GB/s");
+        assert_eq!(unit_suffix("wifi.cca"), "%");
+        assert_eq!(unit_suffix("m0.clk"), "MHz");
+        assert_eq!(unit_suffix("t.c.3"), "C");
+        assert_eq!(unit_suffix("t.cpu.e"), "C");
+        assert_eq!(unit_suffix("t.cpu.p"), "C");
+        assert_eq!(unit_suffix("t.cpu.s"), "C");
+        assert_eq!(unit_suffix("load15"), "");
+        assert_eq!(unit_suffix("g0.mem"), "MiB");
+        assert_eq!(unit_suffix("g0.pw"), "W");
+        assert_eq!(unit_suffix("cpu.max"), "%");
+        assert_eq!(unit_suffix("cpu.nbusy"), "");
+        assert_eq!(unit_suffix("stall.io.f"), "ms/s");
+        assert_eq!(unit_suffix("stall.cpu"), "ms/s");
+        assert_eq!(unit_suffix("mem.press"), "");
+        assert_eq!(unit_suffix("mem.press.pct"), "%");
         assert_eq!(default_threshold("mem.press"), Some(1.0));
         assert_eq!(default_threshold("mem.press.pct"), Some(50.0));
-        assert_eq!(unit_of("mem.dcmp"), Unit::Count);
-        assert_eq!(unit_of("mem.comp.orig"), Unit::Mib);
-        assert_eq!(unit_of("p.in"), Unit::Watts);
-        assert_eq!(unit_of("p.psys"), Unit::Watts);
-        assert_eq!(unit_of("p.display"), Unit::Watts);
-        assert_eq!(unit_of("fs.root.used"), Unit::Mib);
-        assert_eq!(unit_of("i0.u"), Unit::Pct);
-        assert_eq!(unit_of("i0.sm"), Unit::Mhz);
-        assert_eq!(unit_of("i0.pw"), Unit::Watts);
-        assert_eq!(unit_of("i0.pl"), Unit::Watts);
-        assert_eq!(unit_of("i0.t"), Unit::Celsius);
-        assert_eq!(unit_of("i0.mem"), Unit::Mib);
-        assert_eq!(unit_of("i0.memt"), Unit::Mib);
-        assert_eq!(unit_of("a0.vram"), Unit::Mib);
+        assert_eq!(unit_suffix("mem.dcmp"), "");
+        assert_eq!(unit_suffix("mem.comp.orig"), "MiB");
+        assert_eq!(unit_suffix("p.in"), "W");
+        assert_eq!(unit_suffix("p.psys"), "W");
+        assert_eq!(unit_suffix("p.display"), "W");
+        assert_eq!(unit_suffix("fs.root.used"), "MiB");
+        assert_eq!(unit_suffix("i0.u"), "%");
+        assert_eq!(unit_suffix("i0.sm"), "MHz");
+        assert_eq!(unit_suffix("i0.pw"), "W");
+        assert_eq!(unit_suffix("i0.pl"), "W");
+        assert_eq!(unit_suffix("i0.t"), "C");
+        assert_eq!(unit_suffix("i0.mem"), "MiB");
+        assert_eq!(unit_suffix("i0.memt"), "MiB");
+        assert_eq!(unit_suffix("a0.vram"), "MiB");
         assert_eq!(default_threshold("i0.u"), Some(90.0));
         assert_eq!(default_threshold("i0.t"), Some(80.0));
         assert_eq!(default_threshold("m0.u"), Some(90.0));

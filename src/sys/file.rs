@@ -281,7 +281,7 @@ pub fn write_atomic(dir: impl AsRef<Path>, name: &str, data: &[u8]) -> io::Resul
 
 /// The second half of an atomic write: `data` into the open temp file `f`
 /// (at `tmp`), then the rename to `dst`. The temp file goes on any error.
-pub(super) fn write_renamed(f: io::Result<File>, tmp: &Path, dst: &Path, data: &[u8]) -> io::Result<()> {
+pub fn write_renamed(f: io::Result<File>, tmp: &Path, dst: &Path, data: &[u8]) -> io::Result<()> {
     let res = f.and_then(|mut f| {
         f.write_all(data)?;
         fsync(&f)?;
@@ -292,9 +292,8 @@ pub(super) fn write_renamed(f: io::Result<File>, tmp: &Path, dst: &Path, data: &
         let _ = fs::remove_file(tmp);
         return Err(e);
     }
-    if let Some(dir) = dst.parent() {
-        fsync_dir(dir);
-    }
+    let dir = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fsync_dir(dir);
     Ok(())
 }
 

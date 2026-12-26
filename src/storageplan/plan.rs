@@ -56,15 +56,11 @@ impl Choice {
 
     /// The settings in use ([`StorageAuto`] says whose each is).
     pub fn current(input: &Input) -> Choice {
-        Choice::of(&input.current(), input.marks)
+        Choice::configured(&input.current(), input.marks)
     }
 
     /// The settings of a config file.
-    pub fn configured(st: &Storage, marks: StorageAuto) -> Choice {
-        Choice::of(st, marks)
-    }
-
-    pub(super) fn of(st: &Storage, m: StorageAuto) -> Choice {
+    pub fn configured(st: &Storage, m: StorageAuto) -> Choice {
         if m.total {
             let retention = std::array::from_fn(|c| (!m.retention[c]).then_some(st.retention[c]));
             let pinned = std::array::from_fn(|c| (!m.budget[c]).then_some(st.budgets.cat[c]));
@@ -213,7 +209,9 @@ impl Choice {
             let floor = rates[c] * FLOOR_DAYS[c] as f64;
             if o.sizes[c] < floor { o.sizes[c] } else { round_unit(floor, true) as f64 }
         });
-        let hi: [f64; 3] = std::array::from_fn(|c| (rates[c] * CEILING_DAYS[c] as f64).max(o.sizes[c]));
+        // A tier starting at 0 (e.g. retention = 0) stays at 0 under proportional
+        // scaling, so its ceiling must also be 0 or `b *= 2.0` would diverge to inf/NaN.
+        let hi: [f64; 3] = std::array::from_fn(|c| if o.sizes[c] <= 0.0 { 0.0 } else { (rates[c] * CEILING_DAYS[c] as f64).max(o.sizes[c]) });
         let base: f64 = o.sizes.iter().sum();
         let (sizes, mut limit, edge) = if base <= 0.0 || o.limit <= 0.0 {
             (o.sizes, want, None)
@@ -244,7 +242,7 @@ impl Choice {
             }
         };
         for c in 0..3 {
-            if rates[c] > 0.0 {
+            if rates[c] > 0.0 && o.sizes[c] > 0.0 {
                 // whole MiB (KiB under 10 MiB), as written: what is shown
                 // is applied; at its ceiling a row needs no size of its own
                 let at_ceiling = sizes[c] >= rates[c] * CEILING_DAYS[c] as f64 * (1.0 - 1e-9);
@@ -425,13 +423,6 @@ impl Plan {
     }
 }
 
-/// Bytes a planned budget is rounded down to: whole MiB, or KiB under 10 MiB.
-pub(super) fn round_budget(b: f64) -> u64 {
-    let b = b.max(0.0) as u64;
-    let unit = if b >= 10 * MB { MB } else { 1024 };
-    (b / unit * unit).max(1024)
-}
-
 /// A row set by hand under ★auto: its retention (seconds) and what it
 /// comes to. A budget alone keeps as long as it holds (the retention
 /// follows it, up to the tier's ceiling); a retention alone takes its
@@ -576,7 +567,7 @@ pub fn plan_split(input: &Input, choice: &Choice, total: Option<u64>) -> Plan {
             for &c in &auto {
                 // a row that gets all it needs is limited by the total alone
                 if give[c] < rows[c].need {
-                    rows[c].budget = Some(round_budget(give[c]));
+                    rows[c].budget = Some(round_unit(give[c], false));
                 }
             }
         }
@@ -625,10 +616,13 @@ pub use crate::textfmt::goes_back_text;
 /// "40 MiB", "9.4 MiB", "1.2 GiB": what a row uses.
 pub fn uses_text(b: f64) -> String {
     let t = crate::textfmt::human_bytes(b);
-    match t.split_once(' ') {
-        Some((n, u)) if n.parse::<f64>().is_ok_and(|v| v >= 10.0) => format!("{:.0} {u}", n.parse::<f64>().unwrap_or(0.0)),
-        _ => t,
+    if let Some((n, u)) = t.split_once(' ')
+        && let Ok(v) = n.parse::<f64>()
+        && v >= 10.0
+    {
+        return format!("{v:.0} {u}");
     }
+    t
 }
 
 impl Plan {

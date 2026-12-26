@@ -32,8 +32,6 @@ pub struct Db {
     last_sync_ns: u64,
     pub sync_every_ns: u64,
     pub wal_bytes: u64,
-    /// Unix time of the last sample appended.
-    pub last_t: i64,
     pub sealed: u64,
     pub quiet: bool,
     /// [budget] size limits, applied after time retention (crate::budget)
@@ -137,7 +135,6 @@ impl Db {
             last_sync_ns: 0,
             sync_every_ns: 30_000_000_000,
             wal_bytes: 0,
-            last_t: 0,
             sealed: 0,
             quiet: false,
             budgets: crate::budget::Budgets::default(),
@@ -553,7 +550,6 @@ impl Db {
                         self.put(id, slot as u32, prev[i]);
                     }
                     samples += 1;
-                    self.last_t = self.open_start + slot as i64 * self.interval as i64;
                 }
                 _ => break,
             }
@@ -589,7 +585,7 @@ impl Db {
         if !self.recovered {
             self.recover(reg, t)?;
         }
-        crate::changes::note(&self.changes, crate::changes::Store::History, t, t);
+        crate::changes::note(&self.changes, t, t);
         if !self.pending.is_empty() && sys::mono_ns().saturating_sub(self.last_retry_ns) >= self.retry_every_ns {
             self.retry_pending();
         }
@@ -606,7 +602,6 @@ impl Db {
                 self.put(id as u32, slot, v);
             }
         }
-        self.last_t = t;
         let mono = sys::mono_ns();
         if self.wal.is_some() {
             self.wal_sample(reg, slot, vals);
@@ -797,7 +792,7 @@ impl Db {
     fn store(&mut self, hour: &mut Hour) -> io::Result<()> {
         let start = hour.start;
         if start != self.fresh_seal {
-            crate::changes::note(&self.changes, crate::changes::Store::History, start, start + HOUR as i64 - 1);
+            crate::changes::note(&self.changes, start, start + HOUR as i64 - 1);
         }
         let r = self.store_files(hour);
         if r.is_err() {
@@ -906,9 +901,10 @@ impl Db {
         let waiting = self.pending.iter().filter(|p| overlaps(p.start)).map(|p| p.chunk.as_slice());
         let mut names = store::names_in(&self.root, &tiers, start, end, now, waiting);
         if overlaps(self.open_start) {
-            let have: std::collections::HashSet<String> = names.iter().cloned().collect();
-            let open = reg.list.iter().zip(&self.cols).filter(|(_, c)| c.is_some()).map(|(s, _)| &s.name);
-            names.extend(open.filter(|n| !have.contains(*n)).cloned());
+            let have: std::collections::HashSet<&str, sys::FastBuildHasher> = names.iter().map(String::as_str).collect();
+            let extra: Vec<String> =
+                reg.list.iter().zip(&self.cols).filter(|(s, c)| c.is_some() && !have.contains(s.name.as_str())).map(|(s, _)| s.name.clone()).collect();
+            names.extend(extra);
         }
         names
     }

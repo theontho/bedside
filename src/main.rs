@@ -29,7 +29,7 @@ mod features;
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
 pub mod fuzzing;
-mod json;
+pub(crate) use bedside_proto::json;
 mod listening;
 #[cfg(not(feature = "storage"))]
 mod live;
@@ -377,7 +377,6 @@ fn check_value(name: &str, val: Val, v: &str) -> Result<(), String> {
         Val::Text(_) => Ok(()),
         Val::Num(_, lo, hi) => match v.parse::<u64>() {
             Ok(n) if (lo..=hi).contains(&n) => Ok(()),
-            _ if hi == u64::MAX => Err(format!("{name} takes a whole number from {lo}, not '{v}'")),
             _ => Err(format!("{name} takes a whole number from {lo} to {hi}, not '{v}'")),
         },
         Val::Interval(_) if config::parse_interval(v).is_some() => Ok(()),
@@ -515,7 +514,7 @@ fn check_dirs(cfg: &config::Config) {
 }
 
 fn load_cli_config(cmd: &str, args: &Args) -> config::Config {
-    let mut cfg = match config::load(args.opt("--config")) {
+    let mut cfg = match config::load_with(args.opt("--config"), args.opt("--data"), args.opt("--socket")) {
         Ok(c) => c,
         Err(e) => {
             elog!("config {e}");
@@ -524,12 +523,6 @@ fn load_cli_config(cmd: &str, args: &Args) -> config::Config {
     };
     for w in &cfg.warnings {
         elog!("warning: config {w}");
-    }
-    if let Some(d) = args.opt("--data") {
-        cfg.data_dir = d.into();
-    }
-    if let Some(s) = args.opt("--socket") {
-        cfg.socket = s.into();
     }
     // Windows: the local address is a named pipe; a path (from a config or
     // a script written for Unix) names one, shown as the pipe it opens
@@ -571,10 +564,10 @@ fn load_cli_config(cmd: &str, args: &Args) -> config::Config {
 
 #[cfg(feature = "tui")]
 fn run_tui_cmd(cfg: &config::Config, host: Option<&str>, args: &Args) -> std::io::Result<()> {
+    use std::io::IsTerminal;
     let ansi = args.opt("--dump-ansi");
     let spec = args.opt("--dump").or(ansi);
-    // SAFETY: isatty only inspects the descriptors.
-    if spec.is_none() && unsafe { libc::isatty(0) == 0 || libc::isatty(1) == 0 } {
+    if spec.is_none() && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()) {
         elog!("the TUI needs a terminal (use --dump WxH for text output)");
         exit(2);
     }

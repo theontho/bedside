@@ -79,7 +79,7 @@ impl SeriesAccum {
         let p50 = weighted_percentile(&self.vals, self.n, 0.50);
         let p95 = weighted_percentile(&self.vals, self.n, 0.95);
         Some(Stats {
-            unit: unit_suffix(unit_of(&self.name)),
+            unit: unit_suffix(&self.name),
             name: self.name,
             avg: self.sum / self.n,
             p5: p5 as f64 / scale,
@@ -281,17 +281,16 @@ pub(super) fn compute_summary(src: &mut Source, thresholds: &[Threshold], names:
     let energy_inputs = energy::inputs(&src.names);
     let mut query_names: Vec<&str> = wanted_names.iter().map(String::as_str).collect();
     // what the coverage and the energy are read from, also when not shown
-    let cpu = src.names.iter().find(|n| *n == "cpu").cloned();
-    for inp in cpu.iter().chain(&energy_inputs) {
-        if !query_names.contains(&inp.as_str()) {
-            query_names.push(inp.as_str());
+    let has_cpu = src.names.iter().any(|n| n == "cpu");
+    for inp in has_cpu.then_some("cpu").into_iter().chain(energy_inputs.iter().map(String::as_str)) {
+        if !query_names.contains(&inp) {
+            query_names.push(inp);
         }
     }
     let interval = src.interval;
     let hour_cache = LocalHourCache::new_in(src.zone());
     let hour_of = |t: i64| hour_cache.hour(t);
     let params = src.params();
-    let all_names = src.names.clone();
 
     let est_nb = (end.saturating_sub(start).max(0) as u64).div_ceil(step as u64).min(MAX_BUCKETS as u64) as usize;
     let accs: Vec<SeriesAccum> = wanted_names
@@ -303,7 +302,7 @@ pub(super) fn compute_summary(src: &mut Source, thresholds: &[Threshold], names:
         })
         .collect();
     let energy_idxs: Vec<usize> = energy_inputs.iter().filter_map(|e| query_names.iter().position(|&n| n == e)).collect();
-    let wall_plan = (!energy_idxs.is_empty()).then(|| energy::WallPlan::new(&all_names, |nm| query_names.iter().position(|&q| q == nm), params));
+    let wall_plan = (!energy_idxs.is_empty()).then(|| energy::WallPlan::new(&src.names, |nm| query_names.iter().position(|&q| q == nm), params));
     let mut acc = SummaryAcc {
         accs,
         cpu_idx: query_names.iter().position(|n| *n == "cpu"),

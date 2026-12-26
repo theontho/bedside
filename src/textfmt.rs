@@ -1,6 +1,6 @@
 //! Text formatting shared by the TUI and reports: stack strings
-//! (`SBuf`, `sf!`), sizes and counts, money, durations, repository and
-//! model labels. The one home of the size and duration formatters.
+//! (`SBuf`, `sf!`), byte sizes, durations, retention labels and terminal
+//! display widths. The one home of the size and duration formatters.
 
 use std::fmt;
 use std::ops::Deref;
@@ -120,12 +120,13 @@ pub fn fmt_days(d: f64) -> String {
 /// the storage page goes (in words, rounded to the nearest).
 pub fn goes_back_text(days: f64) -> String {
     let unit = |n: &str, one: &str| format!("{n} {one}{}", if n == "1" { "" } else { "s" });
+    let days = days.max(0.0);
     if days >= 365.0 - 0.5 {
         unit(&years(days), "year")
-    } else if days >= 1.0 {
+    } else if days >= 1.0 - 0.5 / 24.0 {
         unit(&(days.round() as i64).to_string(), "day")
     } else {
-        format!("{} hours", (days * 24.0).round() as i64)
+        unit(&((days * 24.0).round() as i64).to_string(), "hour")
     }
 }
 
@@ -235,5 +236,14 @@ mod tests {
         let spans: Vec<String> = [-5, 45, 90, 600, 7200, 5400, 86400, 86400 + 1800, 2 * 86400 + 6 * 3600].into_iter().map(span).collect();
         assert_eq!(spans, ["0s", "45s", "90s", "10m", "2h", "1h30m", "1d", "1d", "2d6h"]);
         assert_eq!((fmt_days(12.7), fmt_ret(730 * 86400), fmt_ret(5400)), ("12 d".into(), "2 y".into(), "90 m".into()));
+        // COR-092: goes_back_text singular/plural, near-day rounding, and negative clamping.
+        assert_eq!(goes_back_text(-2.0), "0 hours");
+        assert_eq!(goes_back_text(0.0), "0 hours");
+        assert_eq!(goes_back_text(1.0 / 24.0), "1 hour");
+        assert_eq!(goes_back_text(2.0 / 24.0), "2 hours");
+        assert_eq!(goes_back_text(23.4 / 24.0), "23 hours");
+        assert_eq!(goes_back_text(23.8 / 24.0), "1 day");
+        assert_eq!(goes_back_text(1.0), "1 day");
+        assert_eq!(goes_back_text(364.6), "1 year");
     }
 }

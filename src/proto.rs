@@ -61,17 +61,12 @@ pub fn connect_timeout(addr: &str, timeout: Option<Duration>) -> io::Result<Stre
     bedside_client::transport::connect_timeout(&a, timeout)
 }
 
-/// A connection to `addr` ([`connect`]), before the handshake.
-pub fn open_raw(addr: &str) -> io::Result<Conn> {
-    connect(addr).map(Conn::new)
-}
-
 /// A connection to `addr` ([`connect`]) after the hello every connection
 /// starts with, without a token (the local socket needs none): ready for
 /// requests. A daemon of another protocol version is an error that says
 /// which side to upgrade.
 pub fn open(addr: &str) -> io::Result<Conn> {
-    let cn = open_raw(addr)?;
+    let cn = Conn::new(connect(addr)?);
     bedside_client::auth::run(cn, bedside_client::auth::Handshake::with_key(None), ms(5000)).map_err(io::Error::from)
 }
 

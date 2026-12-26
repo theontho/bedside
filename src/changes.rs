@@ -45,21 +45,15 @@ const HEADER: &str = "bedside changes 1";
 /// quarter.
 const MAX_LINES: usize = 4096;
 
-/// The store a cursor follows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Store {
-    History = 0,
-}
-
 const TAG: &str = "h";
 
 /// The journal shared by the daemon's store (one thread).
 pub type Shared = Rc<RefCell<Journal>>;
 
-/// Note a write of data times `lo..=hi` to `s`, if a journal is attached.
-pub fn note(j: &Option<Shared>, s: Store, lo: i64, hi: i64) {
+/// Note a write of data times `lo..=hi` to history, if a journal is attached.
+pub fn note(j: &Option<Shared>, lo: i64, hi: i64) {
     if let Some(j) = j {
-        j.borrow_mut().note(s, lo, hi, sys::now());
+        j.borrow_mut().note(lo, hi, sys::now());
     }
 }
 
@@ -119,9 +113,9 @@ impl Journal {
         self.base + self.lines.len() as u64
     }
 
-    /// `s` wrote data at times `lo..=hi` (`now`: the clock, which bounds
+    /// History wrote data at times `lo..=hi` (`now`: the clock, which bounds
     /// the frontier). Call it before the data is written.
-    pub fn note(&mut self, _s: Store, lo: i64, hi: i64, now: i64) {
+    pub fn note(&mut self, lo: i64, hi: i64, now: i64) {
         if lo < self.frontier && self.cover.is_none_or(|c| lo < c) {
             self.append(lo);
         }
@@ -284,7 +278,7 @@ pub fn fuzz_input(path: &Path, now: i64) {
     let mut j = Journal::open(Some(path.to_path_buf()), now);
     let c = j.cursor();
     assert_eq!(j.since(&c), Some(now));
-    j.note(Store::History, now - 100, now - 100, now);
+    j.note(now - 100, now - 100, now);
     assert_eq!(j.since(&c), Some(now - 100));
     assert_eq!(j.since(&Cursor::NONE), None);
     let id = j.id;
@@ -312,7 +306,7 @@ mod tests {
         let mut j = mem();
         let c = j.cursor();
         for t in T..T + 100 {
-            j.note(Store::History, t, t, t);
+            j.note(t, t, t);
         }
         assert_eq!(j.lines.len(), 1, "the start line only");
         assert_eq!(j.since(&c), Some(T));
@@ -323,18 +317,18 @@ mod tests {
     #[test]
     fn writes_into_the_past_are_journaled_once_per_cursor() {
         let mut j = mem();
-        j.note(Store::History, T + 1000, T + 1000, T + 1000);
+        j.note(T + 1000, T + 1000, T + 1000);
         let c = j.cursor();
         let n = j.lines.len();
-        j.note(Store::History, T - 3600, T + 1000, T + 1000);
-        j.note(Store::History, T - 3000, T + 1000, T + 1000);
+        j.note(T - 3600, T + 1000, T + 1000);
+        j.note(T - 3000, T + 1000, T + 1000);
         assert_eq!(j.lines.len(), n + 1, "the second is at or after the first line");
-        j.note(Store::History, T - 7200, T - 7200, T + 1000);
+        j.note(T - 7200, T - 7200, T + 1000);
         assert_eq!(j.lines.len(), n + 2, "earlier than any line since the cursor");
         assert_eq!(j.since(&c), Some(T - 7200));
         // after a new cursor the same write needs a line again
         let c2 = j.cursor();
-        j.note(Store::History, T - 3600, T - 3600, T + 1000);
+        j.note(T - 3600, T - 3600, T + 1000);
         assert_eq!(j.lines.len(), n + 3);
         assert_eq!(j.since(&c2), Some(T - 3600));
         assert_eq!(j.since(&c), Some(T - 7200));
@@ -343,11 +337,11 @@ mod tests {
     #[test]
     fn the_frontier_never_passes_the_clock() {
         let mut j = mem();
-        j.note(Store::History, 4_000_000_000, 4_000_000_000, T + 10);
+        j.note(4_000_000_000, 4_000_000_000, T + 10);
         let c = j.cursor();
         assert_eq!(j.since(&c), Some(T + 10));
         let n = j.lines.len();
-        j.note(Store::History, T + 20, T + 20, T + 20);
+        j.note(T + 20, T + 20, T + 20);
         assert_eq!(j.lines.len(), n);
     }
 
@@ -368,13 +362,13 @@ mod tests {
         let dir = TmpDir::new("changes-restart");
         let path = dir.0.join(FILE);
         let mut j = Journal::open(Some(path.clone()), T);
-        j.note(Store::History, T + 3600, T + 3600, T + 3600);
+        j.note(T + 3600, T + 3600, T + 3600);
         let c = j.cursor();
         drop(j);
         // started again two hours later: the WAL's hour is stored late
         let mut j = Journal::open(Some(path.clone()), T + 7200);
         assert_eq!(j.since(&c), Some(T + 3600), "the old cursor's frontier");
-        j.note(Store::History, T + 3000, T + 3000, T + 7200);
+        j.note(T + 3000, T + 3000, T + 7200);
         assert_eq!(j.since(&c), Some(T + 3000));
         // the file reads back the same
         let j2 = Journal::open(Some(path), T + 7300);
@@ -387,7 +381,7 @@ mod tests {
         let dir = TmpDir::new("changes-clock");
         let path = dir.0.join(FILE);
         let mut j = Journal::open(Some(path.clone()), T);
-        j.note(Store::History, T + 86400, T + 86400, T + 86400);
+        j.note(T + 86400, T + 86400, T + 86400);
         let c = j.cursor();
         drop(j);
         let j = Journal::open(Some(path), T + 3600);
@@ -433,7 +427,7 @@ mod tests {
         let mut j = Journal::open(Some(path.clone()), T);
         let before = j.cursor();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
-        j.note(Store::History, T - 600, T - 600, T);
+        j.note(T - 600, T - 600, T);
         assert!(j.failed && !path.exists(), "removed");
         let after = j.cursor();
         assert_eq!(j.since(&after), Some(T), "followed while it runs");
@@ -450,17 +444,17 @@ mod tests {
         let mut j = Journal::open(Some(path.clone()), T);
         j.max_lines = 16;
         let c = j.cursor();
-        j.note(Store::History, T - 99, T - 99, T);
+        j.note(T - 99, T - 99, T);
         for k in 0..40 {
             j.cursor();
-            j.note(Store::History, T - k, T - k, T);
+            j.note(T - k, T - k, T);
         }
         assert!(j.lines.len() <= 16 && j.base > 0);
         let from = j.since(&c).unwrap();
         assert_eq!(from, T - 99, "folded into the floor");
         // a cursor of after the fold sees only the lines since
         let c2 = j.cursor();
-        j.note(Store::History, T - 50, T - 50, T);
+        j.note(T - 50, T - 50, T);
         assert_eq!(j.since(&c2), Some(T - 50));
         let j2 = Journal::open(Some(path), T);
         assert_eq!(j2.since(&c), Some(T - 99));

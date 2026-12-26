@@ -88,7 +88,7 @@ impl Db {
     /// Keep the sample at `t`, overwriting the oldest.
     pub fn append(&mut self, reg: &mut Registry, t: i64, vals: &[i64]) -> io::Result<()> {
         let _ = reg;
-        crate::changes::note(&self.changes, crate::changes::Store::History, t, t);
+        crate::changes::note(&self.changes, t, t);
         let slot = (t.div_euclid(self.interval as i64) as u64 % self.slots as u64) as usize;
         self.times[slot] = t;
         self.last_t = t;
@@ -135,17 +135,16 @@ impl Db {
         // only the window before the last sample, whatever older slots hold
         let span = self.slots as i64 * self.interval as i64;
         let (start, end) = (start.max(self.last_t - span + 1), res.end().min(self.last_t + 1));
+        // oldest first, so a series' first value sets its scale as from files
+        let mut order: Vec<usize> = (0..self.slots).filter(|&i| self.times[i] != 0 && self.times[i] >= start && self.times[i] < end).collect();
+        order.sort_unstable_by_key(|&i| self.times[i]);
         for si in 0..res.series.len() {
             let Some(id) = reg.find(&res.series[si].name) else { continue };
             let Some(Some(c)) = self.cols.get(id as usize) else { continue };
             let scale = reg.get(id).scale;
-            // oldest first, so a series' first value sets its scale as from files
-            let mut order: Vec<usize> = (0..self.slots).filter(|&i| self.times[i] != 0 && c[i] != NONE32).collect();
-            order.sort_unstable_by_key(|&i| self.times[i]);
-            for i in order {
-                let t = self.times[i];
-                if t >= start && t < end {
-                    res.add_raw_slots(si, t, self.interval, std::iter::once(c[i] as i64), scale);
+            for &i in &order {
+                if c[i] != NONE32 {
+                    res.add_raw_slots(si, self.times[i], self.interval, std::iter::once(c[i] as i64), scale);
                 }
             }
         }

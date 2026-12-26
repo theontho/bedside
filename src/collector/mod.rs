@@ -473,8 +473,7 @@ impl Rounds {
             (ranked.into_iter().map(|(idx, _, _)| idx).collect(), false)
         };
 
-        let mut new_active: Option<String> = None;
-        let mut live_err_host: Option<String> = None;
+        let mut active_host: Option<String> = None;
         let mut stopped = false;
         let mut deferred_connect_fails: Vec<(usize, Health, u64, String)> = Vec::new();
         let mut backoff_skips: Vec<(usize, String)> = Vec::new();
@@ -485,14 +484,9 @@ impl Rounds {
                 out.push((idx, Err("not pulled (stopping)".into())));
                 continue;
             }
-            if let Some(ref active) = new_active {
+            if let Some(ref active) = active_host {
                 self.clear_standby_backoff(&opts.targets[idx].name);
                 out.push((idx, Err(format!("standby ({active})"))));
-                continue;
-            }
-            if let Some(ref live) = live_err_host {
-                self.clear_standby_backoff(&opts.targets[idx].name);
-                out.push((idx, Err(format!("standby ({live})"))));
                 continue;
             }
 
@@ -505,7 +499,7 @@ impl Rounds {
                     // The known booted sibling is in backoff for a post-connect error
                     // (not unreachable): keep remaining siblings paused in standby
                     // until it is due again rather than dialing offline OSes.
-                    live_err_host = Some(t.name.clone());
+                    active_host = Some(t.name.clone());
                     out.push((idx, Err(h.err)));
                 } else {
                     backoff_skips.push((idx, h.err));
@@ -517,13 +511,13 @@ impl Rounds {
                 Ok(pulled) => {
                     let ok_res = Ok(pulled);
                     self.record_outcome(opts, t, h, now, &ok_res);
-                    new_active = Some(t.name.clone());
+                    active_host = Some(t.name.clone());
                     out.push((idx, ok_res));
                 }
                 Err(pe) if pe.connected => {
                     let err_res = Err(pe.msg);
                     self.record_outcome(opts, t, h, now, &err_res);
-                    live_err_host = Some(t.name.clone());
+                    active_host = Some(t.name.clone());
                     out.push((idx, err_res));
                 }
                 Err(pe) => {
@@ -535,7 +529,9 @@ impl Rounds {
             }
         }
 
-        if let Some(active) = new_active {
+        if let Some(active) = active_host {
+            // Keep `active` as the active sibling while it is the booted OS (even when
+            // failing post-connect or backing off) so offline siblings stay quiet standby.
             self.active_sibling.lock().unwrap_or_else(|e| e.into_inner()).insert(group.to_string(), active.clone());
             for (idx, _, _, _) in deferred_connect_fails {
                 self.clear_standby_backoff(&opts.targets[idx].name);
@@ -544,18 +540,6 @@ impl Rounds {
             for (idx, _) in backoff_skips {
                 self.clear_standby_backoff(&opts.targets[idx].name);
                 out.push((idx, Err(format!("standby ({active})"))));
-            }
-        } else if let Some(live) = live_err_host {
-            // Keep `live` as the active sibling while it is the booted OS (even when
-            // failing post-connect or backing off) so offline siblings stay quiet standby.
-            self.active_sibling.lock().unwrap_or_else(|e| e.into_inner()).insert(group.to_string(), live.clone());
-            for (idx, _, _, _) in deferred_connect_fails {
-                self.clear_standby_backoff(&opts.targets[idx].name);
-                out.push((idx, Err(format!("standby ({live})"))));
-            }
-            for (idx, _) in backoff_skips {
-                self.clear_standby_backoff(&opts.targets[idx].name);
-                out.push((idx, Err(format!("standby ({live})"))));
             }
         } else if stopped {
             // Shutdown cut probing/failover short: do not pollute deferred siblings'

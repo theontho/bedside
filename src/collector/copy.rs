@@ -72,7 +72,7 @@ impl Copy {
 
     /// The host's sampling interval, from its info.
     pub fn interval(&self) -> u32 {
-        kv(&self.info, "interval").and_then(|v| v.parse::<f64>().ok()).map_or(1, |v| v.clamp(1.0, 86400.0) as u32)
+        kv(&self.info, "interval").and_then(|v| v.parse::<f64>().ok()).filter(|v| !v.is_nan()).map_or(1, |v| v.clamp(1.0, 86400.0) as u32)
     }
 
     /// "collector copy, pulled 12m ago".
@@ -106,7 +106,7 @@ impl Copy {
             Some(r) => Tier { retention: r, ..M15 },
             None => Tier { retention: i64::MAX / 4, ..m1 },
         };
-        Tiers { raw: Tier { name: "raw", interval: 60, chunk_secs: 3600, retention: 0 }, m1, m15 }
+        Tiers { raw: m1, m1, m15 }
     }
 
     /// History of `names` over `[start, end)` in buckets of `step` seconds.
@@ -133,5 +133,24 @@ impl Copy {
             }
         }
         list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nan_interval_defaults_to_one_and_tiers_never_pick_raw() {
+        let dir = store::TmpDir::new("copy-bugs");
+        let c = Copy { dir: dir.0.clone(), info: "interval=NaN\n".into(), state: String::new() };
+        assert_eq!(c.interval(), 1);
+        let now = 1_800_000_000;
+        let m15_dir = store::tier_dir(&dir.0, "15m");
+        crate::sys::mkdirp(&m15_dir).unwrap();
+        std::fs::write(m15_dir.join(store::chunk_name(now - 900)), b"x").unwrap();
+        let tiers = c.tiers(now);
+        assert_eq!(store::pick_tier(&tiers, now + 60, 1, now).name, "15m");
+        assert_eq!(store::pick_tier(&tiers, now + 60, 60, now).name, "15m");
     }
 }

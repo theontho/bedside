@@ -4,12 +4,12 @@
 //! (and drops oldest days according to `[top_procs] retention` and `budget`),
 //! or keeps a 360-snapshot in-memory ring when built without `storage`.
 
-use crate::elog;
 use crate::proto::top_procs::{MAX_ROWS_PER_SNAPSHOT, MAX_SNAPSHOTS, TopProc, TopSnapshot};
 use crate::tz::Zone;
+use crate::{elog, sys};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 pub const DIR: &str = "top_procs";
 /// Maximum snapshots retained in memory when disk storage is unavailable.
 const MEM_RING_CAP: usize = 360;
+const _: () = assert!(MEM_RING_CAP <= MAX_SNAPSHOTS);
 /// Cap range scans to 366 UTC day files.
 const MAX_QUERY_DAYS: i64 = 366;
 
@@ -123,20 +124,6 @@ fn parse_tsv_line(line: &str) -> Option<(i64, TopProc)> {
         p = p.with_gpu_mem(gm.saturating_mul(1 << 20));
     }
     Some((t, p))
-}
-
-fn downsample(mut snaps: Vec<TopSnapshot>) -> Vec<TopSnapshot> {
-    if snaps.len() <= MAX_SNAPSHOTS {
-        return snaps;
-    }
-    let step = snaps.len().div_ceil(MAX_SNAPSHOTS).max(2);
-    let mut out = Vec::with_capacity(MAX_SNAPSHOTS);
-    for (i, snap) in snaps.drain(..).enumerate() {
-        if i % step == 0 && out.len() < MAX_SNAPSHOTS {
-            out.push(snap);
-        }
-    }
-    out
 }
 
 /// Query snapshots in `[start, end)` from daily UTC TSV files in `dir`.
@@ -261,9 +248,9 @@ impl Store {
             return;
         }
         let res = (|| -> io::Result<()> {
-            fs::create_dir_all(dir)?;
+            sys::mkdirp(dir)?;
             let path = dir.join(day_filename(day_index(snap.t)));
-            let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+            let mut f = sys::open_append(path)?;
             f.write_all(self.line_buf.as_bytes())?;
             Ok(())
         })();
@@ -281,8 +268,7 @@ impl Store {
             return Vec::new();
         }
         let Some(dir) = &self.dir else {
-            let matching: Vec<TopSnapshot> = self.mem_ring.iter().filter(|s| s.t >= start && s.t < end).cloned().collect();
-            return downsample(matching);
+            return self.mem_ring.iter().filter(|s| s.t >= start && s.t < end).cloned().collect();
         };
         match query_dir(dir, start, end) {
             Ok(v) => v,
@@ -344,21 +330,25 @@ pub fn merge_snapshots(dir: &Path, incoming: &[TopSnapshot]) -> io::Result<()> {
     if by_day.is_empty() {
         return Ok(());
     }
-    fs::create_dir_all(dir)?;
+    sys::mkdirp(dir)?;
     let mut buf = String::with_capacity(1024);
     for (day, mut list) in by_day {
         list.sort_by_key(|s| s.t);
         let path = dir.join(day_filename(day));
         let mut seen = std::collections::HashSet::new();
-        if let Ok(f) = File::open(&path) {
-            let mut r = BufReader::new(f);
-            let mut line = String::new();
-            while r.read_line(&mut line).unwrap_or(0) > 0 {
-                if let Some(ts) = line.split('\t').next().and_then(|s| s.parse::<i64>().ok()) {
-                    seen.insert(ts);
+        match File::open(&path) {
+            Ok(f) => {
+                let mut r = BufReader::new(f);
+                let mut line = String::new();
+                while r.read_line(&mut line)? > 0 {
+                    if let Some(ts) = line.split('\t').next().and_then(|s| s.parse::<i64>().ok()) {
+                        seen.insert(ts);
+                    }
+                    line.clear();
                 }
-                line.clear();
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         buf.clear();
         for snap in list {
@@ -367,7 +357,7 @@ pub fn merge_snapshots(dir: &Path, incoming: &[TopSnapshot]) -> io::Result<()> {
             }
         }
         if !buf.is_empty() {
-            let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+            let mut f = sys::open_append(path)?;
             f.write_all(buf.as_bytes())?;
         }
     }
@@ -393,25 +383,7 @@ pub fn list_day_files(dir: &Path) -> Vec<(i64, String, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct TmpDir(PathBuf);
-    impl TmpDir {
-        fn new(name: &str) -> Self {
-            let id = SEQ.fetch_add(1, Ordering::Relaxed);
-            let p = std::env::temp_dir().join(format!("bedside-top-procs-{name}-{}-{id}", std::process::id()));
-            let _ = fs::remove_dir_all(&p);
-            fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-    }
-    impl Drop for TmpDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::store::TmpDir;
 
     #[test]
     fn disk_store_round_trips_across_midnight_and_prunes() {
@@ -452,6 +424,16 @@ mod tests {
         st.prune(t_mid2 + 100);
         assert!(!dir.0.join(day_filename(d0)).exists());
         assert!(dir.0.join(day_filename(d0 + 3)).exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let pdir = dir.0.join("nested");
+            let mut pst = Store::open(Some(pdir.clone()), 7 * 86400, None);
+            pst.append(&TopSnapshot::new(t_mid2, vec![TopProc::new(1, "u", "p").with_cpu(1.0)]));
+            assert_eq!(fs::metadata(&pdir).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(fs::metadata(pdir.join(day_filename(d0 + 3))).unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]
@@ -464,10 +446,6 @@ mod tests {
         let all = st.query(0, i64::MAX);
         assert_eq!(all.len(), MEM_RING_CAP);
         assert_eq!(all.first().unwrap().t, 1_800_000_000 + 40 * 60);
-
-        let many: Vec<TopSnapshot> = (0..5000).map(|i| TopSnapshot::new(1_800_000_000 + i, vec![p.clone()])).collect();
-        let capped = downsample(many);
-        assert!(capped.len() <= MAX_SNAPSHOTS);
 
         // Streaming query_dir keeps working set <= MAX_SNAPSHOTS and retains first + last snapshot.
         let dir = TmpDir::new("streamcap");

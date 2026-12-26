@@ -6,7 +6,7 @@
 use crate::config::Config;
 use crate::energy::{self, Params};
 use crate::proto::{self, Conn, RFrame, RSeries, resp};
-use crate::series::{Threshold, threshold_for, unit_of, unit_suffix};
+use crate::series::{Threshold, threshold_for, unit_suffix};
 use crate::store::{self, ChunkReader, QueryResult};
 use crate::tz::{MinuteClock, Zone};
 use crate::{elog, json, sys};
@@ -327,10 +327,7 @@ impl<'a> Source<'a> {
     pub fn zone(&self) -> Zone {
         match crate::tz::view() {
             crate::tz::View::Zone(z) => z,
-            crate::tz::View::Host if self.conn.is_some() => {
-                Zone::of_host(self.get("tz"), self.get("tz_offset").and_then(|o| o.trim().parse().ok())).unwrap_or(Zone::Local)
-            }
-            crate::tz::View::Host => Zone::Local,
+            crate::tz::View::Host => Zone::of_host(self.get("tz"), self.get("tz_offset").and_then(|o| o.trim().parse().ok())).unwrap_or(Zone::Local),
         }
     }
 
@@ -399,7 +396,7 @@ impl<'a> Source<'a> {
         if !unknown.is_empty() && start < end {
             let mut seen = vec![false; unknown.len()];
             let (from, step) = self.grid(start, pick_step(self.interval, end - start, 1000))?;
-            query_time_sliced(self, &unknown, from, end, step, |f| {
+            query_time_sliced_ref(self, &unknown, from, end, step, |f| {
                 for (seen, s) in seen.iter_mut().zip(&f.series) {
                     *seen |= s.buckets.iter().any(|b| b.n > 0);
                 }
@@ -726,7 +723,7 @@ fn query_local_sliced(
 
 /// Like [`query_time_sliced`], reusing a single [`RFrame`] across slices to
 /// avoid repeated multi-MiB bucket/secs allocations and page faults.
-fn query_time_sliced_ref(
+pub(crate) fn query_time_sliced_ref(
     src: &mut Source,
     names: &[&str],
     start: i64,
@@ -788,20 +785,6 @@ fn query_time_sliced_ref(
     Ok(())
 }
 
-/// Query all `names` together in time slices that fit within
-/// `proto::MAX_FRAME`, aligned to chunk boundaries when possible so every
-/// chunk file on disk is read once instead of once per series batch.
-pub(crate) fn query_time_sliced(
-    src: &mut Source,
-    names: &[&str],
-    start: i64,
-    end: i64,
-    step: u32,
-    mut on_slice: impl FnMut(RFrame) -> io::Result<()>,
-) -> io::Result<()> {
-    query_time_sliced_ref(src, names, start, end, step, |f| on_slice(f.clone()))
-}
-
 mod export;
 mod summary;
 mod views;
@@ -855,7 +838,7 @@ mod ports_tests {
         assert!(j.contains(r#""env":{"A":"x y","B":"\u001b[2J"}}"#) && j.contains(r#""env":null}"#) && j.ends_with("],\"env\":\"sent\"}\n"), "{j}");
         crate::json::parse(&j).expect("valid JSON");
         l.env = EnvStatus::Withheld;
-        assert!(ports_table(&l).contains("local clients only"));
+        assert!(ports_table(&l).contains("withheld"));
     }
 }
 

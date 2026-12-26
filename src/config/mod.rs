@@ -335,12 +335,16 @@ pub fn expand(p: &str) -> String {
 }
 
 fn config_dir() -> String {
-    match sys::getenv("XDG_CONFIG_HOME") {
-        Some(x) => format!("{x}/{APP}"),
-        // Windows: %APPDATA%\bedside
-        None if sys::IS_WINDOWS && sys::getenv("APPDATA").is_some() => format!("{}\\{APP}", sys::getenv("APPDATA").unwrap_or_default()),
-        None => format!("{}/.config/{APP}", sys::home()),
+    if let Some(x) = sys::getenv("XDG_CONFIG_HOME") {
+        return format!("{x}/{APP}");
     }
+    // Windows: %APPDATA%\bedside
+    if sys::IS_WINDOWS
+        && let Some(x) = sys::getenv("APPDATA")
+    {
+        return format!("{x}\\{APP}");
+    }
+    format!("{}/.config/{APP}", sys::home())
 }
 
 /// Windows: %LOCALAPPDATA% (where state lives there, as agent-coord's).
@@ -377,6 +381,13 @@ pub fn default_socket(data_dir: &std::path::Path) -> String {
 
 /// Load the config from `path` (or the default location); a missing default file = defaults.
 pub fn load(path: Option<&str>) -> io::Result<Config> {
+    load_with(path, None, None)
+}
+
+/// Load the config like [`load`], applying `--data` / `--socket` CLI overrides
+/// before filling in environment-dependent defaults (so `--data DIR` without
+/// `--socket` derives `DIR/sock` when `XDG_RUNTIME_DIR` is unset).
+pub fn load_with(path: Option<&str>, data: Option<&str>, socket: Option<&str>) -> io::Result<Config> {
     let mut cfg = Config::default();
     let p = match path {
         Some(p) => p.to_string(),
@@ -394,6 +405,12 @@ pub fn load(path: Option<&str>) -> io::Result<Config> {
     for w in &mut cfg.warnings {
         *w = format!("{p}: {w}");
     }
+    if let Some(d) = data {
+        cfg.data_dir = d.into();
+    }
+    if let Some(s) = socket {
+        cfg.socket = s.into();
+    }
     finish(&mut cfg);
     cfg.config_path = PathBuf::from(&p);
     Ok(cfg)
@@ -402,10 +419,7 @@ pub fn load(path: Option<&str>) -> io::Result<Config> {
 /// Fill in path defaults that depend on the environment.
 pub fn finish(cfg: &mut Config) {
     if cfg.data_dir.as_os_str().is_empty() {
-        cfg.data_dir = match sys::getenv("XDG_STATE_HOME") {
-            Some(x) => PathBuf::from(format!("{x}/{APP}")),
-            None => state_home().join(APP),
-        };
+        cfg.data_dir = state_home().join(APP);
     }
     if cfg.socket.is_empty() {
         cfg.socket = default_socket(&cfg.data_dir);
@@ -420,20 +434,20 @@ pub fn finish(cfg: &mut Config) {
 /// `{ addr = "nas.example:7777", token = "file:~/.config/bedside/keys/nas" }`.
 /// With the keys of the table it does not know, if any.
 fn parse_host(name: &str, val_raw: &str) -> Result<(Host, String), String> {
-    let Some(items) = toml::inline_table(val_raw) else {
+    let Some(items) = toml::inline_table_raw(val_raw) else {
         return Ok((Host::new(name, &toml::string(val_raw)), String::new()));
     };
     let items = items.map_err(|_| format!("host {name}: expected key = value in {{ }}"))?;
     let (mut h, mut unknown) = (Host::new(name, ""), Vec::<&str>::new());
-    for (k, raw_val) in items {
-        let val = toml::string(raw_val);
-        match k {
+    for it in items {
+        let val = toml::string(it.val);
+        match it.key {
             "addr" => h.addr = val.into_owned(),
             "encrypt" => return Err(format!("host {name}: {ENCRYPT_REMOVED}")),
             "token" => h.token = token(&val),
             "machine" => h.machine = val.trim().to_string(),
-            "disconnected" => h.disconnected = flag(&format!("host {name}: disconnected"), raw_val.trim())?,
-            _ => unknown.push(k),
+            "disconnected" => h.disconnected = flag(&format!("host {name}: disconnected"), it.val.trim())?,
+            _ => unknown.push(it.key),
         }
     }
     if h.addr.is_empty() {
@@ -480,7 +494,6 @@ fn num(key: &str, v: &str, lo: f64, hi: f64) -> Result<f64, String> {
     }
 }
 
-/// A whole number in lo..=hi; errors name the key.
 /// The fractions of a second `interval` may be, in milliseconds: those that
 /// divide a second, so that every second starts with a sample.
 pub const SUBSEC_MS: [u32; 5] = [100, 125, 200, 250, 500];
@@ -505,6 +518,7 @@ pub fn parse_interval(v: &str) -> Option<(u32, u32)> {
 /// What `interval` takes, for messages.
 pub const INTERVAL_TAKES: &str = "a whole number of seconds that divides 3600 (such as 1, 2, 5, 10, 30, 60), or 0.1, 0.125, 0.2, 0.25 or 0.5";
 
+/// A whole number in lo..=hi; errors name the key.
 fn whole(key: &str, v: &str, lo: u32, hi: u32) -> Result<u32, String> {
     let x = num(key, v, lo as f64, hi as f64).map_err(|_| format!("{key} = {v}: want a whole number from {lo} to {hi}"))?;
     if x.fract() != 0.0 {
@@ -703,13 +717,10 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                     return Ok(Known::Yes);
                 }
             }
-            if cfg.budgets.slot(key).is_none() {
+            let Some(slot) = cfg.budgets.slot(key) else {
                 return Ok(Known::No(key.into()));
-            }
-            let b = crate::budget::parse_size(val)?;
-            if let Some(slot) = cfg.budgets.slot(key) {
-                *slot = b;
-            }
+            };
+            *slot = crate::budget::parse_size(val)?;
         }
         "cache" => match key {
             "ttl" => cfg.cache_ttl = sys::parse_duration(val).ok_or_else(|| format!("[cache] ttl: bad duration '{val}'"))?,

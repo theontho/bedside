@@ -525,7 +525,7 @@ pub unsafe fn dlsym<F: Copy>(lib: *mut std::ffi::c_void, name: &std::ffi::CStr) 
 pub fn is_local_addr(addr: &str) -> bool {
     use std::net::{IpAddr, UdpSocket};
     let (host, _) = crate::proto::split_host_port(addr, 0);
-    if host.eq_ignore_ascii_case("localhost") || host.starts_with("127.") {
+    if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
     match host.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
@@ -595,19 +595,27 @@ pub fn ucut(s: &str, n: usize) -> &str {
     }
 }
 
+#[allow(clippy::unnecessary_cast)]
 pub fn local_tm(t: i64) -> Tm {
-    // years 0..9999 only: times can come from another host or from disk
-    let tt = t.clamp(-62_167_219_200 + 86400, 253_402_300_799 - 86400) as libc::time_t;
-    // SAFETY: zeroed tm is a valid value; localtime_r only writes into it.
+    // Clamp to what the platform's localtime accepts (years 0..9999 on 64-bit
+    // Unix, time_t range on 32-bit Unix, 1970..3000 on Windows UCRT).
+    #[cfg(windows)]
+    let (lo, hi) = (0_i64, 32_535_215_999 - 86400);
+    #[cfg(unix)]
+    let (lo, hi) = (
+        (libc::time_t::MIN as i64).saturating_add(86400).max(-62_167_219_200 + 86400),
+        (libc::time_t::MAX as i64).saturating_sub(86400).min(253_402_300_799 - 86400),
+    );
+    let tt = t.clamp(lo, hi) as libc::time_t;
+    // SAFETY: zeroed tm is a valid value; localtime_r/localtime_s only write into it.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     #[cfg(unix)]
-    unsafe {
-        libc::localtime_r(&tt, &mut tm)
-    };
+    let ok = !unsafe { libc::localtime_r(&tt, &mut tm) }.is_null();
     #[cfg(windows)]
-    unsafe {
-        libc::localtime_s(&mut tm, &tt)
-    };
+    let ok = unsafe { libc::localtime_s(&mut tm, &tt) } == 0;
+    if !ok {
+        return Tm { year: 1970, mon: 1, mday: 1, hour: 0, min: 0, sec: 0 };
+    }
     Tm { year: tm.tm_year + 1900, mon: (tm.tm_mon + 1) as u32, mday: tm.tm_mday as u32, hour: tm.tm_hour as u32, min: tm.tm_min as u32, sec: tm.tm_sec as u32 }
 }
 
@@ -672,7 +680,10 @@ mod tests {
         for a in ["localhost:7777", "LOCALHOST", "127.0.0.1:7777", "127.9.9.9", "[::1]:7777", "::1", "[::ffff:127.0.0.1]:1", "[::]:7777"] {
             assert!(is_local_addr(a), "{a}");
         }
-        for a in ["nas:7777", "192.0.2.1:7777", "[2001:db8::1]:7777", "2001:db8::1", "[ff02::1]:7777", "[::ffff:192.0.2.1]:1", ""] {
+        for a in [
+            "nas:7777", "127.example.com:7777", "127.tailnet.ts.net", "192.0.2.1:7777", "[2001:db8::1]:7777", "2001:db8::1", "[ff02::1]:7777",
+            "[::ffff:192.0.2.1]:1", "",
+        ] {
             assert!(!is_local_addr(a), "{a}");
         }
         for (_, a) in ipv4_addrs() {
@@ -690,9 +701,12 @@ mod tests {
         assert_eq!(str_prefix("a\u{e9}", 2), "a");
         assert_eq!(ucut("\u{20ac}\u{20ac}\u{20ac}", 2), "\u{20ac}\u{20ac}");
         assert_eq!(ucut("ab", 9), "ab");
-        for t in [i64::MIN, -1_000_000_000_000_000, 0, i64::MAX] {
+        for t in [i64::MIN, -1_000_000_000_000_000, -1, 0, 32_535_216_000, i64::MAX] {
             let tm = local_tm(t);
             assert!((0..=9999).contains(&tm.year), "{t}: {}", tm.year);
+            assert!((1..=12).contains(&tm.mon), "{t}: mon={}", tm.mon);
+            assert!((1..=31).contains(&tm.mday), "{t}: mday={}", tm.mday);
+            assert!(tm.hour < 24 && tm.min < 60 && tm.sec <= 60, "{t}: {tm:?}");
         }
         assert_eq!(parse_duration("999999999999999999y"), None);
     }

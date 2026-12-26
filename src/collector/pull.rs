@@ -77,8 +77,10 @@ pub(super) fn record(opts: &Opts, t: &Target, r: &Result<Pulled, String>) {
         Err(e) => st.err = e.clone(),
     }
     // a host never reached leaves no directory behind
-    if st.ok != 0 || dir.exists() {
-        let _ = st.save(&dir);
+    if (st.ok != 0 || dir.exists())
+        && let Err(e) = st.save(&dir)
+    {
+        elog!("collector: {}: state: {e}", dir.display());
     }
 }
 
@@ -93,10 +95,6 @@ pub(super) fn connect(t: &Target) -> Result<Client, ConnError> {
             Client::over_ssh_with(host, &opts)
         }
     }
-}
-
-pub(super) fn why(e: &ConnError) -> String {
-    crate::proto::conn_why(e)
 }
 
 /// Internal error from [`pull_host_inner`], distinguishing an unreachable host
@@ -117,7 +115,7 @@ pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, 
 pub(super) fn pull_host_inner(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, PullErr> {
     let dir = host_dir(opts, t);
     let mut st = State::load(&dir);
-    let c = connect(t).map_err(|e| PullErr { msg: why(&e), connected: false })?;
+    let c = connect(t).map_err(|e| PullErr { msg: crate::proto::conn_why(&e), connected: false })?;
     pull_connected(opts, t, &dir, &mut st, c, stop).map_err(|msg| PullErr { msg, connected: true })
 }
 
@@ -206,7 +204,7 @@ pub(super) fn pull_connected(opts: &Opts, t: &Target, dir: &Path, st: &mut State
     c.set_timeout(Some(REQ_TIMEOUT));
     let mut b = Vec::with_capacity(8);
     crate::proto::empty_frame(&mut b, crate::proto::req::INFO);
-    let info_raw = c.request(&b, crate::proto::resp::INFO).map_err(|e| why(&e))?;
+    let info_raw = c.request(&b, crate::proto::resp::INFO).map_err(|e| crate::proto::conn_why(&e))?;
     // A local or stdio peer reports live slot diagnostics (including PIDs).
     // Never cache them or rewrite the copy just because the caller changed.
     let info_raw: Vec<u8> = info_raw
@@ -234,18 +232,21 @@ pub(super) fn pull_connected(opts: &Opts, t: &Target, dir: &Path, st: &mut State
         }
         st.machine = machine.to_string();
     }
-    let interval = copy::kv(&info, "interval").and_then(|v| v.parse::<f64>().ok()).map_or(1, |v| v.clamp(1.0, 3600.0) as i64);
-    let mut sub = c.subscribe().map_err(|e| why(&ConnError::from(e)))?;
+    let interval = copy::kv(&info, "interval").and_then(|v| v.parse::<f64>().ok()).filter(|v| !v.is_nan()).map_or(1, |v| v.clamp(1.0, 3600.0) as i64);
+    let mut sub = c.subscribe().map_err(|e| crate::proto::conn_why(&ConnError::from(e)))?;
     // the host's clock, not ours: a bucket is complete when its time has
     // passed there
     let wait = (2 * interval as u64 + 5).min(FIRST_SAMPLE_SECS);
-    let host_now = sub.latest_or_wait(Some(Duration::from_secs(wait))).map_err(|e| why(&e))?.time();
+    let host_now = sub.latest_or_wait(Some(Duration::from_secs(wait))).map_err(|e| crate::proto::conn_why(&e))?.time();
     check_clock(host_now, sys::now(), opts.max_skew.saturating_add(2 * interval))?;
     // (an older daemon may still list the series of removed features)
     let names: Vec<String> = sub.directory().series.iter().map(|(n, _)| n.clone()).filter(|n| !crate::series::removed(n)).collect();
     sys::mkdirp(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if crate::sys::read_file(dir.join("info"), 1 << 20).ok().as_deref() != Some(info_raw.as_slice()) {
-        let _ = sys::write_atomic(dir, "info", &info_raw);
+    let mut errs: Vec<String> = Vec::new();
+    if crate::sys::read_file(dir.join("info"), 1 << 20).ok().as_deref() != Some(info_raw.as_slice())
+        && let Err(e) = sys::write_atomic(dir, "info", &info_raw)
+    {
+        errs.push(format!("info: {e}"));
     }
     st.host = reported;
     let mut p = Pulled { series: names.len(), ..Pulled::default() };
@@ -290,7 +291,6 @@ pub(super) fn pull_connected(opts: &Opts, t: &Target, dir: &Path, st: &mut State
     };
     // each tier by itself: one the host cannot answer does not hold up the
     // other
-    let mut errs: Vec<String> = Vec::new();
     for (k, (tier, ret, catchup)) in
         [(copy::M1, t.m1_retention, opts.catchup), (copy::M15, t.m15_retention, opts.catchup.saturating_mul(15))].into_iter().enumerate()
     {
@@ -334,7 +334,7 @@ pub(super) fn probe(sub: &mut bedside_client::Subscription, floor: i64, to: i64,
         return Ok(None);
     }
     let start = floor.div_euclid(86400) * 86400;
-    let f = sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).history(start, to, 86400, &PROBE).map_err(|e| why(&e))?;
+    let f = sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).history(start, to, 86400, &PROBE).map_err(|e| crate::proto::conn_why(&e))?;
     p.requests += 1;
     let first = (0..f.nb as usize).find(|&i| f.series.iter().any(|s| s.buckets.get(i).is_some_and(|b| b.n > 0)));
     Ok(first.map(|i| (start + i as i64 * 86400).max(floor).div_euclid(900) * 900))
@@ -360,7 +360,7 @@ pub(super) fn pull_span(
     let first = ((from - cstart) / iv) as usize;
     let per = (MAX_ANSWER / (16 * nb + 64)).max(1) as usize;
     for batch in names.chunks(per) {
-        let f = sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).history(from, to, tier.interval, batch).map_err(|e| why(&e))?;
+        let f = sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).history(from, to, tier.interval, batch).map_err(|e| crate::proto::conn_why(&e))?;
         p.requests += 1;
         p.bytes += 24 + f.series.iter().map(|s| 6 + s.name.len() as u64 + 16 * s.buckets.len() as u64).sum::<u64>();
         // any other answer would leave a hole for good: the cursor stays

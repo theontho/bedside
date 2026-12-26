@@ -128,8 +128,9 @@ Register-ArgumentCompleter -Native -CommandName bedside -ScriptBlock {{
     if ($e.Extent.EndOffset -ge $cursor) {{ break }}
     if ($skip) {{ $skip = $false; continue }}
     if ($valued -ccontains $t) {{ $skip = $true; continue }}
-    if (-not $t.StartsWith('-')) {{ $cmd = $t; break }}
+    if ($cmd -eq 'tui' -and -not $t.StartsWith('-')) {{ $cmd = $t }}
   }}
+  if ($skip) {{ return }}
   $words[$cmd] | Where-Object {{ $_ -like \"$word*\" }} | ForEach-Object {{
     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
   }}
@@ -234,5 +235,12 @@ mod tests {
         assert!(m.contains(".B \\-\\-since T\n") && m.contains(".SH EXIT STATUS"), "{m}");
         // nothing but requests starts a line with a dot
         assert!(m.lines().filter(|l| l.starts_with('.')).all(|l| [".TH", ".SH", ".TP", ".B ", ".nf", ".fi"].iter().any(|r| l.starts_with(r))));
+    }
+
+    #[test]
+    fn powershell_skips_valued_flags_before_and_after_subcommand() {
+        let ps = powershell();
+        assert!(ps.contains("if ($skip) { return }"), "must suppress completions while expecting a flag value");
+        assert!(ps.contains("if ($cmd -eq 'tui' -and -not $t.StartsWith('-')) { $cmd = $t }"), "must keep scanning options after subcommand");
     }
 }

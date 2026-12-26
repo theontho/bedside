@@ -22,7 +22,8 @@
 //! both are re-exported here.
 use crate::sys::MetadataExt;
 use crate::{elog, sys};
-use std::io::{self, Write};
+use std::fmt::Write as _;
+use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
@@ -397,7 +398,7 @@ pub fn token_cmd(path: &Path, args: &[String]) -> io::Result<()> {
             }
             let mut o = String::new();
             for t in &list {
-                o += &format!("{:<20} sha256:{}  {}\n", t.name, fingerprint(&t.secret), t.extra);
+                let _ = writeln!(o, "{:<20} sha256:{}  {}", t.name, fingerprint(&t.secret), t.extra);
             }
             print!("{o}");
             Ok(())
@@ -421,9 +422,20 @@ pub fn token_cmd(path: &Path, args: &[String]) -> io::Result<()> {
 
 /// A tokens file's text.
 pub fn tokens_text(list: &[Token]) -> String {
-    let mut text = String::from("# bedside API tokens: NAME SECRET [added=DATE]. Keep this file mode 0600.\n");
+    const HDR: &str = "# bedside API tokens: NAME SECRET [added=DATE]. Keep this file mode 0600.\n";
+    let mut text = String::with_capacity(HDR.len() + list.len() * 112);
+    text.push_str(HDR);
     for t in list {
-        text += &format!("{} {}{}{}\n", t.name, hex(&t.secret), if t.extra.is_empty() { "" } else { " " }, t.extra);
+        text.push_str(&t.name);
+        text.push(' ');
+        for b in t.secret {
+            let _ = write!(text, "{b:02x}");
+        }
+        if !t.extra.is_empty() {
+            text.push(' ');
+            text.push_str(&t.extra);
+        }
+        text.push('\n');
     }
     text
 }
@@ -478,18 +490,20 @@ fn lock_tokens(path: &Path) -> io::Result<std::fs::File> {
     Err(io::Error::new(io::ErrorKind::TimedOut, format!("another bedside token command holds {}", name.display())))
 }
 
-/// Replace the tokens file atomically (temporary file, fsync, rename), mode 0600.
+/// Replace the tokens file atomically (temporary file, fsync, rename, dir fsync), mode 0600.
 pub fn write_tokens(path: &Path, list: &[Token]) -> io::Result<()> {
     make_parent(path)?;
-    let text = tokens_text(list);
-    let tmp = path.with_extension("tmp");
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file name"))?;
+    let mut tmp_name = std::ffi::OsString::from(".tmp-");
+    tmp_name.push(name);
+    let tmp = dir.join(tmp_name);
     let _ = std::fs::remove_file(&tmp);
-    let mut f = sys::private(std::fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
-    f.write_all(text.as_bytes())?;
+    let text = tokens_text(list);
+    let f = sys::private(std::fs::OpenOptions::new().write(true).create_new(true)).open(&tmp);
+    let res = sys::write_renamed(f, &tmp, path, text.as_bytes());
     wipe_text(text);
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, path)
+    res
 }
 
 // the token checks need the fingerprint and the handshake (the `net` feature)
@@ -558,6 +572,18 @@ mod tests {
             assert!(e.contains("readable by others"), "{e}");
         }
         set_mode(&p, 0o400);
+        // COR-008: paths ending in .tmp must not collide with the temp file,
+        // and a failed rename must remove the temp file so secrets are not left behind.
+        let dot_tmp = d.0.join("tokens.tmp");
+        write_tokens(&dot_tmp, &[Token { name: "a".into(), secret: S1, extra: String::new() }]).unwrap();
+        assert_eq!(Tokens::load(&dot_tmp).unwrap().len(), 1);
+        write_tokens(&dot_tmp, &[Token { name: "b".into(), secret: S1, extra: String::new() }]).unwrap();
+        assert_eq!(Tokens::load(&dot_tmp).unwrap().len(), 1);
+        assert!(!d.0.join(".tmp-tokens.tmp").exists());
+        let dir_target = d.0.join("as-dir.tmp");
+        sys::mkdirp(dir_target.join("keep")).unwrap();
+        assert!(write_tokens(&dir_target, &[Token { name: "a".into(), secret: S1, extra: String::new() }]).is_err());
+        assert!(!d.0.join(".tmp-as-dir.tmp").exists(), "failed write_tokens must remove its temp file");
         assert!(Tokens::load(&p).is_ok());
         // a client key file too
         let k = d.0.join("key");

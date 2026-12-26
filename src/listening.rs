@@ -723,9 +723,6 @@ impl Collector {
             });
         }
         let mut l = listing(0, "iphlpapi");
-        if !env.is_empty() {
-            l.env = EnvStatus::Sent;
-        }
         let mut cmd_buf = Vec::new();
         let mut cmds: std::collections::HashMap<u32, Option<String>> = std::collections::HashMap::new();
         let mut envs: std::collections::HashMap<u32, Option<Vec<(String, String)>>> = std::collections::HashMap::new();

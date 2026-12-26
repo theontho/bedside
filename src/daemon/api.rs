@@ -318,13 +318,13 @@ impl Daemon<'_> {
         // one handshake per nonce: a failure closes the connection
         // (a source past its attempts a second does not get here: `answer`
         // holds its request back)
-        let parsed = auth::parse_key_exchange(payload).ok().map(|(n, m)| (n.to_string(), m.to_vec()));
+        let parsed = auth::parse_key_exchange(payload).ok();
         self.refresh_tokens();
-        let secret = match (&parsed, &self.tokens) {
+        let secret = match (parsed, &self.tokens) {
             (Some((name, _)), Some(t)) => t.find(name).copied(),
             _ => None,
         };
-        let session = parsed.as_ref().and_then(|(name, msg)| {
+        let session = parsed.and_then(|(name, msg)| {
             // the hello and challenge as sent (the hello was checked to be
             // exactly this version)
             let mut challenge = Vec::with_capacity(5 + 5 + auth::NONCE_LEN);
@@ -346,12 +346,12 @@ impl Daemon<'_> {
             r.ok().filter(|_| secret.is_some())
         });
         let c = &mut self.clients[ci];
-        if let (Some((msg2, ch)), Some((name, _))) = (session, &parsed) {
+        if let (Some((msg2, ch)), Some((name, _))) = (session, parsed) {
             c.open();
             let at = proto::begin(out, auth::resp::KEY_EXCHANGE);
             out.extend_from_slice(&msg2);
             proto::end(out, at);
-            c.user = name.clone();
+            c.user = name.to_string();
             c.secret = secret;
             c.sec_next = Some(ch);
             if self.limiter.login(name, ip, now) {
@@ -361,7 +361,7 @@ impl Daemon<'_> {
             return Ok(true);
         }
         c.close(now);
-        let who = parsed.as_ref().map_or_else(|| "(malformed key exchange)".to_string(), |p| format!("as \"{}\"", auth::log_name(&p.0)));
+        let who = parsed.map_or_else(|| "(malformed key exchange)".to_string(), |(name, _)| format!("as \"{}\"", auth::log_name(name)));
         match self.limiter.fail(ip, now) {
             auth::Fail::Log(n) => elog!("auth: failed attempt from {ip} {who} ({n} in the last 10 min)"),
             auth::Fail::Quiet => {}
@@ -953,7 +953,6 @@ mod tests {
     #[cfg(feature = "storage")]
     #[test]
     fn changes_answer_follows_the_stores() {
-        use crate::changes::Store;
         use proto::changes::{Cursor, decode_request, parse};
         let (_root, cfg) = test_cfg("dchanges");
         let now = sys::now();
@@ -977,7 +976,7 @@ mod tests {
         d.db.append(&mut d.reg, now, &vals).unwrap();
         let second = ask(&mut d, &mut c, &first.cursor);
         assert!(!second.full && second.history_from == Some(now) && second.history_oldest[0] == Some(now - now.rem_euclid(3600)), "{second:?}");
-        crate::changes::note(&Some(d.changes.clone()), Store::History, now - 7200, now - 7200);
+        crate::changes::note(&Some(d.changes.clone()), now - 7200, now - 7200);
         let third = ask(&mut d, &mut c, &second.cursor);
         assert_eq!(third.history_from, Some(now - 7200));
         // a cursor of another daemon
@@ -1808,7 +1807,7 @@ mod tests {
             for case in 0..5 {
                 let (mut c, i) = attach_tcp(&mut d, &format!("100.64.10.{case}"));
                 let mut ch = manual(&mut d, i, &mut c, |_, _| {}).unwrap();
-                assert!(d.clients[i].encrypted() && d.clients[i].gate == Gate::Open && d.clients[i].user == "laptop");
+                assert!(d.clients[i].sec.is_some() && d.clients[i].gate == Gate::Open && d.clients[i].user == "laptop");
                 let mut rec = Vec::new();
                 ch.seal(&info, &mut rec).unwrap();
                 c.write_all(&rec).unwrap();
@@ -1876,8 +1875,8 @@ mod tests {
             assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::FAILED.as_bytes()));
         }
 
-        /// The live stream and pipelined requests sent with the `x` (before
-        /// the `X` came back) still work: the bytes after `x` are records.
+        /// Requests pipelined in one sealed record (split across two TCP
+        /// writes) after the key exchange are decoded and served.
         #[test]
         fn requests_pipelined_after_the_key_exchange_are_records() {
             let (_root, cfg) = auth_daemon("dencpipe", "required");
@@ -1894,7 +1893,7 @@ mod tests {
             let (ty, m2) = read_answer_of(&mut d, i, &mut c);
             assert_eq!(ty, auth::resp::KEY_EXCHANGE);
             let mut ch = init.finish(&m2).unwrap();
-            // subscribe, and a request; the daemon has a sample to send
+            // subscribe and a pipelined info request in one sealed record
             let mut reqs = frame(req::SUBSCRIBE, &[0]);
             reqs.extend(frame(req::INFO, b""));
             let mut rec = Vec::new();

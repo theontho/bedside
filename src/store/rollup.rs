@@ -397,8 +397,7 @@ pub fn apply_retention(root: &Path, tier: &Tier, now: i64) -> usize {
             continue;
         }
         let Some(s) = parse_chunk_name(name.strip_suffix(".bad").unwrap_or(&name)) else { continue };
-        if s.saturating_add(tier.chunk_secs as i64) <= now.saturating_sub(tier.retention) {
-            let _ = std::fs::remove_file(path);
+        if s.saturating_add(tier.chunk_secs as i64) <= now.saturating_sub(tier.retention) && std::fs::remove_file(path).is_ok() {
             removed += 1;
         }
     }
@@ -431,22 +430,46 @@ pub fn trusted_now(starts: &[i64], now: i64) -> i64 {
     t
 }
 
+/// Maximum span (seconds) a single chunk can cover in [`hours_with_data`].
+/// Real chunks are at most 30 days (15m tier); cap at 366 days so a CRC-valid
+/// chunk with a huge `interval` cannot OOM.
+const MAX_HOURS_SPAN: i64 = 366 * 86400;
+
 /// The hours the chunk file `data` has a value for, of any of its series,
 /// ascending (none when it does not read).
 pub fn hours_with_data(data: &[u8]) -> Vec<i64> {
     let Ok(mut cr) = ChunkReader::open(data) else { return Vec::new() };
-    let (start, secs) = (cr.start, cr.slots as i64 * cr.interval as i64);
-    if !sys::sane_time(start) || secs <= 0 {
+    let start = cr.start;
+    let secs = (cr.slots as i64).saturating_mul(cr.interval as i64);
+    if !sys::sane_time(start) || secs <= 0 || secs > MAX_HOURS_SPAN || start.checked_add(secs).is_none() {
         return Vec::new();
     }
-    let mut names = Vec::new();
+    let nb = (secs.saturating_add(HOUR as i64 - 1) / HOUR as i64) as usize;
+    let mut has = vec![false; nb];
+    let slots = cr.slots as usize;
+    let iv = cr.interval as i64;
+    let mut cols = Vec::new();
+    let mut u = Vec::new();
     while let Ok(Some(e)) = cr.next_entry() {
-        names.push(e.name.into_owned());
+        cols.resize(slots * e.ncols, 0);
+        if decode_entry(&e, &mut cols, slots, &mut u).is_err() {
+            continue;
+        }
+        let first = &cols[..slots];
+        for (k, &v) in first.iter().enumerate() {
+            let present = match cr.kind {
+                Kind::Raw => v != MISSING,
+                Kind::Rollup => v != MISSING && v > 0,
+            };
+            if present {
+                let b = ((k as i64 * iv) / HOUR as i64) as usize;
+                if b < nb {
+                    has[b] = true;
+                }
+            }
+        }
     }
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut res = QueryResult::new(&names, start, start + secs, HOUR, "");
-    FileQuerySession::new(Path::new(""), Tiers::default().m15, &names).fold_chunk(data, &mut res);
-    (0..res.nb).filter(|&i| res.series.iter().any(|s| s.aggs[i].n > 0)).map(|i| start + i as i64 * HOUR as i64).collect()
+    has.into_iter().enumerate().filter_map(|(i, ok)| ok.then_some(start + i as i64 * HOUR as i64)).collect()
 }
 
 /// Rebuild the rollup chunk of `tier` at `cstart` from the finer tiers'

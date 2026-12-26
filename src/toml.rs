@@ -177,12 +177,6 @@ pub fn inline_table_raw(v: &str) -> Option<Result<Vec<TableItem<'_>>, ()>> {
     Some(Ok(out))
 }
 
-/// `{ a = 1, b = "x" }`: its keys and raw values; None when `v` is not an
-/// inline table, Err for an item that is not `key = value`.
-pub fn inline_table(v: &str) -> Option<Result<Vec<(&str, &str)>, ()>> {
-    inline_table_raw(v).map(|r| r.map(|items| items.into_iter().map(|it| (it.key, it.val)).collect()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,10 +196,10 @@ mod tests {
         assert_eq!(strip_comment("a = \"x \\\" # y\" # z"), "a = \"x \\\" # y\" ");
         assert_eq!(strip_comment("a = 'x \\' # y"), "a = 'x \\' ");
         assert_eq!(array("[\"a, b\", 'c' , , d]"), ["a, b", "c", "d"]);
-        let t = inline_table("{ addr = \"h:1\", 'token' = \"x, y\" }").unwrap().unwrap();
+        let t: Vec<_> = inline_table_raw("{ addr = \"h:1\", 'token' = \"x, y\" }").unwrap().unwrap().into_iter().map(|it| (it.key, it.val)).collect();
         assert_eq!(t, [("addr", "\"h:1\""), ("token", "\"x, y\"")]);
-        assert!(inline_table("\"x\"").is_none());
-        assert!(inline_table("{ oops }").unwrap().is_err());
+        assert!(inline_table_raw("\"x\"").is_none());
+        assert!(inline_table_raw("{ oops }").unwrap().is_err());
 
         let text = "top = 1\n[a] # c\n\"k\" = \"v\"  # note\n\n  # only a comment\nbad line\n[b.c]\nx=y";
         let got: Vec<(usize, &str, String)> = lines(text)

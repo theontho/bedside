@@ -263,12 +263,6 @@ impl Client {
         self.pending() > if self.read_only_pipe { READER_MAX_OUT + proto::MAX_FRAME as usize } else { MAX_OUT }
     }
 
-    /// Whether the connection is encrypted.
-    #[cfg(all(test, feature = "net"))]
-    pub(super) fn encrypted(&self) -> bool {
-        self.sec.is_some()
-    }
-
     /// Encrypt from here on: what is queued (the `X` that set the session
     /// up) goes out as it is, the input after the request that asked for
     /// it is the first records.
@@ -301,6 +295,9 @@ impl Client {
         loop {
             if s.wire_pos == s.wire.len() {
                 s.wire.clear();
+                s.wire_pos = 0;
+            } else if s.wire_pos >= SEAL_AHEAD && s.wire_pos >= s.wire.len() - s.wire_pos {
+                s.wire.drain(..s.wire_pos);
                 s.wire_pos = 0;
             }
             if s.wire.len() - s.wire_pos < SEAL_AHEAD && *out_pos < out.len() {

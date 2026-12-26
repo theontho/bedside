@@ -227,7 +227,7 @@ pub struct Daemon<'a> {
     /// asks for the info again finds the newcomers there
     info_gen: u32,
     /// `machine_id=` (src/machineid.rs), read once at start; added to
-    /// the info per client (`api::info_machine_id`)
+    /// the info per client (`api::send_machine_id`)
     machine_id: Option<String>,
     /// last seen machine time zone name, to reload libc localtime on travel
     last_zone: Option<String>,
@@ -274,8 +274,6 @@ pub struct Daemon<'a> {
     query_res_last_ns: u64,
 }
 
-/// Process scans while asked: every tick, but at most every 2 s (a scan
-/// reads a few files per process: ~5 ms for 600 processes).
 impl<'a> Daemon<'a> {
     pub fn new(cfg: &'a Config) -> io::Result<Daemon<'a>> {
         let lock = lock_data_dir(cfg)?;

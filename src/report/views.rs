@@ -1,7 +1,5 @@
 use super::*;
 
-// ---------------------------------------------------------------- ports
-
 /// Err, in words, for a daemon from before there were marks.
 pub(super) fn knows_marks(info: &str) -> io::Result<()> {
     if proto::info::Info::parse(info.as_bytes()).has_cap(proto::info::CAP_MARKS) {
@@ -146,24 +144,17 @@ pub(crate) fn parse_at_in(s: &str, now: i64, z: &Zone) -> Option<i64> {
     None
 }
 
-pub(super) fn fetch_top_procs<'a>(
-    cfg: &'a Config,
-    host: Option<&'a str>,
-    start: i64,
-    end: i64,
-) -> io::Result<(Source<'a>, Vec<proto::top_procs::TopSnapshot>)> {
-    let mut src = Source::open_unlisted(cfg, host)?;
-    let snaps = if let Some(cn) = &mut src.conn {
+pub(super) fn fetch_top_procs(src: &mut Source, start: i64, end: i64) -> io::Result<Vec<proto::top_procs::TopSnapshot>> {
+    if let Some(cn) = &mut src.conn {
         knows_top_procs(&src.info)?;
         let mut b = Vec::with_capacity(21);
         proto::top_procs::request_frame(&mut b, start, end);
         cn.send(&b)?;
-        proto::top_procs::parse(&cn.await_frame(resp::TOP_PROCS, proto::ms(10_000))?)?.snapshots
+        Ok(proto::top_procs::parse(&cn.await_frame(resp::TOP_PROCS, proto::ms(10_000))?)?.snapshots)
     } else {
         src.files_readable()?;
-        crate::top_procs::query_dir(&src.root.join(crate::top_procs::DIR), start, end)?
-    };
-    Ok((src, snaps))
+        crate::top_procs::query_dir(&src.root.join(crate::top_procs::DIR), start, end)
+    }
 }
 
 pub(super) fn fmt_opt_pct(v: Option<f32>) -> String {
@@ -217,9 +208,9 @@ pub(super) fn format_top_at(snap: &proto::top_procs::TopSnapshot, sort: TopSort,
 }
 
 pub(super) fn format_top_range(snaps: &[proto::top_procs::TopSnapshot], start: i64, end: i64, sort: TopSort, limit: usize, z: &Zone) -> String {
-    struct AggRow {
-        user: String,
-        name: String,
+    struct AggRow<'a> {
+        user: &'a str,
+        name: &'a str,
         seen: usize,
         cpu_sum: f64,
         cpu_n: usize,
@@ -231,14 +222,14 @@ pub(super) fn format_top_range(snaps: &[proto::top_procs::TopSnapshot], start: i
         peak_score: f64,
         peak_t: i64,
     }
-    let mut map: std::collections::HashMap<(String, String), AggRow> = std::collections::HashMap::new();
+    let mut map: std::collections::HashMap<(&str, &str), AggRow<'_>> = std::collections::HashMap::new();
     for snap in snaps {
         for p in &snap.procs {
-            let key = (p.user.clone(), p.name.clone());
+            let key = (p.user.as_str(), p.name.as_str());
             let score = sort.val(p);
             let e = map.entry(key).or_insert_with(|| AggRow {
-                user: p.user.clone(),
-                name: p.name.clone(),
+                user: p.user.as_str(),
+                name: p.name.as_str(),
                 seen: 0,
                 cpu_sum: 0.0,
                 cpu_n: 0,
@@ -287,8 +278,8 @@ pub(super) fn format_top_range(snaps: &[proto::top_procs::TopSnapshot], start: i
         "USER", "NAME", "SEEN", "AVG CPU", "PEAK CPU", "PEAK MEM", "PEAK DISK", "PEAK GPU", "PEAK AT"
     );
     for r in &rows {
-        let user = if r.user.is_empty() { "-" } else { &r.user };
-        let name = if r.name.is_empty() { "-" } else { &r.name };
+        let user = if r.user.is_empty() { "-" } else { r.user };
+        let name = if r.name.is_empty() { "-" } else { r.name };
         let avg_cpu = (r.cpu_n > 0).then(|| (r.cpu_sum / r.cpu_n as f64) as f32);
         let _ = writeln!(
             out,
@@ -385,15 +376,14 @@ pub fn top(
     if at.is_some() && (since.is_some() || until.is_some()) {
         return Err(bad_args("top: cannot combine --at with --since or --until".into()));
     }
-    let src_tmp = Source::open_unlisted(cfg, host)?;
-    let z = src_tmp.zone();
-    drop(src_tmp);
+    let mut src = Source::open_unlisted(cfg, host)?;
+    let z = src.zone();
     if let Some(at_raw) = at {
         let now = sys::now();
         let target = parse_at_in(at_raw, now, &z).ok_or_else(|| bad_args(format!("bad --at '{at_raw}' (use HH:MM, {TIME_TAKES})")))?;
         let start = target.saturating_sub(3600);
         let end = target.saturating_add(3600);
-        let (src, snaps) = fetch_top_procs(cfg, host, start, end)?;
+        let snaps = fetch_top_procs(&mut src, start, end)?;
         let nearest = snaps.iter().min_by_key(|s| s.t.abs_diff(target));
         let out = if as_json {
             let slice = nearest.map_or(&[][..], std::slice::from_ref);
@@ -407,7 +397,7 @@ pub fn top(
     }
 
     let (start, end) = range_in(since, "1h", until, &z)?;
-    let (src, snaps) = fetch_top_procs(cfg, host, start, end)?;
+    let snaps = fetch_top_procs(&mut src, start, end)?;
     let out = if as_json {
         format_top_json(&src.label, start, end, &snaps)
     } else if snaps.is_empty() {
@@ -417,6 +407,8 @@ pub fn top(
     };
     write_out(&out)
 }
+
+// ---------------------------------------------------------------- ports
 
 /// `bedside ports`: the listening TCP and UDP sockets and their processes,
 /// from the daemon (`t`), or read here when no daemon runs; with `env`
@@ -442,10 +434,7 @@ pub(super) fn listening(cfg: &Config, host: Option<&str>, env: &[String]) -> io:
         Ok(mut cn) => {
             let mut b = Vec::new();
             proto::listening::request_frame(&mut b, env);
-            match cn.request(&b, resp::LISTENING, proto::ms(30_000)) {
-                Ok(p) => Ok(proto::listening::parse(&p)?),
-                Err(e) => Err(e.into()),
-            }
+            Ok(proto::listening::parse(&cn.request(&b, resp::LISTENING, proto::ms(30_000))?)?)
         }
         Err(proto::ConnError::Auth(m)) => {
             elog!("{addr}: auth failed: {}", proto::why(&m));
@@ -512,7 +501,7 @@ pub(super) fn ports_table(l: &proto::listening::Listening) -> String {
         line(&mut o, [&r[0], &r[1], &r[2], &r[3], &r[4], &r[5], &r[6]]);
     }
     match l.env {
-        EnvStatus::Withheld => o.push_str("(environment variables are sent to local clients only)\n"),
+        EnvStatus::Withheld => o.push_str("(environment variables withheld by daemon [api] proc_env policy)\n"),
         EnvStatus::Unsupported => o.push_str("(the host does not give other processes' environment variables)\n"),
         _ => {}
     }

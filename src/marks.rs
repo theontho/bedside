@@ -159,7 +159,9 @@ impl Marks {
             _ => {
                 let mut s = HEADER.to_string();
                 self.list.iter().for_each(|m| marks::write_line(&mut s, m));
-                sys::write_atomic(p.parent().unwrap_or_else(|| Path::new(".")), FILE, s.as_bytes())
+                let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or(FILE);
+                sys::write_atomic(dir, name, s.as_bytes())
             }
         };
         self.stale = r.is_err();
@@ -243,7 +245,9 @@ pub fn expire_dir(dir: &Path, keep_since: i64) {
     if list.len() < before {
         let mut s = HEADER.to_string();
         list.iter().for_each(|m| marks::write_line(&mut s, m));
-        let _ = sys::write_atomic(dir, FILE, s.as_bytes());
+        if let Err(e) = sys::write_atomic(dir, FILE, s.as_bytes()) {
+            elog!("{}: {e}", path.display());
+        }
     }
 }
 
@@ -387,6 +391,15 @@ mod tests {
 
         // expire_dir drops old marks
         expire_dir(&dir.0, T + 35);
+        // COR-044: Marks::write rewrites custom filenames to `p`, not hardcoded "marks".
+        let custom = dir.0.join("custom-marks");
+        let mut m = Marks::open(Some(custom.clone()));
+        m.add(Mark::new(T + 10, MarkKind::Note).with_text("one"));
+        m.expire(T + 100);
+        m.add(Mark::new(T + 200, MarkKind::Note).with_text("two"));
+        let (got, _) = read(&custom).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].text, "two");
         let (list4, _) = read(&dir.0.join(FILE)).unwrap();
         assert_eq!(list4, vec![n1, n2, s2]);
     }

@@ -310,27 +310,25 @@ pub fn usage_of(cats: &[Cat; 3], b: &Budgets, now: i64) -> [Usage; 4] {
             budget: b.cat[i],
         };
     }
-    let t = &mut u[3].clone();
-    for c in &u[..3] {
+    let [cats @ .., t] = &mut u;
+    for c in cats {
         t.files += c.files;
         t.bytes += c.bytes;
-        if c.per_day.is_some() {
-            t.per_day = Some(t.per_day.unwrap_or(0.0) + c.per_day.unwrap_or(0.0));
+        if let Some(d) = c.per_day {
+            t.per_day = Some(t.per_day.unwrap_or(0.0) + d);
         }
     }
     t.budget = b.total;
-    u[3] = *t;
     u
 }
 
 /// The sum of each category's steady size (None until one is known).
 pub fn total_steady(u: &[Usage; 4]) -> Option<f64> {
-    let known: Vec<f64> = u[..3].iter().filter_map(Usage::steady).collect();
-    (!known.is_empty()).then(|| known.iter().sum())
+    u[..3].iter().filter_map(Usage::steady).reduce(|a, b| a + b)
 }
 
 /// "raw 9.4 MiB, ~2.3 MiB/day, 30 d → ~69.0 MiB steady; budget 50.0 MiB holds ~21 d".
-/// `name` is padded to 5 columns; `i` is 0..4 for a category, 4 for the total.
+/// `name` is padded to 5 columns.
 pub fn projection_line(name: &str, u: &Usage, steady_total: Option<f64>) -> String {
     let mut s = format!("{name:<5} {}", crate::textfmt::human_bytes(u.bytes as f64));
     let steady = if name == "total" { steady_total } else { u.steady() };

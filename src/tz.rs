@@ -76,8 +76,8 @@ pub struct Rules {
     trans: Vec<i64>,
     /// The local time type each transition starts, an index into `types`.
     idx: Vec<u8>,
-    /// (UTC offset in seconds east, is DST) of each local time type.
-    types: Vec<(i32, bool)>,
+    /// UTC offset in seconds east of each local time type.
+    types: Vec<i32>,
     footer: Option<Posix>,
 }
 
@@ -92,8 +92,8 @@ impl Rules {
             return p.offset_at(t);
         }
         match n {
-            0 => self.types[0].0,
-            n => self.types[self.idx[n - 1] as usize].0,
+            0 => self.types[0],
+            n => self.types[self.idx[n - 1] as usize],
         }
     }
 }
@@ -459,7 +459,7 @@ fn parse_tzif(name: &str, b: &[u8]) -> Result<Rules, String> {
         if off.unsigned_abs() > MAX_OFF.unsigned_abs() || dst > 1 {
             return Err("bad TZif local time type".into());
         }
-        types.push((off, dst == 1));
+        types.push(off);
     }
     let footer = if version >= b'2' {
         let rest = &b[end..];
@@ -918,9 +918,6 @@ pub fn machine_zone_name() -> Option<String> {
     #[cfg(windows)]
     {
         let tz_env = crate::sys::getenv("TZ");
-        if tz_env.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-            return None;
-        }
         // SAFETY: plain old data; zeroed DYNAMIC_TIME_ZONE_INFORMATION is valid.
         let mut info: crate::win::ffi::DYNAMIC_TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: valid out-pointer to DYNAMIC_TIME_ZONE_INFORMATION.
@@ -929,7 +926,7 @@ pub fn machine_zone_name() -> Option<String> {
         }
         let key = crate::win::from_wide(&info.TimeZoneKeyName);
         let std_name = crate::win::from_wide(&info.StandardName);
-        windows_zone_name_from(None, Some(&key), Some(&std_name), info.DynamicDaylightTimeDisabled != 0)
+        windows_zone_name_from(tz_env.as_deref(), Some(&key), Some(&std_name), info.DynamicDaylightTimeDisabled != 0)
     }
     #[cfg(unix)]
     {

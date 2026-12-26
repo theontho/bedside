@@ -5,13 +5,16 @@ impl Scanner {
     /// cached name, user and arguments can be used: same process, younger
     /// than its ttl (8-12 scans, staggered by pid), with arguments when
     /// asked for (Linux: and the name still the same; it changes at exec).
-    pub(super) fn meta_hit(&self, i: usize, args: bool) -> (u64, bool) {
+    pub(super) fn meta_hit(&self, i: usize, args: bool, need_cgroup: bool) -> (u64, bool) {
         let pid = self.list[i].pid;
         let start = self.prev.get(&pid).map_or(0, |v| v.start);
         let ttl = 8 + (pid as u32 % 5);
         let hit = start != 0
             && self.meta.get(&pid).is_some_and(|m| {
-                m.start == start && self.scan_gen.wrapping_sub(m.epoch) < ttl && (!args || m.args.is_some()) && (!sys::IS_LINUX || m.name == self.list[i].name)
+                m.start == start
+                    && self.scan_gen.wrapping_sub(m.epoch) < ttl
+                    && (!args || m.args.is_some())
+                    && (!sys::IS_LINUX || (m.name == self.list[i].name && (!need_cgroup || m.cgroup.is_some())))
             });
         (start, hit)
     }
@@ -88,16 +91,11 @@ impl Scanner {
                 push_unique(&mut chosen, cap, i);
             }
         }
-        if chosen.len() < cap {
-            for i in top_n(&self.list, Key::Mem, cap) {
-                push_unique(&mut chosen, cap, i);
-            }
-        }
 
         let mut out = Vec::with_capacity(chosen.len());
         for &i in &chosen {
             let pid = self.list[i].pid;
-            let (start, hit) = self.meta_hit(i, false);
+            let (start, hit) = self.meta_hit(i, false, false);
             let mut user = if hit { self.meta[&pid].user.clone() } else { String::new() };
             #[cfg(target_os = "macos")]
             if hit && self.list[i].name.is_empty() && !self.meta[&pid].name.is_empty() {
@@ -253,9 +251,10 @@ impl Scanner {
             }
         }
         #[cfg(windows)]
-        let cg = self.win_svcs.get(&(pid as u32)).map(String::as_str).or_else(|| m.cgroup.as_deref().filter(|s| !s.starts_with("svc:")));
+        let cg =
+            self.win_svcs.get(&(pid as u32)).map(String::as_str).or_else(|| m.cgroup.as_ref().and_then(|c| c.as_deref()).filter(|s| !s.starts_with("svc:")));
         #[cfg(not(windows))]
-        let cg = m.cgroup.as_deref();
+        let cg = m.cgroup.as_ref().and_then(|c| c.as_deref());
         let raw_args = if o.args { m.args.as_deref().unwrap_or("") } else { "" };
         let bundle = if o.args { m.bundle.as_deref() } else { None };
         #[cfg(windows)]
@@ -310,8 +309,9 @@ impl Scanner {
             && let Some(prev_meta) = self.meta.get(&pid)
             && prev_meta.start == start
             && prev_meta.name == self.list[i].name
+            && let Some(cached) = &prev_meta.cgroup
         {
-            cgroup = prev_meta.cgroup.clone();
+            cgroup = cached.clone();
         } else {
             let mut cgb = [0u8; 1024];
             if let Some(k) = self.proc_raw().and_then(|fd| read_at_parts(fd, pbytes, b"/cgroup", &mut cgb))
@@ -344,7 +344,7 @@ impl Scanner {
         let _ = now_ns;
         #[cfg(target_os = "macos")]
         let helper_meta: HashMap<i32, crate::macos_helper::MetaRow, sys::FastBuildHasher> = if self.helper.is_active() {
-            let missed: Vec<i32> = top.iter().filter(|&&i| !self.meta_hit(i, o.args).1).map(|&i| self.list[i].pid).collect();
+            let missed: Vec<i32> = top.iter().filter(|&&i| !self.meta_hit(i, o.args, true).1).map(|&i| self.list[i].pid).collect();
             if missed.is_empty() { HashMap::default() } else { self.helper.meta(&missed, o.args).unwrap_or_default().into_iter().map(|r| (r.pid, r)).collect() }
         } else {
             HashMap::default()
@@ -370,7 +370,7 @@ impl Scanner {
         }
         for i in top {
             let pid = self.list[i].pid;
-            let (start, hit) = self.meta_hit(i, o.args);
+            let (start, hit) = self.meta_hit(i, o.args, true);
             if hit {
                 self.write_cached_row(out, i, pid, o);
                 continue;
@@ -457,7 +457,7 @@ impl Scanner {
                         name: self.list[i].name.clone(),
                         user,
                         args: if o.args { Some(args) } else { None },
-                        cgroup,
+                        cgroup: Some(cgroup),
                         bundle,
                     },
                 );

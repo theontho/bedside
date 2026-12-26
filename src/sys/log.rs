@@ -205,27 +205,36 @@ pub(super) fn open_log(path: &Path) -> io::Result<()> {
     let f = private(OpenOptions::new().create(true).append(true)).open(path)?;
     #[cfg(unix)]
     {
-        use std::os::fd::IntoRawFd;
+        use std::os::fd::{AsRawFd, IntoRawFd};
         // one an earlier bedside made (not a device or a pipe)
         if f.metadata().is_ok_and(|m| m.is_file() && m.mode() & 0o077 != 0) {
             let _ = f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
         }
-        // SAFETY: fd is ours; dup2 makes it fd 2 (the original is closed).
-        let fd = f.into_raw_fd();
-        if unsafe { libc::dup2(fd, 2) } < 0 {
-            return Err(io::Error::last_os_error());
+        let fd = f.as_raw_fd();
+        if fd != 2 {
+            // SAFETY: fd is a valid open fd owned by `f`; dup2 atomically makes fd 2 refer to it.
+            // Dropping `f` afterwards closes `fd` (on both success and error), leaving fd 2 open.
+            if unsafe { libc::dup2(fd, 2) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        } else {
+            // `open` already landed on fd 2: keep it open instead of closing it on drop.
+            let _ = f.into_raw_fd();
         }
-        // SAFETY: fd 2 now refers to the file too.
-        unsafe { libc::close(fd) };
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::IntoRawHandle;
-        // SAFETY: the handle is ours from here on (std reads it anew for
-        // every write to stderr).
-        if unsafe { crate::win::ffi::SetStdHandle(crate::win::ffi::STD_ERROR_HANDLE, f.into_raw_handle()) } == 0 {
+        use std::os::windows::io::AsRawHandle;
+        static LOG_HANDLE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+        let mut prev = LOG_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `f` stays alive in `LOG_HANDLE` while it is STD_ERROR_HANDLE;
+        // on failure `f` drops and closes immediately; on success replacing `*prev`
+        // closes the previously installed log handle so subsequent rotations can
+        // overwrite `<log>.1`.
+        if unsafe { crate::win::ffi::SetStdHandle(crate::win::ffi::STD_ERROR_HANDLE, f.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        *prev = Some(f);
     }
     Ok(())
 }

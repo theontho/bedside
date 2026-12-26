@@ -303,7 +303,7 @@ impl Input {
         let raw = self.usage[0].per_day;
         std::array::from_fn(|c| match self.usage[c].per_day {
             Some(d) => (d, false),
-            None => (raw.unwrap_or(TYPICAL_RAW_PER_DAY) * ESTIMATE_RATIO[c], ESTIMATE_RATIO[c] > 0.0),
+            None => (raw.unwrap_or(TYPICAL_RAW_PER_DAY) * ESTIMATE_RATIO[c], true),
         })
     }
 }
@@ -1045,7 +1045,6 @@ mod tests {
     /// "changed" by opening it, and sizes it holds are not rounded; rows
     /// at their minimum (whole units) still fit the limit.
     #[test]
-    #[allow(clippy::needless_range_loop)]
     fn untouched_rows_and_configs_stay_as_they_are() {
         let i = host(None);
         let def = default_retention();
@@ -1364,5 +1363,23 @@ mod tests {
         // total auto
         let (got, auto) = apply_settings(&st, m, &settings(&st, StorageAuto::default()));
         assert_eq!((got.budgets.total, auto), (None, StorageAuto::default()));
+    }
+
+    /// COR-079: scaling up when a tier starts at size 0 (retention = 0) must
+    /// not diverge to infinity/NaN or turn the zero tier into CEILING_DAYS.
+    #[test]
+    fn scaling_up_with_zero_retention_tier_stays_finite() {
+        let mut i = host(None);
+        i.usage[0].retention = 0;
+        let mut st = Storage::of(&crate::config::Config::default());
+        st.retention[0] = 0;
+        st.budgets.total = Some(500 * MB);
+        let mut ch = Choice::configured(&st, StorageAuto { total: false, ..StorageAuto::default() });
+        let msg = ch.fix_limit(&i, 100 * GB);
+        assert!(msg.is_some_and(|m| m.contains("ceiling")), "expected ceiling message");
+        let p = plan(&i, &ch);
+        assert!(p.rows.iter().all(|r| r.proj.is_finite() && r.days.is_finite()), "{:?}", p.rows);
+        assert_eq!(p.rows[0].retention, 0);
+        assert_eq!(p.rows[0].proj, 0.0);
     }
 }

@@ -424,19 +424,13 @@ pub fn kinfo(pid: i32) -> Option<Kinfo> {
     })
 }
 
-/// (p_flag, p_pid) of any user's process, from sysctl kern.proc.pid.
-#[cfg(target_os = "macos")]
-pub fn kinfo_flag(pid: i32) -> Option<(i32, i32)> {
-    kinfo(pid).map(|k| (k.flag, k.pid))
-}
-
 #[cfg(target_os = "macos")]
 pub(super) fn inspect_mac(pid: i32, out: &mut Inspect) {
     use crate::collect::darwin as d;
-    if let Some((flag, p)) = kinfo_flag(pid)
-        && p == pid
+    if let Some(k) = kinfo(pid)
+        && k.pid == pid
     {
-        out.arch = Some(if flag & P_TRANSLATED != 0 || cfg!(target_arch = "x86_64") { "Intel" } else { "Apple" });
+        out.arch = Some(if k.flag & P_TRANSLATED != 0 || cfg!(target_arch = "x86_64") { "Intel" } else { "Apple" });
     }
     // SAFETY: RusageV6 is plain old data.
     let mut ri: d::RusageV6 = unsafe { std::mem::zeroed() };

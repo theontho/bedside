@@ -170,9 +170,6 @@ impl<'a> FileQuerySession<'a> {
             if s >= end {
                 break;
             }
-            if s.saturating_add(chunk_secs) <= res.start {
-                continue;
-            }
             match cache.as_deref_mut() {
                 Some(c) => self.fill_chunk_cached(s, res, c),
                 None => self.fill_chunk(s, res),

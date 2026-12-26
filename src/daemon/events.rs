@@ -45,18 +45,21 @@ pub(super) struct Queue {
     bytes: usize,
     /// events lost since the last `resync` went out
     dropped: u64,
+    /// timestamp (ms) of the latest drop, emitted with the `resync` frame
+    dropped_t_ms: i64,
 }
 
 impl Queue {
     pub(super) fn new(view: View) -> Queue {
-        Queue { view, frames: VecDeque::new(), events: 0, bytes: 0, dropped: 0 }
+        Queue { view, frames: VecDeque::new(), events: 0, bytes: 0, dropped: 0, dropped_t_ms: 0 }
     }
 
-    /// Queue a frame of `n` events; past the bounds, drop what waits and
-    /// the frame, and owe a `resync`.
-    pub(super) fn push(&mut self, frame: Rc<Vec<u8>>, n: usize) {
+    /// Queue a frame of `n` events (stamped `t_ms`); past the bounds, drop
+    /// what waits and the frame, and owe a `resync`.
+    pub(super) fn push(&mut self, frame: Rc<Vec<u8>>, n: usize, t_ms: i64) {
         if self.events + n > QUEUE_EVENTS || self.bytes + frame.len() > QUEUE_BYTES {
             self.dropped += (self.events + n) as u64;
+            self.dropped_t_ms = t_ms;
             self.frames.clear();
             self.events = 0;
             self.bytes = 0;
@@ -70,10 +73,10 @@ impl Queue {
     /// Move what waits into `out` while less than `HOLD_OUT` of the
     /// output is unread (`pending`): the `resync` owed first, then the
     /// frames in order.
-    pub(super) fn drain(&mut self, out: &mut Vec<u8>, mut pending: usize, t_ms: i64) {
+    pub(super) fn drain(&mut self, out: &mut Vec<u8>, mut pending: usize) {
         if self.dropped > 0 && pending < HOLD_OUT {
             let before = out.len();
-            resync_frame(out, t_ms, self.dropped);
+            resync_frame(out, self.dropped_t_ms, self.dropped);
             pending += out.len() - before;
             self.dropped = 0;
         }
@@ -88,8 +91,9 @@ impl Queue {
 
     /// Lose `n` events (a pass too large to send): drop what waits, and
     /// owe a `resync`.
-    pub(super) fn lose(&mut self, n: usize) {
+    pub(super) fn lose(&mut self, n: usize, t_ms: i64) {
         self.dropped += (self.events + n) as u64;
+        self.dropped_t_ms = t_ms;
         self.frames.clear();
         self.events = 0;
         self.bytes = 0;
@@ -175,8 +179,8 @@ impl super::Daemon<'_> {
     /// Look at each source that is due and add what changed to `pass`.
     fn look(&mut self, f: &mut Feed, pass: &mut Pass) {
         let now_ns = crate::sys::mono_ns();
-        if f.listeners.is_none() || now_ns.saturating_sub(f.listening_ns) >= LISTENING_EVERY_NS {
-            f.listening_ns = now_ns;
+        if f.listening_ns == 0 || now_ns.saturating_sub(f.listening_ns) >= LISTENING_EVERY_NS {
+            f.listening_ns = now_ns.max(1);
             // command lines only when a subscriber may have them
             let args = self.clients.iter().any(|c| c.events.as_ref().is_some_and(|q| q.view.args));
             match self.listening.collect_with(args, &[]) {
@@ -220,12 +224,12 @@ impl super::Daemon<'_> {
             let pending = c.pending();
             let Some(q) = c.events.as_mut() else { continue };
             if pass.len() > MAX_PER_PASS {
-                q.lose(pass.len());
+                q.lose(pass.len(), t_ms);
             } else if !pass.is_empty() {
                 let f = frames[q.view.index()].get_or_insert_with(|| Rc::new(frame(pass, q.view, t_ms, &mut text)));
-                q.push(f.clone(), pass.len());
+                q.push(f.clone(), pass.len(), t_ms);
             }
-            q.drain(&mut c.out, pending, t_ms);
+            q.drain(&mut c.out, pending);
         }
         super::clear_text_buf(&mut text);
         self.text_buf = text;
@@ -296,28 +300,29 @@ mod tests {
         let mut q = Queue::new(View { args: false });
         let f = Rc::new(vec![0u8; 100]);
         for _ in 0..QUEUE_EVENTS / 4 {
-            q.push(f.clone(), 4);
+            q.push(f.clone(), 4, 5);
         }
         assert_eq!(q.waiting(), (QUEUE_EVENTS, QUEUE_EVENTS / 4 * 100, 0));
-        q.push(f.clone(), 1);
+        q.push(f.clone(), 1, 7);
         assert_eq!(q.waiting(), (0, 0, QUEUE_EVENTS as u64 + 1));
-        q.push(f.clone(), 2);
+        q.push(f.clone(), 2, 10);
         // nothing goes out while the client is behind
         let mut out = Vec::new();
-        q.drain(&mut out, HOLD_OUT, 7);
+        q.drain(&mut out, HOLD_OUT);
         assert!(out.is_empty());
-        q.drain(&mut out, 0, 7);
+        q.drain(&mut out, 0);
         let n = proto::frame_size(&out, usize::MAX).unwrap().unwrap();
         assert_eq!(out[4], resp::EVENTS);
-        let ev = events::parse(&out[5..n]).unwrap().events;
-        assert_eq!(ev.len(), 1);
-        assert_eq!(ev[0].kind, EventKind::Resync { dropped: QUEUE_EVENTS as u64 + 1 });
+        let batch = events::parse(&out[5..n]).unwrap();
+        assert_eq!(batch.t_ms, 7, "resync carries the drop timestamp, not a later drain time");
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].kind, EventKind::Resync { dropped: QUEUE_EVENTS as u64 + 1 });
         // then the frame queued after the overflow
         assert_eq!(&out[n..], &f[..]);
         assert_eq!(q.waiting(), (0, 0, 0));
         // a pass too large to send is lost whole
-        q.push(f, 3);
-        q.lose(MAX_PER_PASS + 1);
+        q.push(f, 3, 20);
+        q.lose(MAX_PER_PASS + 1, 21);
         assert_eq!(q.waiting(), (0, 0, MAX_PER_PASS as u64 + 4));
     }
 }

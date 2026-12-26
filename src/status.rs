@@ -749,7 +749,11 @@ pub fn chunk_stats(path: &str) -> io::Result<()> {
     let data = sys::read_file(path, 256 << 20)?;
     let mut cr = ChunkReader::open(&data)?;
     let slots = cr.slots as usize;
-    let mut col = vec![0i64; slots * 4];
+    let ncols = match cr.kind {
+        store::Kind::Raw => 1,
+        store::Kind::Rollup => store::ROLLUP_COLS,
+    };
+    let mut col = vec![0i64; slots * ncols];
     let mut u = Vec::new();
     let mut total = 0;
     let mut o = String::new();
@@ -790,8 +794,6 @@ pub fn chunk_stats(path: &str) -> io::Result<()> {
     print(&o)
 }
 
-// timeval field types differ between Linux and macOS
-#[allow(clippy::unnecessary_cast)]
 #[cfg(windows)]
 fn rusage_us() -> i64 {
     (crate::win::process_cpu_ns() / 1000) as i64
@@ -1029,5 +1031,19 @@ mod tests {
         assert_eq!(lines[6], "  1m    0 B, 2 y retention (no complete files yet); no budget");
         assert_eq!(lines[7], "  15m   4.0 KiB, ~1.0 KiB/day, 10 y → ~3.6 MiB steady; no budget");
         assert_eq!(lines[8], "  total 10.0 MiB, ~2.0 MiB/day → ~63.6 MiB steady; budget 1.0 GiB, fits");
+    }
+
+    /// COR-082: chunk_stats must handle 5-column rollup chunks without panicking.
+    #[test]
+    fn chunk_stats_handles_five_column_rollup() {
+        let dir = store::TmpDir::new("cstats");
+        let mut s = codec::Scratch::new();
+        let mut w = store::ChunkWriter::new(store::Kind::Rollup, 1_700_000_000, 60, 4);
+        let c = [60i64, 60, MISSING, 60];
+        let v = [100i64, 200, MISSING, 150];
+        w.add_series(&mut s, "cpu", 10, &[&c, &v, &v, &v, &c]).unwrap();
+        let p = dir.0.join("rollup.vch");
+        std::fs::write(&p, w.finish()).unwrap();
+        chunk_stats(p.to_str().unwrap()).unwrap();
     }
 }

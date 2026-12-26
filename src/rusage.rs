@@ -1,6 +1,5 @@
 //! Per-process counters shared by the process list and the macOS helper:
-//! the macOS process table (KERN_PROC_ALL) and proc_pid_rusage. Elsewhere
-//! these read nothing.
+//! the macOS process table (KERN_PROC_ALL) and proc_pid_rusage.
 
 /// One process of the system process table (macOS KERN_PROC_ALL).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -14,7 +13,6 @@ pub struct ProcEntry {
 }
 
 /// `sizeof(struct kinfo_proc)` on macOS LP64 (arm64 and x86_64).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const KINFO_PROC_SIZE: usize = 648;
 
 /// Parse one 648-byte `kinfo_proc` record (macOS LP64, arm64 and x86_64):
@@ -23,7 +21,6 @@ pub(crate) const KINFO_PROC_SIZE: usize = 648;
 /// - `kp_eproc.e_ppid` at 560
 /// - `kp_eproc.e_pgid` at 564
 /// - `kp_eproc.e_tpgid` at 576
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn parse_kinfo_proc(r: &[u8; KINFO_PROC_SIZE]) -> ProcEntry {
     let rd32 = |o: usize| i32::from_le_bytes(r[o..o + 4].try_into().unwrap());
     let sec = i64::from_le_bytes(r[0..8].try_into().unwrap());
@@ -40,33 +37,25 @@ pub(crate) fn parse_kinfo_proc(r: &[u8; KINFO_PROC_SIZE]) -> ProcEntry {
 /// The process table (macOS): one KERN_PROC_ALL snapshot.
 #[derive(Default)]
 pub(crate) struct ProcTable {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS load() fills it
     raw: Vec<u8>,
     pub(crate) procs: Vec<ProcEntry>,
 }
 
 impl ProcTable {
     /// Release the `KERN_PROC_ALL` raw buffer and parsed entries when idle.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn release(&mut self) {
         self.raw = Vec::new();
         self.procs = Vec::new();
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(crate) fn raw_capacity(&self) -> usize {
         self.raw.capacity()
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn load(&mut self) -> bool {
-        false
     }
 
     /// struct kinfo_proc (LP64, arm64 and x86_64): 648 bytes;
     /// kp_proc.p_starttime (timeval) at 0, p_pid at 40, p_comm[17] at 243,
     /// kp_eproc.e_ppid at 560, e_pgid at 564, e_tpgid at 576.
-    #[cfg(target_os = "macos")]
     fn load_raw(&mut self) -> Option<usize> {
         const KP: usize = KINFO_PROC_SIZE;
         let mut mib = [1 as libc::c_int, 14, 0]; // CTL_KERN, KERN_PROC, KERN_PROC_ALL
@@ -97,7 +86,6 @@ impl ProcTable {
         None
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn load(&mut self) -> bool {
         self.procs.clear();
         let Some(len) = self.load_raw() else { return false };
@@ -110,26 +98,19 @@ impl ProcTable {
 
 /// proc_pid_rusage reader (macOS): v6 for energy, v4 before macOS 14.
 pub(crate) struct RusageReader {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     tb_num: u64,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     tb_den: u64,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     v6_ok: bool,
 }
 
 impl RusageReader {
     pub(crate) fn new() -> Self {
-        #[allow(unused_mut)]
         let mut r = RusageReader { tb_num: 1, tb_den: 1, v6_ok: false };
-        #[cfg(target_os = "macos")]
-        {
-            use crate::collect::darwin as d;
-            let mut tb = d::TimebaseInfo::default();
-            if unsafe { d::mach_timebase_info(&mut tb) } == 0 && tb.denom > 0 {
-                r.tb_num = tb.numer as u64;
-                r.tb_den = tb.denom as u64;
-            }
+        use crate::collect::darwin as d;
+        let mut tb = d::TimebaseInfo::default();
+        if unsafe { d::mach_timebase_info(&mut tb) } == 0 && tb.denom > 0 {
+            r.tb_num = tb.numer as u64;
+            r.tb_den = tb.denom as u64;
         }
         r
     }
@@ -137,7 +118,6 @@ impl RusageReader {
     /// One process's rusage as a helper `P` row: user+system CPU in ns, and
     /// energy from ri_energy_nj (v6), else ri_billed_energy (None when
     /// neither is set). None: not readable.
-    #[cfg(target_os = "macos")]
     pub(crate) fn proc_row(&mut self, pid: i32, ri: &mut crate::collect::darwin::RusageV6) -> Option<crate::macos_helper::ProcRow> {
         let v6 = self.raw(pid, ri)?;
         let f = &ri.f;
@@ -155,7 +135,6 @@ impl RusageReader {
     /// proc_pid_rusage of `pid` into `ri`: v6 (Some(true)), else v4 (macOS
     /// before 14 has no v6; v4 lacks ri_energy_nj). Once v6 worked, a
     /// failure means no access: no second call. None: not readable.
-    #[cfg(target_os = "macos")]
     fn raw(&mut self, pid: i32, ri: &mut crate::collect::darwin::RusageV6) -> Option<bool> {
         use crate::collect::darwin as d;
         // SAFETY: ri is larger than any SDK's rusage_info_v6.
@@ -196,7 +175,6 @@ mod tests {
         assert_eq!(parse_kinfo_proc(&raw).tpgid, None);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn live_proc_table_matches_kinfo_and_releases_buffers() {
         let me = std::process::id() as i32;

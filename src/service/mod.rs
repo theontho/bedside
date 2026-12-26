@@ -475,10 +475,6 @@ fn describe(s: &Step) -> String {
     }
 }
 
-fn run_cmd(a: &[String]) -> io::Result<bool> {
-    Ok(Command::new(&a[0]).args(&a[1..]).status()?.success())
-}
-
 fn execute(steps: &[Step]) -> io::Result<()> {
     for s in steps {
         match s {
@@ -511,7 +507,7 @@ fn execute(steps: &[Step]) -> io::Result<()> {
                 println!("wrote {}", p.display());
             }
             Step::Run(a) => {
-                if !run_cmd(a)? {
+                if !Command::new(&a[0]).args(&a[1..]).status()?.success() {
                     crate::elog!("failed: {}", a.join(" "));
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "ServiceCommandFailed"));
                 }
@@ -627,26 +623,19 @@ pub fn run(cfg: &Config, verb: Option<&str>, mut opts: Opts) -> io::Result<()> {
         crate::elog!("--system and --helper are only supported on Windows (on Linux/macOS, bedside service manages the user service)");
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
     }
-    if opts.pawnio {
-        if !opts.helper || verb != "enable" || !cfg!(all(windows, target_arch = "x86_64")) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "--pawnio requires service enable --helper on Windows x64"));
-        }
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        {
-            if crate::win::procs::arch_of(std::process::id()) != Some("x64") {
-                return Err(io::Error::new(io::ErrorKind::Unsupported, "--pawnio requires native x64, not emulation"));
-            }
-            if !opts.dry_run {
-                crate::win_helper::check_install()?;
-            }
-        }
-        println!(
-            "Opting into CPU power for local readers via a separately installed kernel driver. See INSTALL.md for trust and crash risks; no driver will be installed."
-        );
-    }
     if opts.system && opts.helper {
         crate::elog!("--system and --helper cannot be combined");
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
+    }
+    if opts.allow_env && verb != "helper-plist" {
+        crate::elog!("--allow-env only applies to helper-plist");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
+    }
+    if opts.pawnio && (!opts.helper || verb != "enable" || !cfg!(all(windows, target_arch = "x86_64"))) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "--pawnio requires service enable --helper on Windows x64"));
+    }
+    if verb == "status" {
+        return status(&env, cfg, &opts);
     }
     if (opts.system || opts.helper) && verb == "enable" {
         let cwd = std::env::current_dir()?;
@@ -672,12 +661,19 @@ pub fn run(cfg: &Config, verb: Option<&str>, mut opts: Opts) -> io::Result<()> {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, name));
         }
     }
-    if verb == "status" {
-        return status(&env, cfg, &opts);
-    }
-    if opts.allow_env && verb != "helper-plist" {
-        crate::elog!("--allow-env only applies to helper-plist");
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
+    if opts.pawnio {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            if crate::win::procs::arch_of(std::process::id()) != Some("x64") {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "--pawnio requires native x64, not emulation"));
+            }
+            if !opts.dry_run {
+                crate::win_helper::check_install()?;
+            }
+        }
+        println!(
+            "Opting into CPU power for local readers via a separately installed kernel driver. See INSTALL.md for trust and crash risks; no driver will be installed."
+        );
     }
     #[cfg(unix)]
     if verb == "helper-plist" {
@@ -1098,5 +1094,13 @@ SERVICE_NAME: bedside
         let unquoted = "        BINARY_PATH_NAME   : C:\\bin\\bedside.exe win-helper --windows-service\n";
         assert_eq!(parse_sc_binary_path(unquoted).as_deref(), Some(r"C:\bin\bedside.exe"));
         assert_eq!(parse_sc_binary_path("SERVICE_NAME: foo\n"), None);
+    }
+
+    #[test]
+    fn allow_env_is_rejected_for_status() {
+        let cfg = Config::default();
+        let opts = Opts { allow_env: true, ..Opts::default() };
+        assert_eq!(run(&cfg, Some("status"), opts.clone()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(run(&cfg, None, opts).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 }

@@ -155,8 +155,8 @@ impl Proc {
                 let b = c as u8;
                 *dst = if b < 0x20 || b == 0x7f { b'?' } else { b };
             }
-            // SAFETY: all bytes are 7-bit ASCII.
-            self.name = std::str::from_utf8(&buf[..w.len()]).unwrap_or_default().to_string();
+            self.name.clear();
+            self.name.push_str(std::str::from_utf8(&buf[..w.len()]).unwrap_or_default());
             return;
         }
         let raw = String::from_utf16_lossy(w);
@@ -296,14 +296,26 @@ impl Users {
             return uid.to_string();
             #[cfg(unix)]
             {
-                // SAFETY: getpwuid returns NULL or a pointer to a static passwd
-                // whose pw_name is NUL-terminated; it is copied at once.
-                let pw = unsafe { libc::getpwuid(uid) };
-                if pw.is_null() || unsafe { (*pw).pw_name }.is_null() {
-                    return uid.to_string();
+                // SAFETY: zeroed passwd is a valid out-parameter for getpwuid_r.
+                let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+                let mut res: *mut libc::passwd = std::ptr::null_mut();
+                let mut buf = vec![0u8; 1024];
+                loop {
+                    // SAFETY: `pwd`, `buf`, and `res` are valid caller-owned buffers;
+                    // `getpwuid_r` is thread-safe and writes into `buf` only.
+                    let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut res) };
+                    if rc == libc::ERANGE && buf.len() < 65_536 {
+                        buf.resize(buf.len() * 2, 0);
+                        continue;
+                    }
+                    if rc != 0 || res.is_null() || pwd.pw_name.is_null() {
+                        return uid.to_string();
+                    }
+                    // SAFETY: `getpwuid_r` succeeded with non-null `res` and `pw_name`
+                    // pointing to a NUL-terminated string inside `buf`.
+                    let s = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }.to_bytes();
+                    return String::from_utf8_lossy(sys::utf8_prefix(s, 23)).into_owned();
                 }
-                let s = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }.to_bytes();
-                String::from_utf8_lossy(sys::utf8_prefix(s, 23)).into_owned()
             }
         })
     }
@@ -440,8 +452,8 @@ struct ProcMeta {
     name: String,
     user: String,
     args: Option<String>,
-    /// Linux: cached normalized cgroup v2 label (read once per `(pid, start)`).
-    cgroup: Option<String>,
+    /// Linux: `None` if not yet read (`snapshot_top`), `Some(label)` once read per `(pid, start)`.
+    cgroup: Option<Option<String>>,
     /// macOS: cached outermost `.app` bundle name from `KERN_PROCARGS2` exec path.
     bundle: Option<String>,
 }
@@ -814,6 +826,10 @@ mod tests {
         assert_eq!(out.shmem, Some(50 * 1024));
         assert_eq!(out.swap, Some(10 * 1024));
         assert_eq!(out.ctx, Some((7, 3)));
+        // a missing process: nothing
+        let mut missing = Inspect::default();
+        inspect_linux_at(tmp.0.to_str().unwrap(), 4243, &mut missing);
+        assert_eq!(missing, Inspect::default());
     }
 
     #[test]
@@ -1075,7 +1091,7 @@ mod tests {
                 name: "worker".into(),
                 user: "alice".into(),
                 args: Some("worker --run".into()),
-                cgroup: Some("docker:a1b2c3d4e5f6".into()),
+                cgroup: Some(Some("docker:a1b2c3d4e5f6".into())),
                 bundle: None,
             },
         );
@@ -1594,26 +1610,6 @@ mod tests {
         assert_eq!([fd_kind(b"socket:[123]"), fd_kind(b"/dev/null"), fd_kind(b"pipe:[9]"), fd_kind(b"anon_inode:[eventfd]")], [0, 1, 2, 3]);
     }
 
-    #[test]
-    #[cfg(unix)]
-    fn linux_inspector_counts_descriptors_from_a_fake_proc() {
-        let root = crate::store::TmpDir::new("insp");
-        let base = root.0.join("42");
-        sys::mkdirp(base.join("fd")).unwrap();
-        std::fs::write(base.join("status"), "RssAnon:\t 4 kB\nvoluntary_ctxt_switches:\t1\nnonvoluntary_ctxt_switches:\t2\n").unwrap();
-        for (n, t) in [("0", "/dev/null"), ("1", "socket:[1]"), ("2", "socket:[2]"), ("3", "pipe:[3]"), ("4", "anon_inode:[x]")] {
-            std::os::unix::fs::symlink(t, base.join("fd").join(n)).unwrap();
-        }
-        let mut d = Inspect::default();
-        inspect_linux_at(root.0.to_str().unwrap(), 42, &mut d);
-        assert_eq!((d.fds, d.sockets, d.files, d.pipes), (Some(5), 2, 1, 1));
-        assert_eq!((d.anon, d.ctx), (Some(4096), Some((1, 2))));
-        // a missing process: nothing
-        let mut e = Inspect::default();
-        inspect_linux_at(root.0.to_str().unwrap(), 43, &mut e);
-        assert_eq!(e, Inspect::default());
-    }
-
     /// Wall time of the process scan and of a `P` answer on this machine
     /// (cargo test -- --ignored --nocapture windows_proc_costs).
     #[test]
@@ -1686,7 +1682,7 @@ mod tests {
                 name: "svchost".into(),
                 user: "SYSTEM".into(),
                 args: Some(r"C:\Windows\system32\svchost.exe -k LocalService".into()),
-                cgroup: None,
+                cgroup: Some(None),
                 bundle: None,
             },
         );
@@ -1734,8 +1730,8 @@ mod tests {
         drop(f);
         #[cfg(target_os = "macos")]
         {
-            let (_, pid) = kinfo_flag(me).unwrap();
-            assert_eq!(pid, me, "kinfo_proc p_pid offset");
+            let k = kinfo(me).unwrap();
+            assert_eq!(k.pid, me, "kinfo_proc p_pid offset");
             assert_eq!(d.arch, Some(if cfg!(target_arch = "x86_64") { "Intel" } else { "Apple" }));
             assert!(d.idle_wakeups.is_some() && d.footprint.unwrap() > 0);
         }

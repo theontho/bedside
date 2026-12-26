@@ -1,5 +1,22 @@
 use super::*;
 
+/// Rewrite a `key = value` line with `new_val`, preserving its key spelling
+/// and keeping any trailing comment in its original column when it fits.
+fn rewrite_kv_line(l: &toml::Line, new_val: &str) -> String {
+    let comment = &l.text[l.code.len()..];
+    let eq = l.code.find('=').unwrap_or(l.code.len());
+    let mut new = format!("{} = {new_val}", l.code[..eq].trim_end());
+    if !comment.is_empty() {
+        // the comment stays in its column when the value fits
+        let pad = l.code.len().max(new.len() + 1);
+        while new.len() < pad {
+            new.push(' ');
+        }
+        new.push_str(comment);
+    }
+    new
+}
+
 /// `text` with the keys of `[section]` set (Some) or removed (None), every
 /// other line, comment and section kept as it is. A set key keeps its
 /// line, spelling and trailing comment; a missing one is added after the
@@ -33,18 +50,7 @@ pub fn set_keys(text: &str, section: &str, keys: &[(&str, Option<String>)]) -> S
                     }
                     continue;
                 };
-                let comment = &l.text[l.code.len()..];
-                let eq = l.code.find('=').unwrap_or(l.code.len());
-                let mut new = format!("{} = {v}", l.code[..eq].trim_end());
-                if !comment.is_empty() {
-                    // the comment stays in its column when the value fits
-                    let pad = l.code.len().max(new.len() + 1);
-                    while new.len() < pad {
-                        new.push(' ');
-                    }
-                    new.push_str(comment);
-                }
-                out.push(new);
+                out.push(rewrite_kv_line(&l, v));
                 continue;
             }
         }
@@ -300,10 +306,11 @@ pub fn load_storage(path: &std::path::Path) -> io::Result<(Storage, StorageAuto)
     Ok((Storage::of(&cfg), cfg.storage_auto))
 }
 
-/// Rewrite one `[hosts]` entry in `text` to set or clear `disconnected = true`,
-/// keeping every other key, comment and section as written. Returns the new
-/// text and whether a matching `[hosts]` entry was found.
-pub fn set_host_disconnected_text(text: &str, host: &str, disconnected: bool) -> (String, bool) {
+/// Rewrite one `[hosts]` entry in `text` to set (`Some(val_toml)`) or clear
+/// (`None`) a single inline-table `field`, inserting a new field before
+/// `before_key` when present. Keeps every other key, comment and section as
+/// written, upgrading a bare string entry to an inline table when setting.
+fn set_host_field_text(text: &str, host: &str, field: &str, value: Option<&str>, before_key: Option<&str>) -> (String, bool) {
     let mut out: Vec<String> = Vec::new();
     let mut found = false;
     let body = text.strip_suffix('\n').unwrap_or(text);
@@ -313,40 +320,37 @@ pub fn set_host_disconnected_text(text: &str, host: &str, disconnected: bool) ->
             && k == host
         {
             found = true;
-            let comment = &l.text[l.code.len()..];
-            let eq = l.code.find('=').unwrap_or(l.code.len());
-            let lhs = l.code[..eq].trim_end();
             let new_val = if let Some(Ok(items)) = toml::inline_table_raw(v) {
                 let mut pairs: Vec<String> = Vec::new();
-                let mut had_disc = false;
+                let mut had_field = false;
+                let mut insert_pos: Option<usize> = None;
                 for it in items {
-                    if it.key == "disconnected" {
-                        had_disc = true;
-                        if disconnected {
-                            pairs.push(format!("{} = true", it.raw_key));
+                    if it.key == field {
+                        had_field = true;
+                        if let Some(val) = value {
+                            pairs.push(format!("{} = {val}", it.raw_key));
                         }
                     } else {
+                        if before_key == Some(it.key) && insert_pos.is_none() {
+                            insert_pos = Some(pairs.len());
+                        }
                         pairs.push(format!("{} = {}", it.raw_key, it.val));
                     }
                 }
-                if disconnected && !had_disc {
-                    pairs.push("disconnected = true".into());
+                if !had_field && let Some(val) = value {
+                    let entry = format!("{field} = {val}");
+                    match insert_pos {
+                        Some(pos) => pairs.insert(pos, entry),
+                        None => pairs.push(entry),
+                    }
                 }
                 format!("{{ {} }}", pairs.join(", "))
-            } else if disconnected {
-                format!("{{ addr = {}, disconnected = true }}", v.trim())
+            } else if let Some(val) = value {
+                format!("{{ addr = {}, {field} = {val} }}", v.trim())
             } else {
                 v.trim().to_string()
             };
-            let mut new_line = format!("{lhs} = {new_val}");
-            if !comment.is_empty() {
-                let pad = l.code.len().max(new_line.len() + 1);
-                while new_line.len() < pad {
-                    new_line.push(' ');
-                }
-                new_line.push_str(comment);
-            }
-            out.push(new_line);
+            out.push(rewrite_kv_line(&l, &new_val));
             continue;
         }
         out.push(l.text.to_string());
@@ -356,6 +360,13 @@ pub fn set_host_disconnected_text(text: &str, host: &str, disconnected: bool) ->
         result.push('\n');
     }
     (result, found)
+}
+
+/// Rewrite one `[hosts]` entry in `text` to set or clear `disconnected = true`,
+/// keeping every other key, comment and section as written. Returns the new
+/// text and whether a matching `[hosts]` entry was found.
+pub fn set_host_disconnected_text(text: &str, host: &str, disconnected: bool) -> (String, bool) {
+    set_host_field_text(text, host, "disconnected", disconnected.then_some("true"), None)
 }
 
 /// Persist `disconnected` for `[hosts]` entry `host` in `path`, keeping
@@ -401,66 +412,8 @@ pub fn validate_machine(machine: &str) -> Result<String, String> {
 /// to empty. Returns `Ok((new_text, found))`, or `Err` if `machine` is invalid.
 pub fn set_host_machine_text(raw: &str, host_name: &str, machine: &str) -> Result<(String, bool), String> {
     let clean = validate_machine(machine)?;
-    let mut out: Vec<String> = Vec::new();
-    let mut found = false;
-    let body = raw.strip_suffix('\n').unwrap_or(raw);
-    for l in toml::lines(body).filter(|_| !raw.is_empty()) {
-        if l.section == "hosts"
-            && let toml::Kind::Pair(k, v) = l.kind
-            && k == host_name
-        {
-            found = true;
-            let comment = &l.text[l.code.len()..];
-            let eq = l.code.find('=').unwrap_or(l.code.len());
-            let lhs = l.code[..eq].trim_end();
-            let new_val = if let Some(Ok(items)) = toml::inline_table_raw(v) {
-                let mut pairs: Vec<String> = Vec::new();
-                let mut had_machine = false;
-                let mut disc_pos: Option<usize> = None;
-                for it in items {
-                    if it.key == "machine" {
-                        had_machine = true;
-                        if !clean.is_empty() {
-                            pairs.push(format!("{} = \"{clean}\"", it.raw_key));
-                        }
-                    } else {
-                        if it.key == "disconnected" && disc_pos.is_none() {
-                            disc_pos = Some(pairs.len());
-                        }
-                        pairs.push(format!("{} = {}", it.raw_key, it.val));
-                    }
-                }
-                if !clean.is_empty() && !had_machine {
-                    let entry = format!("machine = \"{clean}\"");
-                    match disc_pos {
-                        Some(pos) => pairs.insert(pos, entry),
-                        None => pairs.push(entry),
-                    }
-                }
-                format!("{{ {} }}", pairs.join(", "))
-            } else if !clean.is_empty() {
-                format!("{{ addr = {}, machine = \"{clean}\" }}", v.trim())
-            } else {
-                v.trim().to_string()
-            };
-            let mut new_line = format!("{lhs} = {new_val}");
-            if !comment.is_empty() {
-                let pad = l.code.len().max(new_line.len() + 1);
-                while new_line.len() < pad {
-                    new_line.push(' ');
-                }
-                new_line.push_str(comment);
-            }
-            out.push(new_line);
-            continue;
-        }
-        out.push(l.text.to_string());
-    }
-    let mut result = out.join("\n");
-    if !result.is_empty() {
-        result.push('\n');
-    }
-    Ok((result, found))
+    let val = (!clean.is_empty()).then(|| format!("\"{clean}\""));
+    Ok(set_host_field_text(raw, host_name, "machine", val.as_deref(), Some("disconnected")))
 }
 
 /// Persist `machine` for `[hosts]` entry `host_name` in `path`, keeping

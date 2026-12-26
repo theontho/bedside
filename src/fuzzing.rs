@@ -492,7 +492,7 @@ pub fn sealed_stream(ch: &mut bedside_client::secure::Channel, data: &[u8], ty: 
             2 => {
                 let _ = ch.seal(&plain, &mut rec);
                 let i = k % rec.len();
-                rec[i] ^= 1 << (op & 7);
+                rec[i] ^= 1 << ((k ^ t as usize) & 7);
                 wire.extend_from_slice(&rec);
             }
             3 => wire.extend_from_slice(&plain),
@@ -1077,7 +1077,7 @@ mod seeds {
         let path = dir.0.join(crate::changes::FILE);
         let mut j = crate::changes::Journal::open(Some(path.clone()), BASE);
         j.cursor();
-        j.note(crate::changes::Store::History, BASE - 7200, BASE - 7200, BASE);
+        j.note(BASE - 7200, BASE - 7200, BASE);
         drop(j);
         let file = std::fs::read(&path).expect("journal");
         let mut y = Vec::new();

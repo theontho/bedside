@@ -207,9 +207,6 @@ pub struct DrmClient {
     pub n_cyc: usize,
     /// Resident VRAM (or unified GPU resident memory on `msm`), bytes.
     pub vram: u64,
-    /// Shared GPU memory (`drm-shared-memory`, bytes) for avoiding double-counting
-    /// shared DMA-BUF surfaces when aggregating system-wide `msm` memory.
-    pub shared_mem: u64,
     /// True when fdinfo carried any `vram*`/`local*` (or `memory`) region.
     pub has_vram: bool,
 }
@@ -297,12 +294,6 @@ pub fn parse_fdinfo(text: &str) -> Option<DrmClient> {
                 cyc[n_c] = (name, val);
                 n_c += 1;
             }
-        } else if let Some(region) = k.strip_prefix("shared-") {
-            if region == "memory"
-                && let Some(b) = mem_bytes(v)
-            {
-                c.shared_mem = c.shared_mem.saturating_add(b);
-            }
         } else {
             let (slot, region) = if let Some(r) = k.strip_prefix("resident-") {
                 (0, r)
@@ -373,37 +364,22 @@ pub fn should_relist(n: i64, cached: Option<i64>, listed_ns: u64, now_ns: u64) -
     Some(n) != cached || now_ns.saturating_sub(listed_ns) >= RELIST_S * 1_000_000_000
 }
 
-/// Busy fraction (1.0 = one engine busy all the time) of a client since its
-/// previous reading; `fresh_since`: the client is new and the owner was
-/// scanned at that time (count from zero), else None (baseline only).
-pub fn busy_frac(c: &DrmClient, prev: Option<&DrmPrev>, now_ns: u64, fresh_since: Option<u64>) -> f64 {
-    match prev {
-        Some(p) => {
-            let dt = now_ns.saturating_sub(p.t_ns);
-            let mut f = if dt > 0 { c.busy_ns.saturating_sub(p.busy_ns) as f64 / dt as f64 } else { 0.0 };
-            for &(h, cy, tot) in &c.cyc[..c.n_cyc] {
-                if let Some(&(_, pc, pt)) = p.cyc[..p.n_cyc].iter().find(|x| x.0 == h)
-                    && tot > pt
-                {
-                    f += cy.saturating_sub(pc) as f64 / (tot - pt) as f64;
-                }
-            }
-            f
-        }
-        None => match fresh_since {
-            Some(t) if now_ns > t => c.busy_ns as f64 / (now_ns - t) as f64,
-            _ => 0.0,
-        },
-    }
-}
-
 /// Busy fraction delta between two DRM readings of the same client, or `None`
 /// when either reading lacked usable busy counters or time did not advance.
 pub fn drm_busy_delta(c: &DrmClient, prev: &DrmPrev, now_ns: u64) -> Option<f64> {
     if !c.has_busy || !prev.has_busy || now_ns <= prev.t_ns {
         return None;
     }
-    Some(busy_frac(c, Some(prev), now_ns, None))
+    let dt = now_ns - prev.t_ns;
+    let mut f = c.busy_ns.saturating_sub(prev.busy_ns) as f64 / dt as f64;
+    for &(h, cy, tot) in &c.cyc[..c.n_cyc] {
+        if let Some(&(_, pc, pt)) = prev.cyc[..prev.n_cyc].iter().find(|x| x.0 == h)
+            && tot > pt
+        {
+            f += cy.saturating_sub(pc) as f64 / (tot - pt) as f64;
+        }
+    }
+    Some(f)
 }
 
 // ---------------------------------------------------------------- Linux DRM
@@ -455,17 +431,7 @@ mod linux {
         (unsafe { libc::stat(p, &mut st) } == 0).then_some((st.st_size, st.st_uid))
     }
 
-    #[cfg(test)]
     pub(super) fn fd_count_at(root: &str, pid: i32) -> Option<i64> {
-        fd_count_at_impl(root, pid)
-    }
-
-    #[cfg(not(test))]
-    fn fd_count_at(root: &str, pid: i32) -> Option<i64> {
-        fd_count_at_impl(root, pid)
-    }
-
-    fn fd_count_at_impl(root: &str, pid: i32) -> Option<i64> {
         if root == "/proc" {
             return fd_count(pid);
         }
@@ -678,7 +644,8 @@ mod linux {
     pub struct MsmGpuSample {
         /// Hardware GPU busy % (`drm-engine-gpu` ns delta / wall dt), `None` on baseline or when no clients are readable.
         pub util_pct: Option<f64>,
-        /// Resident GPU memory in bytes (deduplicated across clients, accounting for shared DMA-BUF surfaces).
+        /// Resident GPU memory in bytes summed across deduplicated `msm` DRM clients
+        /// (may overcount buffers shared across multiple readable clients).
         pub mem_bytes: Option<u64>,
         /// Number of distinct `msm` DRM clients observed.
         pub clients: usize,
@@ -989,7 +956,6 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         assert_eq!(c.busy_ns, 192_904_927);
         assert!(c.has_vram);
         assert_eq!(c.vram, 126_800 << 10);
-        assert_eq!(c.shared_mem, 37_632 << 10);
         assert_ne!(c.key, 0);
     }
 

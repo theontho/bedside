@@ -301,8 +301,7 @@ pub(super) fn export_rows(
     let ExportPlan { start, end, step, ref names, ref query_names, has_wall } = *plan;
     let query_names: Vec<&str> = query_names.iter().map(String::as_str).collect();
     let n_export = names.len();
-    let all_names = src.names.clone();
-    let wall_plan = has_wall.then(|| energy::WallPlan::new(&all_names, |nm| query_names.iter().position(|&q| q == nm), params));
+    let wall_plan = has_wall.then(|| energy::WallPlan::new(&src.names, |nm| query_names.iter().position(|&q| q == nm), params));
     let csv = format == Format::Csv;
 
     let mut out: Vec<u8> = Vec::with_capacity(128 * 1024);
@@ -336,7 +335,7 @@ pub(super) fn export_rows(
             );
             for (i, n) in names.iter().enumerate() {
                 let sep = if i > 0 { "," } else { "" };
-                let _ = write!(out, "{sep}{{\"name\":{},\"unit\":{}}}", json::quote(n), json::quote(unit_suffix(unit_of(n))));
+                let _ = write!(out, "{sep}{{\"name\":{},\"unit\":{}}}", json::quote(n), json::quote(unit_suffix(n)));
             }
             out.extend_from_slice(b"],\"rows\":[");
         }
@@ -470,7 +469,7 @@ pub(super) fn prometheus(src: &mut Source, metrics: Option<&str>, with_wall: boo
     let query_names: Vec<&str> = plan.query_names.iter().map(String::as_str).collect();
     // (bucket, value) of each series' newest sample
     let mut last: Vec<Option<(i64, i32, u32)>> = vec![None; query_names.len()];
-    query_time_sliced(src, &query_names, start, end, step, |f| {
+    query_time_sliced_ref(src, &query_names, start, end, step, |f| {
         for (l, s) in last.iter_mut().zip(&f.series) {
             if let Some((i, b)) = s.buckets.iter().enumerate().rev().find(|(_, b)| b.n > 0) {
                 *l = Some((f.start + i as i64 * f.step as i64, b.avg, s.scale.max(1)));
@@ -487,7 +486,7 @@ pub(super) fn prometheus(src: &mut Source, metrics: Option<&str>, with_wall: boo
     o.extend_from_slice(b"# HELP bedside_series The newest value of a series bedside records (docs/PROTOCOL.md lists them).\n# TYPE bedside_series gauge\n");
     for (n, l) in plan.names.iter().zip(&last) {
         let Some((_, v, scale)) = *l else { continue };
-        let _ = write!(o, "bedside_series{{host=\"{host}\",series=\"{}\",unit=\"{}\"}} ", esc(n), esc(unit_suffix(unit_of(n))));
+        let _ = write!(o, "bedside_series{{host=\"{host}\",series=\"{}\",unit=\"{}\"}} ", esc(n), esc(unit_suffix(n)));
         push_scaled(&mut o, v, scale);
         o.push(b'\n');
     }
