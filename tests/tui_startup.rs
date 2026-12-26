@@ -105,7 +105,7 @@ fn first_data(dir: &Path, sock: &Path) -> (Option<Duration>, String) {
     drop(slave);
     let mut f = std::fs::File::from(master);
     let mut out = Vec::new();
-    let mut buf = [0u8; 65536];
+    let mut buf = vec![0u8; 65536];
     let until = t0 + Duration::from_secs(10);
     let mut found = None;
     while Instant::now() < until {
@@ -187,7 +187,7 @@ impl Tui {
     /// Read for `ms`, or until `done` says so.
     fn read(&mut self, ms: u64, done: impl Fn(&Tui) -> bool) -> bool {
         let until = Instant::now() + Duration::from_millis(ms);
-        let mut buf = [0u8; 65536];
+        let mut buf = vec![0u8; 65536];
         while Instant::now() < until {
             let mut pfd = libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd.

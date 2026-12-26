@@ -1020,7 +1020,7 @@ mod win_tests {
         });
         let slots = Arc::new(Mutex::new(ClientSlots::default()));
         assert!(slots.lock().unwrap().try_acquire("idle-user"));
-        let (st_srv, sl_srv, stop_srv) = (state.clone(), slots.clone(), stop.clone());
+        let (st_srv, sl_srv, stop_srv) = (state, slots.clone(), stop);
         let srv = std::thread::spawn(move || {
             let ev = make_event().unwrap();
             let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, h_event: ev.0 };

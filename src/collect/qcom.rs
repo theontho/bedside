@@ -225,7 +225,7 @@ fn read_direct_cdsp(f: &File) -> Option<u64> {
 
 fn read_direct_gem(f: &mut File) -> Option<u64> {
     f.seek(SeekFrom::Start(0)).ok()?;
-    let mut chunk = [0u8; 65536];
+    let mut chunk = [0u8; 16384];
     let mut tail = Vec::with_capacity(2048);
     let mut total = 0usize;
     loop {

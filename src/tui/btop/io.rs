@@ -1,6 +1,7 @@
 //! The disks and network boxes.
 
 use super::*;
+use crate::tui::SBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiskKind {
@@ -24,7 +25,7 @@ struct DiskEnt<'a> {
     /// swap: pages in and out a second
     paging: Option<(f64, f64)>,
     /// F-13: compact storage/SMART health badge (`(text, warn)`)
-    health: Option<(String, bool)>,
+    health: Option<(SBuf<32>, bool)>,
 }
 
 impl<'a> DiskEnt<'a> {
@@ -89,12 +90,12 @@ fn smart_dev_key(dev: &str) -> &str {
     dev
 }
 
-fn dev_health_badge(st: &State, devs: &[&str]) -> Option<(String, bool)> {
+fn dev_health_badge(st: &State, devs: &[&str]) -> Option<(SBuf<32>, bool)> {
     let d = &st.dir;
     let mut saw_ok = false;
     let mut max_wear: Option<f64> = None;
     let mut any_err = false;
-    let mut md_warn: Option<(String, bool)> = None;
+    let mut md_warn: Option<(SBuf<32>, bool)> = None;
 
     for &raw_dev in devs {
         if raw_dev.is_empty() {
@@ -103,14 +104,14 @@ fn dev_health_badge(st: &State, devs: &[&str]) -> Option<(String, bool)> {
         if let Some(md_info) = st.info.get2("md.", raw_dev) {
             let warn = !md_info.ends_with("clean") && md_info != "clean";
             if warn || md_warn.is_none() {
-                md_warn = Some((sf!(24, "md {}", md_info).to_string(), warn));
+                md_warn = Some((sf!(32, "md {}", md_info), warn));
             }
         }
         let k = smart_dev_key(raw_dev);
         let h_val = d.get(&sf!(96, "d.{k}.health")).or_else(|| d.get(&sf!(96, "d.{raw_dev}.health")));
         let s_info = st.info.get2("smart.", k).or_else(|| st.info.get2("smart.", raw_dev));
         if h_val.is_some_and(|v| v > 0.0) || s_info.is_some_and(|v| v.starts_with("warn")) {
-            return Some(("SMART WARN".into(), true));
+            return Some((sf!(32, "SMART WARN"), true));
         }
         if d.get(&sf!(96, "d.{k}.err")).or_else(|| d.get(&sf!(96, "d.{raw_dev}.err"))).is_some_and(|v| v > 0.0) {
             any_err = true;
@@ -124,34 +125,34 @@ fn dev_health_badge(st: &State, devs: &[&str]) -> Option<(String, bool)> {
         }
     }
     if any_err {
-        return Some((max_wear.map_or_else(|| "SMART err".into(), |w| format!("{w:.0}%w !err")), true));
+        return Some((max_wear.map_or_else(|| sf!(32, "SMART err"), |w| sf!(32, "{w:.0}%w !err")), true));
     }
     if let Some((_, true)) = &md_warn {
         return md_warn;
     }
     if let Some(w) = max_wear {
         let warn = w >= 90.0;
-        return Some((if warn { format!("{w:.0}%w!") } else { format!("ok {w:.0}%w") }, warn));
+        return Some((if warn { sf!(32, "{w:.0}%w!") } else { sf!(32, "ok {w:.0}%w") }, warn));
     }
     if md_warn.is_some() {
         return md_warn;
     }
-    saw_ok.then(|| ("ok".into(), false))
+    saw_ok.then(|| (sf!(32, "ok"), false))
 }
 
-fn fs_health_badge(st: &State, label: &str, devs: &[&str]) -> Option<(String, bool)> {
+fn fs_health_badge(st: &State, label: &str, devs: &[&str]) -> Option<(SBuf<32>, bool)> {
     let zstate = st.info.get2("zfs.", label);
     if let Some(zs) = zstate
         && zs != "ONLINE"
     {
-        return Some((format!("ZFS {zs}"), true));
+        return Some((sf!(32, "ZFS {zs}"), true));
     }
     let dev_badge = dev_health_badge(st, devs);
     if let Some((_, true)) = &dev_badge {
         return dev_badge;
     }
     if let Some(zs) = zstate {
-        return Some((format!("ZFS {zs}"), false));
+        return Some((sf!(32, "ZFS {zs}"), false));
     }
     dev_badge
 }
@@ -434,7 +435,7 @@ fn io_line(st: &State, s: &mut Screen, box_r: Rect, g: Reg, x0: usize, e: &DiskE
     let cx = g.cx;
     let w = g.r.w;
     let tail = if rates {
-        let u = e.util.map_or(sf!(8, ""), |v| sf!(8, "{v:3.0}%"));
+        let u = e.util.map_or_else(|| sf!(8, ""), |v| sf!(8, "{v:3.0}%"));
         sf!(48, "▼{} ▲{} {u}", cx.human(e.rd * 1024.0, ""), cx.human(e.wr * 1024.0, ""))
     } else {
         sf!(48, "")
@@ -493,7 +494,7 @@ fn disk_io_graphs(st: &State, s: &mut Screen, box_r: Rect, in_: Reg, disks: &[&s
         let rd = d.get(&sf!(96, "d.{dev}.r")).unwrap_or(0.0) * 1024.0;
         let wr = d.get(&sf!(96, "d.{dev}.w")).unwrap_or(0.0) * 1024.0;
         let util = d.get(&sf!(96, "d.{dev}.u"));
-        let u_s = util.map_or(sf!(8, ""), |u| sf!(8, " {u:.0}%"));
+        let u_s = util.map_or_else(|| sf!(8, ""), |u| sf!(8, " {u:.0}%"));
         let rates = sf!(64, " ▲{} ▼{}{u_s}", cx.rate(rd), cx.rate(wr));
         let lw = ulen(&lbl).min(g.r.w.saturating_sub(ulen(&rates) + 1));
         g.text(s, 0, 0, cut(&lbl, lw), cx.title_st());
@@ -524,6 +525,136 @@ fn disk_io_graphs(st: &State, s: &mut Screen, box_r: Rect, in_: Reg, disks: &[&s
             graph::draw_crosshair(s, g.r.x, g.r.y + 1, gh, col, cx.th.hi_fg, cx.o.graph_symbol);
             let util_src = track(st, &sf!(96, "d.{dev}.u"));
             draw_disk_io_hover(st, cx, s, box_r, g.r.w, col, &lbl, &rd_src, &wr_src, &util_src, hits, graphs);
+        }
+    }
+}
+
+fn draw_net_border_tags(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, best: &str, pinned: bool, hits: &mut Hits) {
+    let col = cx.th.net_box;
+    let d = &st.dir;
+    // title: "┐192.168.1.5┌" after the name; right: "┐sync┌┐en0┌"
+    let mut x = 2 + tag_width(&[("⁴", PLAIN), ("net", PLAIN)]);
+    let ip = if best.is_empty() || cx.privacy > 0 { "" } else { st.info.get2("addr.", best).unwrap_or("") };
+    x += tag(cx, s, r, x, 0, col, &[(ip, cx.title_st())], false);
+    let mut end = r.w - 1;
+    if cx.privacy < 2 && !best.is_empty() {
+        let if_st = if pinned { cx.hi_st() } else { cx.title_st() };
+        let tw = tag_r(cx, s, r, end, 0, col, &[(best, if_st)], false);
+        if tw > 0 {
+            hits.add(r.x + end - tw, r.y, tw, 1, Act::Key(b'i'));
+            end = end.saturating_sub(tw);
+        }
+    }
+    let sync_st = if st.net_sync { cx.title_st() } else { cx.inactive() };
+    if end > x + 8 {
+        let tw = tag_r(cx, s, r, end, 0, col, &[("s", cx.hi_st()), ("ync", sync_st)], false);
+        if tw > 0 {
+            hits.add(r.x + end - tw, r.y, tw, 1, Act::Key(b's'));
+        }
+    }
+
+    let mut ts_w = 0;
+    if let Some((ts_rx, ts_tx)) = st.vpn_rates()
+        && !cx.bare
+    {
+        let tl = sf!(80, "{} ▼{} ▲{}", crate::tui::vpn_label(cx.privacy), cx.rate(ts_rx), cx.rate(ts_tx));
+        ts_w = tag_r(cx, s, r, r.w - 1, r.h - 1, col, &[(&tl, cx.gtext())], true);
+    }
+    // Wi-Fi PHY on the bottom border when the shown interface is Wi-Fi:
+    // "-54dBm snr 38 · 866Mb/s", the signal coloured by quality
+    if !cx.bare
+        && st.iface_kind(best) == "wifi"
+        && let Some(rssi) = d.get("wifi.rssi")
+    {
+        let sig = sf!(24, "{rssi:.0}dBm");
+        let sig_st = if rssi >= -60.0 {
+            st_(cx.th.cpu.s)
+        } else if rssi >= -70.0 {
+            st_(cx.th.cpu.m)
+        } else {
+            cx.warn_st()
+        };
+        let mut rest = SBuf::<64>::new();
+        if let Some(n) = d.get("wifi.noise") {
+            let _ = write!(rest, " snr {:.0}", rssi - n);
+        }
+        if let Some(rate) = d.get("wifi.rate").filter(|&x| x > 0.0) {
+            let _ = write!(rest, " · {:.0}Mb/s", rate);
+        }
+        if let Some(cca) = d.get("wifi.cca") {
+            let _ = write!(rest, " · cca {cca:.0}%");
+        }
+        if let Some(ch) = st.info.get("wifi.channel").filter(|s| !s.is_empty() && cx.privacy < 2) {
+            let _ = write!(rest, " · {ch}");
+        }
+        let parts = [(&*sig, sig_st), (&*rest, cx.gtext())];
+        if 2 + tag_width(&parts) + ts_w + 1 < r.w {
+            tag(cx, s, r, 2, r.h - 1, col, &parts, true);
+        } else {
+            // Fall back to RSSI + SNR + rate (without channel/cca) before dropping to RSSI alone.
+            let mut short = SBuf::<40>::new();
+            if let Some(n) = d.get("wifi.noise") {
+                let _ = write!(short, " snr {:.0}", rssi - n);
+            }
+            if let Some(rate) = d.get("wifi.rate").filter(|&x| x > 0.0) {
+                let _ = write!(short, " · {:.0}Mb/s", rate);
+            }
+            let sparts = [(&*sig, sig_st), (&*short, cx.gtext())];
+            if 2 + tag_width(&sparts) + ts_w + 1 < r.w {
+                tag(cx, s, r, 2, r.h - 1, col, &sparts, true);
+            } else if 2 + tag_width(&parts[..1]) + ts_w + 1 < r.w {
+                tag(cx, s, r, 2, r.h - 1, col, &parts[..1], true);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_net_rates(
+    cx: &Ctx,
+    s: &mut Screen,
+    graph_in: Reg,
+    side: bool,
+    gw: usize,
+    ib_w: usize,
+    gh_total: usize,
+    info_rows: usize,
+    rx: f64,
+    tx: f64,
+    rx_max: f64,
+    tx_max: f64,
+    rx_tot: Option<f64>,
+    tx_tot: Option<f64>,
+    zoomed: bool,
+) {
+    let th = cx.th;
+    if side {
+        // "▼ 5.97 KiB/s (0.05 Mbps)" / "▼ Top: …" / "▼ Total: …", then ▲
+        let per = if graph_in.r.h >= 10 {
+            3
+        } else if graph_in.r.h >= 8 {
+            2
+        } else {
+            1
+        };
+        let gap = usize::from(graph_in.r.h >= 2 * per + 3);
+        let bh = 2 * per + gap + 2;
+        let br = Rect { x: graph_in.r.x + gw, y: graph_in.r.y + graph_in.r.h.saturating_sub(bh) / 2, w: ib_w, h: bh.min(graph_in.r.h) };
+        frame(cx, s, br, th.div_line);
+        tag(cx, s, br, 2, 0, th.div_line, &[("download", cx.title_st())], false);
+        tag(cx, s, br, 2, br.h - 1, th.div_line, &[("upload", cx.title_st())], true);
+        let g = cx.reg(br).sub(1, 1, br.w - 2, br.h.saturating_sub(2));
+        net_info(s, g, 0, per, "▼", th.download.e, rx, rx_max, rx_tot, zoomed);
+        net_info(s, g, per + gap, per, "▲", th.upload.e, tx, tx_max, tx_tot, zoomed);
+    } else if info_rows > 0 {
+        let y0 = gh_total;
+        graph_in.text(s, 0, y0, &sf!(96, "▼ {}  ▲ {}", cx.rate(rx), cx.rate(tx)), PLAIN);
+        if info_rows > 1 {
+            let t2 = match rx_tot {
+                Some(rt) => sf!(96, "Total ▼ {} ▲ {}", cx.mib(rt), cx.mib(tx_tot.unwrap_or(0.0))),
+                None => sf!(96, "Top ▼ {} ▲ {}", cx.rate(rx_max), cx.rate(tx_max)),
+            };
+            graph_in.text(s, 0, y0 + 1, &t2, PLAIN);
         }
     }
 }
@@ -560,85 +691,8 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, solo: bool,
             }
         }
     }
-    // title: "┐192.168.1.5┌" after the name; right: "┐sync┌┐en0┌"
-    {
-        let mut x = 2 + tag_width(&[("⁴", PLAIN), ("net", PLAIN)]);
-        let ip = if best.is_empty() || cx.privacy > 0 { "" } else { st.info.get2("addr.", best).unwrap_or("") };
-        x += tag(cx, s, r, x, 0, col, &[(ip, cx.title_st())], false);
-        let mut end = r.w - 1;
-        if cx.privacy < 2 && !best.is_empty() {
-            let if_st = if pinned.is_some() { cx.hi_st() } else { cx.title_st() };
-            let tw = tag_r(cx, s, r, end, 0, col, &[(best, if_st)], false);
-            if tw > 0 {
-                hits.add(r.x + end - tw, r.y, tw, 1, Act::Key(b'i'));
-                end = end.saturating_sub(tw);
-            }
-        }
-        let sync_st = if st.net_sync { cx.title_st() } else { cx.inactive() };
-        if end > x + 8 {
-            let tw = tag_r(cx, s, r, end, 0, col, &[("s", cx.hi_st()), ("ync", sync_st)], false);
-            if tw > 0 {
-                hits.add(r.x + end - tw, r.y, tw, 1, Act::Key(b's'));
-            }
-        }
-    }
-    {
-        let mut ts_w = 0;
-        if let Some((ts_rx, ts_tx)) = st.vpn_rates()
-            && !cx.bare
-        {
-            let tl = sf!(80, "{} ▼{} ▲{}", crate::tui::vpn_label(cx.privacy), cx.rate(ts_rx), cx.rate(ts_tx));
-            ts_w = tag_r(cx, s, r, r.w - 1, r.h - 1, col, &[(&tl, cx.gtext())], true);
-        }
-        // Wi-Fi PHY on the bottom border when the shown interface is Wi-Fi:
-        // "-54dBm snr 38 · 866Mb/s", the signal coloured by quality
-        if !cx.bare
-            && st.iface_kind(best) == "wifi"
-            && let Some(rssi) = d.get("wifi.rssi")
-        {
-            let sig = sf!(24, "{rssi:.0}dBm");
-            let sig_st = if rssi >= -60.0 {
-                st_(cx.th.cpu.s)
-            } else if rssi >= -70.0 {
-                st_(cx.th.cpu.m)
-            } else {
-                cx.warn_st()
-            };
-            let mut rest = crate::tui::SBuf::<64>::new();
-            if let Some(n) = d.get("wifi.noise") {
-                let _ = write!(rest, " snr {:.0}", rssi - n);
-            }
-            if let Some(rate) = d.get("wifi.rate").filter(|&x| x > 0.0) {
-                let _ = write!(rest, " · {:.0}Mb/s", rate);
-            }
-            if let Some(cca) = d.get("wifi.cca") {
-                let _ = write!(rest, " · cca {cca:.0}%");
-            }
-            if let Some(ch) = st.info.get("wifi.channel").filter(|s| !s.is_empty() && cx.privacy < 2) {
-                let _ = write!(rest, " · {ch}");
-            }
-            let parts = [(&*sig, sig_st), (&*rest, cx.gtext())];
-            let full_w = tag_width(&parts);
-            if 2 + full_w + ts_w + 1 < r.w {
-                tag(cx, s, r, 2, r.h - 1, col, &parts, true);
-            } else {
-                // Fall back to RSSI + SNR + rate (without channel/cca) before dropping to RSSI alone.
-                let mut short = crate::tui::SBuf::<40>::new();
-                if let Some(n) = d.get("wifi.noise") {
-                    let _ = write!(short, " snr {:.0}", rssi - n);
-                }
-                if let Some(rate) = d.get("wifi.rate").filter(|&x| x > 0.0) {
-                    let _ = write!(short, " · {:.0}Mb/s", rate);
-                }
-                let sparts = [(&*sig, sig_st), (&*short, cx.gtext())];
-                if 2 + tag_width(&sparts) + ts_w + 1 < r.w {
-                    tag(cx, s, r, 2, r.h - 1, col, &sparts, true);
-                } else if 2 + tag_width(&parts[..1]) + ts_w + 1 < r.w {
-                    tag(cx, s, r, 2, r.h - 1, col, &parts[..1], true);
-                }
-            }
-        }
-    }
+    draw_net_border_tags(st, cx, s, r, best, pinned.is_some(), hits);
+
     let der = st.derive(&|n| d.get(n));
     let zoomed = st.zoomed();
     let z = &st.z;
@@ -654,14 +708,11 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, solo: bool,
         Some(o) => o,
         None => &tx_all,
     };
-    // In full-screen solo `⁴net`, reserve the bottom section for a clickable
-    // per-interface breakdown table.
+    // In full-screen solo `⁴net`, reserve the bottom section for a clickable per-interface breakdown table.
     let ifaces = if solo { st.net_ifaces() } else { Vec::new() };
     let solo_tbl_h = if solo && !cx.bare && !ifaces.is_empty() && in_.r.w >= 48 && in_.r.h >= 14 { (ifaces.len() + 2).min((in_.r.h / 3).max(3)) } else { 0 };
     let graph_in = in_.sub(0, 0, in_.r.w, in_.r.h.saturating_sub(solo_tbl_h));
 
-    // rates box on the right when there is room, else two lines below
-    // (skipped in bare mobile mode where inner frames lack side borders)
     let ib_w = 27;
     let side = !cx.bare && graph_in.r.w >= ib_w + 20 && graph_in.r.h >= 6;
     let info_rows = if side { 0 } else { graph_in.r.h.saturating_sub(2).min(2) };
@@ -681,7 +732,6 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, solo: bool,
     }
     graph_in.graph_at(s, 0, 0, gw, up_h, rx_src, graph::Opts { top: rtop, dir: graph::Dir::Up, grad: th.download, ..graph::Opts::default() });
     graph_in.graph_at(s, 0, up_h, gw, dn_h, tx_src, graph::Opts { top: ttop, dir: graph::Dir::Down, grad: th.upload, ..graph::Opts::default() });
-    // scale labels: top-left and bottom-left
     if gw > 8 {
         graph_in.text(s, 0, 0, &cx.human(rtop, ""), cx.gtext());
         if dn_h > 0 {
@@ -695,35 +745,7 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, solo: bool,
     }
     let rx = pinned.map_or_else(|| der.rx.unwrap_or(0.0), |ifn| d.get(&sf!(96, "n.{ifn}.rx")).unwrap_or(0.0) * 1024.0);
     let tx = pinned.map_or_else(|| der.tx.unwrap_or(0.0), |ifn| d.get(&sf!(96, "n.{ifn}.tx")).unwrap_or(0.0) * 1024.0);
-    if side {
-        // "▼ 5.97 KiB/s (0.05 Mbps)" / "▼ Top: …" / "▼ Total: …", then ▲
-        let per = if graph_in.r.h >= 10 {
-            3
-        } else if graph_in.r.h >= 8 {
-            2
-        } else {
-            1
-        };
-        let gap = usize::from(graph_in.r.h >= 2 * per + 3);
-        let bh = 2 * per + gap + 2;
-        let br = Rect { x: graph_in.r.x + gw, y: graph_in.r.y + graph_in.r.h.saturating_sub(bh) / 2, w: ib_w, h: bh.min(graph_in.r.h) };
-        frame(cx, s, br, th.div_line);
-        tag(cx, s, br, 2, 0, th.div_line, &[("download", cx.title_st())], false);
-        tag(cx, s, br, 2, br.h - 1, th.div_line, &[("upload", cx.title_st())], true);
-        let g = cx.reg(br).sub(1, 1, br.w - 2, br.h.saturating_sub(2));
-        net_info(s, g, 0, per, "▼", th.download.e, rx, rx_max, rx_tot, zoomed);
-        net_info(s, g, per + gap, per, "▲", th.upload.e, tx, tx_max, tx_tot, zoomed);
-    } else if info_rows > 0 {
-        let y0 = gh_total;
-        graph_in.text(s, 0, y0, &sf!(96, "▼ {}  ▲ {}", cx.rate(rx), cx.rate(tx)), PLAIN);
-        if info_rows > 1 {
-            let t2 = match rx_tot {
-                Some(rt) => sf!(96, "Total ▼ {} ▲ {}", cx.mib(rt), cx.mib(tx_tot.unwrap_or(0.0))),
-                None => sf!(96, "Top ▼ {} ▲ {}", cx.rate(rx_max), cx.rate(tx_max)),
-            };
-            graph_in.text(s, 0, y0 + 1, &t2, PLAIN);
-        }
-    }
+    draw_net_rates(cx, s, graph_in, side, gw, ib_w, gh_total, info_rows, rx, tx, rx_max, tx_max, rx_tot, tx_tot, zoomed);
     if solo_tbl_h > 0 {
         let tbl = in_.sub(0, in_.r.h - solo_tbl_h, in_.r.w, solo_tbl_h);
         draw_solo_net_ifaces(st, cx, s, tbl, &ifaces, pinned, hits);

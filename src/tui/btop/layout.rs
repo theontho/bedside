@@ -148,7 +148,7 @@ impl Opts {
             if !av[i] {
                 continue;
             }
-            vis[i] = self.show[i].unwrap_or(btheme::panel_default(i));
+            vis[i] = self.show[i].unwrap_or_else(|| btheme::panel_default(i));
         }
         if !vis.iter().any(|&v| v) {
             vis[BOX_CPU] = true;

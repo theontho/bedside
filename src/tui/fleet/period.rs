@@ -288,11 +288,14 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
                 Some(v) => (sf!(24, "{}", watts_est_str(v, r.watts_est)), Style::PLAIN),
                 None => (wait(PEND_ENERGY), Style::PLAIN),
             },
-            PCol::Hours => (r.hours.map_or(wait(PEND_ENERGY), |v| if v < 10.0 { sf!(24, "{v:.1}h") } else { sf!(24, "{v:.0}h") }), cx.gtext()),
+            PCol::Hours => (r.hours.map_or_else(|| wait(PEND_ENERGY), |v| if v < 10.0 { sf!(24, "{v:.1}h") } else { sf!(24, "{v:.0}h") }), cx.gtext()),
             PCol::Cost => (
-                r.cost.map_or(if r.kwh.is_some() { sf!(24, "-") } else { wait(PEND_ENERGY) }, |v| {
-                    if r.watts_est { sf!(24, "≈{}", cur_str(&r.cur, v)) } else { cur_str(&r.cur, v) }
-                }),
+                r.cost.map_or_else(
+                    || if r.kwh.is_some() { sf!(24, "-") } else { wait(PEND_ENERGY) },
+                    |v| {
+                        if r.watts_est { sf!(24, "≈{}", cur_str(&r.cur, v)) } else { cur_str(&r.cur, v) }
+                    },
+                ),
                 Style::PLAIN,
             ),
         };

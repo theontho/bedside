@@ -615,7 +615,7 @@ impl<'a> Daemon<'a> {
         let ret = [t.raw.retention, t.m1.retention, t.m15.retention];
         let (bud, marks) = (self.db.budgets, self.storage_conf.1);
         let d = |s: i64| s.div_euclid(86400);
-        let b = |x: Option<u64>| x.map_or("off".to_string(), budget::fmt_size);
+        let b = |x: Option<u64>| x.map_or_else(|| "off".to_string(), budget::fmt_size);
         let a = |auto: bool| if auto && cfg!(feature = "storage") { " (auto)" } else { "" };
         Ok(format!(
             "reloaded {}: retention raw {} d{}, 1m {} d{}, 15m {} d{}; budget raw {}, 1m {}, 15m {}, total {}{}",

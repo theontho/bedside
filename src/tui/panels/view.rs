@@ -172,7 +172,7 @@ impl PanelState {
         if let Some(pid) = self.selected_pid
             && !self.view_pids.is_empty()
         {
-            let cur = self.view_pids.iter().position(|&p| p == pid).unwrap_or(self.scroll.min(self.view_pids.len() - 1));
+            let cur = self.view_pids.iter().position(|&p| p == pid).unwrap_or_else(|| self.scroll.min(self.view_pids.len() - 1));
             let next = (cur as isize + n).clamp(0, (self.view_pids.len() - 1) as isize) as usize;
             self.selected_pid = Some(self.view_pids[next]);
             if next < self.scroll {

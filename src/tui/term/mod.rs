@@ -103,7 +103,7 @@ pub fn set_low_color(on: bool) {
 /// 24-bit colour: there it is the default unless COLORTERM says otherwise.
 pub fn detect_truecolor() -> bool {
     match std::env::var("COLORTERM").as_deref() {
-        Ok("truecolor") | Ok("24bit") => true,
+        Ok("truecolor" | "24bit") => true,
         Ok(v) if !v.is_empty() => false,
         _ => crate::sys::IS_WINDOWS,
     }

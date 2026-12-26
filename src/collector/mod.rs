@@ -148,7 +148,7 @@ pub fn targets(cfg: &Config) -> Vec<Target> {
                 Via::Addr { addr: o.addr.clone(), token }
             }
             _ => match entry {
-                Some(h) => Via::Addr { addr: h.addr.clone(), token: over.filter(|o| !o.token.is_empty()).map_or(h.token.clone(), |o| o.token.clone()) },
+                Some(h) => Via::Addr { addr: h.addr.clone(), token: over.filter(|o| !o.token.is_empty()).map_or_else(|| h.token.clone(), |o| o.token.clone()) },
                 None => Via::Addr { addr: name.clone(), token: over.map(|o| o.token.clone()).unwrap_or_default() },
             },
         };

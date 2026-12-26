@@ -429,198 +429,201 @@ fn more_gpus(st: &State) -> crate::tui::SBuf<16> {
 }
 
 /// `with_gpu`: the GPU rows, detail lines and the mirrored GPU graph are
-/// drawn here (false when the dedicated GPU box is on).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: bool, with_gpu: bool, solo: bool, hits: &mut Hits, graphs: &mut GraphZones) {
+fn draw_cpu_border_tags(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, col: Ink, graph_w: usize, with_gpu: bool, hits: &mut Hits) {
     let d = &st.dir;
     let th = cx.th;
-    let col = th.cpu_box;
-    let in_ = box_(cx, s, r, col, BOX_CPU, "cpu");
-    if in_.r.w == 0 || in_.r.h == 0 {
-        return;
+    let hx = 9;
+    let cl = st.cached_label();
+    let host = st.host_name();
+    let host_w = tag_width(&[(&host, PLAIN), (&cl, PLAIN)]);
+    // the right-hand tags may squeeze the host name down to 6 columns (12 on mobile)
+    let mut x = hx + host_w.min(if cx.bare { 12 } else { 6 });
+    // right to left by priority: live span / zoom window, battery (its meter goes
+    // first when short of room), power; the centred clock only takes
+    // what is left, so narrow windows keep the battery. In live mode it
+    // shows the visible graph timespan ("live 2m16s") and opens sample rate;
+    // when zoomed it shows "zoom 1h" and returns to live.
+    let mut end = r.w - 1;
+    let zl = cpu_top_right_tag(st, cx, graph_w, end.saturating_sub(hx));
+    let zw = if zl.is_empty() { 0 } else { tag_r(cx, s, r, end, 0, col, &[(&zl, cx.title_st())], false) };
+    if zw > 0 {
+        hits.add(r.x + end - zw, r.y, zw, 1, if st.zoomed() { Act::Key(b'L') } else { Act::HelpOpt(11) });
     }
-    let solo_telem_h = if solo && !narrow && !cx.bare && in_.r.w >= 70 && in_.r.h >= 16 { 3 } else { 0 };
-    let main_in = in_.sub(0, 0, in_.r.w, in_.r.h.saturating_sub(solo_telem_h));
-    let nc = count_cores(st);
-    let mut gr = if with_gpu { gpu_rows(st) } else { Vec::new() };
-    let ng = gr.len();
-    let has_npu = d.has("npu.u");
-    let has_load = d.has("load1");
-    let panel = (!narrow).then(|| cpu_panel_layout(st, cx, main_in.r, nc, &gr, has_load, has_npu, solo));
-    let graph_w = panel.as_ref().map_or(main_in.r.w, |p| p.graph_w);
-    // top border: host (and cache age), clock, then from the right the
-    // live span / zoom window, battery and total power
+    end = end.saturating_sub(zw);
+    if cx.o.battery
+        && let Some(b) = d.get("batt")
     {
-        let hx = 9;
-        let cl = st.cached_label();
-        let host = st.host_name();
-        let host_w = tag_width(&[(&host, PLAIN), (&cl, PLAIN)]);
-        // the right-hand tags may squeeze the host name down to 6 columns (12 on mobile)
-        let mut x = hx + host_w.min(if cx.bare { 12 } else { 6 });
-        // right to left by priority: live span / zoom window, battery (its meter goes
-        // first when short of room), power; the centred clock only takes
-        // what is left, so narrow windows keep the battery. In live mode it
-        // shows the visible graph timespan ("live 2m16s") and opens sample rate;
-        // when zoomed it shows "zoom 1h" and returns to live.
-        let mut end = r.w - 1;
-        let zl = cpu_top_right_tag(st, cx, graph_w, end.saturating_sub(hx));
-        let zw = if zl.is_empty() { 0 } else { tag_r(cx, s, r, end, 0, col, &[(&zl, cx.title_st())], false) };
-        if zw > 0 {
-            hits.add(r.x + end - zw, r.y, zw, 1, if st.zoomed() { Act::Key(b'L') } else { Act::HelpOpt(11) });
-        }
-        end = end.saturating_sub(zw);
-        if cx.o.battery
-            && let Some(b) = d.get("batt")
-        {
-            let sym = batt_sym(b, d.get("ac").unwrap_or(0.0) > 0.0);
-            // with the time left (or to full) when the daemon reports it:
-            // "BAT▼ 80% 3:08 ■■■■■■■■■■", dropping the meter, then the time
-            let bt = match batt_eta(d) {
-                Some((eta, _)) => sf!(32, "BAT{sym} {b:.0}% {eta} "),
-                None => sf!(32, "BAT{sym} {b:.0}% "),
-            };
-            let bt_short = &bt[..bt.len() - 1];
-            let bt_pct = sf!(24, "BAT{sym} {b:.0}%");
-            let mw = 10;
-            let full = tag_width(&[(&bt, PLAIN)]) + mw;
-            let short = tag_width(&[(bt_short, PLAIN)]);
-            let pct_only = tag_width(&[(&bt_pct, PLAIN)]);
-            if !cx.bare && end > x + full + 1 {
-                let bx = end - full;
-                tag(cx, s, r, bx, 0, col, &[(&bt, cx.title_st())], false);
-                // the meter sits inside the tag, before its closing corner
-                let mx = bx + 1 + ulen(&bt);
-                cx.reg(r).put(s, mx + mw, 0, '┌', st_(col));
-                graph::meter(s, r.x + mx, r.y, mw, Some(b), graph::MeterOpts { grad: th.cpu, empty: th.meter_bg, reverse: true });
-                end = bx;
-            } else if end > x + short + 1 {
-                end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(bt_short, cx.title_st())], false));
-            } else if pct_only < short && end > x + pct_only + 1 {
-                end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&bt_pct, cx.title_st())], false));
-            } else {
-                // skinny: "■100%"
-                let tiny = sf!(16, "{sym}{b:.0}%");
-                if end > x + ulen(&tiny) + 3 {
-                    end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&tiny, cx.title_st())], false));
-                }
+        let sym = batt_sym(b, d.get("ac").unwrap_or(0.0) > 0.0);
+        // with the time left (or to full) when the daemon reports it:
+        // "BAT▼ 80% 3:08 ■■■■■■■■■■", dropping the meter, then the time
+        let bt = match batt_eta(d) {
+            Some((eta, _)) => sf!(32, "BAT{sym} {b:.0}% {eta} "),
+            None => sf!(32, "BAT{sym} {b:.0}% "),
+        };
+        let bt_short = &bt[..bt.len() - 1];
+        let bt_pct = sf!(24, "BAT{sym} {b:.0}%");
+        let mw = 10;
+        let full = tag_width(&[(&bt, PLAIN)]) + mw;
+        let short = tag_width(&[(bt_short, PLAIN)]);
+        let pct_only = tag_width(&[(&bt_pct, PLAIN)]);
+        if !cx.bare && end > x + full + 1 {
+            let bx = end - full;
+            tag(cx, s, r, bx, 0, col, &[(&bt, cx.title_st())], false);
+            // the meter sits inside the tag, before its closing corner
+            let mx = bx + 1 + ulen(&bt);
+            cx.reg(r).put(s, mx + mw, 0, '┌', st_(col));
+            graph::meter(s, r.x + mx, r.y, mw, Some(b), graph::MeterOpts { grad: th.cpu, empty: th.meter_bg, reverse: true });
+            end = bx;
+        } else if end > x + short + 1 {
+            end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(bt_short, cx.title_st())], false));
+        } else if pct_only < short && end > x + pct_only + 1 {
+            end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&bt_pct, cx.title_st())], false));
+        } else {
+            // skinny: "■100%"
+            let tiny = sf!(16, "{sym}{b:.0}%");
+            if end > x + ulen(&tiny) + 3 {
+                end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&tiny, cx.title_st())], false));
             }
-        }
-        if let Some(tx) = crate::tui::power_badge(&st.power(&|n| d.get(n))) {
-            // power does not squeeze the host name (only the battery may)
-            if end > hx + host_w + ulen(&tx) + 3 {
-                end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&tx, cx.warn_st())], false));
-            }
-        }
-        // host, truncated to the room the right-hand tags left (tappable -> next host)
-        {
-            let room = end.saturating_sub(hx + 1);
-            x = hx;
-            let tw = if host_w <= room {
-                tag(cx, s, r, hx, 0, col, &[(&host, cx.title_st()), (&cl, cx.gtext())], false)
-            } else if room >= 5 {
-                tag(cx, s, r, hx, 0, col, &[(cut(&host, room - 2), cx.title_st())], false)
-            } else {
-                0
-            };
-            if tw > 0 && st.hosts.len() > 1 {
-                hits.add(r.x + hx, r.y, tw, 1, Act::Key(b'\t'));
-            }
-            x += tw;
-        }
-        let more = if with_gpu { more_gpus(st) } else { crate::tui::SBuf::new() };
-        if x + ulen(&more) + 3 < end {
-            x += tag(cx, s, r, x, 0, col, &[(&more, cx.gtext())], false);
-        }
-        let tm = sys::local_tm(if st.last_t > 0 { st.last_t } else { sys::now() });
-        let clock = sf!(16, "{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec);
-        let cw = ulen(&clock) + 2;
-        let clk_x = r.w.saturating_sub(cw) / 2;
-        if clk_x > x + 1 && clk_x + cw + 1 < end {
-            tag(cx, s, r, clk_x, 0, col, &[(&clock, cx.title_st())], false);
         }
     }
-    let zoom_tag_w = if st.zoomed() && !cx.bare {
-        let (a, b) = (sys::fmt_local(st.z.start), sys::fmt_local(st.z.end));
-        // a window of months: the dates with the year, without the times
-        let (a, b) = if st.z.end - st.z.start > 40 * 86400 { (a.get(..10), b.get(..10)) } else { (a.get(5..), b.get(5..)) };
-        let since = st.zoom_since().map_or(sf!(32, ""), |s| sf!(32, " · {s}"));
-        let zl = sf!(96, "{} → {} ({}{since})", a.unwrap_or(""), b.unwrap_or(""), st.z.tier);
-        tag(cx, s, r, 2, r.h - 1, col, &[(&zl, cx.warn_st())], true)
-    } else {
-        0
-    };
-    let hover_left_keep = zoom_tag_w;
-    let cpu_target = HoverTarget::Box { r, col: th.cpu_box, bottom_left_keep: hover_left_keep, bare_left_keep: 9 };
+    if let Some(tx) = crate::tui::power_badge(&st.power(&|n| d.get(n))) {
+        // power does not squeeze the host name (only the battery may)
+        if end > hx + host_w + ulen(&tx) + 3 {
+            end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&tx, cx.warn_st())], false));
+        }
+    }
+    // host, truncated to the room the right-hand tags left (tappable -> next host)
+    {
+        let room = end.saturating_sub(hx + 1);
+        x = hx;
+        let tw = if host_w <= room {
+            tag(cx, s, r, hx, 0, col, &[(&host, cx.title_st()), (&cl, cx.gtext())], false)
+        } else if room >= 5 {
+            tag(cx, s, r, hx, 0, col, &[(cut(&host, room - 2), cx.title_st())], false)
+        } else {
+            0
+        };
+        if tw > 0 && st.hosts.len() > 1 {
+            hits.add(r.x + hx, r.y, tw, 1, Act::Key(b'\t'));
+        }
+        x += tw;
+    }
+    let more = if with_gpu { more_gpus(st) } else { crate::tui::SBuf::new() };
+    if x + ulen(&more) + 3 < end {
+        x += tag(cx, s, r, x, 0, col, &[(&more, cx.gtext())], false);
+    }
+    let tm = sys::local_tm(if st.last_t > 0 { st.last_t } else { sys::now() });
+    let clock = sf!(16, "{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec);
+    let cw = ulen(&clock) + 2;
+    let clk_x = r.w.saturating_sub(cw) / 2;
+    if clk_x > x + 1 && clk_x + cw + 1 < end {
+        tag(cx, s, r, clk_x, 0, col, &[(&clock, cx.title_st())], false);
+    }
+}
 
-    if narrow {
-        // graph on top, then the CPU line, compact per-core numbers, GPUs, load
-        let w = in_.r.w;
-        fit_gpu_labels(cx, &mut gr, w);
-        let num_rows = core_number_rows(st, nc, w);
-        let split_graph = !cx.o.single_graph && (ng > 0 || cx.o.cpu_lower != btheme::CpuLower::Auto || cx.o.cpu_upper != btheme::CpuStat::Total);
-        let min_gh = if split_graph { 7 } else { 4 };
-        let nd = gr.iter().filter(|g| has_detail(st, g)).count();
-        let ndet = usize::from(nd > 0 && in_.r.h >= 1 + num_rows + ng + nd + usize::from(has_npu) + usize::from(has_load) + min_gh);
-        let mut lines = 1 + num_rows + ng + ndet * nd + usize::from(has_npu) + usize::from(has_load);
-        let summary_on = nc > 0 && in_.r.h > lines + min_gh;
-        if summary_on {
-            lines += 1;
-        }
-        // the pressure line, then the CPU split, while the graph keeps `min_gh` rows
-        let press_on = has_psi(st) && in_.r.h > lines + min_gh;
-        lines += usize::from(press_on);
-        let split_on = split_parts(st, cx).len() > 1 && in_.r.h > lines + min_gh;
-        lines += usize::from(split_on);
-        let gh = if in_.r.h > lines + 1 { in_.r.h - lines } else { 1 };
-        cpu_graph(st, s, r, in_.sub(0, 0, w, gh), ng, true, hover_left_keep, hits, graphs);
-        let mut y = gh;
-        if y < in_.r.h {
-            cpu_line(st, s, in_.sub(0, y, w, 1), cpu_target, Some(hits), graphs);
-            y += 1;
-        }
-        if split_on && y < in_.r.h && split_line(st, s, in_.sub(0, y, w, 1), false) {
-            y += 1;
-        }
-        if y < in_.r.h {
-            y += core_numbers(st, s, in_.sub(0, y, w, in_.r.h - y), nc);
-        }
-        if summary_on && y < in_.r.h {
-            let cs = build_core_summary(st, cx, nc, Some(w));
-            let mut sx = 0;
-            for i in 0..cs.len {
-                if sx >= w {
-                    break;
-                }
-                sx += in_.text(s, sx, y, cut(&cs.parts[i], w - sx), cs.styles[i]);
-            }
-            y += 1;
-        }
-        for g in &gr {
-            if y >= in_.r.h {
+#[allow(clippy::too_many_arguments)]
+fn draw_cpu_narrow(
+    st: &State,
+    cx: &Ctx,
+    s: &mut Screen,
+    r: Rect,
+    in_: Reg,
+    nc: usize,
+    gr: &mut [GpuRow<'_>],
+    has_npu: bool,
+    has_load: bool,
+    hover_left_keep: usize,
+    cpu_target: HoverTarget,
+    hits: &mut Hits,
+    graphs: &mut GraphZones,
+) {
+    let w = in_.r.w;
+    let ng = gr.len();
+    fit_gpu_labels(cx, gr, w);
+    let num_rows = core_number_rows(st, nc, w);
+    let split_graph = !cx.o.single_graph && (ng > 0 || cx.o.cpu_lower != btheme::CpuLower::Auto || cx.o.cpu_upper != btheme::CpuStat::Total);
+    let min_gh = if split_graph { 7 } else { 4 };
+    let nd = gr.iter().filter(|g| has_detail(st, g)).count();
+    let ndet = usize::from(nd > 0 && in_.r.h >= 1 + num_rows + ng + nd + usize::from(has_npu) + usize::from(has_load) + min_gh);
+    let mut lines = 1 + num_rows + ng + ndet * nd + usize::from(has_npu) + usize::from(has_load);
+    let summary_on = nc > 0 && in_.r.h > lines + min_gh;
+    if summary_on {
+        lines += 1;
+    }
+    // the pressure line, then the CPU split, while the graph keeps `min_gh` rows
+    let press_on = has_psi(st) && in_.r.h > lines + min_gh;
+    lines += usize::from(press_on);
+    let split_on = split_parts(st, cx).len() > 1 && in_.r.h > lines + min_gh;
+    lines += usize::from(split_on);
+    let gh = if in_.r.h > lines + 1 { in_.r.h - lines } else { 1 };
+    cpu_graph(st, s, r, in_.sub(0, 0, w, gh), ng, true, hover_left_keep, hits, graphs);
+    let mut y = gh;
+    if y < in_.r.h {
+        cpu_line(st, s, in_.sub(0, y, w, 1), cpu_target, Some(hits), graphs);
+        y += 1;
+    }
+    if split_on && y < in_.r.h && split_line(st, s, in_.sub(0, y, w, 1), false) {
+        y += 1;
+    }
+    if y < in_.r.h {
+        y += core_numbers(st, s, in_.sub(0, y, w, in_.r.h - y), nc);
+    }
+    if summary_on && y < in_.r.h {
+        let cs = build_core_summary(st, cx, nc, Some(w));
+        let mut sx = 0;
+        for i in 0..cs.len {
+            if sx >= w {
                 break;
             }
-            gpu_line(st, s, in_.sub(0, y, w, 1), g, cpu_target, Some(hits), graphs);
-            y += 1;
-            if ndet == 1 && y < in_.r.h && gpu_detail(st, s, in_.sub(0, y, w, 1), g) {
-                y += 1;
-            }
+            sx += in_.text(s, sx, y, cut(&cs.parts[i], w - sx), cs.styles[i]);
         }
-        if has_npu && y < in_.r.h {
-            npu_line(st, s, in_.sub(0, y, w, 1), gr.first().map_or(4, |g| g.lw), cpu_target, Some(hits), graphs);
-            y += 1;
-        }
-        if has_load && y < in_.r.h {
-            load_line(st, s, in_.sub(0, y, w, 1), false);
-            y += 1;
-        }
-        if press_on && y < in_.r.h {
-            pressure_line(st, s, in_.sub(0, y, w, 1), false);
-        }
-        return;
+        y += 1;
     }
+    for g in gr.iter() {
+        if y >= in_.r.h {
+            break;
+        }
+        gpu_line(st, s, in_.sub(0, y, w, 1), g, cpu_target, Some(hits), graphs);
+        y += 1;
+        if ndet == 1 && y < in_.r.h && gpu_detail(st, s, in_.sub(0, y, w, 1), g) {
+            y += 1;
+        }
+    }
+    if has_npu && y < in_.r.h {
+        npu_line(st, s, in_.sub(0, y, w, 1), gr.first().map_or(4, |g| g.lw), cpu_target, Some(hits), graphs);
+        y += 1;
+    }
+    if has_load && y < in_.r.h {
+        load_line(st, s, in_.sub(0, y, w, 1), false);
+        y += 1;
+    }
+    if press_on && y < in_.r.h {
+        pressure_line(st, s, in_.sub(0, y, w, 1), false);
+    }
+}
 
-    // inner info box on the right, sized to its content and centred
-    let CpuPanelLayout { graph_w, panel_w, panel_h, cols, core_rows, lw, ew, gw, temp_on, det, press_on, split_on } = panel.expect("non-narrow layout");
+#[allow(clippy::too_many_arguments)]
+fn draw_cpu_wide_panel(
+    st: &State,
+    cx: &Ctx,
+    s: &mut Screen,
+    r: Rect,
+    main_in: Reg,
+    nc: usize,
+    gr: &mut [GpuRow<'_>],
+    has_npu: bool,
+    has_load: bool,
+    panel: CpuPanelLayout,
+    hover_left_keep: usize,
+    cpu_target: HoverTarget,
+    hits: &mut Hits,
+    graphs: &mut GraphZones,
+) {
+    let d = &st.dir;
+    let th = cx.th;
+    let ng = gr.len();
+    let CpuPanelLayout { graph_w, panel_w, panel_h, cols, core_rows, lw, ew, gw, temp_on, det, press_on, split_on } = panel;
     cpu_graph(st, s, r, main_in.sub(0, 0, graph_w, main_in.r.h), ng, false, hover_left_keep, hits, graphs);
     let pr = Rect { x: main_in.r.x + graph_w, y: main_in.r.y + (main_in.r.h - panel_h) / 2, w: panel_w, h: panel_h };
     frame(cx, s, pr, th.div_line);
@@ -645,49 +648,88 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
             }
         }
     }
-    if pin.r.w > 0 && pin.r.h > 0 {
-        let mut y = 0;
-        cpu_line(st, s, pin.sub(0, y, pin.r.w, 1), cpu_target, Some(hits), graphs);
+    if pin.r.w == 0 || pin.r.h == 0 {
+        return;
+    }
+    let mut y = 0;
+    cpu_line(st, s, pin.sub(0, y, pin.r.w, 1), cpu_target, Some(hits), graphs);
+    y += 1;
+    if split_on && y < pin.r.h && split_line(st, s, pin.sub(0, y, pin.r.w, 1), true) {
         y += 1;
-        if split_on && y < pin.r.h && split_line(st, s, pin.sub(0, y, pin.r.w, 1), true) {
+    }
+    for i in 0..nc {
+        let (Some(c), Some(row)) = (i.checked_div(core_rows), i.checked_rem(core_rows)) else { break };
+        if c >= cols || y + row >= pin.r.h {
+            continue;
+        }
+        let x0 = c * (ew + 1);
+        if c > 0 {
+            pin.put(s, x0 - 1, y + row, '│', cx.div_st());
+        }
+        core_entry(st, s, r, pin.sub(x0, y + row, ew, 1), nc, i, lw, gw, temp_on, hover_left_keep, hits, graphs);
+    }
+    y += core_rows;
+    if has_load && y < pin.r.h {
+        load_line(st, s, pin.sub(0, y, pin.r.w, 1), true);
+        y += 1;
+    }
+    if press_on && y < pin.r.h && pressure_line(st, s, pin.sub(0, y, pin.r.w, 1), true) {
+        y += 1;
+    }
+    fit_gpu_labels(cx, gr, pin.r.w);
+    for g in gr.iter() {
+        if y >= pin.r.h {
+            break;
+        }
+        gpu_line(st, s, pin.sub(0, y, pin.r.w, 1), g, cpu_target, Some(hits), graphs);
+        y += 1;
+        if det == 1 && y < pin.r.h && gpu_detail(st, s, pin.sub(0, y, pin.r.w, 1), g) {
             y += 1;
-        }
-        {
-            for i in 0..nc {
-                let (Some(c), Some(row)) = (i.checked_div(core_rows), i.checked_rem(core_rows)) else { break };
-                if c >= cols || y + row >= pin.r.h {
-                    continue;
-                }
-                let x0 = c * (ew + 1);
-                if c > 0 {
-                    pin.put(s, x0 - 1, y + row, '│', cx.div_st());
-                }
-                core_entry(st, s, r, pin.sub(x0, y + row, ew, 1), nc, i, lw, gw, temp_on, hover_left_keep, hits, graphs);
-            }
-            y += core_rows;
-        }
-        if has_load && y < pin.r.h {
-            load_line(st, s, pin.sub(0, y, pin.r.w, 1), true);
-            y += 1;
-        }
-        if press_on && y < pin.r.h && pressure_line(st, s, pin.sub(0, y, pin.r.w, 1), true) {
-            y += 1;
-        }
-        fit_gpu_labels(cx, &mut gr, pin.r.w);
-        for g in &gr {
-            if y >= pin.r.h {
-                break;
-            }
-            gpu_line(st, s, pin.sub(0, y, pin.r.w, 1), g, cpu_target, Some(hits), graphs);
-            y += 1;
-            if det == 1 && y < pin.r.h && gpu_detail(st, s, pin.sub(0, y, pin.r.w, 1), g) {
-                y += 1;
-            }
-        }
-        if has_npu && y < pin.r.h {
-            npu_line(st, s, pin.sub(0, y, pin.r.w, 1), gr.first().map_or(4, |g| g.lw), cpu_target, Some(hits), graphs);
         }
     }
+    if has_npu && y < pin.r.h {
+        npu_line(st, s, pin.sub(0, y, pin.r.w, 1), gr.first().map_or(4, |g| g.lw), cpu_target, Some(hits), graphs);
+    }
+}
+
+/// drawn here (false when the dedicated GPU box is on).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: bool, with_gpu: bool, solo: bool, hits: &mut Hits, graphs: &mut GraphZones) {
+    let d = &st.dir;
+    let th = cx.th;
+    let col = th.cpu_box;
+    let in_ = box_(cx, s, r, col, BOX_CPU, "cpu");
+    if in_.r.w == 0 || in_.r.h == 0 {
+        return;
+    }
+    let solo_telem_h = if solo && !narrow && !cx.bare && in_.r.w >= 70 && in_.r.h >= 16 { 3 } else { 0 };
+    let main_in = in_.sub(0, 0, in_.r.w, in_.r.h.saturating_sub(solo_telem_h));
+    let nc = count_cores(st);
+    let mut gr = if with_gpu { gpu_rows(st) } else { Vec::new() };
+    let has_npu = d.has("npu.u");
+    let has_load = d.has("load1");
+    let panel = (!narrow).then(|| cpu_panel_layout(st, cx, main_in.r, nc, &gr, has_load, has_npu, solo));
+    let graph_w = panel.as_ref().map_or(main_in.r.w, |p| p.graph_w);
+    draw_cpu_border_tags(st, cx, s, r, col, graph_w, with_gpu, hits);
+    let zoom_tag_w = if st.zoomed() && !cx.bare {
+        let (a, b) = (sys::fmt_local(st.z.start), sys::fmt_local(st.z.end));
+        // a window of months: the dates with the year, without the times
+        let (a, b) = if st.z.end - st.z.start > 40 * 86400 { (a.get(..10), b.get(..10)) } else { (a.get(5..), b.get(5..)) };
+        let since = st.zoom_since().map_or_else(|| sf!(32, ""), |s| sf!(32, " · {s}"));
+        let zl = sf!(96, "{} → {} ({}{since})", a.unwrap_or(""), b.unwrap_or(""), st.z.tier);
+        tag(cx, s, r, 2, r.h - 1, col, &[(&zl, cx.warn_st())], true)
+    } else {
+        0
+    };
+    let hover_left_keep = zoom_tag_w;
+    let cpu_target = HoverTarget::Box { r, col: th.cpu_box, bottom_left_keep: hover_left_keep, bare_left_keep: 9 };
+
+    if narrow {
+        draw_cpu_narrow(st, cx, s, r, in_, nc, &mut gr, has_npu, has_load, hover_left_keep, cpu_target, hits, graphs);
+        return;
+    }
+    let panel = panel.expect("non-narrow layout");
+    draw_cpu_wide_panel(st, cx, s, r, main_in, nc, &mut gr, has_npu, has_load, panel, hover_left_keep, cpu_target, hits, graphs);
     if solo_telem_h > 0 {
         let strip = in_.sub(0, in_.r.h - solo_telem_h, in_.r.w, solo_telem_h);
         draw_solo_cpu_telemetry(st, cx, s, strip, nc);
@@ -820,8 +862,8 @@ fn npu_line(st: &State, s: &mut Screen, g: Reg, lw: usize, target: HoverTarget, 
         _ => sf!(32, ""),
     };
     let temp = d.get("t.npu");
-    let ttxt = temp.map_or(sf!(16, ""), |c| cx.temp(c));
-    let watts = d.get("p.npu").filter(|&v| v > 0.05).map_or(sf!(16, ""), watts_str);
+    let ttxt = temp.map_or_else(|| sf!(16, ""), |c| cx.temp(c));
+    let watts = d.get("p.npu").filter(|&v| v > 0.05).map_or_else(|| sf!(16, ""), watts_str);
     let lw = lw.max(4).min(w.saturating_sub(5).max(4));
     let mut lens = [5usize, ulen(&mem), ulen(&ttxt), ulen(&watts)];
     let mut right = 5 + lens.iter().filter(|&&l| l > 0).map(|l| 1 + l).sum::<usize>();

@@ -60,7 +60,7 @@ fn main() {
         "{} ({} {} cores, {:?}, bedside {}, sampling every {every:?})",
         info.host().unwrap_or(&addr),
         info.cpu_model().unwrap_or("CPU"),
-        info.cores().map_or("?".into(), |c| c.logical.to_string()),
+        info.cores().map_or_else(|| "?".into(), |c| c.logical.to_string()),
         info.os(),
         info.get("version").unwrap_or("?"),
     );
@@ -79,7 +79,7 @@ fn main() {
     while shown < count {
         match live.latest_or_wait(silent) {
             Ok(s) => {
-                let home = home.as_ref().and_then(|h| s.fs(&h.label)).map_or("-".into(), |f| format!("{:.1} GiB free", f.avail / 1024.0));
+                let home = home.as_ref().and_then(|h| s.fs(&h.label)).map_or_else(|| "-".into(), |f| format!("{:.1} GiB free", f.avail / 1024.0));
                 println!("{}  cpu {}  mem {}  home {home}  power {}{}", clock(s.time()), pct(s.cpu()), mem(&s), watts(power(&s, &info)), gpus(&s, &info));
                 shown += 1;
             }
@@ -131,11 +131,11 @@ fn gpus(s: &Sample, info: &Info) -> String {
 }
 
 fn pct(v: Option<f64>) -> String {
-    v.map_or("   -  ".into(), |v| format!("{v:5.1}%"))
+    v.map_or_else(|| "   -  ".into(), |v| format!("{v:5.1}%"))
 }
 
 fn watts(v: Option<f64>) -> String {
-    v.map_or("-".into(), |v| format!("{v:.1} W"))
+    v.map_or_else(|| "-".into(), |v| format!("{v:.1} W"))
 }
 
 /// HH:MM:SS UTC.

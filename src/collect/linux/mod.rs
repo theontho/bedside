@@ -268,8 +268,8 @@ pub struct Linux {
     /// Qualcomm multi-zone CPU thermal files (maximum -> `t.cpu`)
     cpu_multi_files: Vec<File>,
     cpu_multi_id: Option<u32>,
-    /// Qualcomm per-core thermal sensors: `(cpu_idx, t.c.N id, files, last_max)`
-    qcom_core_temps: Vec<(usize, u32, Vec<File>, Option<i64>)>,
+    /// Qualcomm per-core thermal sensors: `(cpu_idx, t.c.N id, indices into cpu_multi_files, last_max)`
+    qcom_core_temps: Vec<(usize, u32, Vec<usize>, Option<i64>)>,
     /// this is a container's network namespace
     in_container: bool,
     nv_ids: Vec<[u32; 14]>,

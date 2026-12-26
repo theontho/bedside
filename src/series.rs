@@ -247,7 +247,7 @@ pub fn glob_match(p: &[u8], s: &[u8]) -> bool {
 /// or None when the class is not closed.
 fn class_match(p: &[u8], c: u8) -> Option<(bool, usize)> {
     let mut i = 1;
-    let neg = matches!(p.get(i), Some(b'!') | Some(b'^'));
+    let neg = matches!(p.get(i), Some(b'!' | b'^'));
     if neg {
         i += 1;
     }

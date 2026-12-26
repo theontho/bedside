@@ -246,7 +246,7 @@ fn collector(o: &mut String, cfg: &Config, now: i64) {
     let opts = crate::collector::Opts::from_config(cfg);
     let hosts = copies(cfg);
     let total: u64 = hosts.iter().map(|h| h.bytes).sum();
-    let budget = c.budget.map_or("no budget".to_string(), |b| format!("budget {}", budget::fmt_size(b)));
+    let budget = c.budget.map_or_else(|| "no budget".to_string(), |b| format!("budget {}", budget::fmt_size(b)));
     let _ = writeln!(
         o,
         "collector  {} host(s) every {}, {} at once, {} in {} ({budget})",
@@ -599,7 +599,7 @@ fn storage_table(o: &mut String, u: &[budget::Usage; 4], names: &[String; 3], se
             names[i],
             x.files,
             crate::textfmt::human_bytes(x.bytes as f64),
-            x.per_day.map_or("-".into(), crate::textfmt::human_bytes),
+            x.per_day.map_or_else(|| "-".into(), crate::textfmt::human_bytes),
             if x.files > 0 { sys::fmt_local(x.oldest) } else { "-".into() },
             // as the storage page says it
             crate::storageplan::goes_back_text(back_days(x)),

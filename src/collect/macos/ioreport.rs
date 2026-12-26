@@ -496,6 +496,183 @@ pub(super) fn weighted_mhz(weighted_sum: f64, active_res: f64, total_res: f64, z
     }
 }
 
+fn refresh_state_slot(r: &d::IOReport, it: CFTypeRef, sl: &mut ChanSlot, buf: &mut [u8; 256]) {
+    // SAFETY: GPUPH, CPU DVFS, SoC Device States and PMP channels are state channels; indices stay below their count.
+    let n = unsafe { (r.state_get_count)(it) }.max(0) as usize;
+    let mut stale = sl.states.len() != n;
+    if !stale {
+        for (k, entry) in sl.states.iter().enumerate() {
+            // SAFETY: as above.
+            let st = unsafe { (r.state_get_name_for_index)(it, k as i32) };
+            if !same(&entry.name, st) {
+                stale = true;
+                break;
+            }
+        }
+    }
+    if !stale {
+        return;
+    }
+    let is_pmp_energy = matches!(sl.kind, ChanKind::PmpCpu | ChanKind::PmpGpu);
+    let is_pmp_bw = sl.kind == ChanKind::PmpMemBw;
+    let is_soc_dev = matches!(sl.kind, ChanKind::AneDev | ChanKind::MediaEnc | ChanKind::MediaDec | ChanKind::PmpMediaEnc | ChanKind::PmpMediaDec);
+    sl.states.clear();
+    if is_pmp_energy || is_pmp_bw {
+        let mut uppers = Vec::with_capacity(n);
+        let mut refs = Vec::with_capacity(n);
+        for k in 0..n {
+            // SAFETY: as above.
+            let st = unsafe { (r.state_get_name_for_index)(it, k as i32) };
+            let s = d::to_str(st, buf);
+            uppers.push(if is_pmp_bw { parse_pmp_bucket_gbs(s) } else { parse_pmp_bucket_watts(s) });
+            refs.push(Cf::retain(st));
+        }
+        let mids = pmp_bucket_midpoints(&uppers);
+        for (name, pmp_mid_w) in refs.into_iter().zip(mids) {
+            sl.states.push(ChanState { name, active: true, active_idx: None, pmp_mid_w });
+        }
+    } else if is_soc_dev {
+        for k in 0..n {
+            // SAFETY: as above.
+            let st = unsafe { (r.state_get_name_for_index)(it, k as i32) };
+            let active = soc_dev_state_active(d::to_str(st, buf));
+            sl.states.push(ChanState { name: Cf::retain(st), active, active_idx: None, pmp_mid_w: None });
+        }
+    } else {
+        let mut active_idx = 0usize;
+        for k in 0..n {
+            // SAFETY: as above.
+            let st = unsafe { (r.state_get_name_for_index)(it, k as i32) };
+            let active = dvfs_state_active(d::to_str(st, buf));
+            let idx = if active {
+                let cur = active_idx;
+                active_idx += 1;
+                Some(cur)
+            } else {
+                None
+            };
+            sl.states.push(ChanState { name: Cf::retain(st), active, active_idx: idx, pmp_mid_w: None });
+        }
+    }
+}
+
+fn accum_pmp_states(r: &d::IOReport, it: CFTypeRef, sl: &ChanSlot, dt: f64, out: &mut PowerDelta) {
+    let (mut v_sum, mut cnt) = (0.0, 0.0);
+    for (k, entry) in sl.states.iter().enumerate() {
+        // SAFETY: `sl.states.len()` matches the channel's state count from `refresh_state_slot`.
+        let res = unsafe { (r.state_get_residency)(it, k as i32) }.max(0) as f64;
+        if res > 0.0
+            && let Some(v) = entry.pmp_mid_w
+        {
+            v_sum += res * v;
+            cnt += res;
+        }
+    }
+    let avg = pmp_channel_watts(v_sum, cnt, dt);
+    match sl.kind {
+        ChanKind::PmpCpu => {
+            out.pmp_cpu_w += avg;
+            out.have_pmp_cpu = true;
+        }
+        ChanKind::PmpGpu => {
+            out.pmp_gpu_w += avg;
+            out.have_pmp_gpu = true;
+        }
+        ChanKind::PmpMemBw => {
+            out.mem_bw_gbs += avg;
+            out.have_mem_bw = true;
+        }
+        _ => {}
+    }
+}
+
+fn accum_soc_dev_states(r: &d::IOReport, it: CFTypeRef, sl: &ChanSlot, out: &mut PowerDelta) {
+    for (k, entry) in sl.states.iter().enumerate() {
+        // SAFETY: `sl.states.len()` matches the channel's state count from `refresh_state_slot`.
+        let res = unsafe { (r.state_get_residency)(it, k as i32) }.max(0) as f64;
+        match sl.kind {
+            ChanKind::AneDev => {
+                out.ane_all += res;
+                if entry.active {
+                    out.ane_busy += res;
+                }
+            }
+            ChanKind::MediaEnc | ChanKind::PmpMediaEnc => {
+                out.media_enc_all += res;
+                if entry.active {
+                    out.media_enc_busy += res;
+                }
+            }
+            ChanKind::MediaDec | ChanKind::PmpMediaDec => {
+                out.media_dec_all += res;
+                if entry.active {
+                    out.media_dec_busy += res;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn accum_dvfs_states(r: &d::IOReport, it: CFTypeRef, sl: &ChanSlot, dvfs: &DvfsTables, out: &mut PowerDelta) {
+    let table: &[f64] = match sl.kind {
+        ChanKind::GpuPh => &dvfs.gpu,
+        ChanKind::CpuDvfsE => &dvfs.ecpu,
+        ChanKind::CpuDvfsP | ChanKind::CpuDvfsS | ChanKind::CpuDvfsM => &dvfs.pcpu,
+        _ => &[],
+    };
+    for (k, entry) in sl.states.iter().enumerate() {
+        // SAFETY: `sl.states.len()` matches the channel's state count from `refresh_state_slot`.
+        let res = unsafe { (r.state_get_residency)(it, k as i32) }.max(0) as f64;
+        let mhz = entry.active.then(|| entry.active_idx.and_then(|idx| table.get(idx)).copied()).flatten();
+        match sl.kind {
+            ChanKind::GpuPh => {
+                out.gpu_all += res;
+                if entry.active {
+                    out.gpu_busy += res;
+                    if let Some(mhz) = mhz {
+                        out.gpu_freq_res += res;
+                        out.gpu_freq_weighted += res * mhz;
+                    }
+                }
+            }
+            ChanKind::CpuDvfsE => {
+                out.cpu_e_all += res;
+                if let Some(mhz) = mhz {
+                    out.cpu_freq_res += res;
+                    out.cpu_freq_weighted += res * mhz;
+                    out.cpu_e_res += res;
+                    out.cpu_e_weighted += res * mhz;
+                }
+            }
+            ChanKind::CpuDvfsP => {
+                out.cpu_p_all += res;
+                if let Some(mhz) = mhz {
+                    out.cpu_freq_res += res;
+                    out.cpu_freq_weighted += res * mhz;
+                    out.cpu_p_res += res;
+                    out.cpu_p_weighted += res * mhz;
+                }
+            }
+            ChanKind::CpuDvfsS => {
+                out.cpu_s_all += res;
+                if let Some(mhz) = mhz {
+                    out.cpu_s_res += res;
+                    out.cpu_s_weighted += res * mhz;
+                }
+            }
+            ChanKind::CpuDvfsM => {
+                out.cpu_m_all += res;
+                if let Some(mhz) = mhz {
+                    out.cpu_m_res += res;
+                    out.cpu_m_weighted += res * mhz;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Sum a delta sample's channels (`items`), classifying each channel once
 /// and reusing that through `slots`.
 pub(super) fn power_delta(r: &d::IOReport, items: &[CFTypeRef], slots: &mut Vec<ChanSlot>, dvfs: &DvfsTables, dt: f64) -> PowerDelta {
@@ -549,194 +726,17 @@ pub(super) fn power_delta(r: &d::IOReport, items: &[CFTypeRef], slots: &mut Vec<
                 out.amc_mem_bw_bytes += v.max(0) as f64;
                 out.have_amc_mem_bw = true;
             }
-            ChanKind::GpuPh
-            | ChanKind::CpuDvfsE
-            | ChanKind::CpuDvfsP
-            | ChanKind::CpuDvfsS
-            | ChanKind::CpuDvfsM
-            | ChanKind::PmpCpu
-            | ChanKind::PmpGpu
-            | ChanKind::PmpMemBw
-            | ChanKind::AneDev
-            | ChanKind::MediaEnc
-            | ChanKind::MediaDec
-            | ChanKind::PmpMediaEnc
-            | ChanKind::PmpMediaDec => {
-                // SAFETY: GPUPH, CPU DVFS, SoC Device States and PMP channels are state channels; indices stay below their count.
-                let n = unsafe { (r.state_get_count)(it) }.max(0) as usize;
-                let mut stale = sl.states.len() != n;
-                if !stale {
-                    for (k, entry) in sl.states.iter().enumerate() {
-                        // SAFETY: as above.
-                        let st = unsafe { (r.state_get_name_for_index)(it, k as i32) };
-                        if !same(&entry.name, st) {
-                            stale = true;
-                            break;
-                        }
-                    }
-                }
-                let is_pmp_energy = matches!(sl.kind, ChanKind::PmpCpu | ChanKind::PmpGpu);
-                let is_pmp_bw = sl.kind == ChanKind::PmpMemBw;
-                let is_soc_dev = matches!(sl.kind, ChanKind::AneDev | ChanKind::MediaEnc | ChanKind::MediaDec | ChanKind::PmpMediaEnc | ChanKind::PmpMediaDec);
-                if stale {
-                    sl.states.clear();
-                    if is_pmp_energy || is_pmp_bw {
-                        let mut uppers = Vec::with_capacity(n);
-                        let mut refs = Vec::with_capacity(n);
-                        for k in 0..n {
-                            // SAFETY: as above.
-                            let st = unsafe { (r.state_get_name_for_index)(it, k as i32) };
-                            let s = d::to_str(st, &mut buf);
-                            uppers.push(if is_pmp_bw { parse_pmp_bucket_gbs(s) } else { parse_pmp_bucket_watts(s) });
-                            refs.push(Cf::retain(st));
-                        }
-                        let mids = pmp_bucket_midpoints(&uppers);
-                        for (name, pmp_mid_w) in refs.into_iter().zip(mids) {
-                            sl.states.push(ChanState { name, active: true, active_idx: None, pmp_mid_w });
-                        }
-                    } else if is_soc_dev {
-                        for k in 0..n {
-                            // SAFETY: as above.
-                            let st = unsafe { (r.state_get_name_for_index)(it, k as i32) };
-                            let active = soc_dev_state_active(d::to_str(st, &mut buf));
-                            sl.states.push(ChanState { name: Cf::retain(st), active, active_idx: None, pmp_mid_w: None });
-                        }
-                    } else {
-                        let mut active_idx = 0usize;
-                        for k in 0..n {
-                            // SAFETY: as above.
-                            let st = unsafe { (r.state_get_name_for_index)(it, k as i32) };
-                            let active = dvfs_state_active(d::to_str(st, &mut buf));
-                            let idx = if active {
-                                let cur = active_idx;
-                                active_idx += 1;
-                                Some(cur)
-                            } else {
-                                None
-                            };
-                            sl.states.push(ChanState { name: Cf::retain(st), active, active_idx: idx, pmp_mid_w: None });
-                        }
-                    }
-                }
-                if is_pmp_energy || is_pmp_bw {
-                    let (mut v_sum, mut cnt) = (0.0, 0.0);
-                    for (k, entry) in sl.states.iter().enumerate() {
-                        // SAFETY: as above.
-                        let res = unsafe { (r.state_get_residency)(it, k as i32) }.max(0) as f64;
-                        if res > 0.0
-                            && let Some(v) = entry.pmp_mid_w
-                        {
-                            v_sum += res * v;
-                            cnt += res;
-                        }
-                    }
-                    let avg = pmp_channel_watts(v_sum, cnt, dt);
-                    match sl.kind {
-                        ChanKind::PmpCpu => {
-                            out.pmp_cpu_w += avg;
-                            out.have_pmp_cpu = true;
-                        }
-                        ChanKind::PmpGpu => {
-                            out.pmp_gpu_w += avg;
-                            out.have_pmp_gpu = true;
-                        }
-                        ChanKind::PmpMemBw => {
-                            out.mem_bw_gbs += avg;
-                            out.have_mem_bw = true;
-                        }
-                        _ => {}
-                    }
-                } else if is_soc_dev {
-                    for (k, entry) in sl.states.iter().enumerate() {
-                        // SAFETY: as above.
-                        let res = unsafe { (r.state_get_residency)(it, k as i32) }.max(0) as f64;
-                        match sl.kind {
-                            ChanKind::AneDev => {
-                                out.ane_all += res;
-                                if entry.active {
-                                    out.ane_busy += res;
-                                }
-                            }
-                            ChanKind::MediaEnc | ChanKind::PmpMediaEnc => {
-                                out.media_enc_all += res;
-                                if entry.active {
-                                    out.media_enc_busy += res;
-                                }
-                            }
-                            ChanKind::MediaDec | ChanKind::PmpMediaDec => {
-                                out.media_dec_all += res;
-                                if entry.active {
-                                    out.media_dec_busy += res;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                } else {
-                    let table: &[f64] = match sl.kind {
-                        ChanKind::GpuPh => &dvfs.gpu,
-                        ChanKind::CpuDvfsE => &dvfs.ecpu,
-                        ChanKind::CpuDvfsP | ChanKind::CpuDvfsS | ChanKind::CpuDvfsM => &dvfs.pcpu,
-                        _ => &[],
-                    };
-                    for (k, entry) in sl.states.iter().enumerate() {
-                        // SAFETY: as above.
-                        let res = unsafe { (r.state_get_residency)(it, k as i32) }.max(0) as f64;
-                        match sl.kind {
-                            ChanKind::GpuPh => {
-                                out.gpu_all += res;
-                                if entry.active {
-                                    out.gpu_busy += res;
-                                    if let Some(mhz) = entry.active_idx.and_then(|idx| table.get(idx)) {
-                                        out.gpu_freq_res += res;
-                                        out.gpu_freq_weighted += res * mhz;
-                                    }
-                                }
-                            }
-                            ChanKind::CpuDvfsE => {
-                                out.cpu_e_all += res;
-                                if entry.active
-                                    && let Some(mhz) = entry.active_idx.and_then(|idx| table.get(idx))
-                                {
-                                    out.cpu_freq_res += res;
-                                    out.cpu_freq_weighted += res * mhz;
-                                    out.cpu_e_res += res;
-                                    out.cpu_e_weighted += res * mhz;
-                                }
-                            }
-                            ChanKind::CpuDvfsP => {
-                                out.cpu_p_all += res;
-                                if entry.active
-                                    && let Some(mhz) = entry.active_idx.and_then(|idx| table.get(idx))
-                                {
-                                    out.cpu_freq_res += res;
-                                    out.cpu_freq_weighted += res * mhz;
-                                    out.cpu_p_res += res;
-                                    out.cpu_p_weighted += res * mhz;
-                                }
-                            }
-                            ChanKind::CpuDvfsS => {
-                                out.cpu_s_all += res;
-                                if entry.active
-                                    && let Some(mhz) = entry.active_idx.and_then(|idx| table.get(idx))
-                                {
-                                    out.cpu_s_res += res;
-                                    out.cpu_s_weighted += res * mhz;
-                                }
-                            }
-                            ChanKind::CpuDvfsM => {
-                                out.cpu_m_all += res;
-                                if entry.active
-                                    && let Some(mhz) = entry.active_idx.and_then(|idx| table.get(idx))
-                                {
-                                    out.cpu_m_res += res;
-                                    out.cpu_m_weighted += res * mhz;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+            ChanKind::PmpCpu | ChanKind::PmpGpu | ChanKind::PmpMemBw => {
+                refresh_state_slot(r, it, sl, &mut buf);
+                accum_pmp_states(r, it, sl, dt, &mut out);
+            }
+            ChanKind::AneDev | ChanKind::MediaEnc | ChanKind::MediaDec | ChanKind::PmpMediaEnc | ChanKind::PmpMediaDec => {
+                refresh_state_slot(r, it, sl, &mut buf);
+                accum_soc_dev_states(r, it, sl, &mut out);
+            }
+            ChanKind::GpuPh | ChanKind::CpuDvfsE | ChanKind::CpuDvfsP | ChanKind::CpuDvfsS | ChanKind::CpuDvfsM => {
+                refresh_state_slot(r, it, sl, &mut buf);
+                accum_dvfs_states(r, it, sl, dvfs, &mut out);
             }
         }
     }

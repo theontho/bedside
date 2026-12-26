@@ -187,8 +187,8 @@ pub(in crate::tui::btop) fn gpu_section(st: &State, s: &mut Screen, box_r: Rect,
     // 182W" on the right
     let util = if st.zoomed() { crate::tui::last_z(&st.z.gpu[row.gi][..st.z.n]) } else { row.util };
     let pct = pct_txt(util, "-");
-    let temp = row.temp.map_or(sf!(16, ""), |c| cx.temp(c));
-    let watts = row.watts.map_or(sf!(16, ""), watts_str);
+    let temp = row.temp.map_or_else(|| sf!(16, ""), |c| cx.temp(c));
+    let watts = row.watts.map_or_else(|| sf!(16, ""), watts_str);
     let mut rw = ulen(&pct);
     for part in [&temp, &watts] {
         if !part.is_empty() {
@@ -478,9 +478,9 @@ pub(in crate::tui::btop) fn cpu_line(st: &State, s: &mut Screen, g: Reg, target:
     let w = g.r.w;
     let cpu = d.get("cpu");
     let temp = d.get("t.cpu");
-    let ttxt = temp.map_or(sf!(16, ""), |c| cx.temp(c));
+    let ttxt = temp.map_or_else(|| sf!(16, ""), |c| cx.temp(c));
     let est = st.info.get("power_method") == Some("model");
-    let watts = cpu_watts(st).map_or(sf!(16, ""), |w| watts_est_str(w, est));
+    let watts = cpu_watts(st).map_or_else(|| sf!(16, ""), |w| watts_est_str(w, est));
     let mut right = 5; // " 100%"
     if !ttxt.is_empty() {
         right += 1 + ulen(&ttxt);
@@ -648,8 +648,8 @@ pub(in crate::tui::btop) fn gpu_line_parts(cx: &Ctx, row: &GpuRow) -> GpuLinePar
         (Some(u), Some(tt)) => sf!(32, "{}/{}", cx.mib(u), cx.mib(tt)),
         _ => sf!(32, ""),
     };
-    let temp = row.temp.map_or(sf!(16, ""), |c| cx.temp(c));
-    let watts = row.watts.map_or(sf!(16, ""), watts_str);
+    let temp = row.temp.map_or_else(|| sf!(16, ""), |c| cx.temp(c));
+    let watts = row.watts.map_or_else(|| sf!(16, ""), watts_str);
     let mut lens = [5, ulen(&mem), 5, ulen(&temp), ulen(&watts)];
     if row.temp.is_none() {
         lens[2] = 0;

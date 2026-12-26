@@ -447,6 +447,14 @@ mod linux {
         (unsafe { libc::stat(p, &mut st) } == 0).then_some(st.st_size)
     }
 
+    fn fd_stat_proc(pid: i32) -> Option<(i64, u32)> {
+        let mut path = [0u8; 48];
+        let p = proc_path(&mut path, pid, b"/fd");
+        // SAFETY: p is NUL-terminated; st is a valid out-pointer.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        (unsafe { libc::stat(p, &mut st) } == 0).then_some((st.st_size, st.st_uid))
+    }
+
     #[cfg(test)]
     pub(super) fn fd_count_at(root: &str, pid: i32) -> Option<i64> {
         fd_count_at_impl(root, pid)
@@ -494,7 +502,7 @@ mod linux {
             }
             // SAFETY: `d_name` is NUL-terminated inside dirent.
             let dname = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
-            let Some(fd) = dname.to_str().ok().and_then(|s| s.parse::<i32>().ok()) else { continue };
+            let Some(fd) = crate::procs::parse_i32_bytes(dname.to_bytes()) else { continue };
             // SAFETY: `dfd` is an open directory fd; `dname` is NUL-terminated; `link` is writable.
             let n = unsafe { libc::readlinkat(dfd, dname.as_ptr(), link.as_mut_ptr().cast(), link.len()) };
             if n > 0 && link[..n as usize].starts_with(b"/dev/dri/") {
@@ -541,6 +549,9 @@ mod linux {
         root: String,
         pids: HashMap<i32, PidDrm, sys::FastBuildHasher>,
         buf: Vec<u8>,
+        seen_keys: Vec<u64>,
+        dev_busy: Vec<(u64, f64)>,
+        next_prev: Vec<DrmPrev>,
     }
 
     impl ProcDrmScan {
@@ -549,7 +560,7 @@ mod linux {
         }
 
         pub fn new_at(root: &str) -> Self {
-            Self { root: root.to_string(), pids: HashMap::default(), buf: vec![0; 8192] }
+            Self { root: root.to_string(), pids: HashMap::default(), buf: vec![0; 8192], seen_keys: Vec::new(), dev_busy: Vec::new(), next_prev: Vec::new() }
         }
 
         pub fn reset(&mut self) {
@@ -600,10 +611,9 @@ mod linux {
                 entry.prev.clear();
                 return None;
             }
-            let mut seen_keys: Vec<u64> = Vec::new();
-            let mut next_prev: Vec<DrmPrev> = Vec::with_capacity(entry.fds.len());
-            // Per-device busy fraction (clamped to 1.0 per GPU, summed across GPUs).
-            let mut dev_busy: Vec<(u64, f64)> = Vec::new();
+            self.seen_keys.clear();
+            self.next_prev.clear();
+            self.dev_busy.clear();
             let mut any_client = false;
             let mut any_delta = false;
             let mut any_vram = false;
@@ -622,10 +632,10 @@ mod linux {
                     continue;
                 }
                 if c.key != 0 {
-                    if seen_keys.contains(&c.key) {
+                    if self.seen_keys.contains(&c.key) {
                         continue;
                     }
-                    seen_keys.push(c.key);
+                    self.seen_keys.push(c.key);
                 }
                 any_client = true;
                 // Drivers without drm-client-id (c.key == 0) fall back to an
@@ -635,13 +645,13 @@ mod linux {
                 if let Some(prev) = entry.prev.iter().find(|p| p.key == k)
                     && let Some(f) = drm_busy_delta(&c, prev, now_ns)
                 {
-                    match dev_busy.iter_mut().find(|d| d.0 == c.pdev_hash) {
+                    match self.dev_busy.iter_mut().find(|d| d.0 == c.pdev_hash) {
                         Some(d) => d.1 += f,
-                        None => dev_busy.push((c.pdev_hash, f)),
+                        None => self.dev_busy.push((c.pdev_hash, f)),
                     }
                     any_delta = true;
                 }
-                next_prev.push(DrmPrev { key: k, busy_ns: c.busy_ns, has_busy: c.has_busy, cyc: c.cyc, n_cyc: c.n_cyc, t_ns: now_ns });
+                self.next_prev.push(DrmPrev { key: k, busy_ns: c.busy_ns, has_busy: c.has_busy, cyc: c.cyc, n_cyc: c.n_cyc, t_ns: now_ns });
                 if c.has_vram {
                     vram = vram.saturating_add(c.vram);
                     any_vram = true;
@@ -650,12 +660,12 @@ mod linux {
             if invalidate {
                 entry.nfds = None;
             }
-            entry.prev = next_prev;
+            std::mem::swap(&mut entry.prev, &mut self.next_prev);
             if !any_client {
                 return None;
             }
             let gpu = any_delta.then(|| {
-                let total: f64 = dev_busy.iter().map(|&(_, f)| (f * 100.0).clamp(0.0, 100.0)).sum();
+                let total: f64 = self.dev_busy.iter().map(|&(_, f)| (f * 100.0).clamp(0.0, 100.0)).sum();
                 total as f32
             });
             Some(PidGpu { gpu, vram: any_vram.then_some(vram) })
@@ -679,9 +689,18 @@ mod linux {
     /// Discovers `(pid, fd)` pairs holding `msm` DRM clients periodically (e.g.
     /// every 10 s `slow_tick`), then on each 1 s tick reads only those few
     /// cached `fdinfo` files using reusable scratch buffers.
+    struct MsmPidCache {
+        nfds: i64,
+        listed_ns: u64,
+        seen_gen: u32,
+        msm_fds: Vec<i32>,
+    }
+
     pub struct MsmGpuScan {
         root: String,
         targets: Vec<(i32, i32)>,
+        pid_cache: HashMap<i32, MsmPidCache, sys::FastBuildHasher>,
+        discover_gen: u32,
         prev: HashMap<u64, (u64, u64), sys::FastBuildHasher>,
         next_prev: HashMap<u64, (u64, u64), sys::FastBuildHasher>,
         seen_keys: Vec<u64>,
@@ -702,6 +721,8 @@ mod linux {
             Self {
                 root: root.to_string(),
                 targets: Vec::new(),
+                pid_cache: HashMap::default(),
+                discover_gen: 0,
                 prev: HashMap::default(),
                 next_prev: HashMap::default(),
                 seen_keys: Vec::new(),
@@ -712,35 +733,83 @@ mod linux {
             }
         }
 
+        fn inspect_pid(&mut self, pid: i32, now_ns: u64, epoch: u32, force_relist: bool, euid: Option<u32>) {
+            let nfds = if self.root == "/proc" {
+                let Some((n, uid)) = fd_stat_proc(pid) else { return };
+                if let Some(me) = euid
+                    && uid != me
+                {
+                    return;
+                }
+                n
+            } else {
+                let Some(n) = fd_count_at(&self.root, pid) else { return };
+                n
+            };
+            if let Some(e) = self.pid_cache.get_mut(&pid)
+                && !force_relist
+                && !should_relist(nfds, Some(e.nfds), e.listed_ns, now_ns)
+            {
+                e.seen_gen = epoch;
+                for &fd in &e.msm_fds {
+                    self.targets.push((pid, fd));
+                }
+                return;
+            }
+            list_drm_fds_at(&self.root, pid, &mut self.fds_scratch);
+            let mut msm_fds = self.pid_cache.remove(&pid).map_or_else(Vec::new, |mut e| {
+                e.msm_fds.clear();
+                e.msm_fds
+            });
+            self.seen_keys.clear();
+            for i in 0..self.fds_scratch.len() {
+                let fd = self.fds_scratch[i];
+                let Some(len) = read_fdinfo_at(&self.root, pid, fd, &mut self.buf) else { continue };
+                let Some(c) = std::str::from_utf8(&self.buf[..len]).ok().and_then(parse_fdinfo) else { continue };
+                if !c.is_msm {
+                    continue;
+                }
+                if c.key != 0 {
+                    if self.seen_keys.contains(&c.key) {
+                        continue;
+                    }
+                    self.seen_keys.push(c.key);
+                }
+                msm_fds.push(fd);
+                self.targets.push((pid, fd));
+            }
+            self.pid_cache.insert(pid, MsmPidCache { nfds, listed_ns: now_ns, seen_gen: epoch, msm_fds });
+        }
+
         /// Rediscover `(pid, fd)` pairs pointing to `msm` DRM clients.
         fn discover(&mut self, now_ns: u64) {
             self.targets.clear();
             self.seen_keys.clear();
             self.last_discover_ns = now_ns;
-            let Ok(rd) = std::fs::read_dir(&self.root) else { return };
-            for entry in rd.flatten() {
-                let Ok(name) = entry.file_name().into_string() else { continue };
-                let Ok(pid) = name.parse::<i32>() else { continue };
-                if pid <= 0 {
-                    continue;
-                }
-                list_drm_fds_at(&self.root, pid, &mut self.fds_scratch);
-                for i in 0..self.fds_scratch.len() {
-                    let fd = self.fds_scratch[i];
-                    let Some(len) = read_fdinfo_at(&self.root, pid, fd, &mut self.buf) else { continue };
-                    let Some(c) = std::str::from_utf8(&self.buf[..len]).ok().and_then(parse_fdinfo) else { continue };
-                    if !c.is_msm {
-                        continue;
-                    }
-                    if c.key != 0 {
-                        if self.seen_keys.contains(&c.key) {
-                            continue;
+            self.discover_gen = self.discover_gen.wrapping_add(1);
+            let epoch = self.discover_gen;
+            let force_relist = self.dirty || self.root != "/proc";
+            if self.root == "/proc" {
+                // SAFETY: geteuid has no preconditions.
+                let uid = unsafe { libc::geteuid() };
+                let euid = (uid != 0).then_some(uid);
+                if let Some(dir) = sys::ProcDir::open(c"/proc") {
+                    for ent in dir {
+                        if ent.pid > 0 {
+                            self.inspect_pid(ent.pid, now_ns, epoch, force_relist, euid);
                         }
-                        self.seen_keys.push(c.key);
                     }
-                    self.targets.push((pid, fd));
+                }
+            } else if let Ok(rd) = std::fs::read_dir(&self.root) {
+                for entry in rd.flatten() {
+                    let Ok(name) = entry.file_name().into_string() else { continue };
+                    let Ok(pid) = name.parse::<i32>() else { continue };
+                    if pid > 0 {
+                        self.inspect_pid(pid, now_ns, epoch, force_relist, None);
+                    }
                 }
             }
+            self.pid_cache.retain(|_, e| e.seen_gen == epoch);
             self.dirty = false;
         }
 
@@ -1110,5 +1179,116 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         assert_eq!(drm.sample_pid_once(300, 22, t0 + (RELIST_S - 1) * 1_000_000_000, 2), None);
         // Once RELIST_S elapses, the fd table is re-listed even though st_size is nonzero and unchanged.
         assert_eq!(drm.sample_pid_once(300, 22, t0 + RELIST_S * 1_000_000_000, 3), Some(PidGpu { gpu: None, vram: Some(64 << 20) }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_msm_gpu_scan_discovers_dedupes_reuses_cache_and_prunes_exited() {
+        let root = crate::store::TmpDir::new("procgpu-msm-scan");
+        let p1 = root.0.join("100");
+        let p2 = root.0.join("200");
+        let p3 = root.0.join("300");
+        for p in [&p1, &p2, &p3] {
+            std::fs::create_dir_all(p.join("fd")).unwrap();
+            std::fs::create_dir_all(p.join("fdinfo")).unwrap();
+        }
+        // PID 100: two fds referencing the same msm client (deduped) plus a non-DRM fd.
+        std::os::unix::fs::symlink("/dev/dri/renderD128", p1.join("fd/3")).unwrap();
+        std::os::unix::fs::symlink("/dev/dri/renderD128", p1.join("fd/4")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", p1.join("fd/5")).unwrap();
+        let msm1_t0 = "drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t64 MiB\ndrm-engine-gpu:\t1000000000 ns\n";
+        std::fs::write(p1.join("fdinfo/3"), msm1_t0).unwrap();
+        std::fs::write(p1.join("fdinfo/4"), msm1_t0).unwrap();
+        // PID 200: distinct msm client.
+        std::os::unix::fs::symlink("/dev/dri/renderD128", p2.join("fd/6")).unwrap();
+        let msm2_t0 = "drm-driver:\tmsm\ndrm-client-id:\t20\ndrm-resident-memory:\t32 MiB\ndrm-engine-gpu:\t2000000000 ns\n";
+        std::fs::write(p2.join("fdinfo/6"), msm2_t0).unwrap();
+        // PID 300: non-msm DRM client (must be ignored by MsmGpuScan).
+        std::os::unix::fs::symlink("/dev/dri/renderD129", p3.join("fd/7")).unwrap();
+        std::fs::write(p3.join("fdinfo/7"), "drm-driver:\tamdgpu\ndrm-client-id:\t30\ndrm-resident-vram:\t128 MiB\ndrm-engine-gfx:\t500000000 ns\n").unwrap();
+
+        let mut scan = linux::MsmGpuScan::new_at(root.0.to_str().unwrap());
+        let t0 = 10_000_000_000u64;
+        let s0 = scan.sample(t0, false);
+        assert_eq!(s0.clients, 2);
+        assert_eq!(s0.mem_bytes, Some((64 + 32) << 20));
+        assert_eq!(s0.util_pct, None);
+
+        // +2.0 s: PID 100 advances +0.5 s (25%), PID 200 advances +0.25 s (12.5%) -> 37.5%.
+        let msm1_t1 = "drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t80 MiB\ndrm-engine-gpu:\t1500000000 ns\n";
+        let msm2_t1 = "drm-driver:\tmsm\ndrm-client-id:\t20\ndrm-resident-memory:\t40 MiB\ndrm-engine-gpu:\t2250000000 ns\n";
+        std::fs::write(p1.join("fdinfo/3"), msm1_t1).unwrap();
+        std::fs::write(p1.join("fdinfo/4"), msm1_t1).unwrap();
+        std::fs::write(p2.join("fdinfo/6"), msm2_t1).unwrap();
+        let t1 = t0 + 2_000_000_000;
+        let s1 = scan.sample(t1, false);
+        assert_eq!(s1.clients, 2);
+        assert_eq!(s1.mem_bytes, Some((80 + 40) << 20));
+        assert!((s1.util_pct.unwrap() - 37.5).abs() < 1e-6, "got {:?}", s1.util_pct);
+
+        // PID 200 exits -> cached fd read marks dirty; rescan prunes exited PID cleanly.
+        std::fs::remove_dir_all(&p2).unwrap();
+        let t2 = t1 + 1_000_000_000;
+        let s2 = scan.sample(t2, false);
+        assert_eq!(s2.clients, 1);
+        assert_eq!(s2.mem_bytes, Some(80 << 20));
+
+        // After MSM_DIRTY_MIN_NS elapses, sample() auto-rediscovers and drops PID 200.
+        let msm1_t3 = "drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t96 MiB\ndrm-engine-gpu:\t2500000000 ns\n";
+        std::fs::write(p1.join("fdinfo/3"), msm1_t3).unwrap();
+        std::fs::write(p1.join("fdinfo/4"), msm1_t3).unwrap();
+        let t3 = t2 + 5_000_000_000;
+        let s3 = scan.sample(t3, false);
+        assert_eq!(s3.clients, 1);
+        assert_eq!(s3.mem_bytes, Some(96 << 20));
+        assert!((s3.util_pct.unwrap() - 20.0).abs() < 1e-6, "got {:?}", s3.util_pct);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_proc_drm_scan_reuses_scratch_without_cross_pid_or_gen_leak() {
+        let root = crate::store::TmpDir::new("procgpu-drm-scratch");
+        let p1 = root.0.join("101");
+        let p2 = root.0.join("102");
+        for p in [&p1, &p2] {
+            std::fs::create_dir_all(p.join("fd")).unwrap();
+            std::fs::create_dir_all(p.join("fdinfo")).unwrap();
+        }
+        // PID 101: two distinct GPUs + one duplicate fd on GPU 0.
+        std::os::unix::fs::symlink("/dev/dri/renderD128", p1.join("fd/3")).unwrap();
+        std::os::unix::fs::symlink("/dev/dri/renderD128", p1.join("fd/4")).unwrap();
+        std::os::unix::fs::symlink("/dev/dri/renderD129", p1.join("fd/5")).unwrap();
+        let d0_t0 = "drm-driver:\tamdgpu\ndrm-client-id:\t1\ndrm-pdev:\t0000:01:00.0\ndrm-resident-vram:\t100 MiB\ndrm-engine-gfx:\t1000000000 ns\n";
+        let d1_t0 = "drm-driver:\tamdgpu\ndrm-client-id:\t2\ndrm-pdev:\t0000:02:00.0\ndrm-resident-vram:\t200 MiB\ndrm-engine-gfx:\t2000000000 ns\n";
+        std::fs::write(p1.join("fdinfo/3"), d0_t0).unwrap();
+        std::fs::write(p1.join("fdinfo/4"), d0_t0).unwrap();
+        std::fs::write(p1.join("fdinfo/5"), d1_t0).unwrap();
+
+        // PID 102: single i915 device reusing client id 1 on a different pdev.
+        std::os::unix::fs::symlink("/dev/dri/renderD128", p2.join("fd/3")).unwrap();
+        let p2_t0 = "drm-driver:\ti915\ndrm-client-id:\t1\ndrm-pdev:\t0000:00:02.0\ndrm-resident-local0:\t50 MiB\ndrm-engine-render:\t500000000 ns\n";
+        std::fs::write(p2.join("fdinfo/3"), p2_t0).unwrap();
+
+        let mut drm = ProcDrmScan::new_at(root.0.to_str().unwrap());
+        let t0 = 1_000_000_000u64;
+        assert_eq!(drm.sample_pid_once(101, 1, t0, 1), Some(PidGpu { gpu: None, vram: Some(300 << 20) }));
+        assert_eq!(drm.sample_pid_once(102, 2, t0, 1), Some(PidGpu { gpu: None, vram: Some(50 << 20) }));
+
+        // +1.0 s: PID 101 has 40% on GPU0 and 60% on GPU1 (100% total); PID 102 has 25%.
+        let d0_t1 = "drm-driver:\tamdgpu\ndrm-client-id:\t1\ndrm-pdev:\t0000:01:00.0\ndrm-resident-vram:\t100 MiB\ndrm-engine-gfx:\t1400000000 ns\n";
+        let d1_t1 = "drm-driver:\tamdgpu\ndrm-client-id:\t2\ndrm-pdev:\t0000:02:00.0\ndrm-resident-vram:\t200 MiB\ndrm-engine-gfx:\t2600000000 ns\n";
+        let p2_t1 = "drm-driver:\ti915\ndrm-client-id:\t1\ndrm-pdev:\t0000:00:02.0\ndrm-resident-local0:\t75 MiB\ndrm-engine-render:\t750000000 ns\n";
+        std::fs::write(p1.join("fdinfo/3"), d0_t1).unwrap();
+        std::fs::write(p1.join("fdinfo/4"), d0_t1).unwrap();
+        std::fs::write(p1.join("fdinfo/5"), d1_t1).unwrap();
+        std::fs::write(p2.join("fdinfo/3"), p2_t1).unwrap();
+
+        let t1 = t0 + 1_000_000_000;
+        let g1 = drm.sample_pid_once(101, 1, t1, 2).unwrap();
+        assert_eq!(g1.vram, Some(300 << 20));
+        assert!((g1.gpu.unwrap() - 100.0).abs() < 1e-6, "got {:?}", g1.gpu);
+        let g2 = drm.sample_pid_once(102, 2, t1, 2).unwrap();
+        assert_eq!(g2.vram, Some(75 << 20));
+        assert!((g2.gpu.unwrap() - 25.0).abs() < 1e-6, "got {:?}", g2.gpu);
     }
 }

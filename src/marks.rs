@@ -159,7 +159,7 @@ impl Marks {
             _ => {
                 let mut s = HEADER.to_string();
                 self.list.iter().for_each(|m| marks::write_line(&mut s, m));
-                sys::write_atomic(p.parent().unwrap_or(Path::new(".")), FILE, s.as_bytes())
+                sys::write_atomic(p.parent().unwrap_or_else(|| Path::new(".")), FILE, s.as_bytes())
             }
         };
         self.stale = r.is_err();

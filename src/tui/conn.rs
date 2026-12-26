@@ -604,7 +604,7 @@ impl<'c> State<'c> {
 
     /// The history query's answer.
     fn prefill_answer(&mut self, payload: &[u8]) {
-        let (full, end) = self.prefill.as_ref().map_or((false, sys::now()), |pf| (pf.since.is_none(), pf.end));
+        let (full, end) = self.prefill.as_ref().map_or_else(|| (false, sys::now()), |pf| (pf.since.is_none(), pf.end));
         self.apply_prefill_frame(full, end, payload);
         self.end_prefill();
     }

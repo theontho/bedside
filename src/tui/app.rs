@@ -46,6 +46,141 @@ impl App<'_> {
         r
     }
 
+    fn hold_until(held: &mut u64, at: u64) {
+        *held = if *held == 0 { at.max(1) } else { at.max(1).min(*held) };
+    }
+
+    fn poll_theme_and_resize(
+        &mut self,
+        t: &term::Term,
+        stdout: &mut io::Stdout,
+        next_btop_poll_ns: &mut u64,
+        next_bg_query_ns: &mut u64,
+        resize: &mut Option<((usize, usize), u64, u64)>,
+    ) -> bool {
+        let mut dirty = false;
+        // follow_btop: a theme switch (Omarchy's) or an edit to btop.conf
+        if sys::mono_ns() >= *next_btop_poll_ns {
+            *next_btop_poll_ns = sys::mono_ns() + BTOP_POLL_NS;
+            if self.st.look.poll_btop() {
+                self.st.sync_btop_opts();
+                dirty = true;
+            }
+        }
+        // auto theme: ask a terminal that answered before again now and
+        // then, since not every one reports a change by itself
+        if sys::mono_ns() >= *next_bg_query_ns {
+            *next_bg_query_ns = sys::mono_ns() + BG_QUERY_NS;
+            if self.st.look.is_auto() && (self.st.bg_known || self.st.scheme_reports) {
+                let _ = stdout.write_all(term::BG_QUERY.as_bytes());
+                let _ = stdout.flush();
+            }
+            if self.st.look.is_auto()
+                && self.st.os_scheme
+                && !self.st.bg_known
+                && let Some(light) = os_light()
+            {
+                dirty |= self.st.look.set_light(light);
+            }
+        }
+        let (w, h) = t.size();
+        if (w, h) == (self.scr.w, self.scr.h) {
+            *resize = None;
+        } else if self.scr.w != 0 && resize.is_none_or(|(size, ..)| size != (w, h)) {
+            let now = sys::mono_ns();
+            let last = resize.map_or(now + RESIZE_MAX_NS, |r| r.2);
+            *resize = Some(((w, h), (now + RESIZE_NS).min(last), last));
+        }
+        if (w, h) != (self.scr.w, self.scr.h) && resize.is_none_or(|(_, at, _)| sys::mono_ns() >= at) {
+            *resize = None;
+            self.scr.resize(w, h);
+            self.st.hover = None;
+            dirty = true;
+            if self.st.mode != Mode::Live {
+                self.st.z_dirty = true;
+            }
+        }
+        dirty
+    }
+
+    fn compute_poll_timeout(&self, mut timeout: i32, next_local_ns: u64, resize: Option<((usize, usize), u64, u64)>, held_ns: u64) -> i32 {
+        if self.st.local.is_some() {
+            let now = sys::mono_ns();
+            timeout = if next_local_ns > now { ((next_local_ns - now) / 1_000_000 + 1) as i32 } else { 0 };
+        }
+        if self.st.reconnect_at_ns != 0 {
+            let now = sys::mono_ns();
+            let until = if self.st.reconnect_at_ns > now { ((self.st.reconnect_at_ns - now) / 1_000_000 + 1) as i32 } else { 0 };
+            timeout = timeout.min(until);
+        }
+        if let Some((_, at, _)) = resize {
+            timeout = timeout.min((at.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
+        }
+        if held_ns != 0 {
+            timeout = timeout.min((held_ns.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
+        }
+        if self.st.settle_until_ns != 0 {
+            timeout = timeout.min((self.st.settle_until_ns.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
+        }
+        // a held lone ESC is a typed Escape once no sequence follows:
+        // wake for it instead of waiting for the next key
+        if self.st.key_pend.len() == 1 {
+            let left = (self.st.key_pend_ns + input::ESC_JOIN_NS).saturating_sub(sys::mono_ns());
+            timeout = timeout.min((left / 1_000_000) as i32 + 1);
+        }
+        if self.st.status_until_ns != 0 {
+            let left = self.st.status_until_ns.saturating_sub(sys::mono_ns());
+            timeout = timeout.min((left / 1_000_000).min(i32::MAX as u64 - 1) as i32 + 1);
+        }
+        if self.st.build.dev && self.st.build.time.is_some() && self.st.privacy == 0 {
+            timeout = timeout.min(1000);
+        }
+        timeout
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_main_conn(
+        &mut self,
+        net: i16,
+        show_fleet: bool,
+        min_ns: u64,
+        last_draw_ns: u64,
+        fresh: &mut bool,
+        fresh_at: &mut u64,
+        held_ns: &mut u64,
+    ) -> bool {
+        if net & (crate::sys::POLLIN | crate::sys::POLLHUP) == 0 {
+            return false;
+        }
+        let Some(cn) = self.st.conn.as_mut() else { return false };
+        // timeout/interrupt: nothing new yet, the liveness check decides
+        let mut closed = false;
+        let mut got = Drained::default();
+        match cn.fill(proto::ms(0)) {
+            Ok(Fill::Ready) => {
+                self.st.last_frame_ns = sys::mono_ns();
+                got = self.st.drain_frames();
+            }
+            Ok(Fill::Eof) | Err(_) => {
+                self.st.conn_lost("closed");
+                closed = true;
+            }
+            Ok(Fill::WouldBlock) => {}
+        }
+        if closed || got.at_once {
+            return true;
+        }
+        if got.frames > 0 && !show_fleet {
+            // a live sample: after the rows asked for with it, and
+            // inside the limit when that ends, not at the next
+            // sample (which would skip a beat)
+            *fresh = true;
+            *fresh_at = last_draw_ns + min_ns;
+            Self::hold_until(held_ns, (sys::mono_ns() + ROWS_NS).max(*fresh_at));
+        }
+        false
+    }
+
     fn run_loop(&mut self, t: &term::Term) -> io::Result<()> {
         let (wake_r, wake_w) = LocalStream::pair()?;
         wake_r.set_nonblocking(true)?;
@@ -65,7 +200,6 @@ impl App<'_> {
         // update_ms limit, a fleet host's numbers, a moved crosshair): drawn
         // at this time, with whatever else has come by then
         let mut held_ns = 0u64;
-        let hold = |held: &mut u64, at: u64| *held = if *held == 0 { at.max(1) } else { at.max(1).min(*held) };
         // a live sample whose process and sensor rows may be asked for next
         let mut fresh = false;
         // when it may be drawn if none is asked for
@@ -81,47 +215,7 @@ impl App<'_> {
         let mut next_bg_query_ns = sys::mono_ns() + BG_QUERY_NS;
         let mut next_btop_poll_ns = sys::mono_ns() + BTOP_POLL_NS;
         while !self.st.quit && !term::QUIT.load(Ordering::Relaxed) {
-            // follow_btop: a theme switch (Omarchy's) or an edit to btop.conf
-            if sys::mono_ns() >= next_btop_poll_ns {
-                next_btop_poll_ns = sys::mono_ns() + BTOP_POLL_NS;
-                if self.st.look.poll_btop() {
-                    self.st.sync_btop_opts();
-                    dirty = true;
-                }
-            }
-            // auto theme: ask a terminal that answered before again now and
-            // then, since not every one reports a change by itself
-            if sys::mono_ns() >= next_bg_query_ns {
-                next_bg_query_ns = sys::mono_ns() + BG_QUERY_NS;
-                if self.st.look.is_auto() && (self.st.bg_known || self.st.scheme_reports) {
-                    let _ = stdout.write_all(term::BG_QUERY.as_bytes());
-                    let _ = stdout.flush();
-                }
-                if self.st.look.is_auto()
-                    && self.st.os_scheme
-                    && !self.st.bg_known
-                    && let Some(light) = os_light()
-                {
-                    dirty |= self.st.look.set_light(light);
-                }
-            }
-            let (w, h) = t.size();
-            if (w, h) == (self.scr.w, self.scr.h) {
-                resize = None;
-            } else if self.scr.w != 0 && resize.is_none_or(|(size, ..)| size != (w, h)) {
-                let now = sys::mono_ns();
-                let last = resize.map_or(now + RESIZE_MAX_NS, |r| r.2);
-                resize = Some(((w, h), (now + RESIZE_NS).min(last), last));
-            }
-            if (w, h) != (self.scr.w, self.scr.h) && resize.is_none_or(|(_, at, _)| sys::mono_ns() >= at) {
-                resize = None;
-                self.scr.resize(w, h);
-                self.st.hover = None;
-                dirty = true;
-                if self.st.mode != Mode::Live {
-                    self.st.z_dirty = true;
-                }
-            }
+            dirty |= self.poll_theme_and_resize(t, &mut stdout, &mut next_btop_poll_ns, &mut next_bg_query_ns, &mut resize);
             // after the history fill-in: its answer is the next result frame
             if self.st.mode != Mode::Live
                 && self.st.prefill.is_none()
@@ -142,14 +236,14 @@ impl App<'_> {
                 // a clock on screen ticks: with the next sample, or by
                 // itself when none comes
                 if self.st.view == View::Fleet {
-                    hold(&mut held_ns, last_draw_ns + TICK_NS);
+                    Self::hold_until(&mut held_ns, last_draw_ns + TICK_NS);
                 } else if self.st.cached_at != 0 {
                     dirty = true; // "cached Ns ago"
                 } else if self.st.build.dev && self.st.build.time.is_some() && self.st.privacy == 0 {
                     let cur = self.st.build.bar_for(self.scr.w.saturating_sub(6));
                     if cur != last_dev_bar {
                         last_dev_bar = cur;
-                        hold(&mut held_ns, last_draw_ns + TICK_NS);
+                        Self::hold_until(&mut held_ns, last_draw_ns + TICK_NS);
                     }
                 }
             }
@@ -234,37 +328,7 @@ impl App<'_> {
                 next_local_ns = sys::mono_ns() + FIRST_LOCAL_NS;
                 first_local = had_local;
             }
-            if self.st.local.is_some() {
-                let now = sys::mono_ns();
-                timeout = if next_local_ns > now { ((next_local_ns - now) / 1_000_000 + 1) as i32 } else { 0 };
-            }
-            if self.st.reconnect_at_ns != 0 {
-                let now = sys::mono_ns();
-                let until = if self.st.reconnect_at_ns > now { ((self.st.reconnect_at_ns - now) / 1_000_000 + 1) as i32 } else { 0 };
-                timeout = timeout.min(until);
-            }
-            if let Some((_, at, _)) = resize {
-                timeout = timeout.min((at.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
-            }
-            if held_ns != 0 {
-                timeout = timeout.min((held_ns.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
-            }
-            if self.st.settle_until_ns != 0 {
-                timeout = timeout.min((self.st.settle_until_ns.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
-            }
-            // a held lone ESC is a typed Escape once no sequence follows:
-            // wake for it instead of waiting for the next key
-            if self.st.key_pend.len() == 1 {
-                let left = (self.st.key_pend_ns + input::ESC_JOIN_NS).saturating_sub(sys::mono_ns());
-                timeout = timeout.min((left / 1_000_000) as i32 + 1);
-            }
-            if self.st.status_until_ns != 0 {
-                let left = self.st.status_until_ns.saturating_sub(sys::mono_ns());
-                timeout = timeout.min((left / 1_000_000).min(i32::MAX as u64 - 1) as i32 + 1);
-            }
-            if self.st.build.dev && self.st.build.time.is_some() && self.st.privacy == 0 {
-                timeout = timeout.min(1000);
-            }
+            timeout = self.compute_poll_timeout(timeout, next_local_ns, resize, held_ns);
             poll_fds(&mut pfds, timeout);
             if self.st.expire_notice(sys::mono_ns()) {
                 dirty = true;
@@ -305,7 +369,7 @@ impl App<'_> {
                 let hover = self.st.key_pend.is_empty() && input::only_moves(keys);
                 if self.st.on_keys(keys) {
                     if hover && sys::mono_ns() < last_draw_ns + HOVER_NS {
-                        hold(&mut held_ns, last_draw_ns + HOVER_NS);
+                        Self::hold_until(&mut held_ns, last_draw_ns + HOVER_NS);
                     } else {
                         dirty = true;
                     }
@@ -327,37 +391,10 @@ impl App<'_> {
                 if (changed | f.tick()) && show_fleet {
                     // the hosts' samples arrive one by one: one frame for
                     // those that come close together
-                    hold(&mut held_ns, (sys::mono_ns() + FLEET_NS).max(last_draw_ns + min_ns));
+                    Self::hold_until(&mut held_ns, (sys::mono_ns() + FLEET_NS).max(last_draw_ns + min_ns));
                 }
             }
-            if net & (crate::sys::POLLIN | crate::sys::POLLHUP) != 0
-                && let Some(cn) = self.st.conn.as_mut()
-            {
-                // timeout/interrupt: nothing new yet, the liveness check decides
-                let mut closed = false;
-                let mut got = Drained::default();
-                match cn.fill(proto::ms(0)) {
-                    Ok(Fill::Ready) => {
-                        self.st.last_frame_ns = sys::mono_ns();
-                        got = self.st.drain_frames();
-                    }
-                    Ok(Fill::Eof) | Err(_) => {
-                        self.st.conn_lost("closed");
-                        closed = true;
-                    }
-                    Ok(Fill::WouldBlock) => {}
-                }
-                if closed || got.at_once {
-                    dirty = true;
-                } else if got.frames > 0 && !show_fleet {
-                    // a live sample: after the rows asked for with it, and
-                    // inside the limit when that ends, not at the next
-                    // sample (which would skip a beat)
-                    fresh = true;
-                    fresh_at = last_draw_ns + min_ns;
-                    hold(&mut held_ns, (sys::mono_ns() + ROWS_NS).max(fresh_at));
-                }
-            }
+            dirty |= self.handle_main_conn(net, show_fleet, min_ns, last_draw_ns, &mut fresh, &mut fresh_at, &mut held_ns);
             // a connection that silently died (network change, sleep) sends
             // nothing: live frames arrive every interval, so give up after 3
             // intervals or 10 s, whichever is longer

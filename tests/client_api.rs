@@ -370,7 +370,7 @@ fn requests_while_subscribed() {
     std::thread::sleep(Duration::from_millis(20));
     h.cancel().unwrap();
     let e = t.join().unwrap();
-    assert!(matches!(e, Some(ConnError::Closed) | Some(ConnError::Io(_))), "{e:?}");
+    assert!(matches!(e, Some(ConnError::Closed | ConnError::Io(_))), "{e:?}");
 
     // a plain client asks too
     let mut c = Client::open(&sock(&s.0), None).unwrap();

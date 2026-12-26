@@ -332,27 +332,7 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
         let rg = in_.sub(lw + 2, 0, rw.saturating_sub(1), body_h);
         let first = first_line(help_sel.min(HELP_OPT_COUNT - 1), opts.len(), vis_rows);
         let scroll_ind = range_label(first, opts.len(), vis_rows);
-        let hdr_room = rg.r.w.saturating_sub(if scroll_ind.is_empty() { 0 } else { ulen(&scroll_ind) + 1 });
-        rg.text(s, 0, 0, cut("Options (auto-saved on change)", hdr_room), cx.title_st());
-        if !scroll_ind.is_empty() && ulen(&scroll_ind) < rg.r.w {
-            rg.text_r(s, rg.r.w, 0, &scroll_ind, cx.gtext());
-        }
-        for (idx, &(name, val)) in opts.iter().enumerate().skip(first) {
-            let y = 1 + idx - first;
-            if y >= rg.r.h {
-                break;
-            }
-            let sel = idx == help_sel;
-            let nst = if sel { Style { fg: th.hi_fg, bg, bold: true, dim: false } } else { fill };
-            let vst = if sel { Style { fg: th.title, bg, bold: true, dim: false } } else { Style { fg: th.graph_text, bg, bold: false, dim: false } };
-            let max_vw = rg.r.w.saturating_sub(8);
-            let val_s = cut(val, max_vw);
-            let name_room = rg.r.w.saturating_sub(2 + ulen(val_s) + 1);
-            rg.text(s, 0, y, if sel { "▸ " } else { "  " }, nst);
-            rg.text(s, 2, y, cut(name, name_room), nst);
-            rg.text_r(s, rg.r.w, y, val_s, vst);
-            hits.add(rg.r.x, rg.r.y + y, rg.r.w, 1, Act::HelpOpt(idx));
-        }
+        draw_help_opt_rows(rg, body_h, "Options (auto-saved on change)", &scroll_ind, &opts, first, help_sel, cx, fill, s, hits);
     } else {
         // after the options a "Keys" line and the keys
         let total = opts.len() + 1 + klines.len();
@@ -360,26 +340,7 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
         let first = first_line(last, total, vis_rows);
         let scroll_ind = range_label(first, total, vis_rows);
         let hdr = if in_.r.w >= 26 + ulen(&scroll_ind) { "Options (tap; auto-saved)" } else { "Options" };
-        let hdr_room = in_.r.w.saturating_sub(if scroll_ind.is_empty() { 0 } else { ulen(&scroll_ind) + 1 });
-        in_.text(s, 0, 0, cut(hdr, hdr_room), cx.title_st());
-        if !scroll_ind.is_empty() && ulen(&scroll_ind) < in_.r.w {
-            in_.text_r(s, in_.r.w, 0, &scroll_ind, cx.gtext());
-        }
-        for (idx, &(name, val)) in opts.iter().enumerate().skip(first) {
-            let y = 1 + idx - first;
-            if y >= body_h {
-                break;
-            }
-            let sel = idx == help_sel;
-            let nst = if sel { cx.hi_st() } else { fill };
-            let max_vw = in_.r.w.saturating_sub(8);
-            let val_s = cut(val, max_vw);
-            let name_room = in_.r.w.saturating_sub(2 + ulen(val_s) + 1);
-            in_.text(s, 0, y, if sel { "▸ " } else { "  " }, nst);
-            in_.text(s, 2, y, cut(name, name_room), nst);
-            in_.text_r(s, in_.r.w, y, val_s, if sel { cx.title_st() } else { cx.gtext() });
-            hits.add(in_.r.x, in_.r.y + y, in_.r.w, 1, Act::HelpOpt(idx));
-        }
+        draw_help_opt_rows(in_, body_h, hdr, &scroll_ind, &opts, first, help_sel, cx, fill, s, hits);
         for y in opts.len().max(first)..(first + vis_rows).min(total) {
             let at = 1 + y - first;
             let Some((i, k, text)) = (y - opts.len()).checked_sub(1).map(|l| &klines[l]) else {
@@ -397,42 +358,90 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
             in_.put(s, x, py, '─', cx.div_st());
         }
     }
-    // Tappable panels row: "1cpu 2mem 3dsk 4net 5pwr 6prc 7sns 8gpu" (tightens on < 39 cols so all panels fit)
     if show_panels_row && py + 1 < in_.r.h {
-        let pnames_long = ["cpu", "mem", "dsk", "net", "pwr", "prc", "sns", "gpu"];
-        let pnames_short = ["cp", "me", "dk", "nt", "pw", "pr", "sn", "gp"];
-        let pnames_tiny = ["", "", "", "", "", "", "", ""];
-        let bo = st.box_opts(st.has_power());
-        let vis = bo.visible();
-        let av = bo.avail();
-        let shown_cnt = (0..BOX_COUNT).filter(|&i| i != BOX_GPU || av[i]).count();
-        let need = |lbl_w: usize| shown_cnt * (1 + lbl_w) + shown_cnt.saturating_sub(1);
-        let pnames: &[&str; BOX_COUNT] = if need(3) <= in_.r.w {
-            &pnames_long
-        } else if need(2) <= in_.r.w {
-            &pnames_short
-        } else {
-            &pnames_tiny
-        };
-        let mut x = 0;
-        for (i, nm) in pnames.iter().enumerate() {
-            if i == BOX_GPU && !av[i] {
-                continue;
-            }
-            let tw = 1 + ulen(nm);
-            if x + tw > in_.r.w {
-                break;
-            }
-            let st_on = if vis[i] { cx.title_st() } else { cx.inactive() };
-            in_.text(s, x, py + 1, &sf!(4, "{}", i + 1), if vis[i] { cx.hi_st() } else { cx.inactive() });
-            if !nm.is_empty() {
-                in_.text(s, x + 1, py + 1, nm, st_on);
-            }
-            hits.add(in_.r.x + x, in_.r.y + py + 1, tw, 1, Act::HelpPanel(i));
-            x += tw + 1;
-        }
+        draw_help_panels_row(st, cx, in_, py + 1, s, hits);
     }
-    // Bottom presets & actions row (every item clickable)
+    draw_help_footer(st, cx, in_, fill, s, hits);
+    rows
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_help_opt_rows(
+    g: Reg,
+    max_y: usize,
+    hdr: &str,
+    scroll_ind: &str,
+    opts: &[(&str, &str)],
+    first: usize,
+    help_sel: usize,
+    cx: &Ctx,
+    fill: Style,
+    s: &mut Screen,
+    hits: &mut Hits,
+) {
+    let th = cx.th;
+    let bg = cx.bg_ink();
+    let hdr_room = g.r.w.saturating_sub(if scroll_ind.is_empty() { 0 } else { ulen(scroll_ind) + 1 });
+    g.text(s, 0, 0, cut(hdr, hdr_room), cx.title_st());
+    if !scroll_ind.is_empty() && ulen(scroll_ind) < g.r.w {
+        g.text_r(s, g.r.w, 0, scroll_ind, cx.gtext());
+    }
+    for (idx, &(name, val)) in opts.iter().enumerate().skip(first) {
+        let y = 1 + idx - first;
+        if y >= max_y || y >= g.r.h {
+            break;
+        }
+        let sel = idx == help_sel;
+        let nst = if sel { Style { fg: th.hi_fg, bg, bold: true, dim: false } } else { fill };
+        let vst = if sel { Style { fg: th.title, bg, bold: true, dim: false } } else { Style { fg: th.graph_text, bg, bold: false, dim: false } };
+        let max_vw = g.r.w.saturating_sub(8);
+        let val_s = cut(val, max_vw);
+        let name_room = g.r.w.saturating_sub(2 + ulen(val_s) + 1);
+        g.text(s, 0, y, if sel { "▸ " } else { "  " }, nst);
+        g.text(s, 2, y, cut(name, name_room), nst);
+        g.text_r(s, g.r.w, y, val_s, vst);
+        hits.add(g.r.x, g.r.y + y, g.r.w, 1, Act::HelpOpt(idx));
+    }
+}
+
+/// Tappable panels row: "1cpu 2mem 3dsk 4net 5pwr 6prc 7sns 8gpu" (tightens on < 39 cols so all panels fit).
+fn draw_help_panels_row(st: &State, cx: &Ctx, in_: Reg, row_y: usize, s: &mut Screen, hits: &mut Hits) {
+    let pnames_long = ["cpu", "mem", "dsk", "net", "pwr", "prc", "sns", "gpu"];
+    let pnames_short = ["cp", "me", "dk", "nt", "pw", "pr", "sn", "gp"];
+    let pnames_tiny = ["", "", "", "", "", "", "", ""];
+    let bo = st.box_opts(st.has_power());
+    let vis = bo.visible();
+    let av = bo.avail();
+    let shown_cnt = (0..BOX_COUNT).filter(|&i| i != BOX_GPU || av[i]).count();
+    let need = |lbl_w: usize| shown_cnt * (1 + lbl_w) + shown_cnt.saturating_sub(1);
+    let pnames: &[&str; BOX_COUNT] = if need(3) <= in_.r.w {
+        &pnames_long
+    } else if need(2) <= in_.r.w {
+        &pnames_short
+    } else {
+        &pnames_tiny
+    };
+    let mut x = 0;
+    for (i, nm) in pnames.iter().enumerate() {
+        if i == BOX_GPU && !av[i] {
+            continue;
+        }
+        let tw = 1 + ulen(nm);
+        if x + tw > in_.r.w {
+            break;
+        }
+        let st_on = if vis[i] { cx.title_st() } else { cx.inactive() };
+        in_.text(s, x, row_y, &sf!(4, "{}", i + 1), if vis[i] { cx.hi_st() } else { cx.inactive() });
+        if !nm.is_empty() {
+            in_.text(s, x + 1, row_y, nm, st_on);
+        }
+        hits.add(in_.r.x + x, in_.r.y + row_y, tw, 1, Act::HelpPanel(i));
+        x += tw + 1;
+    }
+}
+
+/// Bottom presets & actions row (every item clickable).
+fn draw_help_footer(st: &State, cx: &Ctx, in_: Reg, fill: Style, s: &mut Screen, hits: &mut Hits) {
     let fy = in_.r.h - 1;
     let mut x = 0;
     let items: [(&str, &str, Act); 7] = if in_.r.w >= 72 {
@@ -474,5 +483,4 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
         let hit_w = (ulen(k) + ulen(lbl.trim_end())).max(2);
         hits.add(in_.r.x + x0, in_.r.y + fy, hit_w, 1, act);
     }
-    rows
 }

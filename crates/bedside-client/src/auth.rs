@@ -297,13 +297,13 @@ impl Key {
     /// that is not empty or a `#` comment.
     pub fn parse(text: &str) -> Result<Key, KeyError> {
         let invalid = |reason| KeyError::Invalid { origin: None, reason };
-        let line = text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).find(|l| !l.is_empty()).ok_or(invalid(InvalidKey::Empty))?;
-        let (name, sec) = line.split_once(|c: char| c == ':' || c.is_whitespace()).ok_or(invalid(InvalidKey::NoSecret))?;
+        let line = text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).find(|l| !l.is_empty()).ok_or_else(|| invalid(InvalidKey::Empty))?;
+        let (name, sec) = line.split_once(|c: char| c == ':' || c.is_whitespace()).ok_or_else(|| invalid(InvalidKey::NoSecret))?;
         let sec = sec.split_whitespace().next().unwrap_or("");
         if !valid_name(name) {
             return Err(invalid(InvalidKey::BadName));
         }
-        let secret = unhex(sec).ok_or(invalid(InvalidKey::BadSecret))?;
+        let secret = unhex(sec).ok_or_else(|| invalid(InvalidKey::BadSecret))?;
         if secret == [0; SECRET_LEN] {
             return Err(invalid(InvalidKey::ZeroSecret));
         }

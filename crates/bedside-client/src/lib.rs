@@ -378,7 +378,7 @@ where
                 }
                 match &e {
                     ConnError::Exited(st) => match st.code() {
-                        Some(255) | Some(proto::NO_DAEMON_EXIT) => return Err(e),
+                        Some(255 | proto::NO_DAEMON_EXIT) => return Err(e),
                         // `cmd.exe` explicitly runs `exit /b 127` only when cmd
                         // syntax succeeded and `bedside.exe` was missing.
                         Some(127) if shell == transport::SshShell::Cmd => return Err(e),
@@ -1192,7 +1192,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         h.cancel().unwrap();
         let e = t.join().unwrap();
-        assert!(matches!(e, Some(ConnError::Closed) | Some(ConnError::Io(_))), "{e:?}");
+        assert!(matches!(e, Some(ConnError::Closed | ConnError::Io(_))), "{e:?}");
     }
 
     #[test]
@@ -1757,7 +1757,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         h.cancel().unwrap();
         let e = t.join().unwrap();
-        assert!(matches!(e, Some(ConnError::Closed) | Some(ConnError::Io(_))), "{e:?}");
+        assert!(matches!(e, Some(ConnError::Closed | ConnError::Io(_))), "{e:?}");
     }
 
     /// The client's own listening request.

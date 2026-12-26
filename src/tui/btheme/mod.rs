@@ -216,7 +216,7 @@ pub fn panels_of(v: &str) -> [Option<bool>; PANEL_COUNT] {
 
 /// The `panels` value for `show`, None when it is the default.
 pub fn panels_str(show: &[Option<bool>; PANEL_COUNT]) -> Option<String> {
-    let on: Vec<bool> = (0..PANEL_COUNT).map(|i| show[i].unwrap_or(panel_default(i))).collect();
+    let on: Vec<bool> = (0..PANEL_COUNT).map(|i| show[i].unwrap_or_else(|| panel_default(i))).collect();
     if (0..PANEL_COUNT).all(|i| on[i] == panel_default(i)) {
         return None;
     }

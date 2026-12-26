@@ -38,15 +38,74 @@ impl Linux {
         self.held.write(s);
         self.prof.mark(8, &mut pt);
 
+        self.sample_thermals_and_power(reg, s, &mut buf, now_ns, medium_tick, slow_tick);
+        self.sample_battery_and_wifi(reg, s, slow_tick);
+        self.prof.mark(0, &mut pt);
+
+        if self.rapl.mode != Mode::None {
+            let w = self.rapl.watts(now_ns);
+            self.id.sample_rapl(s, w);
+        }
+        self.prof.mark(1, &mut pt);
+
+        let nv_dead = self.sample_nvml(s, slow_tick, medium_tick);
+        let nv_missing = self.nv.as_ref().map_or(0, Nvml::n) < self.nv_known.len();
+        if (self.nv.is_some() || (nv_missing && Nvml::driver_loaded())) && self.nv_reload.check(now_ns, nv_dead, nv_missing) {
+            if nv_dead {
+                crate::elog!("NVML has had no answer from a GPU for 30 s; loading it again");
+            } else {
+                crate::elog!("an NVIDIA GPU is missing; loading NVML again");
+            }
+            self.load_nvml(reg);
+        }
+        self.prof.mark(2, &mut pt);
+        self.sample_amd(s, medium_tick);
+        self.sample_intel(s, dt);
+        self.sample_adreno(s, now_ns, medium_tick, slow_tick);
+        self.prof.mark(3, &mut pt);
+
+        if slow_tick {
+            self.last_slow_dev = Some(now_ns);
+        }
+        self.fs.sample(reg, s, now_ns);
+        self.storage_health.sample_linux(reg, s, now_ns);
+        // sparse: process count
+        if self.last_slow.is_none_or(|t| now_ns - t >= SLOW_NS) {
+            self.last_slow = Some(now_ns);
+            self.scan_procs(s);
+        }
+        self.prof.mark(4, &mut pt);
+        self.buf = buf;
+        self.prev_ns = now_ns;
+    }
+
+    fn sample_thermals_and_power(&mut self, reg: &mut Registry, s: &mut Sample, buf: &mut [u8], now_ns: u64, medium_tick: bool, slow_tick: bool) {
         // temperatures (millidegrees). Only the CPU sensor every sample: NVMe
         // and drive sensors issue device commands (milliseconds of blocking),
         // so they refresh every 10 s.
         let disks = &self.disks;
         let ios = |name: &str| disks.iter().find(|d| d.name == name)?.prev.map(|c| c.rd_ios.wrapping_add(c.wr_ios));
         sample_temps(&mut self.temps, slow_tick, now_ns, ios, s);
-        if let Some(id) = self.cpu_multi_id
-            && let Some(t) = max_temp(&self.cpu_multi_files)
-        {
+        let mut cpu_multi_max = None;
+        if medium_tick && !self.qcom_core_temps.is_empty() {
+            let mut vals: [Option<i64>; 64] = [None; 64];
+            let n = self.cpu_multi_files.len();
+            let mut extra_vals = if n > vals.len() { vec![None; n] } else { Vec::new() };
+            let slice: &mut [Option<i64>] = if n > vals.len() { &mut extra_vals } else { &mut vals[..n] };
+            for (slot, f) in slice.iter_mut().zip(&self.cpu_multi_files) {
+                let t = read_temp(f).filter(|&t| t > -40 && t < 200 && t != 0);
+                *slot = t;
+                if let Some(v) = t {
+                    cpu_multi_max = Some(cpu_multi_max.map_or(v, |m: i64| m.max(v)));
+                }
+            }
+            for (_, _, idxs, last) in &mut self.qcom_core_temps {
+                *last = idxs.iter().filter_map(|&idx| slice.get(idx).copied().flatten()).max();
+            }
+        } else if self.cpu_multi_id.is_some() {
+            cpu_multi_max = max_temp(&self.cpu_multi_files);
+        }
+        if let (Some(id), Some(t)) = (self.cpu_multi_id, cpu_multi_max) {
             s.set(id, t);
         }
         if medium_tick {
@@ -73,11 +132,8 @@ impl Linux {
             for (last, f) in self.ct_last.iter_mut().zip(&self.ct_files) {
                 *last = read_temp(f);
             }
-            for (_, _, files, last) in &mut self.qcom_core_temps {
-                *last = max_temp(files);
-            }
             if !self.freq.is_empty() || self.f_cpuinfo.is_some() {
-                (self.mhz_last, self.mhz_tiers_last) = self.read_mhz(&mut buf);
+                (self.mhz_last, self.mhz_tiers_last) = self.read_mhz(buf);
             }
             if let Some(mc) = &mut self.media_codec {
                 if let (Some(act), Some(susp)) = (read_u64(&mc.active_ms), read_u64(&mc.suspended_ms)) {
@@ -153,6 +209,9 @@ impl Linux {
                 s.set(id, v.round() as i64);
             }
         }
+    }
+
+    fn sample_battery_and_wifi(&mut self, reg: &mut Registry, s: &mut Sample, slow_tick: bool) {
         // the battery every 10 s, like macOS: a uevent read evaluates the
         // ACPI battery methods (embedded-controller transactions)
         if slow_tick && self.batt_id.is_some() {
@@ -187,43 +246,6 @@ impl Linux {
             }
         }
         sample_wifi(&mut self.wifi, &wifi_ifaces[..n_wifi], reg, s, slow_tick);
-        self.prof.mark(0, &mut pt);
-
-        if self.rapl.mode != Mode::None {
-            let w = self.rapl.watts(now_ns);
-            self.id.sample_rapl(s, w);
-        }
-        self.prof.mark(1, &mut pt);
-
-        let nv_dead = self.sample_nvml(s, slow_tick, medium_tick);
-        let nv_missing = self.nv.as_ref().map_or(0, Nvml::n) < self.nv_known.len();
-        if (self.nv.is_some() || (nv_missing && Nvml::driver_loaded())) && self.nv_reload.check(now_ns, nv_dead, nv_missing) {
-            if nv_dead {
-                crate::elog!("NVML has had no answer from a GPU for 30 s; loading it again");
-            } else {
-                crate::elog!("an NVIDIA GPU is missing; loading NVML again");
-            }
-            self.load_nvml(reg);
-        }
-        self.prof.mark(2, &mut pt);
-        self.sample_amd(s, medium_tick);
-        self.sample_intel(s, dt);
-        self.sample_adreno(s, now_ns, medium_tick, slow_tick);
-        self.prof.mark(3, &mut pt);
-
-        if slow_tick {
-            self.last_slow_dev = Some(now_ns);
-        }
-        self.fs.sample(reg, s, now_ns);
-        self.storage_health.sample_linux(reg, s, now_ns);
-        // sparse: process count
-        if self.last_slow.is_none_or(|t| now_ns - t >= SLOW_NS) {
-            self.last_slow = Some(now_ns);
-            self.scan_procs(s);
-        }
-        self.prof.mark(4, &mut pt);
-        self.buf = buf;
-        self.prev_ns = now_ns;
     }
 
     // Wi-Fi is sampled via `sample_wifi(&mut self.wifi, reg, s, slow_tick)` below.

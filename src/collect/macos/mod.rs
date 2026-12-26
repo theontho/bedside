@@ -398,21 +398,11 @@ impl Drop for Mac {
     }
 }
 
-impl Mac {
-    /// macOS uses Apple AGX user clients rather than NVML.
-    pub fn nvml(&self) -> Option<&super::nvml::Nvml> {
-        None
-    }
-
-    pub fn new(reg: &mut Registry) -> io::Result<Mac> {
-        let page = d::sysctl_int::<u64>(c"hw.pagesize").unwrap_or(16384);
-        let mem_total = d::sysctl_int::<u64>(c"hw.memsize").unwrap_or(0);
-        let ncores = (d::sysctl_int::<u32>(c"hw.ncpu").unwrap_or(1) as usize).min(MAX_CORES);
-        // On Apple Silicon the efficiency cores come first (0..n_e), followed
-        // by super cores (n_e..n_e+n_s) on 3-tier chips (M6), then performance cores.
-        let (n_e, n_s) = detect_perf_tiers(ncores);
-        let cpu_name = d::sysctl_str(c"machdep.cpu.brand_string").unwrap_or_else(|| "Mac".into());
-        let id = Ids {
+impl Ids {
+    fn register(reg: &mut Registry, ncores: usize, n_s: usize) -> (Self, Vec<u32>) {
+        // Keep the exact registration order (`core_ids` before `cpu.max`..`cpu.s`)
+        // so series IDs stay stable across restarts and tests.
+        let mut id = Self {
             cpu: reg.add("cpu", 10),
             usr: reg.add("cpu.usr", 1),
             sys: reg.add("cpu.sys", 1),
@@ -453,7 +443,6 @@ impl Mac {
             mcorig: 0,
             mpress_pct: 0,
         };
-        let mut id = id;
         id.power[4] = reg.add("m0.u", 1);
         id.t = [reg.add("t.cpu", 1), reg.add("m0.t", 1), reg.add("t.ssd", 1), reg.add("t.batt", 1)];
         id.batt = reg.add("batt", 1);
@@ -469,7 +458,13 @@ impl Mac {
         if n_s > 0 {
             id.cpu_s = Some(reg.add("cpu.s", 1));
         }
-        let k = Keys {
+        (id, core_ids)
+    }
+}
+
+impl Keys {
+    fn new() -> Self {
+        Self {
             stats: d::cfstr("Statistics"),
             bytes_r: d::cfstr("Bytes (Read)"),
             bytes_w: d::cfstr("Bytes (Write)"),
@@ -490,7 +485,47 @@ impl Mac {
             product: d::cfstr("Product"),
             protocol: d::cfstr("Protocol Characteristics"),
             interconnect: d::cfstr("Physical Interconnect"),
-        };
+        }
+    }
+}
+
+impl BattKeys {
+    fn new() -> Self {
+        Self {
+            voltage: d::cfstr("Voltage"),
+            amperage: d::cfstr("Amperage"),
+            cycles: d::cfstr("CycleCount"),
+            design_cycles: d::cfstr("DesignCycleCount9C"),
+            to_empty: d::cfstr("AvgTimeToEmpty"),
+            to_full: d::cfstr("AvgTimeToFull"),
+            charging: d::cfstr("IsCharging"),
+            full: d::cfstr("FullyCharged"),
+            data: d::cfstr("BatteryData"),
+            design_cap: d::cfstr("DesignCapacity"),
+            raw_max: d::cfstr("AppleRawMaxCapacity"),
+            nominal: d::cfstr("NominalChargeCapacity"),
+            adapter: d::cfstr("AdapterDetails"),
+            watts: d::cfstr("Watts"),
+            temp: d::cfstr("Temperature"),
+        }
+    }
+}
+
+impl Mac {
+    /// macOS uses Apple AGX user clients rather than NVML.
+    pub fn nvml(&self) -> Option<&super::nvml::Nvml> {
+        None
+    }
+
+    pub fn new(reg: &mut Registry) -> io::Result<Mac> {
+        let page = d::sysctl_int::<u64>(c"hw.pagesize").unwrap_or(16384);
+        let mem_total = d::sysctl_int::<u64>(c"hw.memsize").unwrap_or(0);
+        let ncores = (d::sysctl_int::<u32>(c"hw.ncpu").unwrap_or(1) as usize).min(MAX_CORES);
+        // On Apple Silicon the efficiency cores come first (0..n_e), followed
+        // by super cores (n_e..n_e+n_s) on 3-tier chips (M6), then performance cores.
+        let (n_e, n_s) = detect_perf_tiers(ncores);
+        let cpu_name = d::sysctl_str(c"machdep.cpu.brand_string").unwrap_or_else(|| "Mac".into());
+        let (id, core_ids) = Ids::register(reg, ncores, n_s);
         let mut m = Mac {
             host: d::mach_host_self(),
             page,
@@ -563,7 +598,7 @@ impl Mac {
             k_galloc: d::cfstr("Alloc system memory"),
             thermal_token: None,
             thermal_last: None,
-            k,
+            k: Keys::new(),
             id,
             core_ids,
             prof: Prof::new(PROF_NAMES, thread_cpu_ns),
@@ -595,23 +630,7 @@ impl Mac {
             smc_temps_ns: 0,
             smc_tcur: 0,
             smc_rcur: 0,
-            bk: BattKeys {
-                voltage: d::cfstr("Voltage"),
-                amperage: d::cfstr("Amperage"),
-                cycles: d::cfstr("CycleCount"),
-                design_cycles: d::cfstr("DesignCycleCount9C"),
-                to_empty: d::cfstr("AvgTimeToEmpty"),
-                to_full: d::cfstr("AvgTimeToFull"),
-                charging: d::cfstr("IsCharging"),
-                full: d::cfstr("FullyCharged"),
-                data: d::cfstr("BatteryData"),
-                design_cap: d::cfstr("DesignCapacity"),
-                raw_max: d::cfstr("AppleRawMaxCapacity"),
-                nominal: d::cfstr("NominalChargeCapacity"),
-                adapter: d::cfstr("AdapterDetails"),
-                watts: d::cfstr("Watts"),
-                temp: d::cfstr("Temperature"),
-            },
+            bk: BattKeys::new(),
             wifi: crate::macos_helper::WifiPoller::default_path(),
             last_helper_info: (false, false, false),
             cw_tried: false,
@@ -623,83 +642,91 @@ impl Mac {
             wifi_channel: String::new(),
             storage_health: super::storage_health::StorageHealth::default(),
         };
+        m.init_ioreport_metrics(reg);
+        m.temps = m.init_temps(reg);
+        m.init_battery_and_gpu(reg);
+        m.scan(reg);
+        Ok(m)
+    }
+
+    fn init_ioreport_metrics(&mut self, reg: &mut Registry) {
         let dvfs = read_dvfs_tables();
         let has_cpu_dvfs = !dvfs.ecpu.is_empty() || !dvfs.pcpu.is_empty();
         let has_gpu_dvfs = !dvfs.gpu.is_empty();
-        m.ior = m.init_ioreport(dvfs);
-        if let Some(ior) = &m.ior {
+        self.ior = self.init_ioreport(dvfs);
+        if let Some(ior) = &self.ior {
             if has_cpu_dvfs {
-                m.cpu_mhz_id = Some(reg.add("cpu.mhz", 1));
+                self.cpu_mhz_id = Some(reg.add("cpu.mhz", 1));
             }
             if has_gpu_dvfs {
-                m.gpu_clk_id = Some(reg.add("m0.clk", 1));
+                self.gpu_clk_id = Some(reg.add("m0.clk", 1));
             }
             if ior.has_cpu_e_dvfs && !ior.dvfs.ecpu.is_empty() {
-                m.cpu_e_mhz_id = Some(reg.add("cpu.e.mhz", 1));
+                self.cpu_e_mhz_id = Some(reg.add("cpu.e.mhz", 1));
             }
             if ior.has_cpu_p_dvfs && !ior.dvfs.pcpu.is_empty() {
-                m.cpu_p_mhz_id = Some(reg.add("cpu.p.mhz", 1));
+                self.cpu_p_mhz_id = Some(reg.add("cpu.p.mhz", 1));
             }
             if ior.has_cpu_s_dvfs && !ior.dvfs.pcpu.is_empty() {
-                m.cpu_s_mhz_id = Some(reg.add("cpu.s.mhz", 1));
+                self.cpu_s_mhz_id = Some(reg.add("cpu.s.mhz", 1));
             }
             if ior.has_ane_dev {
-                m.ane_u_id = Some(reg.add("ane.u", 1));
+                self.ane_u_id = Some(reg.add("ane.u", 1));
             }
             if ior.has_media_enc {
-                m.media_enc_id = Some(reg.add("media.enc", 1));
+                self.media_enc_id = Some(reg.add("media.enc", 1));
             }
             if ior.has_media_dec {
-                m.media_dec_id = Some(reg.add("media.dec", 1));
+                self.media_dec_id = Some(reg.add("media.dec", 1));
             }
             if ior.has_mem_bw {
-                m.mem_bw_id = Some(reg.add("mem.bw", 10));
+                self.mem_bw_id = Some(reg.add("mem.bw", 10));
             }
         }
-        if let Some(r) = m.ior.as_ref().map(|ior| ior.r).or_else(d::IOReport::load) {
-            m.ior_intr = m.init_ioreport_intr(r, reg);
+        if let Some(r) = self.ior.as_ref().map(|ior| ior.r).or_else(d::IOReport::load) {
+            self.ior_intr = self.init_ioreport_intr(r, reg);
         }
-        m.temps = m.init_temps(reg);
+    }
+
+    fn init_battery_and_gpu(&mut self, reg: &mut Registry) {
         // SAFETY: literal class name; the matching dictionary is consumed by the call.
-        m.batt = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceMatching(c"AppleSmartBattery".as_ptr())) };
-        if m.batt != 0 {
+        self.batt = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceMatching(c"AppleSmartBattery".as_ptr())) };
+        if self.batt != 0 {
             // Desktop Macs (Mac mini / Studio) expose AppleSmartBattery for
             // PowerTelemetryData with BatteryInstalled = false and MaxCapacity = 0.
             let k_inst = d::cfstr("BatteryInstalled");
-            m.has_batt = match d::io_property(m.batt, &k_inst).and_then(|p| d::to_i64(p.ptr())) {
+            self.has_batt = match d::io_property(self.batt, &k_inst).and_then(|p| d::to_i64(p.ptr())) {
                 Some(v) => v != 0,
-                None => d::io_property(m.batt, &m.k.max_cap).and_then(|p| d::to_i64(p.ptr())).is_some_and(|v| v > 0),
+                None => d::io_property(self.batt, &self.k.max_cap).and_then(|p| d::to_i64(p.ptr())).is_some_and(|v| v > 0),
             };
-            if !m.has_batt
-                && let Some(t) = d::io_property(m.batt, &m.k.telemetry)
+            if !self.has_batt
+                && let Some(t) = d::io_property(self.batt, &self.k.telemetry)
             {
-                m.psu_loss_last = telemetry_uwh_watts(d::dict_i64(t.ptr(), &m.k.eff_loss));
+                self.psu_loss_last = telemetry_uwh_watts(d::dict_i64(t.ptr(), &self.k.eff_loss));
             }
         }
-        m.init_smc(reg);
-        if m.has_batt {
-            m.batt_w_id = Some(reg.add("batt.w", 10));
+        self.init_smc(reg);
+        if self.has_batt {
+            self.batt_w_id = Some(reg.add("batt.w", 10));
         }
-        if m.batt != 0 {
-            m.p_in_id = Some(reg.add("p.in", 10));
+        if self.batt != 0 {
+            self.p_in_id = Some(reg.add("p.in", 10));
         }
-        m.init_fans(reg);
+        self.init_fans(reg);
         // SAFETY: literal class name; the matching dictionary is consumed by the call.
-        m.agx = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceMatching(c"AGXAccelerator".as_ptr())) };
-        if m.agx != 0 {
+        self.agx = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceMatching(c"AGXAccelerator".as_ptr())) };
+        if self.agx != 0 {
             let k_gc = d::cfstr("gpu-core-count");
-            m.gpu_cores = d::io_property(m.agx, &k_gc).and_then(|p| d::to_i64(p.ptr())).filter(|&c| c > 0 && c <= 256).map(|c| c as u32);
+            self.gpu_cores = d::io_property(self.agx, &k_gc).and_then(|p| d::to_i64(p.ptr())).filter(|&c| c > 0 && c <= 256).map(|c| c as u32);
         }
-        if m.ior.is_none() && m.agx == 0 {
-            m.init_ioacc_gpus(reg);
+        if self.ior.is_none() && self.agx == 0 {
+            self.init_ioacc_gpus(reg);
         }
         let mut tok: c_int = 0;
         // SAFETY: literal notification name; tok is a valid out-pointer.
         if unsafe { d::notify_register_check(c"com.apple.system.thermalpressurelevel".as_ptr(), &mut tok) } == 0 {
-            m.thermal_token = Some(tok);
+            self.thermal_token = Some(tok);
         }
-        m.scan(reg);
-        Ok(m)
     }
 
     // ------------------------------------------------------------ setup

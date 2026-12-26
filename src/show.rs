@@ -520,7 +520,7 @@ pub fn show_to(out: &mut dyn Write, cfg: &Config, host: Option<&str>, opts: Opts
         writeln!(out, "]}}")?;
     }
     if opts.follow {
-        let last = rows.last().map_or(sys::now() - src.interval.max(1) as i64, |r| r.0);
+        let last = rows.last().map_or_else(|| sys::now() - src.interval.max(1) as i64, |r| r.0);
         follow(out, cfg, host, src, p, last)?;
     }
     Ok(())

@@ -156,7 +156,11 @@ pub(crate) fn combine_batteries(mut all: Vec<Battery>, ps: Option<SystemPowerFal
     let left_wh = sum(|b| Some(b.full_wh? * b.pct? / 100.0));
     let mean = sum(|b| b.pct).map(|p| p / all.len() as f64);
     let mut b = Battery {
-        pct: left_wh.zip(full_wh).map(|(l, f)| (100.0 * l / f).clamp(0.0, 100.0)).or(mean).or(ps.filter(|p| p.life_pct <= 100).map(|p| f64::from(p.life_pct))),
+        pct: left_wh
+            .zip(full_wh)
+            .map(|(l, f)| (100.0 * l / f).clamp(0.0, 100.0))
+            .or(mean)
+            .or_else(|| ps.filter(|p| p.life_pct <= 100).map(|p| f64::from(p.life_pct))),
         // one at work says what the machine does; the others wait their turn
         state: ["discharging", "charging"].into_iter().find(|s| all.iter().any(|b| b.state == *s)).unwrap_or(all[0].state),
         cycles: max(|b| b.cycles),

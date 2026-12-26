@@ -29,7 +29,7 @@ impl CardLayout {
         let graph_w = if graph_h > 0 {
             in_w
         } else {
-            let right = d.get("t.cpu").map_or(sf!(16, ""), |c| sf!(16, "{c:.0}°C"));
+            let right = d.get("t.cpu").map_or_else(|| sf!(16, ""), |c| sf!(16, "{c:.0}°C"));
             meter_row_spark_width(in_w, "CPU", &right)
         };
         CardLayout { ram_on, info_on, want_gpu, graph_h, graph_w }
@@ -284,7 +284,7 @@ pub(super) fn body(
     }
     // CPU ■■■■■■ 42% ⣀⣤⣶ 66°C
     {
-        let right = d.get("t.cpu").map_or(sf!(16, ""), |c| sf!(16, "{c:.0}°C"));
+        let right = d.get("t.cpu").map_or_else(|| sf!(16, ""), |c| sf!(16, "{c:.0}°C"));
         let row_g = in_.sub(0, y, in_.r.w, 1);
         if let Some((sx, sw)) = meter_row(s, row_g, "CPU", d.get("cpu"), &h.h_cpu, &right, cx.th.cpu) {
             let kind = GraphKind::FleetCpuSpark(h.idx);

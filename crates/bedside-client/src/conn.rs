@@ -57,7 +57,7 @@ pub struct Conn {
     stream: Stream,
     inbuf: Vec<u8>,
     start: usize,
-    read_buf: Box<[u8; 65536]>,
+    read_buf: Box<[u8]>,
     /// the encrypted session, once the handshake set one up
     #[cfg(feature = "remote")]
     sec: Option<Box<crate::secure::Channel>>,
@@ -74,7 +74,7 @@ impl Conn {
             stream,
             inbuf: Vec::with_capacity(64 * 1024),
             start: 0,
-            read_buf: Box::new([0u8; 65536]),
+            read_buf: vec![0u8; 65536].into_boxed_slice(),
             #[cfg(feature = "remote")]
             sec: None,
             write_timeout: Some(crate::DEFAULT_TIMEOUT),
@@ -374,7 +374,7 @@ mod tests {
     fn full_pair() -> (LocalStream, Stream) {
         let (a, b) = LocalStream::pair().unwrap();
         let mut s = Stream::Local(b);
-        let chunk = [0u8; 65536];
+        let chunk = vec![0u8; 65536];
         s.set_nonblocking(true).unwrap();
         let mut filled = false;
         for _ in 0..4096 {
@@ -397,7 +397,7 @@ mod tests {
     /// connection is over after it (half a frame may have been sent).
     #[test]
     fn a_peer_that_does_not_read_times_the_write_out() {
-        let chunk = [0u8; 65536];
+        let chunk = vec![0u8; 65536];
         let (_a, s) = full_pair();
         let mut cn = Conn::new(s);
         let t0 = std::time::Instant::now();

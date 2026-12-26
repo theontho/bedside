@@ -238,6 +238,91 @@ impl Scanner {
         }
     }
 
+    fn write_cached_row(&mut self, out: &mut String, i: usize, pid: i32, o: Opts) {
+        let m = &self.meta[&pid];
+        #[cfg(target_os = "macos")]
+        {
+            if self.list[i].name.is_empty() && !m.name.is_empty() {
+                self.list[i].set_name(m.name.as_bytes());
+            }
+            if self.list[i].ppid == 0 {
+                self.list[i].ppid = m.ppid;
+            }
+            if self.list[i].state == '\0' {
+                self.list[i].state = m.state;
+            }
+        }
+        #[cfg(windows)]
+        let cg = self.win_svcs.get(&(pid as u32)).map(String::as_str).or_else(|| m.cgroup.as_deref().filter(|s| !s.starts_with("svc:")));
+        #[cfg(not(windows))]
+        let cg = m.cgroup.as_deref();
+        let raw_args = if o.args { m.args.as_deref().unwrap_or("") } else { "" };
+        let bundle = if o.args { m.bundle.as_deref() } else { None };
+        #[cfg(windows)]
+        let svc_args: String;
+        #[cfg(windows)]
+        let args = if o.args
+            && let Some(svc) = cg.and_then(|s| s.strip_prefix("svc:"))
+            && (raw_args.is_empty() || self.list[i].name.eq_ignore_ascii_case("svchost"))
+        {
+            svc_args = if raw_args.is_empty() { svc.to_string() } else { format!("{svc} · {raw_args}") };
+            svc_args.as_str()
+        } else {
+            raw_args
+        };
+        #[cfg(not(windows))]
+        let args = raw_args;
+        #[cfg(target_os = "macos")]
+        {
+            if self.list[i].threads == 0
+                && let Some((thr, _)) = crate::collect::darwin::read_task_info(pid)
+            {
+                self.list[i].threads = thr;
+            }
+            self.list[i].e12 = self.apps.ledger.total(&self.list[i].name);
+        }
+        write_row(out, &self.list[i], &m.user, args, cg, bundle);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_linux_meta(&mut self, i: usize, pid: i32, start: u64, o: Opts) -> (String, String, Option<String>) {
+        let mut user = String::new();
+        let mut args = String::new();
+        let mut cgroup = None;
+        let mut pbuf = [0u8; 12];
+        let pbytes = fmt_pid_bytes(&mut pbuf, pid);
+        let mut sb = [0u8; 2048];
+        if let Some(k) = self.proc_raw().and_then(|fd| read_at_parts(fd, pbytes, b"/status", &mut sb))
+            && let Some(uid) = parse_status_uid(&sb[..k])
+        {
+            user = self.users.name(uid).to_string();
+        }
+        if o.args {
+            let mut cb = [0u8; 512];
+            if let Some(k) = self.proc_raw().and_then(|fd| read_at_parts(fd, pbytes, b"/cmdline", &mut cb)) {
+                args = cmdline(&cb[..k], 512);
+            }
+        }
+        // Reuse cached cgroup for the same `(pid, start)` when still
+        // running the same executable (e.g. TTL refresh or args toggle)
+        // so steady-state scans perform zero extra `/proc/<pid>/cgroup` opens.
+        if start != 0
+            && let Some(prev_meta) = self.meta.get(&pid)
+            && prev_meta.start == start
+            && prev_meta.name == self.list[i].name
+        {
+            cgroup = prev_meta.cgroup.clone();
+        } else {
+            let mut cgb = [0u8; 1024];
+            if let Some(k) = self.proc_raw().and_then(|fd| read_at_parts(fd, pbytes, b"/cgroup", &mut cgb))
+                && let Ok(text) = std::str::from_utf8(sys::utf8_prefix(&cgb[..k], k))
+            {
+                cgroup = crate::collect::cgroup::parse_proc_cgroup_label(text);
+            }
+        }
+        (user, args, cgroup)
+    }
+
     pub(super) fn write_rows(&mut self, out: &mut String, o: Opts, top: Vec<usize>, now_ns: u64) {
         // Linux DRM fdinfo (AMD/Intel): read on demand for the selected rows
         // only (requested pids for `p <pids>`, or top-N rows for unfiltered
@@ -287,49 +372,7 @@ impl Scanner {
             let pid = self.list[i].pid;
             let (start, hit) = self.meta_hit(i, o.args);
             if hit {
-                let m = &self.meta[&pid];
-                #[cfg(target_os = "macos")]
-                {
-                    if self.list[i].name.is_empty() && !m.name.is_empty() {
-                        self.list[i].set_name(m.name.as_bytes());
-                    }
-                    if self.list[i].ppid == 0 {
-                        self.list[i].ppid = m.ppid;
-                    }
-                    if self.list[i].state == '\0' {
-                        self.list[i].state = m.state;
-                    }
-                }
-                #[cfg(windows)]
-                let cg = self.win_svcs.get(&(pid as u32)).map(String::as_str).or_else(|| m.cgroup.as_deref().filter(|s| !s.starts_with("svc:")));
-                #[cfg(not(windows))]
-                let cg = m.cgroup.as_deref();
-                let raw_args = if o.args { m.args.as_deref().unwrap_or("") } else { "" };
-                let bundle = if o.args { m.bundle.as_deref() } else { None };
-                #[cfg(windows)]
-                let svc_args: String;
-                #[cfg(windows)]
-                let args = if o.args
-                    && let Some(svc) = cg.and_then(|s| s.strip_prefix("svc:"))
-                    && (raw_args.is_empty() || self.list[i].name.eq_ignore_ascii_case("svchost"))
-                {
-                    svc_args = if raw_args.is_empty() { svc.to_string() } else { format!("{svc} · {raw_args}") };
-                    svc_args.as_str()
-                } else {
-                    raw_args
-                };
-                #[cfg(not(windows))]
-                let args = raw_args;
-                #[cfg(target_os = "macos")]
-                {
-                    if self.list[i].threads == 0
-                        && let Some((thr, _)) = crate::collect::darwin::read_task_info(pid)
-                    {
-                        self.list[i].threads = thr;
-                    }
-                    self.list[i].e12 = self.apps.ledger.total(&self.list[i].name);
-                }
-                write_row(out, &self.list[i], &m.user, args, cg, bundle);
+                self.write_cached_row(out, i, pid, o);
                 continue;
             }
             #[cfg(windows)]
@@ -343,49 +386,12 @@ impl Scanner {
                 // command lines in `ProcMeta`; decorate `svchost` at write time.
                 (crate::win::procs::user_of(pid as u32).unwrap_or_default(), cmd, None::<String>)
             };
-            #[cfg(unix)]
-            let mut user = String::new();
-            #[cfg(unix)]
-            let mut args = String::new();
-            #[cfg(unix)]
-            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-            let mut cgroup: Option<String> = None;
+            #[cfg(target_os = "linux")]
+            let (user, args, cgroup) = self.read_linux_meta(i, pid, start, o);
+            #[cfg(target_os = "macos")]
+            let (mut user, mut args, cgroup) = (String::new(), String::new(), None::<String>);
             #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
             let mut bundle: Option<String> = None;
-            #[cfg(target_os = "linux")]
-            {
-                let mut pbuf = [0u8; 12];
-                let pbytes = fmt_pid_bytes(&mut pbuf, pid);
-                let mut sb = [0u8; 2048];
-                if let Some(k) = self.proc_raw().and_then(|fd| read_at_parts(fd, pbytes, b"/status", &mut sb))
-                    && let Some(uid) = parse_status_uid(&sb[..k])
-                {
-                    user = self.users.name(uid).to_string();
-                }
-                if o.args {
-                    let mut cb = [0u8; 512];
-                    if let Some(k) = self.proc_raw().and_then(|fd| read_at_parts(fd, pbytes, b"/cmdline", &mut cb)) {
-                        args = cmdline(&cb[..k], 512);
-                    }
-                }
-                // Reuse cached cgroup for the same `(pid, start)` when still
-                // running the same executable (e.g. TTL refresh or args toggle)
-                // so steady-state scans perform zero extra `/proc/<pid>/cgroup` opens.
-                if start != 0
-                    && let Some(prev_meta) = self.meta.get(&pid)
-                    && prev_meta.start == start
-                    && prev_meta.name == self.list[i].name
-                {
-                    cgroup = prev_meta.cgroup.clone();
-                } else {
-                    let mut cgb = [0u8; 1024];
-                    if let Some(k) = self.proc_raw().and_then(|fd| read_at_parts(fd, pbytes, b"/cgroup", &mut cgb))
-                        && let Ok(text) = std::str::from_utf8(sys::utf8_prefix(&cgb[..k], k))
-                    {
-                        cgroup = crate::collect::cgroup::parse_proc_cgroup_label(text);
-                    }
-                }
-            }
             #[cfg(target_os = "macos")]
             {
                 if let Some(hm) = helper_meta.get(&pid) {
@@ -416,9 +422,6 @@ impl Scanner {
                         bundle = Some(m.bundle);
                     }
                 }
-            }
-            #[cfg(target_os = "macos")]
-            {
                 if self.list[i].threads == 0
                     && let Some((thr, _)) = crate::collect::darwin::read_task_info(pid)
                 {

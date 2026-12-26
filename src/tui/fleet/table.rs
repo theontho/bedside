@@ -319,7 +319,7 @@ pub(crate) fn order(f: &Fleet, privacy: u8) -> Vec<usize> {
     if let Some(c) = f.sort {
         let rows: Vec<Option<RowV>> = f.hosts.iter().enumerate().map(|(i, h)| (!h.dup).then(|| row_v_in(f, i, h))).collect();
         let key_fn = |i: usize| {
-            let r = rows[i].as_ref().map_or(RowV::default(), |r| *r);
+            let r = rows[i].as_ref().map_or_else(RowV::default, |r| *r);
             match c {
                 Col::Host => Key::Text(f.hosts[i].label(privacy).into_owned()),
                 Col::State => Key::Num(Some(r.state as f64)),
@@ -813,8 +813,8 @@ pub(super) fn draw_table(
                     Some(v) => (sf!(24, "{}", watts_est_str(v, r.watts_est)), Style::PLAIN),
                     None => (sf!(24, "-"), Style::DIM),
                 },
-                Col::Load => (r.load.map_or(sf!(24, "-"), |l| if l >= 100.0 { sf!(24, "{l:.0}") } else { sf!(24, "{l:.1}") }), Style::PLAIN),
-                Col::Up => (r.up.map_or(sf!(24, "-"), |u| sf!(24, "{}", up_str(u))), cx.gtext()),
+                Col::Load => (r.load.map_or_else(|| sf!(24, "-"), |l| if l >= 100.0 { sf!(24, "{l:.0}") } else { sf!(24, "{l:.1}") }), Style::PLAIN),
+                Col::Up => (r.up.map_or_else(|| sf!(24, "-"), |u| sf!(24, "{}", up_str(u))), cx.gtext()),
             };
             value_cell(s, x, y, cw, &txt, st);
         }
@@ -906,7 +906,7 @@ pub(super) fn view_h(s: &Screen) -> usize {
 }
 
 pub(super) fn pct(v: Option<f64>) -> SBuf<24> {
-    v.map_or(sf!(24, "-"), |p| sf!(24, "{p:.0}%"))
+    v.map_or_else(|| sf!(24, "-"), |p| sf!(24, "{p:.0}%"))
 }
 
 /// "▲ 3 more", "▼ 12 more" (empty when there is nothing that way).

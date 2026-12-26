@@ -1388,7 +1388,7 @@ mod tests {
         cl.open();
         cl.out.resize(256 * 1024, b'R');
         assert!(cl.out.capacity() > OUT_BUF_KEEP);
-        let mut tmp = [0u8; 65536];
+        let mut tmp = vec![0u8; 65536];
         let mut read_all = 0;
         while read_all < 256 * 1024 {
             cl.flush();
@@ -1453,7 +1453,7 @@ mod tests {
         cl.flush();
         assert!(cl.stalled_since.is_none(), "a sealed write is output progress");
 
-        let mut buf = [0u8; 65536];
+        let mut buf = vec![0u8; 65536];
         let mut plain = Vec::new();
         while plain.len() < payload_len {
             cl.flush();

@@ -316,7 +316,7 @@ impl View {
             s.text(x_addr, y, &addr_shown(cx, &r.addr, &a), Style::PLAIN, addr_w);
             s.text(x_port, y, &sf!(8, "{:>5}", r.port), Style::fg(Color::Cyan), 5);
             if show_pid {
-                let pid = r.pid.map_or(sf!(12, "{:>7}", "-"), |p| sf!(12, "{p:>7}"));
+                let pid = r.pid.map_or_else(|| sf!(12, "{:>7}", "-"), |p| sf!(12, "{p:>7}"));
                 s.text(x_pid, y, &pid, Style::DIM, 7);
             }
             s.text(x_prog, y, &program(cx, r), if r.name.is_empty() { Style::DIM } else { Style::BOLD }, prog_w);

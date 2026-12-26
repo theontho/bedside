@@ -466,7 +466,7 @@ pub fn read_nvme_smart() -> Vec<super::smart_raw::SmartHealth> {
 struct CfStr(CFTypeRef);
 impl CfStr {
     fn new(s: &str) -> Self {
-        let c = CString::new(s).unwrap();
+        let Ok(c) = CString::new(s) else { return CfStr(std::ptr::null()) };
         // SAFETY: `c` is NUL-terminated UTF-8.
         CfStr(unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) })
     }

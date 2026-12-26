@@ -86,7 +86,7 @@ pub(super) fn marks_json(host: &str, list: &[proto::marks::Mark]) -> String {
     json::write_str(&mut o, host);
     o.push_str(",\"marks\":[");
     for (i, m) in list.iter().enumerate() {
-        let end = m.end.map_or("null".to_string(), |e| e.to_string());
+        let end = m.end.map_or_else(|| "null".to_string(), |e| e.to_string());
         let _ = write!(o, "{}{{\"t\":{},\"end\":{end},\"kind\":", if i > 0 { "," } else { "" }, m.t);
         json::write_str(&mut o, m.kind.name());
         o.push_str(",\"text\":");
@@ -467,7 +467,7 @@ pub(super) fn ports_table(l: &proto::listening::Listening) -> String {
         .listeners
         .iter()
         .map(|r| {
-            let n = |v: Option<u32>| v.map_or("-".to_string(), |v| v.to_string());
+            let n = |v: Option<u32>| v.map_or_else(|| "-".to_string(), |v| v.to_string());
             // from another host's daemon too: no terminal escapes
             let name = if r.name.is_empty() { "-".to_string() } else { crate::procs::no_controls(r.name.clone(), '?') };
             let args = crate::procs::no_controls(r.args.clone().unwrap_or_default(), ' ');
@@ -537,7 +537,7 @@ pub(super) fn ports_json(l: &proto::listening::Listening) -> String {
     let mut o = format!("{{\"t\":{},\"complete\":{},\"unreadable\":{},\"more\":{},\"source\":", l.time, l.complete, l.unreadable, l.more);
     json::write_str(&mut o, &l.source);
     o.push_str(",\"listening\":[");
-    let n = |v: Option<u32>| v.map_or("null".to_string(), |v| v.to_string());
+    let n = |v: Option<u32>| v.map_or_else(|| "null".to_string(), |v| v.to_string());
     for (i, r) in l.listeners.iter().enumerate() {
         if i > 0 {
             o.push(',');

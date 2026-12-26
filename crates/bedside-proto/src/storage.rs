@@ -266,7 +266,7 @@ pub fn set_frame(b: &mut Vec<u8>, s: &Settings) {
             let _ = writeln!(t, "retention.{name}={r}");
         }
     }
-    let size = |v: Option<u64>| v.map_or("off".to_string(), |v| v.to_string());
+    let size = |v: Option<u64>| v.map_or_else(|| "off".to_string(), |v| v.to_string());
     for (name, v) in CATEGORIES.iter().zip(s.budget) {
         if let Some(v) = v {
             let _ = writeln!(t, "budget.{name}={}", size(v));

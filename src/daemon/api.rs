@@ -361,7 +361,7 @@ impl Daemon<'_> {
             return Ok(true);
         }
         c.close(now);
-        let who = parsed.as_ref().map_or("(malformed key exchange)".to_string(), |p| format!("as \"{}\"", auth::log_name(&p.0)));
+        let who = parsed.as_ref().map_or_else(|| "(malformed key exchange)".to_string(), |p| format!("as \"{}\"", auth::log_name(&p.0)));
         match self.limiter.fail(ip, now) {
             auth::Fail::Log(n) => elog!("auth: failed attempt from {ip} {who} ({n} in the last 10 min)"),
             auth::Fail::Quiet => {}

@@ -261,8 +261,8 @@ pub(super) fn helper_binary_stale(current_bin: &Path, helper_bin: &Path) -> Opti
         return Some(true);
     }
     use std::io::Read as _;
-    let mut ba = [0u8; 64 * 1024];
-    let mut bb = [0u8; 64 * 1024];
+    let mut ba = vec![0u8; 64 * 1024];
+    let mut bb = vec![0u8; 64 * 1024];
     loop {
         let na = fa.read(&mut ba).ok()?;
         if na == 0 {

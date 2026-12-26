@@ -78,11 +78,11 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           BEDSIDE_OLD_BIN=$RUNNER_TEMP/$n/bedside cargo test --locked --test disclosure_api -- --ignored --exact protocol_3_peers_are_told_to_upgrade
       - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings -D clippy::perf -D clippy::redundant_clone -D clippy::large_stack_arrays -D clippy::unnested_or_patterns -D clippy::or_fun_call
       - name: Client without the remote feature
         # bedside-client for the local daemon only: no TCP, no snow/sha2
         run: |
-          cargo clippy --locked -p bedside-client --all-targets --no-default-features -- -D warnings
+          cargo clippy --locked -p bedside-client --all-targets --no-default-features -- -D warnings -D clippy::perf -D clippy::redundant_clone -D clippy::large_stack_arrays -D clippy::unnested_or_patterns -D clippy::or_fun_call
           cargo test --locked -p bedside-client --no-default-features
       - name: Release build
         run: cargo build --locked --release
@@ -202,7 +202,7 @@ jobs:
         run: |
           set -euo pipefail
           for t in $TARGETS; do
-            cargo clippy --locked -p bedside --all-targets --target "$t" --no-default-features --features "$FEATURES" -- -D warnings
+            cargo clippy --locked -p bedside --all-targets --target "$t" --no-default-features --features "$FEATURES" -- -D warnings -D clippy::perf -D clippy::redundant_clone -D clippy::large_stack_arrays -D clippy::unnested_or_patterns -D clippy::or_fun_call
           done
       - name: Tests
         run: cargo test --locked -p bedside --no-default-features --features "$FEATURES"

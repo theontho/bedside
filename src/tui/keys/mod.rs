@@ -203,296 +203,282 @@ impl<'c> State<'c> {
                 }
             };
             i += len;
-            if self.goto.is_some() {
-                self.goto_key(k);
-                changed = true;
-                continue;
-            }
-            match self.overlay {
-                // these capture the keys while open
-                Overlay::Proc => {
-                    changed |= self.proc_page_key(k);
-                    continue;
-                }
-                Overlay::Storage => {
-                    changed |= self.storage_key(k);
-                    continue;
-                }
-                Overlay::Hosts => {
-                    changed |= self.hosts_key(k);
-                    continue;
-                }
-                Overlay::Help => {
-                    changed |= self.help_key(k);
-                    continue;
-                }
-                Overlay::Menu if matches!(k, b'f' | b'F' | b'\t' | b'b' | b'B' | b'?' | b'L') => self.overlay = Overlay::None,
-                Overlay::Menu | Overlay::None => {}
-            }
-            // the fleet's cards, table and period view: sort keys, `/`
-            // filter, `v` cards or table, `o` offline toggle, `e` periods, `d` period
-            if self.fleet_keys() {
-                let filtering = self.fleet.as_ref().is_some_and(|f| f.filter_edit);
-                if !filtering && k == b'H' {
-                    self.open_hosts();
-                    changed = true;
-                    continue;
-                }
-                if !filtering
-                    && k == b'D'
-                    && let Some(idx) = self.fleet.as_ref().and_then(|f| f.picked())
-                {
-                    self.toggle_host_disconnected(idx);
-                    changed = true;
-                    continue;
-                }
-                if let Some(f) = self.fleet.as_mut()
-                    && f.on_key(k)
-                {
-                    self.hover = None;
-                    changed = true;
-                    continue;
-                }
-            }
-            // the host picked with the arrows
-            if matches!(k, b'\r' | b'\n') && self.fleet_keys() {
-                if let Some(i) = self.fleet.as_ref().and_then(|f| f.picked()) {
-                    changed |= self.act(Act::Host(i));
-                }
-                continue;
-            }
-            // the ports view: sort keys, and the filter takes every key
-            // while it is typed
-            if self.view == View::Ports && self.ports.on_key(k) {
-                changed = true;
-                continue;
-            }
-            // full-screen solo `⁷sensors`: `/` filter, `s` sort, `j`/`k` scroll
-            // (only when no overlay/menu lies over it, and only when sensors are active on this host)
-            if self.overlay == Overlay::None
-                && self.view == View::Host
-                && self.active_focus_panel(self.has_power()) == Some(btop::BOX_SENSORS)
-                && self.pv.on_sensor_key(k)
-            {
-                self.hover = None;
-                changed = true;
-                continue;
-            }
-            if self.pv.want_procs && self.view == View::Host {
-                // step 2 of a process action: y runs it, any other key cancels
-                if let Some((kpid, act)) = self.pv.kill_confirm {
-                    self.pv.kill_confirm = None;
-                    let expected = self.pv.prompt_start.take();
-                    if (k == b'y' || k == b'Y') && self.is_local_host() && kpid > 1 {
-                        let same = expected.is_some() && crate::procs::start_of(kpid) == expected;
-                        match if same { crate::procs::act(kpid, act) } else { Err(format!("pid {kpid} has exited: nothing sent")) } {
-                            Ok(m) | Err(m) => self.set_status(format_args!("{m}")),
-                        }
-                        self.pv.p_req_ns = 0;
-                        self.pv.insp = None;
-                    }
-                    changed = true;
-                    continue;
-                }
-                // `0` in the signal menu: the signal's name is being typed
-                if self.pv.sig_edit.is_some() {
-                    if let Some(m) = self.pv.on_signal_key(k) {
-                        self.set_status(format_args!("{m}"));
-                    }
-                    changed = true;
-                    continue;
-                }
-                // step 1 from the signal menu: pick a signal (1-6) or renice (+/-)
-                if let Some(mpid) = self.pv.sig_menu {
-                    self.pv.sig_menu = None;
-                    if k == b'0' && !sys::IS_WINDOWS {
-                        self.pv.sig_edit = Some((mpid, String::new()));
-                    } else if let Some(act) = crate::procs::PAction::from_menu_key(k)
-                        && self.is_local_host()
-                    {
-                        self.pv.kill_confirm = Some((mpid, act));
-                    } else {
-                        self.pv.prompt_start = None;
-                    }
-                    changed = true;
-                    continue;
-                }
-                if (k == b'K' || k == b'X')
-                    && !self.pv.filter_edit
-                    && !self.pv.grouped
-                    && let Some(pid) = self.pv.selected_pid
-                {
-                    if !self.is_local_host() {
-                        self.set_status(format_args!("signals are local-host only (remote hosts are read-only)"));
-                    } else {
-                        let shown = self.pv.rows.iter().find(|r| r.pid == pid).and_then(|r| r.start_ms);
-                        self.pv.prompt_start = None;
-                        match shown {
-                            None => self.set_status(format_args!("cannot verify pid {pid}: nothing sent")),
-                            Some(s) if crate::procs::start_of(pid) != Some(s) => {
-                                self.set_status(format_args!("pid {pid} has exited: nothing sent"));
-                            }
-                            Some(s) => {
-                                self.pv.prompt_start = Some(s);
-                                if k == b'K' {
-                                    self.pv.kill_confirm = Some((pid, crate::procs::PAction::Signal(crate::procs::TERM.0, crate::procs::TERM.1)));
-                                } else {
-                                    self.pv.sig_menu = Some(pid);
-                                }
-                            }
-                        }
-                    }
-                    changed = true;
-                    continue;
-                }
-                if k == b'O'
-                    && !self.pv.filter_edit
-                    && !self.pv.grouped
-                    && let Some(pid) = self.pv.selected_pid
-                {
-                    self.open_proc_page(pid);
-                    changed = true;
-                    continue;
-                }
-                if k == b'C' && !self.pv.filter_edit {
-                    self.toggle_proc_per_core();
-                    changed = true;
-                    continue;
-                }
-                if self.look.opts().vim_keys && !self.pv.filter_edit && self.procs_on_screen && matches!(k, b'j' | b'k') {
-                    changed |= self.nav(if k == b'k' { Nav::Up } else { Nav::Down }, false);
-                    continue;
-                }
-                if self.pv.on_key(k, &self.info) {
-                    if matches!(self.hover, Some(GraphHover { kind: GraphKind::ProcHist(_), .. })) {
-                        self.hover = None;
-                    }
-                    changed = true;
-                    continue;
-                }
-            }
-            match k {
-                b'?' => {
-                    self.overlay = Overlay::Help;
-                    self.hover = None;
-                }
-                b'q' | b'Q' | 3 => self.quit = true,
-                b'\t' => self.next_host(),
-                // + zooms in (shorter span), - zooms out (longer span)
-                // (about the crosshair when there is one)
-                b'+' | b'=' | b'z' => {
-                    if self.mode == Mode::H1 || !self.zoom_to_hover() {
-                        self.zoom(-1);
-                    }
-                }
-                b'\r' | b'\n' => {
-                    if self.view != View::Host || !self.zoom_to_hover() {
-                        continue;
-                    }
-                }
-                b'@' => {
-                    if self.view != View::Host {
-                        continue;
-                    }
-                    self.overlay = Overlay::None;
-                    self.goto = Some(String::new());
-                }
-                b'-' | b'_' | b'Z' => self.zoom(1),
-                b'h' => self.scroll(1),
-                b'l' => self.scroll(-1),
-                b'L' | b'g' => {
-                    self.mode = Mode::Live;
-                    self.offset = 0;
-                    self.z_stale = false;
-                    self.hover = None;
-                    self.clear_zoom_notice();
-                }
-                // the listening sockets of the host (from the fleet: of the
-                // host the fleet was opened from)
-                b'b' | b'B' => {
-                    if self.view == View::Fleet {
-                        self.toggle_fleet();
-                    }
-                    self.view = if self.view == View::Ports { View::Host } else { View::Ports };
-                    self.hover = None;
-                    self.ports.last_req_ns = 0;
-                }
-                b'r' => {
-                    if self.view == View::Fleet {
-                        if let Some(f) = self.fleet.as_mut() {
-                            let n = f.retry_now();
-                            if n > 0 {
-                                self.set_status(format_args!("retrying {n} offline host{}", if n == 1 { "" } else { "s" }));
-                            } else {
-                                self.set_status(format_args!("no offline hosts to retry (disconnected hosts stay off)"));
-                            }
-                        }
-                    } else if self.host_i > 0 && self.hosts[self.host_i].disconnected {
-                        self.set_host_disconnected(self.host_i, false);
-                    } else {
-                        self.backoff_ms = 0;
-                        self.reconnect_at_ns = 0;
-                        self.opener = Opener::default(); // not one that hangs
-                        self.want_connect = true;
-                    }
-                }
-                b's' | b'S' => {
-                    self.net_sync = !self.net_sync;
-                    let on = self.net_sync;
-                    self.look.update_opts(|o| o.net_sync = on);
-                    self.hover = None;
-                    self.persist_btop_opts();
-                }
-                b'i' => self.cycle_net_iface(),
-                b'I' => {
-                    self.disk_io_mode = !self.disk_io_mode;
-                    let on = self.disk_io_mode;
-                    self.look.update_opts(|o| o.io_mode = on);
-                    self.hover = None;
-                    self.persist_btop_opts();
-                }
-                b'f' | b'F' => self.toggle_fleet(),
-                b'M' if self.view == View::Host => {
-                    if !self.toggle_focus_panel() {
-                        continue;
-                    }
-                }
-                b'[' if self.view == View::Host => {
-                    if !self.step_focus_panel(-1) {
-                        continue;
-                    }
-                }
-                b']' if self.view == View::Host => {
-                    if !self.step_focus_panel(1) {
-                        continue;
-                    }
-                }
-                b'p' | b'P' => self.cycle_privacy(),
-                b'0' if self.overlay == Overlay::Menu => self.apply_preset(0),
-                b'1'..=b'9' => {
-                    let idx = (k - b'1') as usize;
-                    if self.view == View::Fleet {
-                        if idx < self.hosts.len() {
-                            self.toggle_fleet();
-                            if idx != self.host_i {
-                                self.switch_host(idx);
-                            }
-                        } else {
-                            continue;
-                        }
-                    } else if self.active_focus_panel(self.has_power()).is_some() {
-                        if !self.focus_or_unfocus_panel(idx) {
-                            continue;
-                        }
-                    } else if !self.toggle_panel(idx) {
-                        continue;
-                    }
-                }
-                _ => continue,
-            }
-            changed = true;
+            changed |= self.on_byte_key(k);
         }
         changed
+    }
+
+    fn on_byte_key(&mut self, k: u8) -> bool {
+        if self.goto.is_some() {
+            self.goto_key(k);
+            return true;
+        }
+        match self.overlay {
+            // these capture the keys while open
+            Overlay::Proc => return self.proc_page_key(k),
+            Overlay::Storage => return self.storage_key(k),
+            Overlay::Hosts => return self.hosts_key(k),
+            Overlay::Help => return self.help_key(k),
+            Overlay::Menu if matches!(k, b'f' | b'F' | b'\t' | b'b' | b'B' | b'?' | b'L') => self.overlay = Overlay::None,
+            Overlay::Menu | Overlay::None => {}
+        }
+        // the fleet's cards, table and period view: sort keys, `/`
+        // filter, `v` cards or table, `o` offline toggle, `e` periods, `d` period
+        if self.fleet_keys() {
+            let filtering = self.fleet.as_ref().is_some_and(|f| f.filter_edit);
+            if !filtering && k == b'H' {
+                self.open_hosts();
+                return true;
+            }
+            if !filtering
+                && k == b'D'
+                && let Some(idx) = self.fleet.as_ref().and_then(|f| f.picked())
+            {
+                self.toggle_host_disconnected(idx);
+                return true;
+            }
+            if let Some(f) = self.fleet.as_mut()
+                && f.on_key(k)
+            {
+                self.hover = None;
+                return true;
+            }
+            if matches!(k, b'\r' | b'\n') {
+                return self.fleet.as_ref().and_then(|f| f.picked()).is_some_and(|i| self.act(Act::Host(i)));
+            }
+        }
+        // the ports view: sort keys, and the filter takes every key
+        // while it is typed
+        if self.view == View::Ports && self.ports.on_key(k) {
+            return true;
+        }
+        // full-screen solo `⁷sensors`: `/` filter, `s` sort, `j`/`k` scroll
+        // (only when no overlay/menu lies over it, and only when sensors are active on this host)
+        if self.overlay == Overlay::None
+            && self.view == View::Host
+            && self.active_focus_panel(self.has_power()) == Some(btop::BOX_SENSORS)
+            && self.pv.on_sensor_key(k)
+        {
+            self.hover = None;
+            return true;
+        }
+        if self.pv.want_procs
+            && self.view == View::Host
+            && let Some(changed) = self.on_proc_panel_key(k)
+        {
+            return changed;
+        }
+        self.on_global_key(k)
+    }
+
+    fn on_proc_panel_key(&mut self, k: u8) -> Option<bool> {
+        // step 2 of a process action: y runs it, any other key cancels
+        if let Some((kpid, act)) = self.pv.kill_confirm {
+            self.pv.kill_confirm = None;
+            let expected = self.pv.prompt_start.take();
+            if (k == b'y' || k == b'Y') && self.is_local_host() && kpid > 1 {
+                let same = expected.is_some() && crate::procs::start_of(kpid) == expected;
+                match if same { crate::procs::act(kpid, act) } else { Err(format!("pid {kpid} has exited: nothing sent")) } {
+                    Ok(m) | Err(m) => self.set_status(format_args!("{m}")),
+                }
+                self.pv.p_req_ns = 0;
+                self.pv.insp = None;
+            }
+            return Some(true);
+        }
+        // `0` in the signal menu: the signal's name is being typed
+        if self.pv.sig_edit.is_some() {
+            if let Some(m) = self.pv.on_signal_key(k) {
+                self.set_status(format_args!("{m}"));
+            }
+            return Some(true);
+        }
+        // step 1 from the signal menu: pick a signal (1-6) or renice (+/-)
+        if let Some(mpid) = self.pv.sig_menu {
+            self.pv.sig_menu = None;
+            if k == b'0' && !sys::IS_WINDOWS {
+                self.pv.sig_edit = Some((mpid, String::new()));
+            } else if let Some(act) = crate::procs::PAction::from_menu_key(k)
+                && self.is_local_host()
+            {
+                self.pv.kill_confirm = Some((mpid, act));
+            } else {
+                self.pv.prompt_start = None;
+            }
+            return Some(true);
+        }
+        if (k == b'K' || k == b'X')
+            && !self.pv.filter_edit
+            && !self.pv.grouped
+            && let Some(pid) = self.pv.selected_pid
+        {
+            if !self.is_local_host() {
+                self.set_status(format_args!("signals are local-host only (remote hosts are read-only)"));
+            } else {
+                let shown = self.pv.rows.iter().find(|r| r.pid == pid).and_then(|r| r.start_ms);
+                self.pv.prompt_start = None;
+                match shown {
+                    None => self.set_status(format_args!("cannot verify pid {pid}: nothing sent")),
+                    Some(s) if crate::procs::start_of(pid) != Some(s) => {
+                        self.set_status(format_args!("pid {pid} has exited: nothing sent"));
+                    }
+                    Some(s) => {
+                        self.pv.prompt_start = Some(s);
+                        if k == b'K' {
+                            self.pv.kill_confirm = Some((pid, crate::procs::PAction::Signal(crate::procs::TERM.0, crate::procs::TERM.1)));
+                        } else {
+                            self.pv.sig_menu = Some(pid);
+                        }
+                    }
+                }
+            }
+            return Some(true);
+        }
+        if k == b'O'
+            && !self.pv.filter_edit
+            && !self.pv.grouped
+            && let Some(pid) = self.pv.selected_pid
+        {
+            self.open_proc_page(pid);
+            return Some(true);
+        }
+        if k == b'C' && !self.pv.filter_edit {
+            self.toggle_proc_per_core();
+            return Some(true);
+        }
+        if self.look.opts().vim_keys && !self.pv.filter_edit && self.procs_on_screen && matches!(k, b'j' | b'k') {
+            return Some(self.nav(if k == b'k' { Nav::Up } else { Nav::Down }, false));
+        }
+        if self.pv.on_key(k, &self.info) {
+            if matches!(self.hover, Some(GraphHover { kind: GraphKind::ProcHist(_), .. })) {
+                self.hover = None;
+            }
+            return Some(true);
+        }
+        None
+    }
+
+    fn on_global_key(&mut self, k: u8) -> bool {
+        match k {
+            b'?' => {
+                self.overlay = Overlay::Help;
+                self.hover = None;
+            }
+            b'q' | b'Q' | 3 => self.quit = true,
+            b'\t' => self.next_host(),
+            // + zooms in (shorter span), - zooms out (longer span)
+            // (about the crosshair when there is one)
+            b'+' | b'=' | b'z' => {
+                if self.mode == Mode::H1 || !self.zoom_to_hover() {
+                    self.zoom(-1);
+                }
+            }
+            b'\r' | b'\n' => {
+                if self.view != View::Host || !self.zoom_to_hover() {
+                    return false;
+                }
+            }
+            b'@' => {
+                if self.view != View::Host {
+                    return false;
+                }
+                self.overlay = Overlay::None;
+                self.goto = Some(String::new());
+            }
+            b'-' | b'_' | b'Z' => self.zoom(1),
+            b'h' => self.scroll(1),
+            b'l' => self.scroll(-1),
+            b'L' | b'g' => {
+                self.mode = Mode::Live;
+                self.offset = 0;
+                self.z_stale = false;
+                self.hover = None;
+                self.clear_zoom_notice();
+            }
+            // the listening sockets of the host (from the fleet: of the
+            // host the fleet was opened from)
+            b'b' | b'B' => {
+                if self.view == View::Fleet {
+                    self.toggle_fleet();
+                }
+                self.view = if self.view == View::Ports { View::Host } else { View::Ports };
+                self.hover = None;
+                self.ports.last_req_ns = 0;
+            }
+            b'r' => {
+                if self.view == View::Fleet {
+                    if let Some(f) = self.fleet.as_mut() {
+                        let n = f.retry_now();
+                        if n > 0 {
+                            self.set_status(format_args!("retrying {n} offline host{}", if n == 1 { "" } else { "s" }));
+                        } else {
+                            self.set_status(format_args!("no offline hosts to retry (disconnected hosts stay off)"));
+                        }
+                    }
+                } else if self.host_i > 0 && self.hosts[self.host_i].disconnected {
+                    self.set_host_disconnected(self.host_i, false);
+                } else {
+                    self.backoff_ms = 0;
+                    self.reconnect_at_ns = 0;
+                    self.opener = Opener::default(); // not one that hangs
+                    self.want_connect = true;
+                }
+            }
+            b's' | b'S' => {
+                self.net_sync = !self.net_sync;
+                let on = self.net_sync;
+                self.look.update_opts(|o| o.net_sync = on);
+                self.hover = None;
+                self.persist_btop_opts();
+            }
+            b'i' => self.cycle_net_iface(),
+            b'I' => {
+                self.disk_io_mode = !self.disk_io_mode;
+                let on = self.disk_io_mode;
+                self.look.update_opts(|o| o.io_mode = on);
+                self.hover = None;
+                self.persist_btop_opts();
+            }
+            b'f' | b'F' => self.toggle_fleet(),
+            b'M' if self.view == View::Host => {
+                if !self.toggle_focus_panel() {
+                    return false;
+                }
+            }
+            b'[' if self.view == View::Host => {
+                if !self.step_focus_panel(-1) {
+                    return false;
+                }
+            }
+            b']' if self.view == View::Host => {
+                if !self.step_focus_panel(1) {
+                    return false;
+                }
+            }
+            b'p' | b'P' => self.cycle_privacy(),
+            b'0' if self.overlay == Overlay::Menu => self.apply_preset(0),
+            b'1'..=b'9' => {
+                let idx = (k - b'1') as usize;
+                if self.view == View::Fleet {
+                    if idx < self.hosts.len() {
+                        self.toggle_fleet();
+                        if idx != self.host_i {
+                            self.switch_host(idx);
+                        }
+                    } else {
+                        return false;
+                    }
+                } else if self.active_focus_panel(self.has_power()).is_some() {
+                    if !self.focus_or_unfocus_panel(idx) {
+                        return false;
+                    }
+                } else if !self.toggle_panel(idx) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// A key on the storage page.

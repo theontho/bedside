@@ -568,37 +568,123 @@ enum Known {
     Removed(&'static str),
 }
 
+fn apply_root_kv(cfg: &mut Config, key: &str, val: &str) -> Result<Known, String> {
+    match key {
+        "data_dir" => cfg.data_dir = PathBuf::from(expand(val)),
+        "interval" => {
+            (cfg.interval, cfg.subsec_ms) = parse_interval(val).ok_or_else(|| format!("{key} = {val}: want {INTERVAL_TAKES}"))?;
+        }
+        "fsync_seconds" => cfg.fsync_seconds = whole(key, val, 1, 86400)?,
+        "price_per_kwh" => cfg.price_per_kwh = Some(num(key, val, 0.0, 1e9)?),
+        "currency" => cfg.currency = val.to_string(),
+        "tz" => {
+            crate::tz::View::parse(val).map_err(|e| format!("tz = {val}: {e}"))?;
+            cfg.tz = val.to_string();
+        }
+        "baseline_watts" => cfg.baseline_watts = num(key, val, 0.0, 1e6)?,
+        // estimated wall power divides by it
+        "psu_efficiency" => cfg.psu_efficiency = num(key, val, 0.1, 1.0)?,
+        "mouse" => cfg.mouse = flag(key, val)?,
+        "mem_graphs" => {
+            if !matches!(val, "merged" | "split") {
+                return Err(format!("mem_graphs = \"{val}\": must be \"merged\" or \"split\""));
+            }
+            cfg.mem_graphs = val.to_string();
+        }
+        _ if key == "dir" => return Err("dir was removed: write data_dir".into()),
+        _ if key == "style" => return Ok(Known::Removed("style was removed (the TUI has one look), ignored")),
+        _ => return Ok(Known::No(key.into())),
+    }
+    Ok(Known::Yes)
+}
+
+fn apply_collector_kv(cfg: &mut Config, key: &str, val: &str, val_raw: &str) -> Result<Known, String> {
+    let c = &mut cfg.collector;
+    match key {
+        "enabled" => c.enabled = Some(flag(key, val)?),
+        "hosts" => c.hosts = toml::array(val_raw),
+        "every" => {
+            c.every = sys::parse_duration(val).filter(|d| (60..=86400).contains(d)).ok_or_else(|| format!("[collector] every: want 1m to 1d, not '{val}'"))?
+        }
+        "concurrency" => c.concurrency = whole(key, val, 1, 64)?,
+        "budget" => c.budget = crate::budget::parse_size(val)?,
+        "retention_1m" => c.m1_retention = duration(val).map_err(|e| format!("[collector] {key}: {e}"))?,
+        "retention_15m" => c.m15_retention = duration(val).map_err(|e| format!("[collector] {key}: {e}"))?,
+        "catchup" => {
+            c.catchup = sys::parse_duration(val)
+                .filter(|d| (3600..=366 * 86400).contains(d))
+                .ok_or_else(|| format!("[collector] catchup: want 1h to 1y, not '{val}'"))?
+        }
+        "pause_ms" => c.pause_ms = whole(key, val, 0, 60_000)?,
+        "dir" => c.dir = PathBuf::from(expand(val)),
+        _ => return Ok(Known::No(key.into())),
+    }
+    Ok(Known::Yes)
+}
+
+fn apply_cgroups_kv(cfg: &mut Config, key: &str, val: &str, val_raw: &str) -> Result<Known, String> {
+    match key {
+        "units" => {
+            let items = toml::array(val_raw);
+            for u in &items {
+                if u.len() > 128 || u.contains('/') || u.contains('\\') || u.contains('\0') || u.contains("..") {
+                    return Err(format!("[cgroups] units: invalid unit name '{u}'"));
+                }
+            }
+            cfg.cgroups.units = items;
+        }
+        "paths" => {
+            let mut out = Vec::new();
+            for p in toml::array(val_raw) {
+                let norm = crate::collect::cgroup::validate_cgroup_relpath(&p).ok_or_else(|| format!("[cgroups] paths: invalid cgroup path '{p}'"))?;
+                out.push(norm);
+            }
+            cfg.cgroups.paths = out;
+        }
+        "auto_top" => cfg.cgroups.auto_top = whole(key, val, 0, 32)?,
+        "every" => {
+            cfg.cgroups.every =
+                sys::parse_duration(val).filter(|d| (2..=300).contains(d)).ok_or_else(|| format!("[cgroups] every: want 2s to 5m, not '{val}'"))? as u32;
+        }
+        _ => return Ok(Known::No(key.into())),
+    }
+    Ok(Known::Yes)
+}
+
+fn apply_collector_host_kv(cfg: &mut Config, section: &str, key: &str, val: &str) -> Result<Known, String> {
+    let name = &section["collector.host.".len()..];
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) || name.starts_with('.') {
+        return Err(format!("[{section}]: a host name takes letters, digits, '.', '_' and '-'"));
+    }
+    let h = cfg.collector.host_mut(name);
+    match key {
+        "addr" => h.addr = val.to_string(),
+        "token" => h.token = token(val),
+        "ssh" => h.ssh = val.to_string(),
+        "ssh_shell" => {
+            h.ssh_shell = if val.trim().is_empty() || val.trim().eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                Some(
+                    val.parse::<bedside_client::transport::SshShell>()
+                        .map_err(|_| format!("[{section}] ssh_shell = \"{val}\": want \"auto\", \"posix\", \"cmd\" or \"powershell\""))?,
+                )
+            };
+        }
+        "ssh_bin" => h.ssh_bin = val.to_string(),
+        "retention_1m" => h.m1_retention = Some(duration(val).map_err(|e| format!("[{section}] {key}: {e}"))?),
+        "retention_15m" => h.m15_retention = Some(duration(val).map_err(|e| format!("[{section}] {key}: {e}"))?),
+        _ => return Ok(Known::No(key.into())),
+    }
+    Ok(Known::Yes)
+}
+
 /// One `key = value` of `[section]`; `val` is the value as a string,
 /// `val_raw` as written. Keys that were removed and would change what the
 /// daemon does if ignored are errors.
 fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str) -> Result<Known, String> {
     match section {
-        "" => match key {
-            "data_dir" => cfg.data_dir = PathBuf::from(expand(val)),
-            "interval" => {
-                (cfg.interval, cfg.subsec_ms) = parse_interval(val).ok_or_else(|| format!("{key} = {val}: want {INTERVAL_TAKES}"))?;
-            }
-            "fsync_seconds" => cfg.fsync_seconds = whole(key, val, 1, 86400)?,
-            "price_per_kwh" => cfg.price_per_kwh = Some(num(key, val, 0.0, 1e9)?),
-            "currency" => cfg.currency = val.to_string(),
-            "tz" => {
-                crate::tz::View::parse(val).map_err(|e| format!("tz = {val}: {e}"))?;
-                cfg.tz = val.to_string();
-            }
-            "baseline_watts" => cfg.baseline_watts = num(key, val, 0.0, 1e6)?,
-            // estimated wall power divides by it
-            "psu_efficiency" => cfg.psu_efficiency = num(key, val, 0.1, 1.0)?,
-            "mouse" => cfg.mouse = flag(key, val)?,
-            "mem_graphs" => {
-                if !matches!(val, "merged" | "split") {
-                    return Err(format!("mem_graphs = \"{val}\": must be \"merged\" or \"split\""));
-                }
-                cfg.mem_graphs = val.to_string();
-            }
-            _ if key == "dir" => return Err("dir was removed: write data_dir".into()),
-            _ if key == "style" => return Ok(Known::Removed("style was removed (the TUI has one look), ignored")),
-            _ => return Ok(Known::No(key.into())),
-        },
+        "" => return apply_root_kv(cfg, key, val),
         "retention" => {
             let slot = match key {
                 "raw" => &mut cfg.tiers.raw.retention,
@@ -638,7 +724,7 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 if crate::auth::Mode::parse(val).is_none() {
                     return Err(format!("auth = \"{val}\": must be \"required\" or \"off\""));
                 }
-                cfg.auth = val.to_string()
+                cfg.auth = val.to_string();
             }
             "tokens" => cfg.tokens = PathBuf::from(expand(val)),
             "encrypt" => return Err(format!("[api] {ENCRYPT_REMOVED}")),
@@ -676,29 +762,7 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 return Ok(Known::No(format!("{unknown} (host {key})")));
             }
         }
-        "collector" => {
-            let c = &mut cfg.collector;
-            match key {
-                "enabled" => c.enabled = Some(flag(key, val)?),
-                "hosts" => c.hosts = toml::array(val_raw),
-                "every" => {
-                    c.every =
-                        sys::parse_duration(val).filter(|d| (60..=86400).contains(d)).ok_or_else(|| format!("[collector] every: want 1m to 1d, not '{val}'"))?
-                }
-                "concurrency" => c.concurrency = whole(key, val, 1, 64)?,
-                "budget" => c.budget = crate::budget::parse_size(val)?,
-                "retention_1m" => c.m1_retention = duration(val).map_err(|e| format!("[collector] {key}: {e}"))?,
-                "retention_15m" => c.m15_retention = duration(val).map_err(|e| format!("[collector] {key}: {e}"))?,
-                "catchup" => {
-                    c.catchup = sys::parse_duration(val)
-                        .filter(|d| (3600..=366 * 86400).contains(d))
-                        .ok_or_else(|| format!("[collector] catchup: want 1h to 1y, not '{val}'"))?
-                }
-                "pause_ms" => c.pause_ms = whole(key, val, 0, 60_000)?,
-                "dir" => c.dir = PathBuf::from(expand(val)),
-                _ => return Ok(Known::No(key.into())),
-            }
-        }
+        "collector" => return apply_collector_kv(cfg, key, val, val_raw),
         "custom" => match key {
             "dir" => {
                 let dir = PathBuf::from(expand(val));
@@ -714,31 +778,7 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             }
             _ => return Ok(Known::No(key.into())),
         },
-        "cgroups" => match key {
-            "units" => {
-                let items = toml::array(val_raw);
-                for u in &items {
-                    if u.len() > 128 || u.contains('/') || u.contains('\\') || u.contains('\0') || u.contains("..") {
-                        return Err(format!("[cgroups] units: invalid unit name '{u}'"));
-                    }
-                }
-                cfg.cgroups.units = items;
-            }
-            "paths" => {
-                let mut out = Vec::new();
-                for p in toml::array(val_raw) {
-                    let norm = crate::collect::cgroup::validate_cgroup_relpath(&p).ok_or_else(|| format!("[cgroups] paths: invalid cgroup path '{p}'"))?;
-                    out.push(norm);
-                }
-                cfg.cgroups.paths = out;
-            }
-            "auto_top" => cfg.cgroups.auto_top = whole(key, val, 0, 32)?,
-            "every" => {
-                cfg.cgroups.every =
-                    sys::parse_duration(val).filter(|d| (2..=300).contains(d)).ok_or_else(|| format!("[cgroups] every: want 2s to 5m, not '{val}'"))? as u32;
-            }
-            _ => return Ok(Known::No(key.into())),
-        },
+        "cgroups" => return apply_cgroups_kv(cfg, key, val, val_raw),
         "top_procs" => match key {
             "enabled" => cfg.top_procs.enabled = flag(key, val)?,
             "every" => {
@@ -751,32 +791,7 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             "budget" => cfg.top_procs.budget = crate::budget::parse_size(val)?,
             _ => return Ok(Known::No(key.into())),
         },
-        s if s.starts_with("collector.host.") => {
-            let name = &s["collector.host.".len()..];
-            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) || name.starts_with('.') {
-                return Err(format!("[{s}]: a host name takes letters, digits, '.', '_' and '-'"));
-            }
-            let h = cfg.collector.host_mut(name);
-            match key {
-                "addr" => h.addr = val.to_string(),
-                "token" => h.token = token(val),
-                "ssh" => h.ssh = val.to_string(),
-                "ssh_shell" => {
-                    h.ssh_shell = if val.trim().is_empty() || val.trim().eq_ignore_ascii_case("auto") {
-                        None
-                    } else {
-                        Some(
-                            val.parse::<bedside_client::transport::SshShell>()
-                                .map_err(|_| format!("[{s}] ssh_shell = \"{val}\": want \"auto\", \"posix\", \"cmd\" or \"powershell\""))?,
-                        )
-                    };
-                }
-                "ssh_bin" => h.ssh_bin = val.to_string(),
-                "retention_1m" => h.m1_retention = Some(duration(val).map_err(|e| format!("[{s}] {key}: {e}"))?),
-                "retention_15m" => h.m15_retention = Some(duration(val).map_err(|e| format!("[{s}] {key}: {e}"))?),
-                _ => return Ok(Known::No(key.into())),
-            }
-        }
+        s if s.starts_with("collector.host.") => return apply_collector_host_kv(cfg, s, key, val),
         _ => return Ok(Known::No(key.into())),
     }
     Ok(Known::Yes)

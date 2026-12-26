@@ -444,19 +444,22 @@ impl Linux {
         self.cpu_multi_files.clear();
         self.qcom_core_temps.clear();
         if !found.temps.iter().any(|(name, _)| name == "cpu") && !found.cpu_multi.is_empty() {
+            let mut path_to_idx: Vec<(&str, usize)> = Vec::with_capacity(found.cpu_multi.len());
             for (_, path) in &found.cpu_multi {
                 if let Some(f) = open(path) {
+                    let idx = self.cpu_multi_files.len();
                     self.cpu_multi_files.push(f);
+                    path_to_idx.push((path.as_str(), idx));
                 }
             }
             if !self.cpu_multi_files.is_empty() && self.cpu_multi_id.is_none() {
                 self.cpu_multi_id = Some(reg.add("t.cpu", 1));
             }
             for (cpu, paths) in build_qcom_core_map(Path::new("/sys/devices/system/cpu"), &found.cpu_multi) {
-                let files: Vec<File> = paths.iter().filter_map(open).collect();
-                if !files.is_empty() {
+                let idxs: Vec<usize> = paths.iter().filter_map(|p| path_to_idx.iter().find(|(k, _)| *k == p.as_str()).map(|&(_, idx)| idx)).collect();
+                if !idxs.is_empty() {
                     let id = reg.add(&format!("t.c.{cpu}"), 1);
-                    self.qcom_core_temps.push((cpu, id, files, None));
+                    self.qcom_core_temps.push((cpu, id, idxs, None));
                 }
             }
         }

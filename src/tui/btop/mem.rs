@@ -385,7 +385,7 @@ fn mem_split(st: &State, s: &mut Screen, box_r: Rect, in_: Reg, total: f64, hits
     for (i, &(label, series)) in items.iter().enumerate() {
         let v = d.get(series);
         let pct = v.map(|x| 100.0 * x / total.max(1.0));
-        let val = v.map_or(sf!(24, "-"), |v| cx.mib(v));
+        let val = v.map_or_else(|| sf!(24, "-"), |v| cx.mib(v));
         let ptxt = pct_txt(pct, "");
         let src = track(st, series);
         if per >= 2 {

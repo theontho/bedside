@@ -484,17 +484,24 @@ impl Db {
             if r.rest() < 8 {
                 return torn(have_header, samples);
             }
-            let len = r.u32le().unwrap() as usize;
-            let crc = r.u32le().unwrap();
+            let (Ok(len), Ok(crc)) = (r.u32le(), r.u32le()) else {
+                return torn(have_header, samples);
+            };
+            let len = len as usize;
             if len > r.rest() {
                 return torn(have_header, samples);
             }
-            let payload = r.take(len).unwrap();
+            let Ok(payload) = r.take(len) else {
+                return torn(have_header, samples);
+            };
             if payload.is_empty() || codec::crc32(payload) != crc {
                 return torn(have_header, samples);
             }
             let mut pr = Reader::new(payload);
-            match pr.byte().unwrap() {
+            let Ok(tag) = pr.byte() else {
+                return torn(have_header, samples);
+            };
+            match tag {
                 b'H' => {
                     let (Ok(start), Ok(iv)) = (pr.i64le(), pr.u32le()) else { return torn(false, 0) };
                     // a WAL has one header: the columns are sized by it

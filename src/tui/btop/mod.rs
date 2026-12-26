@@ -57,7 +57,7 @@ fn draw_ticker(st: &mut State, cx: &Ctx, s: &mut Screen) {
                 Some(b) => sf!(24, "{b} "),
                 None => sf!(24, ""),
             };
-            let right = sf!(64, "{pws}▼{} ▲{}", dv.rx.map_or(sf!(24, "-"), mbps), dv.tx.map_or(sf!(24, "-"), mbps));
+            let right = sf!(64, "{pws}▼{} ▲{}", dv.rx.map_or_else(|| sf!(24, "-"), mbps), dv.tx.map_or_else(|| sf!(24, "-"), mbps));
             if x + 2 + ulen(&right) <= s.w {
                 g.text_r(s, s.w, 0, &right, PLAIN);
             }

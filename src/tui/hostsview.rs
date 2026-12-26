@@ -2,7 +2,7 @@
 //! configured host's state and disconnect or manually reconnect remote hosts
 //! (auto-saved as `disconnected = true` in `config.toml`).
 
-use super::btop::{Ctx, Rect, Seg, panel, tag, tag_r, tag_width};
+use super::btop::{Ctx, Rect, Reg, Seg, panel, tag, tag_r, tag_width};
 use super::draw::ListScroll;
 use super::input::{Act, Hits, Nav};
 use super::term::{Screen, Style};
@@ -272,7 +272,7 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
 
     // Column layout: host, optional addr (only at privacy 0 when wide), status, action
     let cols = layout_cols(w, cx.privacy);
-    let Cols { show_addr, host_w, addr_w, status_w, act_w, x_host, x_addr, x_status, x_act } = cols;
+    let Cols { show_addr, host_w, addr_w, status_w, act_w, x_host, x_addr, x_status, .. } = cols;
 
     if head {
         let hst = Style { bg, ..cx.gtext() };
@@ -295,140 +295,15 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
     if rows.is_empty() && list_h > 0 {
         in_.text(s, 2, y0, "no remote hosts configured in [hosts]", Style { bg, ..cx.gtext() });
     }
-    let tree_st = Style { fg: th.net_box, bg, bold: false, dim: false };
     for (k, row) in rows.iter().enumerate().skip(first).take(list_h) {
-        let y = y0 + k - first;
-        let picked = k == sel;
-        let mark_st = if picked { Style { fg: th.hi_fg, bg, bold: true, dim: false } } else { fill };
-        let name_st = if picked {
-            Style { fg: th.hi_fg, bg, bold: true, dim: false }
-        } else if row.disconnected {
-            Style { fg: th.graph_text, bg, bold: false, dim: true }
-        } else {
-            Style { fg: th.title, bg, bold: false, dim: false }
-        };
-        let stat_st = if row.warn {
-            Style { bg, ..cx.warn_st() }
-        } else if row.live {
-            Style { bg, ..cx.pct_style(Some(0.0)) }
-        } else {
-            Style { fg: th.graph_text, bg, bold: false, dim: row.disconnected }
-        };
-        in_.text(s, 0, y, if picked { "▸ " } else { "  " }, mark_st);
-        let (glyph, prefix_w) = match row.cluster {
-            ClusterPos::None => ("", 0),
-            ClusterPos::First => {
-                if host_w >= 12 {
-                    ("┌ ", 2)
-                } else {
-                    ("┌", 1)
-                }
-            }
-            ClusterPos::Mid => {
-                if host_w >= 12 {
-                    ("├ ", 2)
-                } else {
-                    ("├", 1)
-                }
-            }
-            ClusterPos::Last => {
-                if host_w >= 12 {
-                    ("└ ", 2)
-                } else {
-                    ("└", 1)
-                }
-            }
-        };
-        if prefix_w > 0 {
-            in_.text(s, x_host, y, glyph, tree_st);
-        }
-        let name_x = x_host + prefix_w;
-        let name_room = host_w.saturating_sub(prefix_w);
-        if row.cluster != ClusterPos::None {
-            let show_badge = row.cluster == ClusterPos::First || k == first;
-            let nw = in_.text(s, name_x, y, cut(&row.name, name_room), name_st);
-            if show_badge {
-                let rem = name_room.saturating_sub(nw);
-                if let Some(badge) = cluster_badge(cx.privacy, &row.machine, row.cluster_len, rem) {
-                    let badge_st = Style { fg: th.graph_text, bg, bold: false, dim: row.disconnected };
-                    in_.text(s, name_x + nw, y, cut(&badge, rem), badge_st);
-                }
-            }
-        } else {
-            let disp_name = if cx.privacy == 0 && !row.machine.is_empty() && ulen(&row.name) + ulen(&row.machine) + 3 <= name_room {
-                sf!(64, "{} ({})", row.name, row.machine)
-            } else {
-                sf!(64, "{}", row.name)
-            };
-            in_.text(s, name_x, y, cut(&disp_name, name_room), name_st);
-        }
-        if show_addr {
-            in_.text(s, x_addr, y, cut(&row.addr, addr_w), Style { fg: th.graph_text, bg, bold: false, dim: row.disconnected });
-        }
-        in_.text(s, x_status, y, fit_status(&row.status, status_w), stat_st);
-
-        let (act_txt, act_st) = if row.is_local {
-            ("(local)", Style { fg: th.graph_text, bg, bold: false, dim: true })
-        } else if row.disconnected {
-            ("[Reconnect]", Style { fg: th.hi_fg, bg, bold: true, dim: false })
-        } else if picked {
-            ("[Disconnect]", Style { fg: th.title, bg, bold: true, dim: false })
-        } else {
-            ("[Disconnect]", Style { fg: th.graph_text, bg, bold: false, dim: false })
-        };
-        if x_act < w {
-            in_.text_r(s, w, y, cut(act_txt, w.saturating_sub(x_act)), act_st);
-        }
-        if !row.is_local && !has_edit {
-            hits.add(in_.r.x, in_.r.y + y, w, 1, Act::HostToggle(row.idx));
-        }
+        draw_host_row(row, k == sel, k == first, y0 + k - first, has_edit, cols, cx, fill, in_, s, hits);
     }
 
     let mut fy = y0 + list_h;
     if let Some((eidx, ref draft)) = v.edit_machine
         && fy < in_.r.h
     {
-        let host_lbl = rows.iter().find(|r| r.idx == eidx).map(|r| r.name.as_str()).unwrap_or("host");
-        if cx.privacy >= 1 {
-            in_.text(s, 0, fy, cut("machine group: [hidden in privacy mode]", w), Style { bg, ..cx.hi_st() });
-        } else {
-            // Reserve room for the draft + `▏` cursor so long hostnames on narrow
-            // terminals never push the typed input off-screen.
-            let min_input = (w / 2).clamp(8, 24).min(w.saturating_sub(2));
-            let max_prefix = w.saturating_sub(min_input);
-            let prefix = if max_prefix >= 12 {
-                let host_room = max_prefix - 10;
-                sf!(64, "group ({}): ", cut(host_lbl, host_room))
-            } else if max_prefix >= 7 {
-                sf!(64, "group: ")
-            } else {
-                sf!(64, "> ")
-            };
-            let mut x = in_.text(s, 0, fy, cut(&prefix, max_prefix), Style { bg, ..cx.gtext() });
-            if x < w {
-                let room = w.saturating_sub(x).saturating_sub(1);
-                let tail: String = if ulen(draft) > room {
-                    let chars: Vec<char> = draft.chars().collect();
-                    let mut start = chars.len();
-                    let mut acc = 0;
-                    while start > 0 {
-                        let cw = unicode_char_width(chars[start - 1]);
-                        if acc + cw > room {
-                            break;
-                        }
-                        acc += cw;
-                        start -= 1;
-                    }
-                    chars[start..].iter().collect()
-                } else {
-                    draft.clone()
-                };
-                x += in_.text(s, x, fy, cut(&tail, room), Style { bg, ..cx.hi_st() });
-                if x < w {
-                    in_.text(s, x, fy, "▏", Style { bg, ..cx.hi_st() });
-                }
-            }
-        }
+        draw_machine_editor(rows, eidx, draft, fy, cx, in_, s);
         fy += 1;
     }
     if has_msg && fy < in_.r.h {
@@ -442,55 +317,212 @@ pub(crate) fn draw(v: &View, rows: &[RowInfo], cx: &Ctx, s: &mut Screen, hits: &
         fy += 1;
     }
     if fy < in_.r.h {
-        let mut x = 0;
-        let items: [(&str, &str, Option<Act>); 5] = if has_edit {
-            if w >= 52 {
-                [
-                    ("Enter", " save (empty clears)  ", Some(Act::Key(b'\r'))),
-                    ("Ctrl+U", " clear  ", Some(Act::Key(21))),
-                    ("Esc", " cancel", Some(Act::Key(0x1b))),
-                    ("", "", None),
-                    ("", "", None),
-                ]
+        draw_hosts_footer(has_edit, fy, cx, fill, in_, s, hits);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_host_row(
+    row: &RowInfo,
+    picked: bool,
+    is_first_visible: bool,
+    y: usize,
+    has_edit: bool,
+    cols: Cols,
+    cx: &Ctx,
+    fill: Style,
+    in_: Reg,
+    s: &mut Screen,
+    hits: &mut Hits,
+) {
+    let th = cx.th;
+    let bg = cx.bg_ink();
+    let w = in_.r.w;
+    let Cols { show_addr, host_w, addr_w, status_w, x_host, x_addr, x_status, x_act, .. } = cols;
+    let tree_st = Style { fg: th.net_box, bg, bold: false, dim: false };
+    let mark_st = if picked { Style { fg: th.hi_fg, bg, bold: true, dim: false } } else { fill };
+    let name_st = if picked {
+        Style { fg: th.hi_fg, bg, bold: true, dim: false }
+    } else if row.disconnected {
+        Style { fg: th.graph_text, bg, bold: false, dim: true }
+    } else {
+        Style { fg: th.title, bg, bold: false, dim: false }
+    };
+    let stat_st = if row.warn {
+        Style { bg, ..cx.warn_st() }
+    } else if row.live {
+        Style { bg, ..cx.pct_style(Some(0.0)) }
+    } else {
+        Style { fg: th.graph_text, bg, bold: false, dim: row.disconnected }
+    };
+    in_.text(s, 0, y, if picked { "▸ " } else { "  " }, mark_st);
+    let (glyph, prefix_w) = match row.cluster {
+        ClusterPos::None => ("", 0),
+        ClusterPos::First => {
+            if host_w >= 12 {
+                ("┌ ", 2)
             } else {
-                [("Enter", " save  ", Some(Act::Key(b'\r'))), ("Esc", " cancel", Some(Act::Key(0x1b))), ("", "", None), ("", "", None), ("", "", None)]
+                ("┌", 1)
             }
-        } else if w >= 68 {
+        }
+        ClusterPos::Mid => {
+            if host_w >= 12 {
+                ("├ ", 2)
+            } else {
+                ("├", 1)
+            }
+        }
+        ClusterPos::Last => {
+            if host_w >= 12 {
+                ("└ ", 2)
+            } else {
+                ("└", 1)
+            }
+        }
+    };
+    if prefix_w > 0 {
+        in_.text(s, x_host, y, glyph, tree_st);
+    }
+    let name_x = x_host + prefix_w;
+    let name_room = host_w.saturating_sub(prefix_w);
+    if row.cluster != ClusterPos::None {
+        let show_badge = row.cluster == ClusterPos::First || is_first_visible;
+        let nw = in_.text(s, name_x, y, cut(&row.name, name_room), name_st);
+        if show_badge {
+            let rem = name_room.saturating_sub(nw);
+            if let Some(badge) = cluster_badge(cx.privacy, &row.machine, row.cluster_len, rem) {
+                let badge_st = Style { fg: th.graph_text, bg, bold: false, dim: row.disconnected };
+                in_.text(s, name_x + nw, y, cut(&badge, rem), badge_st);
+            }
+        }
+    } else {
+        let disp_name = if cx.privacy == 0 && !row.machine.is_empty() && ulen(&row.name) + ulen(&row.machine) + 3 <= name_room {
+            sf!(64, "{} ({})", row.name, row.machine)
+        } else {
+            sf!(64, "{}", row.name)
+        };
+        in_.text(s, name_x, y, cut(&disp_name, name_room), name_st);
+    }
+    if show_addr {
+        in_.text(s, x_addr, y, cut(&row.addr, addr_w), Style { fg: th.graph_text, bg, bold: false, dim: row.disconnected });
+    }
+    in_.text(s, x_status, y, fit_status(&row.status, status_w), stat_st);
+
+    let (act_txt, act_st) = if row.is_local {
+        ("(local)", Style { fg: th.graph_text, bg, bold: false, dim: true })
+    } else if row.disconnected {
+        ("[Reconnect]", Style { fg: th.hi_fg, bg, bold: true, dim: false })
+    } else if picked {
+        ("[Disconnect]", Style { fg: th.title, bg, bold: true, dim: false })
+    } else {
+        ("[Disconnect]", Style { fg: th.graph_text, bg, bold: false, dim: false })
+    };
+    if x_act < w {
+        in_.text_r(s, w, y, cut(act_txt, w.saturating_sub(x_act)), act_st);
+    }
+    if !row.is_local && !has_edit {
+        hits.add(in_.r.x, in_.r.y + y, w, 1, Act::HostToggle(row.idx));
+    }
+}
+
+fn tail_fit(text: &str, room: usize) -> &str {
+    if ulen(text) <= room {
+        return text;
+    }
+    let mut start = text.len();
+    let mut acc = 0;
+    for (idx, ch) in text.char_indices().rev() {
+        let cw = unicode_char_width(ch);
+        if acc + cw > room {
+            break;
+        }
+        acc += cw;
+        start = idx;
+    }
+    &text[start..]
+}
+
+fn draw_machine_editor(rows: &[RowInfo], eidx: usize, draft: &str, fy: usize, cx: &Ctx, in_: Reg, s: &mut Screen) {
+    let bg = cx.bg_ink();
+    let w = in_.r.w;
+    if cx.privacy >= 1 {
+        in_.text(s, 0, fy, cut("machine group: [hidden in privacy mode]", w), Style { bg, ..cx.hi_st() });
+        return;
+    }
+    let host_lbl = rows.iter().find(|r| r.idx == eidx).map(|r| r.name.as_str()).unwrap_or("host");
+    // Reserve room for the draft + `▏` cursor so long hostnames on narrow
+    // terminals never push the typed input off-screen.
+    let min_input = (w / 2).clamp(8, 24).min(w.saturating_sub(2));
+    let max_prefix = w.saturating_sub(min_input);
+    let prefix = if max_prefix >= 12 {
+        let host_room = max_prefix - 10;
+        sf!(64, "group ({}): ", cut(host_lbl, host_room))
+    } else if max_prefix >= 7 {
+        sf!(64, "group: ")
+    } else {
+        sf!(64, "> ")
+    };
+    let mut x = in_.text(s, 0, fy, cut(&prefix, max_prefix), Style { bg, ..cx.gtext() });
+    if x < w {
+        let room = w.saturating_sub(x).saturating_sub(1);
+        x += in_.text(s, x, fy, cut(tail_fit(draft, room), room), Style { bg, ..cx.hi_st() });
+        if x < w {
+            in_.text(s, x, fy, "▏", Style { bg, ..cx.hi_st() });
+        }
+    }
+}
+
+fn draw_hosts_footer(has_edit: bool, fy: usize, cx: &Ctx, fill: Style, in_: Reg, s: &mut Screen, hits: &mut Hits) {
+    let bg = cx.bg_ink();
+    let w = in_.r.w;
+    let mut x = 0;
+    let items: [(&str, &str, Option<Act>); 5] = if has_edit {
+        if w >= 52 {
             [
-                ("Enter", " disconnect/reconnect  ", Some(Act::Key(b'\r'))),
-                ("m", " group  ", Some(Act::Key(b'm'))),
-                ("r", " retry offline  ", Some(Act::Key(b'r'))),
-                ("↑↓", " select  ", None),
-                ("Esc", " close", Some(Act::Key(b'H'))),
-            ]
-        } else if w >= 42 {
-            [
-                ("Enter", " toggle ", Some(Act::Key(b'\r'))),
-                ("m", " group ", Some(Act::Key(b'm'))),
-                ("r", " retry ", Some(Act::Key(b'r'))),
+                ("Enter", " save (empty clears)  ", Some(Act::Key(b'\r'))),
+                ("Ctrl+U", " clear  ", Some(Act::Key(21))),
+                ("Esc", " cancel", Some(Act::Key(0x1b))),
                 ("", "", None),
-                ("Esc", " back", Some(Act::Key(b'H'))),
+                ("", "", None),
             ]
         } else {
-            [
-                ("Enter", " toggle ", Some(Act::Key(b'\r'))),
-                ("r", " retry ", Some(Act::Key(b'r'))),
-                ("", "", None),
-                ("", "", None),
-                ("Esc", " back", Some(Act::Key(b'H'))),
-            ]
-        };
-        for &(k, lbl, act) in &items {
-            let tw = ulen(k) + ulen(lbl);
-            if tw == 0 || x + tw > w {
-                continue;
-            }
-            let x0 = x;
-            x += in_.text(s, x, fy, k, Style { bg, ..cx.hi_st() });
-            x += in_.text(s, x, fy, lbl, fill);
-            if let Some(a) = act {
-                hits.add(in_.r.x + x0, in_.r.y + fy, (ulen(k) + ulen(lbl.trim_end())).max(2), 1, a);
-            }
+            [("Enter", " save  ", Some(Act::Key(b'\r'))), ("Esc", " cancel", Some(Act::Key(0x1b))), ("", "", None), ("", "", None), ("", "", None)]
+        }
+    } else if w >= 68 {
+        [
+            ("Enter", " disconnect/reconnect  ", Some(Act::Key(b'\r'))),
+            ("m", " group  ", Some(Act::Key(b'm'))),
+            ("r", " retry offline  ", Some(Act::Key(b'r'))),
+            ("↑↓", " select  ", None),
+            ("Esc", " close", Some(Act::Key(b'H'))),
+        ]
+    } else if w >= 42 {
+        [
+            ("Enter", " toggle ", Some(Act::Key(b'\r'))),
+            ("m", " group ", Some(Act::Key(b'm'))),
+            ("r", " retry ", Some(Act::Key(b'r'))),
+            ("", "", None),
+            ("Esc", " back", Some(Act::Key(b'H'))),
+        ]
+    } else {
+        [
+            ("Enter", " toggle ", Some(Act::Key(b'\r'))),
+            ("r", " retry ", Some(Act::Key(b'r'))),
+            ("", "", None),
+            ("", "", None),
+            ("Esc", " back", Some(Act::Key(b'H'))),
+        ]
+    };
+    for &(k, lbl, act) in &items {
+        let tw = ulen(k) + ulen(lbl);
+        if tw == 0 || x + tw > w {
+            continue;
+        }
+        let x0 = x;
+        x += in_.text(s, x, fy, k, Style { bg, ..cx.hi_st() });
+        x += in_.text(s, x, fy, lbl, fill);
+        if let Some(a) = act {
+            hits.add(in_.r.x + x0, in_.r.y + fy, (ulen(k) + ulen(lbl.trim_end())).max(2), 1, a);
         }
     }
 }
@@ -898,6 +930,30 @@ mod tests {
             if sw <= 32 {
                 assert!(count_warn >= 2, "both local (!DISK) and live (!DISK) should stay readable at {sw}x{sh}:\n{out}");
             }
+        }
+    }
+
+    #[test]
+    fn tail_fit_handles_ascii_multibyte_and_wide_cjk() {
+        assert_eq!(tail_fit("abcdef", 10), "abcdef");
+        assert_eq!(tail_fit("abcdef", 4), "cdef");
+        assert_eq!(tail_fit("abcdef", 0), "");
+
+        // Multibyte non-ASCII (each 1 display column) never splits a UTF-8 codepoint.
+        assert_eq!(tail_fit("αβγδε", 3), "γδε");
+        assert_eq!(tail_fit("café-box", 5), "é-box");
+
+        // Wide CJK characters (2 display columns each): must stay within `room`.
+        let cjk = "主机名-lab"; // widths: 2 + 2 + 2 + 1 + 1 + 1 + 1 = 10
+        assert_eq!(tail_fit(cjk, 10), cjk);
+        assert_eq!(tail_fit(cjk, 4), "-lab");
+        assert_eq!(tail_fit(cjk, 5), "-lab"); // adding '名' (width 2) would exceed 5
+        assert_eq!(tail_fit(cjk, 6), "名-lab");
+        assert_eq!(tail_fit(cjk, 7), "名-lab");
+        assert_eq!(tail_fit(cjk, 8), "机名-lab");
+        for room in 0..=12 {
+            let s = tail_fit(cjk, room);
+            assert!(ulen(s) <= room, "room={room} produced {s:?} (width {})", ulen(s));
         }
     }
 }

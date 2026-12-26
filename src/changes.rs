@@ -169,7 +169,8 @@ impl Journal {
         for &d in &self.lines {
             let _ = writeln!(s, "{TAG} {d}");
         }
-        let (dir, name) = (p.parent().unwrap_or(Path::new(".")).to_path_buf(), p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        let (dir, name) =
+            (p.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(), p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         if let Err(e) = sys::write_atomic(dir, &name, s.as_bytes()) {
             self.fail(&e);
         }

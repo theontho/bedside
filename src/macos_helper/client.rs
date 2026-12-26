@@ -74,7 +74,7 @@ impl Client {
                 Ok(v) => {
                     if !self.version_logged {
                         self.version_logged = true;
-                        let v = v.map_or("no".to_string(), |v| v.to_string());
+                        let v = v.map_or_else(|| "no".to_string(), |v| v.to_string());
                         crate::elog!(
                             "macOS helper at {}: {v} version, not {HELPER_VERSION}; not used (copy this bedside over {}, then: sudo launchctl kickstart -k system/{})",
                             self.path,

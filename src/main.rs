@@ -514,6 +514,129 @@ fn check_dirs(cfg: &config::Config) {
     }
 }
 
+fn load_cli_config(cmd: &str, args: &Args) -> config::Config {
+    let mut cfg = match config::load(args.opt("--config")) {
+        Ok(c) => c,
+        Err(e) => {
+            elog!("config {e}");
+            exit(2);
+        }
+    };
+    for w in &cfg.warnings {
+        elog!("warning: config {w}");
+    }
+    if let Some(d) = args.opt("--data") {
+        cfg.data_dir = d.into();
+    }
+    if let Some(s) = args.opt("--socket") {
+        cfg.socket = s.into();
+    }
+    // Windows: the local address is a named pipe; a path (from a config or
+    // a script written for Unix) names one, shown as the pipe it opens
+    #[cfg(windows)]
+    if sys::is_socket_path(&cfg.socket) {
+        cfg.socket = bedside_client::transport::pipe_name(&cfg.socket);
+    }
+    if let Some(s) = args.opt("--interval") {
+        // the parser checked it, as in config.toml (0 would divide by
+        // zero: slots per chunk)
+        (cfg.interval, cfg.subsec_ms) = config::parse_interval(s).unwrap_or((cfg.interval, cfg.subsec_ms));
+        cfg.tiers.raw.interval = cfg.interval;
+    }
+    let host = args.opt("--host");
+    // --token: for the --host given (a [hosts] name or an address)
+    if let Some(t) = args.opt("--token") {
+        let Some(h) = host else {
+            elog!("--token needs --host");
+            exit(2);
+        };
+        match cfg.hosts.iter_mut().find(|x| x.name == h) {
+            Some(x) => x.token = t.to_string(),
+            None => cfg.hosts.push(config::Host { name: h.into(), addr: h.into(), token: t.into(), ..Default::default() }),
+        }
+    }
+    // the zone days and times are shown in (`--tz`, else the config's `tz`)
+    if matches!(cmd, "tui" | "summary" | "export" | "marks" | "top") {
+        let spec = args.opt("--tz").unwrap_or(&cfg.tz);
+        match tz::View::parse(spec) {
+            Ok(v) => tz::set_view(v),
+            Err(e) => {
+                elog!("--tz {spec}: {e}");
+                exit(2);
+            }
+        }
+    }
+    cfg
+}
+
+#[cfg(feature = "tui")]
+fn run_tui_cmd(cfg: &config::Config, host: Option<&str>, args: &Args) -> std::io::Result<()> {
+    let ansi = args.opt("--dump-ansi");
+    let spec = args.opt("--dump").or(ansi);
+    // SAFETY: isatty only inspects the descriptors.
+    if spec.is_none() && unsafe { libc::isatty(0) == 0 || libc::isatty(1) == 0 } {
+        elog!("the TUI needs a terminal (use --dump WxH for text output)");
+        exit(2);
+    }
+    // reported before anything is drawn, with the usage exit code
+    if let Some(sp) = spec
+        && tui::dump_size(sp).is_none()
+    {
+        elog!("bad --dump size '{sp}' (want WxH)");
+        exit(2);
+    }
+    // the parser checked both ranges
+    let zoom: u8 = args.opt("--zoom").and_then(|z| z.parse().ok()).unwrap_or(0);
+    let scroll: usize = args.opt("--scroll").and_then(|sc| sc.parse().ok()).unwrap_or(0);
+    let dump = spec.map(|spec| tui::Dump {
+        spec: spec.to_string(),
+        ports: args.flag("--ports"),
+        ansi: ansi.is_some(),
+        keys: args.opt("--keys").map(|k| k.as_bytes().to_vec()),
+        scroll,
+    });
+    let fleet = args.flag("--fleet");
+    let at = args.opt("--at").map(|t| if fleet { Err("shows one host, not --fleet".into()) } else { tui::parse_at(t) });
+    let at = at.transpose().unwrap_or_else(|e: String| {
+        elog!("--at: {e}");
+        exit(2);
+    });
+    let opts = tui::Opts { fleet, at, zoom, privacy: args.privacy(), no_mouse: args.flag("--no-mouse") };
+    tui::main(cfg, host, dump, opts)
+}
+
+fn run_daemon_cmd(cfg: &config::Config, args: &Args) -> std::io::Result<()> {
+    if let Some(p) = args.opt("--log")
+        && let Err(e) = sys::log_to(std::path::Path::new(p))
+    {
+        elog!("cannot log to {p}: {e}");
+    }
+    sys::stamp_logs();
+    #[cfg(unix)]
+    check_dirs(cfg);
+    if args.flag("--windows-service") {
+        #[cfg(windows)]
+        {
+            if let Err(e) = win::service::run_service(cfg) {
+                elog!("{e}");
+                exit(1);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("bedside daemon: --windows-service is only supported on Windows");
+            exit(2);
+        }
+    } else {
+        #[cfg(windows)]
+        win::console::detach_if_alone();
+        if daemon::main(cfg).is_err() {
+            exit(1);
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     // ANSI colours in CLI output (the TUI sets its own console modes)
     #[cfg(windows)]
@@ -588,124 +711,12 @@ fn main() {
         }
         return;
     }
-    let mut cfg = match config::load(args.opt("--config")) {
-        Ok(c) => c,
-        Err(e) => {
-            elog!("config {e}");
-            exit(2);
-        }
-    };
-    for w in &cfg.warnings {
-        elog!("warning: config {w}");
-    }
-    if let Some(d) = args.opt("--data") {
-        cfg.data_dir = d.into();
-    }
-    if let Some(s) = args.opt("--socket") {
-        cfg.socket = s.into();
-    }
-    // Windows: the local address is a named pipe; a path (from a config or
-    // a script written for Unix) names one, shown as the pipe it opens
-    #[cfg(windows)]
-    if sys::is_socket_path(&cfg.socket) {
-        cfg.socket = bedside_client::transport::pipe_name(&cfg.socket);
-    }
-    if let Some(s) = args.opt("--interval") {
-        // the parser checked it, as in config.toml (0 would divide by
-        // zero: slots per chunk)
-        (cfg.interval, cfg.subsec_ms) = config::parse_interval(s).unwrap_or((cfg.interval, cfg.subsec_ms));
-        cfg.tiers.raw.interval = cfg.interval;
-    }
+    let cfg = load_cli_config(cmd, &args);
     let host = args.opt("--host");
-    // --token: for the --host given (a [hosts] name or an address)
-    if let Some(t) = args.opt("--token") {
-        let Some(h) = host else {
-            elog!("--token needs --host");
-            exit(2);
-        };
-        match cfg.hosts.iter_mut().find(|x| x.name == h) {
-            Some(x) => x.token = t.to_string(),
-            None => cfg.hosts.push(config::Host { name: h.into(), addr: h.into(), token: t.into(), ..Default::default() }),
-        }
-    }
-    // the zone days and times are shown in (`--tz`, else the config's `tz`)
-    if matches!(cmd, "tui" | "summary" | "export" | "marks" | "top") {
-        let spec = args.opt("--tz").unwrap_or(&cfg.tz);
-        match tz::View::parse(spec) {
-            Ok(v) => tz::set_view(v),
-            Err(e) => {
-                elog!("--tz {spec}: {e}");
-                exit(2);
-            }
-        }
-    }
     let res = match cmd {
         #[cfg(feature = "tui")]
-        "tui" => {
-            let ansi = args.opt("--dump-ansi");
-            let spec = args.opt("--dump").or(ansi);
-            // SAFETY: isatty only inspects the descriptors.
-            if spec.is_none() && unsafe { libc::isatty(0) == 0 || libc::isatty(1) == 0 } {
-                elog!("the TUI needs a terminal (use --dump WxH for text output)");
-                exit(2);
-            }
-            // reported before anything is drawn, with the usage exit code
-            if let Some(sp) = spec
-                && tui::dump_size(sp).is_none()
-            {
-                elog!("bad --dump size '{sp}' (want WxH)");
-                exit(2);
-            }
-            // the parser checked both ranges
-            let zoom: u8 = args.opt("--zoom").and_then(|z| z.parse().ok()).unwrap_or(0);
-            let scroll: usize = args.opt("--scroll").and_then(|sc| sc.parse().ok()).unwrap_or(0);
-            let dump = spec.map(|spec| tui::Dump {
-                spec: spec.to_string(),
-                ports: args.flag("--ports"),
-                ansi: ansi.is_some(),
-                keys: args.opt("--keys").map(|k| k.as_bytes().to_vec()),
-                scroll,
-            });
-            let fleet = args.flag("--fleet");
-            let at = args.opt("--at").map(|t| if fleet { Err("shows one host, not --fleet".into()) } else { tui::parse_at(t) });
-            let at = at.transpose().unwrap_or_else(|e: String| {
-                elog!("--at: {e}");
-                exit(2);
-            });
-            let opts = tui::Opts { fleet, at, zoom, privacy: args.privacy(), no_mouse: args.flag("--no-mouse") };
-            tui::main(&cfg, host, dump, opts)
-        }
-        "daemon" => {
-            if let Some(p) = args.opt("--log")
-                && let Err(e) = sys::log_to(std::path::Path::new(p))
-            {
-                elog!("cannot log to {p}: {e}");
-            }
-            sys::stamp_logs();
-            #[cfg(unix)]
-            check_dirs(&cfg);
-            if args.flag("--windows-service") {
-                #[cfg(windows)]
-                {
-                    if let Err(e) = win::service::run_service(&cfg) {
-                        elog!("{e}");
-                        exit(1);
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    eprintln!("bedside daemon: --windows-service is only supported on Windows");
-                    exit(2);
-                }
-            } else {
-                #[cfg(windows)]
-                win::console::detach_if_alone();
-                if daemon::main(&cfg).is_err() {
-                    exit(1);
-                }
-            }
-            Ok(())
-        }
+        "tui" => run_tui_cmd(&cfg, host, &args),
+        "daemon" => run_daemon_cmd(&cfg, &args),
         "show" | "tail" => {
             let follow = cmd == "tail";
             // (the parser checked the range)

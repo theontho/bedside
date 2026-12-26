@@ -564,10 +564,10 @@ pub(super) fn draw_net_hover(
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
     let rx = read_src(rx_src, n, idx, z_bucket);
     let tx = read_src(tx_src, n, idx, z_bucket);
-    let rx_s = rx.map_or(sf!(24, "-"), |v| cx.rate(v));
-    let tx_s = tx.map_or(sf!(24, "-"), |v| cx.rate(v));
-    let rx_c = rx.map_or(sf!(24, "-"), |v| cx.human(v, ""));
-    let tx_c = tx.map_or(sf!(24, "-"), |v| cx.human(v, ""));
+    let rx_s = rx.map_or_else(|| sf!(24, "-"), |v| cx.rate(v));
+    let tx_s = tx.map_or_else(|| sf!(24, "-"), |v| cx.rate(v));
+    let rx_c = rx.map_or_else(|| sf!(24, "-"), |v| cx.human(v, ""));
+    let tx_c = tx.map_or_else(|| sf!(24, "-"), |v| cx.human(v, ""));
     let dn_st = st_(cx.th.download.e);
     let up_st = st_(cx.th.upload.e);
     let full: [Seg; 7] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), ("▼", dn_st), (&rx_s, PLAIN), (" ", cx.gtext()), ("▲", up_st), (&tx_s, PLAIN)];
@@ -599,11 +599,11 @@ pub(super) fn draw_disk_io_hover(
     let rd = read_src(rd_src, n, idx, z_bucket);
     let wr = read_src(wr_src, n, idx, z_bucket);
     let util = read_src(util_src, n, idx, z_bucket);
-    let rd_s = rd.map_or(sf!(24, "-"), |v| cx.rate(v));
-    let wr_s = wr.map_or(sf!(24, "-"), |v| cx.rate(v));
-    let rd_c = rd.map_or(sf!(24, "-"), |v| cx.human(v, ""));
-    let wr_c = wr.map_or(sf!(24, "-"), |v| cx.human(v, ""));
-    let u_s = util.map_or(sf!(12, ""), |u| sf!(12, " {u:.0}%"));
+    let rd_s = rd.map_or_else(|| sf!(24, "-"), |v| cx.rate(v));
+    let wr_s = wr.map_or_else(|| sf!(24, "-"), |v| cx.rate(v));
+    let rd_c = rd.map_or_else(|| sf!(24, "-"), |v| cx.human(v, ""));
+    let wr_c = wr.map_or_else(|| sf!(24, "-"), |v| cx.human(v, ""));
+    let u_s = util.map_or_else(|| sf!(12, ""), |u| sf!(12, " {u:.0}%"));
     let lbl = sf!(24, "{label} ");
     let r_st = st_(cx.th.available.e);
     let w_st = st_(cx.th.used.e);
@@ -650,8 +650,8 @@ pub(super) fn draw_disk_util_hover(
     let rd = rd_src.and_then(|s| read_src(s, n, idx, z_bucket));
     let wr = wr_src.and_then(|s| read_src(s, n, idx, z_bucket));
     if rd.is_some() || wr.is_some() {
-        let rd_s = rd.map_or(sf!(24, "-"), |v| cx.human(v, "/s"));
-        let wr_s = wr.map_or(sf!(24, "-"), |v| cx.human(v, "/s"));
+        let rd_s = rd.map_or_else(|| sf!(24, "-"), |v| cx.human(v, "/s"));
+        let wr_s = wr.map_or_else(|| sf!(24, "-"), |v| cx.human(v, "/s"));
         let r_st = st_(cx.th.available.e);
         let w_st = st_(cx.th.used.e);
         let full: [Seg; 9] = [
@@ -690,7 +690,8 @@ pub(super) fn draw_power_hover(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, w:
         if name == "cpu" { read_src(&pick(st, &st.h_cpu, &st.z.cpu[..st.z.n]), n, idx, z_bucket) } else { read_src(&track(st, name), n, idx, z_bucket) }
     });
     let tot = read_src(total_src, n, idx, z_bucket).or(hist_pw.total);
-    let tot_s = tot.map_or(sf!(16, "-"), |w| if hist_pw.label == "charging" { sf!(16, "+{}", watts_str(w)) } else { watts_est_str(w, hist_pw.estimated) });
+    let tot_s =
+        tot.map_or_else(|| sf!(16, "-"), |w| if hist_pw.label == "charging" { sf!(16, "+{}", watts_str(w)) } else { watts_est_str(w, hist_pw.estimated) });
 
     // Format up to 3 non-empty power parts (e.g. "CPU 22W GPU 15W") when tracked.
     let mut parts_buf = crate::tui::SBuf::<64>::new();

@@ -441,7 +441,7 @@ pub fn total_at(i: usize) -> Total {
 
 /// "50M", "1G", or "no limit".
 pub fn size_label(v: Option<u64>) -> String {
-    v.map_or("no limit".into(), budget::fmt_size)
+    v.map_or_else(|| "no limit".into(), budget::fmt_size)
 }
 
 // ---------------------------------------------------------------- recommendation
