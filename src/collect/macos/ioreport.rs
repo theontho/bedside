@@ -459,15 +459,19 @@ pub(super) struct PowerDelta {
     pub(super) gpu_freq_weighted: f64,
     pub(super) cpu_freq_res: f64,
     pub(super) cpu_freq_weighted: f64,
+    pub(super) cpu_e_busy: f64,
     pub(super) cpu_e_res: f64,
     pub(super) cpu_e_all: f64,
     pub(super) cpu_e_weighted: f64,
+    pub(super) cpu_p_busy: f64,
     pub(super) cpu_p_res: f64,
     pub(super) cpu_p_all: f64,
     pub(super) cpu_p_weighted: f64,
+    pub(super) cpu_s_busy: f64,
     pub(super) cpu_s_res: f64,
     pub(super) cpu_s_all: f64,
     pub(super) cpu_s_weighted: f64,
+    pub(super) cpu_m_busy: f64,
     pub(super) cpu_m_res: f64,
     pub(super) cpu_m_all: f64,
     pub(super) cpu_m_weighted: f64,
@@ -638,34 +642,46 @@ fn accum_dvfs_states(r: &d::IOReport, it: CFTypeRef, sl: &ChanSlot, dvfs: &DvfsT
             }
             ChanKind::CpuDvfsE => {
                 out.cpu_e_all += res;
-                if let Some(mhz) = mhz {
-                    out.cpu_freq_res += res;
-                    out.cpu_freq_weighted += res * mhz;
-                    out.cpu_e_res += res;
-                    out.cpu_e_weighted += res * mhz;
+                if entry.active {
+                    out.cpu_e_busy += res;
+                    if let Some(mhz) = mhz {
+                        out.cpu_freq_res += res;
+                        out.cpu_freq_weighted += res * mhz;
+                        out.cpu_e_res += res;
+                        out.cpu_e_weighted += res * mhz;
+                    }
                 }
             }
             ChanKind::CpuDvfsP => {
                 out.cpu_p_all += res;
-                if let Some(mhz) = mhz {
-                    out.cpu_freq_res += res;
-                    out.cpu_freq_weighted += res * mhz;
-                    out.cpu_p_res += res;
-                    out.cpu_p_weighted += res * mhz;
+                if entry.active {
+                    out.cpu_p_busy += res;
+                    if let Some(mhz) = mhz {
+                        out.cpu_freq_res += res;
+                        out.cpu_freq_weighted += res * mhz;
+                        out.cpu_p_res += res;
+                        out.cpu_p_weighted += res * mhz;
+                    }
                 }
             }
             ChanKind::CpuDvfsS => {
                 out.cpu_s_all += res;
-                if let Some(mhz) = mhz {
-                    out.cpu_s_res += res;
-                    out.cpu_s_weighted += res * mhz;
+                if entry.active {
+                    out.cpu_s_busy += res;
+                    if let Some(mhz) = mhz {
+                        out.cpu_s_res += res;
+                        out.cpu_s_weighted += res * mhz;
+                    }
                 }
             }
             ChanKind::CpuDvfsM => {
                 out.cpu_m_all += res;
-                if let Some(mhz) = mhz {
-                    out.cpu_m_res += res;
-                    out.cpu_m_weighted += res * mhz;
+                if entry.active {
+                    out.cpu_m_busy += res;
+                    if let Some(mhz) = mhz {
+                        out.cpu_m_res += res;
+                        out.cpu_m_weighted += res * mhz;
+                    }
                 }
             }
             _ => {}
@@ -694,37 +710,52 @@ pub(super) fn power_delta(r: &d::IOReport, items: &[CFTypeRef], slots: &mut Vec<
         }
         let sl = &mut slots[i];
         let div = sl.div;
-        let j = || {
-            // SAFETY: an Energy Model channel is a simple (integer) channel.
-            unsafe { (r.simple_get_integer_value)(it, 0) as f64 / div }
+        let simple = || -> Option<i64> {
+            // SAFETY: `it` is a channel dictionary from `delta`; format 1 is kIOReportFormatSimple.
+            if unsafe { (r.channel_get_format)(it) } != 1 {
+                return None;
+            }
+            // SAFETY: format 1 is simple integer; negative values include kIOReportInvalidIntValue.
+            let v = unsafe { (r.simple_get_integer_value)(it, 0) };
+            (v >= 0).then_some(v)
         };
         match sl.kind {
             ChanKind::Skip => {}
             ChanKind::Cpu => {
-                out.cpu_j += j();
-                out.have_cpu_energy = true;
+                if let Some(v) = simple() {
+                    out.cpu_j += v as f64 / div;
+                    out.have_cpu_energy = true;
+                }
             }
             ChanKind::Gpu => {
-                out.gpu_j += j();
-                out.have_gpu_energy = true;
+                if let Some(v) = simple() {
+                    out.gpu_j += v as f64 / div;
+                    out.have_gpu_energy = true;
+                }
             }
             ChanKind::GpuN => {
-                out.gpu0_j += j();
-                out.have_gpu0_energy = true;
+                if let Some(v) = simple() {
+                    out.gpu0_j += v as f64 / div;
+                    out.have_gpu0_energy = true;
+                }
             }
             ChanKind::Ane => {
-                out.ane_j += j();
-                out.have_ane_energy = true;
+                if let Some(v) = simple() {
+                    out.ane_j += v as f64 / div;
+                    out.have_ane_energy = true;
+                }
             }
             ChanKind::Dram => {
-                out.dram_j += j();
-                out.have_dram_energy = true;
+                if let Some(v) = simple() {
+                    out.dram_j += v as f64 / div;
+                    out.have_dram_energy = true;
+                }
             }
             ChanKind::AmcMemBw => {
-                // SAFETY: `AMC Stats` / `Perf Counters` `DCS` is a simple integer byte counter.
-                let v = unsafe { (r.simple_get_integer_value)(it, 0) };
-                out.amc_mem_bw_bytes += v.max(0) as f64;
-                out.have_amc_mem_bw = true;
+                if let Some(v) = simple() {
+                    out.amc_mem_bw_bytes += v as f64;
+                    out.have_amc_mem_bw = true;
+                }
             }
             ChanKind::PmpCpu | ChanKind::PmpGpu | ChanKind::PmpMemBw => {
                 refresh_state_slot(r, it, sl, &mut buf);

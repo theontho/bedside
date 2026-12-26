@@ -178,10 +178,7 @@ impl HelperState {
         let (want_args, pids) = parse_meta_request(rest);
         for pid in pids {
             let m = crate::procs::mac_meta(pid, want_args.then_some(&mut self.args_buf));
-            if m.ids.is_none() && m.name.is_empty() {
-                continue;
-            }
-            let (uid, ppid, state) = m.ids.unwrap_or((0, 0, '\0'));
+            let Some((uid, ppid, state)) = m.ids else { continue };
             format_meta_row(out, &MetaRow { pid, uid, ppid, state, name: m.name, args: m.args, bundle: m.bundle });
         }
     }
@@ -640,11 +637,13 @@ pub fn serve(sock_path: &str, allow_uid: Option<u32>, allow_gid: Option<u32>, en
         let mut i = 0;
         while i < clients.len() {
             let rev = clients[i].revents;
-            let mut drop_it = (rev & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 || now.saturating_sub(clients[i].last_ns) > 60_000_000_000;
+            let mut drop_it = (rev & (libc::POLLERR | libc::POLLNVAL)) != 0 || now.saturating_sub(clients[i].last_ns) > 60_000_000_000;
+            let hup = (rev & libc::POLLHUP) != 0;
+            let mut eof = false;
             let c = &mut clients[i];
-            if !drop_it && (rev & libc::POLLIN) != 0 && !c.has_line() {
+            if !drop_it && (rev & (libc::POLLIN | libc::POLLHUP)) != 0 && !c.has_line() {
                 match c.stream.read(&mut tmp) {
-                    Ok(0) => drop_it = true,
+                    Ok(0) => eof = true,
                     Ok(n) => {
                         c.last_ns = now;
                         c.buf.extend_from_slice(&tmp[..n]);
@@ -664,6 +663,8 @@ pub fn serve(sock_path: &str, allow_uid: Option<u32>, allow_gid: Option<u32>, en
                 let _ = c.stream.set_nonblocking(false);
                 drop_it = c.stream.write_all(out.as_bytes()).is_err();
                 let _ = c.stream.set_nonblocking(true);
+            } else if eof || (hup && !c.has_line()) {
+                drop_it = true;
             }
             if drop_it {
                 clients.swap_remove(i);

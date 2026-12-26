@@ -306,8 +306,8 @@ impl Mac {
             // SAFETY: CFString arguments; the result is +1 (Copy rule).
             let Some(ch) = Cf::new(unsafe { (r.copy_channels_in_group)(g.ptr(), subp, 0, 0, 0) }) else { return };
             match all {
-                // SAFETY: ch is a CFDictionary; the copy is +1.
-                None => *all = Cf::new(unsafe { d::CFDictionaryCreateMutableCopy(std::ptr::null(), d::CFDictionaryGetCount(ch.ptr()), ch.ptr()) }),
+                // SAFETY: ch is a CFDictionary; cap 0 allows unbounded growth; the copy is +1.
+                None => *all = Cf::new(unsafe { d::CFDictionaryCreateMutableCopy(std::ptr::null(), 0, ch.ptr()) }),
                 // SAFETY: both are IOReport channel dictionaries; `a` is mutable.
                 Some(a) => unsafe { (r.merge_channels)(a.ptr(), ch.ptr(), std::ptr::null()) },
             }
@@ -596,6 +596,4 @@ impl Mac {
         let get = |k: &Cf| unsafe { d::dict_i64_raw(p.ptr(), k) }.unwrap_or(0).max(0) as u64;
         Some([get(&self.k.bytes_r), get(&self.k.bytes_w), get(&self.k.time_r) + get(&self.k.time_w), get(&self.k.ops_r), get(&self.k.ops_w)])
     }
-
-    // ------------------------------------------------------------ sampling
 }

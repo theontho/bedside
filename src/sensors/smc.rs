@@ -31,27 +31,15 @@ impl SmcChip {
     }
 }
 
-/// Three-tier human-friendly naming for macOS SMC keys:
-/// 1. [`SmcLabel::Exact`]: unique well-known sensor (e.g. `"CPU Die"`, `"Neural Engine"`, `"System Total"`).
-/// 2. [`SmcLabel::Family`]: multi-sensor family auto-numbered 1..N when more than one exists
-///    in the same group (e.g. `"Efficiency Core 1"`, `"GPU Core 4"`, `"Power Manager 2"`).
-/// 3. [`SmcLabel::Raw`]: fallback to the raw 4-character SMC key for unknown/future sensors.
+/// Human-friendly naming for macOS SMC keys:
+/// - [`SmcLabel::Named`]: human label (numbered 1..N when more than one sensor
+///   shares the same `(group, name)`).
+/// - [`SmcLabel::Raw`]: fallback to the raw 4-character SMC key for unknown/future sensors.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmcLabel {
-    Exact(&'static str),
-    Family(&'static str),
+    Named(&'static str),
     Raw,
-}
-
-impl SmcLabel {
-    #[cfg(test)]
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            SmcLabel::Exact(s) | SmcLabel::Family(s) => s,
-            SmcLabel::Raw => "",
-        }
-    }
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -94,18 +82,12 @@ pub fn m1_triplet_calibrated_sibling(key: [u8; 4]) -> Option<[u8; 4]> {
     Some([key[0], key[1], key[2], cal_ch])
 }
 
-/// Group and three-tier display label of a generic Apple Silicon SMC key.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn smc_describe(key: &[u8]) -> Option<(&'static str, SmcLabel)> {
-    smc_describe_for(key, SmcChip::AppleOther)
-}
-
-/// Group and three-tier display label of an SMC key for `chip`.
+/// Group and display label of an SMC key for `chip`.
 /// Returns `None` for non-sensor keys and static calibration/limit registers
 /// (`TR0Z` factory `PMU tcal`, `PHPB`/`PHPV`/`PZT0` static power caps).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn smc_describe_for(key: &[u8], chip: SmcChip) -> Option<(&'static str, SmcLabel)> {
-    use SmcLabel::{Exact, Family, Raw};
+    use SmcLabel::{Named, Raw};
     if key.len() != 4 {
         return None;
     }
@@ -122,97 +104,97 @@ pub fn smc_describe_for(key: &[u8], chip: SmcChip) -> Option<(&'static str, SmcL
     match key[0] {
         b'T' => {
             if let Some(exact) = match key {
-                b"TCMb" => Some(("cpu", Exact("CPU Average"))),
-                b"TCMz" => Some(("cpu", Exact("CPU Die Peak"))),
-                b"TVDC" => Some(("cpu", Exact("CPU Die"))),
-                b"TVDE" => Some(("cpu", Exact("Efficiency Cluster"))),
-                b"TVDP" => Some(("cpu", Exact("Performance Cluster"))),
-                b"TVV0" => Some(("cpu", Exact("CPU VRM Peak"))),
-                b"TVDG" => Some(("gpu", Exact("GPU Die"))),
-                b"TVDA" => Some(("soc", Exact("Neural Engine"))),
-                b"TVD0" => Some(("soc", Exact("Chip Peak"))),
-                b"TVS0" => Some(("soc", Exact("SoC Average"))),
-                b"TVSx" => Some(("soc", Exact("SoC Virtual Peak"))),
-                b"TSCB" => Some(("soc", Exact("SoC Main"))),
-                b"TSCD" => Some(("soc", Exact("SoC Die"))),
-                b"TCDX" => Some(("soc", Exact("VRM Peak"))),
-                b"TH0a" => Some(("drives", Exact("SSD NAND A"))),
-                b"TH0b" => Some(("drives", Exact("SSD NAND B"))),
-                b"TH0x" => Some(("drives", Exact("SSD NAND Peak"))),
-                b"THSP" => Some(("drives", Exact("SSD Proximity"))),
-                b"TVNS" => Some(("drives", Exact("SSD NAND Average"))),
-                b"TAOL" => Some(("other", Exact("Ambient"))),
-                b"TVA0" => Some(("other", Exact("Ambient Virtual"))),
-                b"Ts0P" => Some(("other", Exact("Palm Rest Left"))),
-                b"Ts1P" => Some(("other", Exact("Palm Rest Right"))),
-                b"TaLP" => Some(("other", Exact("Airflow Left"))),
-                b"TaRF" => Some(("other", Exact("Airflow Right"))),
-                b"TaLW" => Some(("other", Exact("Airflow Left Wall"))),
-                b"TaRW" => Some(("other", Exact("Airflow Right Wall"))),
-                b"TaLT" => Some(("other", Exact("Thunderbolt Left Proximity"))),
-                b"TaRT" => Some(("other", Exact("Thunderbolt Right Proximity"))),
-                b"TaFL" => Some(("other", Exact("Airflow Front Left"))),
-                b"TaFR" => Some(("other", Exact("Airflow Front Right"))),
-                b"TaRL" => Some(("other", Exact("Airflow Rear Left"))),
-                b"TaRR" => Some(("other", Exact("Airflow Rear Right"))),
-                b"TaTP" => Some(("other", Exact("Logic Board Top"))),
-                b"TDVx" => Some(("other", Exact("Display Peak"))),
-                b"TDBP" => Some(("other", Exact("Display Backlight Proximity"))),
-                b"TDEL" => Some(("other", Exact("Display Edge Left"))),
-                b"TDER" => Some(("other", Exact("Display Edge Right"))),
-                b"TDeL" => Some(("other", Exact("Enclosure Left"))),
-                b"TDeR" => Some(("other", Exact("Enclosure Right"))),
-                b"TDTC" => Some(("other", Exact("Display TCON"))),
-                b"TDTP" => Some(("other", Exact("Display Top Proximity"))),
-                b"TCHP" => Some(("other", Exact("Charger Proximity"))),
-                b"TS0P" => Some(("other", Exact("Logic Board Proximity"))),
-                b"TPDX" => Some(("other", Exact("Power Manager Peak"))),
-                b"TRDX" => Some(("other", Exact("Aux Power Manager Peak"))),
-                b"TPMP" => Some(("other", Exact("Power Manager Package"))),
-                b"TPSD" => Some(("other", Exact("Power Supply"))),
-                b"TPSP" => Some(("other", Exact("Power Supply Proximity"))),
-                b"TPVD" => Some(("other", Exact("Power Delivery Diode"))),
-                b"TMVR" => Some(("other", Exact("Main Voltage Regulator"))),
-                b"TIED" => Some(("other", Exact("I/O Controller"))),
-                b"TUVS" => Some(("other", Exact("USB-C Controller"))),
-                b"TW0P" => Some(("other", Exact("Wi-Fi"))),
-                b"TT0P" => Some(("other", Exact("Thunderbolt"))),
-                b"TTLD" => Some(("other", Exact("Thunderbolt Left"))),
-                b"TTRD" => Some(("other", Exact("Thunderbolt Right"))),
+                b"TCMb" => Some(("cpu", Named("CPU Average"))),
+                b"TCMz" => Some(("cpu", Named("CPU Die Peak"))),
+                b"TVDC" => Some(("cpu", Named("CPU Die"))),
+                b"TVDE" => Some(("cpu", Named("Efficiency Cluster"))),
+                b"TVDP" => Some(("cpu", Named("Performance Cluster"))),
+                b"TVV0" => Some(("cpu", Named("CPU VRM Peak"))),
+                b"TVDG" => Some(("gpu", Named("GPU Die"))),
+                b"TVDA" => Some(("soc", Named("Neural Engine"))),
+                b"TVD0" => Some(("soc", Named("Chip Peak"))),
+                b"TVS0" => Some(("soc", Named("SoC Average"))),
+                b"TVSx" => Some(("soc", Named("SoC Virtual Peak"))),
+                b"TSCB" => Some(("soc", Named("SoC Main"))),
+                b"TSCD" => Some(("soc", Named("SoC Die"))),
+                b"TCDX" => Some(("soc", Named("VRM Peak"))),
+                b"TH0a" => Some(("drives", Named("SSD NAND A"))),
+                b"TH0b" => Some(("drives", Named("SSD NAND B"))),
+                b"TH0x" => Some(("drives", Named("SSD NAND Peak"))),
+                b"THSP" => Some(("drives", Named("SSD Proximity"))),
+                b"TVNS" => Some(("drives", Named("SSD NAND Average"))),
+                b"TAOL" => Some(("other", Named("Ambient"))),
+                b"TVA0" => Some(("other", Named("Ambient Virtual"))),
+                b"Ts0P" => Some(("other", Named("Palm Rest Left"))),
+                b"Ts1P" => Some(("other", Named("Palm Rest Right"))),
+                b"TaLP" => Some(("other", Named("Airflow Left"))),
+                b"TaRF" => Some(("other", Named("Airflow Right"))),
+                b"TaLW" => Some(("other", Named("Airflow Left Wall"))),
+                b"TaRW" => Some(("other", Named("Airflow Right Wall"))),
+                b"TaLT" => Some(("other", Named("Thunderbolt Left Proximity"))),
+                b"TaRT" => Some(("other", Named("Thunderbolt Right Proximity"))),
+                b"TaFL" => Some(("other", Named("Airflow Front Left"))),
+                b"TaFR" => Some(("other", Named("Airflow Front Right"))),
+                b"TaRL" => Some(("other", Named("Airflow Rear Left"))),
+                b"TaRR" => Some(("other", Named("Airflow Rear Right"))),
+                b"TaTP" => Some(("other", Named("Logic Board Top"))),
+                b"TDVx" => Some(("other", Named("Display Peak"))),
+                b"TDBP" => Some(("other", Named("Display Backlight Proximity"))),
+                b"TDEL" => Some(("other", Named("Display Edge Left"))),
+                b"TDER" => Some(("other", Named("Display Edge Right"))),
+                b"TDeL" => Some(("other", Named("Enclosure Left"))),
+                b"TDeR" => Some(("other", Named("Enclosure Right"))),
+                b"TDTC" => Some(("other", Named("Display TCON"))),
+                b"TDTP" => Some(("other", Named("Display Top Proximity"))),
+                b"TCHP" => Some(("other", Named("Charger Proximity"))),
+                b"TS0P" => Some(("other", Named("Logic Board Proximity"))),
+                b"TPDX" => Some(("other", Named("Power Manager Peak"))),
+                b"TRDX" => Some(("other", Named("Aux Power Manager Peak"))),
+                b"TPMP" => Some(("other", Named("Power Manager Package"))),
+                b"TPSD" => Some(("other", Named("Power Supply"))),
+                b"TPSP" => Some(("other", Named("Power Supply Proximity"))),
+                b"TPVD" => Some(("other", Named("Power Delivery Diode"))),
+                b"TMVR" => Some(("other", Named("Main Voltage Regulator"))),
+                b"TIED" => Some(("other", Named("I/O Controller"))),
+                b"TUVS" => Some(("other", Named("USB-C Controller"))),
+                b"TW0P" => Some(("other", Named("Wi-Fi"))),
+                b"TT0P" => Some(("other", Named("Thunderbolt"))),
+                b"TTLD" => Some(("other", Named("Thunderbolt Left"))),
+                b"TTRD" => Some(("other", Named("Thunderbolt Right"))),
                 _ => None,
             } {
                 return Some(exact);
             }
             if &key[1..3] == b"VN" {
-                return Some(("drives", Family("SSD NAND")));
+                return Some(("drives", Named("SSD NAND")));
             }
             if &key[1..3] == b"VS" && key[3].is_ascii_digit() {
-                return Some(("soc", Family("SoC Virtual")));
+                return Some(("soc", Named("SoC Virtual")));
             }
             if &key[1..3] == b"PD" {
-                return Some(("other", Family("Power Manager")));
+                return Some(("other", Named("Power Manager")));
             }
             if &key[1..3] == b"RD" {
-                return Some(("other", Family("Aux Power Manager")));
+                return Some(("other", Named("Aux Power Manager")));
             }
             if key[1] == b'R' && key[2].is_ascii_digit() && key[3] == b'd' {
-                return Some(("other", Family("PMU Die")));
+                return Some(("other", Named("PMU Die")));
             }
             if &key[1..3] == b"fC" {
-                return Some(("other", Family("Fan Intake")));
+                return Some(("other", Named("Fan Intake")));
             }
             if key[1] == b'D' && key[2].is_ascii_digit() && key[3].is_ascii_digit() {
-                return Some(("other", Family("Display Zone")));
+                return Some(("other", Named("Display Zone")));
             }
             if matches!(key, b"TSVR" | b"TSWR" | b"TSXR") {
-                return Some(("other", Family("SoC Voltage Regulator")));
+                return Some(("other", Named("SoC Voltage Regulator")));
             }
             // M1/Apple Silicon 3-cluster VRM phase thermal probes (`TC10..13`, `TC20..23`, `TC30..33`)
             if apple && key[1] == b'C' && key[3].is_ascii_digit() {
                 match key[2] {
-                    b'1' => return Some(("cpu", Family("CPU VRM"))),
-                    b'2' => return Some(("gpu", Family("GPU VRM"))),
-                    b'3' => return Some(("soc", Family("SoC VRM"))),
+                    b'1' => return Some(("cpu", Named("CPU VRM"))),
+                    b'2' => return Some(("gpu", Named("GPU VRM"))),
+                    b'3' => return Some(("soc", Named("SoC VRM"))),
                     _ => {}
                 }
             }
@@ -228,36 +210,36 @@ pub fn smc_describe_for(key: &[u8], chip: SmcChip) -> Option<(&'static str, SmcL
                     SmcChip::M6 if matches!(key, b"Tp07" | b"Tp09" | b"Tp0g" | b"Tp0j") => "Super Core",
                     _ => "Performance Core",
                 };
-                return Some(("cpu", Family(fam)));
+                return Some(("cpu", Named(fam)));
             }
             if k1 == b'e' {
-                return Some(if chip == SmcChip::M1 { ("cpu", Family("CPU Cluster")) } else { ("cpu", Family("Efficiency Core")) });
+                return Some(if chip == SmcChip::M1 { ("cpu", Named("CPU Cluster")) } else { ("cpu", Named("Efficiency Core")) });
             }
             Some(match k1 {
-                b'C' => ("cpu", Family("CPU Sensor")),
-                b'g' => ("gpu", Family("GPU Core")),
+                b'C' => ("cpu", Named("CPU Sensor")),
+                b'g' => ("gpu", Named("GPU Core")),
                 // On Apple Silicon, uppercase `TG*` (`TG0B`, `TG0C`, `TG0H`, `TG0V`, `TG1B`, `TG2B`)
                 // are battery gas-gauge sensors, whereas Intel uses `TG*` for discrete GPU diodes.
-                b'G' if apple => ("battery", Family("Battery Gas Gauge")),
+                b'G' if apple => ("battery", Named("Battery Gas Gauge")),
                 b'G' => match key {
-                    b"TG0D" => ("gpu", Exact("GPU Diode")),
-                    b"TG0H" => ("gpu", Exact("GPU Heatsink")),
-                    b"TG0P" => ("gpu", Exact("GPU Proximity")),
-                    b"TGDD" => ("gpu", Exact("AMD Radeon GPU")),
-                    _ => ("gpu", Family("GPU Core")),
+                    b"TG0D" => ("gpu", Named("GPU Diode")),
+                    b"TG0H" => ("gpu", Named("GPU Heatsink")),
+                    b"TG0P" => ("gpu", Named("GPU Proximity")),
+                    b"TGDD" => ("gpu", Named("AMD Radeon GPU")),
+                    _ => ("gpu", Named("GPU Core")),
                 },
-                b'h' if apple => ("soc", Family("SoC Heatsink")),
-                b'h' => ("other", Family("Heatpipe")),
-                b'd' if apple => ("soc", Family("SoC Die")),
-                b'm' => ("memory", Family("Memory")),
-                b's' | b'S' => ("soc", Family("SoC Sensor")),
-                b'B' => ("battery", Family("Battery")),
-                b'H' => ("drives", Family("SSD")),
-                b'N' => ("drives", Family("SSD NAND")),
-                b'T' => ("other", Family("Thunderbolt")),
-                b'a' if key[2].is_ascii_digit() => ("soc", Family("SoC Sensor")),
-                b'a' => ("other", Family("Airflow")),
-                b'W' => ("other", Family("Wi-Fi")),
+                b'h' if apple => ("soc", Named("SoC Heatsink")),
+                b'h' => ("other", Named("Heatpipe")),
+                b'd' if apple => ("soc", Named("SoC Die")),
+                b'm' => ("memory", Named("Memory")),
+                b's' | b'S' => ("soc", Named("SoC Sensor")),
+                b'B' => ("battery", Named("Battery")),
+                b'H' => ("drives", Named("SSD")),
+                b'N' => ("drives", Named("SSD NAND")),
+                b'T' => ("other", Named("Thunderbolt")),
+                b'a' if key[2].is_ascii_digit() => ("soc", Named("SoC Sensor")),
+                b'a' => ("other", Named("Airflow")),
+                b'W' => ("other", Named("Wi-Fi")),
                 _ => ("other", Raw),
             })
         }
@@ -300,21 +282,15 @@ pub const M6_S_CORE_KEY_GROUPS: [&[&[u8; 4]]; 2] = [&[b"Tp07", b"Tp09"], &[b"Tp0
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const M6_P_CORE_KEYS: [&[u8; 4]; 4] = [b"Tp0E", b"Tp0G", b"Tp0I", b"Tp0L"];
 
-/// An M1-family chip, by its brand string ("Apple M1 Pro").
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn is_m1_family(cpu_name: &str) -> bool {
-    SmcChip::from_cpu(cpu_name) == SmcChip::M1
-}
-
 /// Format final human-readable sensor labels for a list of `(group, SmcLabel, raw_key)`
-/// entries: Tier 1 exact names stay clean, Tier 2 families are numbered 1..N when
-/// multiple sensors share a `(group, family)`, and Tier 3 falls back to the raw key.
+/// entries: unique named labels stay clean, repeated `(group, name)` labels are
+/// numbered 1..N, and `Raw` falls back to the 4-character key.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn format_smc_labels(entries: &[(&'static str, SmcLabel, [u8; 4])]) -> Vec<String> {
     use std::collections::HashMap;
     let mut totals: HashMap<(&'static str, &'static str), usize> = HashMap::new();
     for &(group, label, _) in entries {
-        if let SmcLabel::Exact(s) | SmcLabel::Family(s) = label {
+        if let SmcLabel::Named(s) = label {
             *totals.entry((group, s)).or_insert(0) += 1;
         }
     }
@@ -322,7 +298,7 @@ pub fn format_smc_labels(entries: &[(&'static str, SmcLabel, [u8; 4])]) -> Vec<S
     entries
         .iter()
         .map(|&(group, label, kb)| match label {
-            SmcLabel::Exact(s) | SmcLabel::Family(s) => {
+            SmcLabel::Named(s) => {
                 let total = totals.get(&(group, s)).copied().unwrap_or(1);
                 if total <= 1 {
                     s.to_string()
@@ -341,15 +317,15 @@ pub fn format_smc_labels(entries: &[(&'static str, SmcLabel, [u8; 4])]) -> Vec<S
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn smc_pmu_rail_label(key: &[u8]) -> SmcLabel {
     if key[1] == b'b' && key[3] == b'f' {
-        return SmcLabel::Family("Battery Rail");
+        return SmcLabel::Named("Battery Rail");
     }
     match (key[1], key[3]) {
-        (b'P', b'b') => SmcLabel::Family("Power Manager Buck"),
-        (b'P', b'l') => SmcLabel::Family("Power Manager LDO"),
-        (b'P', b's') => SmcLabel::Family("Power Manager Switch"),
-        (b'R', b'b') => SmcLabel::Family("Aux Power Rail"),
-        (b'R', b'l') => SmcLabel::Family("Aux Power LDO"),
-        (b'R', b's') => SmcLabel::Family("Aux Power Switch"),
+        (b'P', b'b') => SmcLabel::Named("Power Manager Buck"),
+        (b'P', b'l') => SmcLabel::Named("Power Manager LDO"),
+        (b'P', b's') => SmcLabel::Named("Power Manager Switch"),
+        (b'R', b'b') => SmcLabel::Named("Aux Power Rail"),
+        (b'R', b'l') => SmcLabel::Named("Aux Power LDO"),
+        (b'R', b's') => SmcLabel::Named("Aux Power Switch"),
         _ => SmcLabel::Raw,
     }
 }
@@ -386,10 +362,10 @@ pub(super) fn smc_power_label(key: &[u8]) -> SmcLabel {
         (b"PU2R", "Thunderbolt Right"),
     ];
     if let Some((_, name)) = NAMES.iter().find(|n| n.0 == key) {
-        return SmcLabel::Exact(name);
+        return SmcLabel::Named(name);
     }
     if key[1] == b'Z' {
-        return SmcLabel::Family("Power Zone");
+        return SmcLabel::Named("Power Zone");
     }
     smc_pmu_rail_label(key)
 }
@@ -407,13 +383,13 @@ pub(super) fn smc_voltage_label(key: &[u8]) -> SmcLabel {
         (b"VRTC", "Clock Battery (RTC)"),
     ];
     if let Some((_, name)) = NAMES.iter().find(|n| n.0 == key) {
-        return SmcLabel::Exact(name);
+        return SmcLabel::Named(name);
     }
     if key[1] == b'C' && key[3].is_ascii_digit() {
         match key[2] {
-            b'1' => return SmcLabel::Family("CPU Core Rail"),
-            b'2' => return SmcLabel::Family("GPU Rail"),
-            b'3' => return SmcLabel::Family("SoC Rail"),
+            b'1' => return SmcLabel::Named("CPU Core Rail"),
+            b'2' => return SmcLabel::Named("GPU Rail"),
+            b'3' => return SmcLabel::Named("SoC Rail"),
             _ => {}
         }
     }
@@ -442,7 +418,7 @@ pub(super) fn smc_current_label(key: &[u8]) -> SmcLabel {
         (b"IU2R", "Thunderbolt Right"),
     ];
     if let Some((_, name)) = NAMES.iter().find(|n| n.0 == key) {
-        return SmcLabel::Exact(name);
+        return SmcLabel::Named(name);
     }
     smc_pmu_rail_label(key)
 }

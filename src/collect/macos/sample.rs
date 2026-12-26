@@ -446,20 +446,20 @@ impl Mac {
         let util = (p.gpu_all > 0.0).then(|| 100.0 * p.gpu_busy / p.gpu_all);
         self.power_last = [cpu_w, gpu_w, ane_w, dram_w, util];
         self.cpu_mhz_last = weighted_mhz(p.cpu_freq_weighted, p.cpu_freq_res, p.cpu_freq_res, false);
-        self.cpu_e_mhz_last = weighted_mhz(p.cpu_e_weighted, p.cpu_e_res, p.cpu_e_all, has_ecpu && p.cpu_e_res == 0.0);
+        self.cpu_e_mhz_last = weighted_mhz(p.cpu_e_weighted, p.cpu_e_res, p.cpu_e_all, has_ecpu && p.cpu_e_busy == 0.0);
         // On 3-tier M6+, PACC0_MCPU* isolates Performance cores from Super cores;
         // on 2-tier Apple Silicon (or if MCPU channels are absent), use the P cluster.
         self.cpu_p_mhz_last = if p.cpu_m_all > 0.0 {
-            weighted_mhz(p.cpu_m_weighted, p.cpu_m_res, p.cpu_m_all, has_pcpu && p.cpu_m_res == 0.0)
+            weighted_mhz(p.cpu_m_weighted, p.cpu_m_res, p.cpu_m_all, has_pcpu && p.cpu_m_busy == 0.0)
         } else {
-            weighted_mhz(p.cpu_p_weighted, p.cpu_p_res, p.cpu_p_all, has_pcpu && p.cpu_p_res == 0.0)
+            weighted_mhz(p.cpu_p_weighted, p.cpu_p_res, p.cpu_p_all, has_pcpu && p.cpu_p_busy == 0.0)
         };
-        self.cpu_s_mhz_last = weighted_mhz(p.cpu_s_weighted, p.cpu_s_res, p.cpu_s_all, has_pcpu && p.cpu_s_res == 0.0);
+        self.cpu_s_mhz_last = weighted_mhz(p.cpu_s_weighted, p.cpu_s_res, p.cpu_s_all, has_pcpu && p.cpu_s_busy == 0.0);
         self.gpu_clk_last = weighted_mhz(p.gpu_freq_weighted, p.gpu_freq_res, p.gpu_all, has_gpu && p.gpu_busy == 0.0);
         self.ane_u_last = (p.ane_all > 0.0).then(|| (100.0 * p.ane_busy / p.ane_all).clamp(0.0, 100.0));
         self.media_enc_last = (p.media_enc_all > 0.0).then(|| (100.0 * p.media_enc_busy / p.media_enc_all).clamp(0.0, 100.0));
         self.media_dec_last = (p.media_dec_all > 0.0).then(|| (100.0 * p.media_dec_busy / p.media_dec_all).clamp(0.0, 100.0));
-        self.mem_bw_last = if p.have_amc_mem_bw && dt > 0.0 {
+        self.mem_bw_last = if p.have_amc_mem_bw {
             Some(p.amc_mem_bw_bytes / (1e9 * dt))
         } else if p.have_mem_bw {
             Some(p.mem_bw_gbs)
@@ -551,10 +551,9 @@ pub(super) fn desktop_wall_watts(dc_w: f64, has_batt: bool, psu_loss_w: Option<f
     if has_batt { dc_w } else { dc_w + psu_loss_w.unwrap_or(0.0) }
 }
 
-/// Convert raw CoreWLAN `CWInterface` readings into a `WifiInfo`. Returns
-/// `None` when Wi-Fi is off, unassociated, or has no valid PHY readings.
 /// Convert raw CoreWLAN `CWInterface` + `CWChannel` PHY readings (plus optional
-/// background IOReport CCA %) into `WifiInfo`.
+/// background IOReport CCA %) into `WifiInfo`. Returns `None` when Wi-Fi is
+/// off, unassociated, or has no valid PHY readings.
 pub(super) fn parse_corewlan_phy(phy: d::CoreWlanPhy, fallback_cca: Option<i32>) -> Option<crate::macos_helper::WifiInfo> {
     if !phy.power_on || !phy.associated {
         return None;

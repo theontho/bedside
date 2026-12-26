@@ -210,6 +210,7 @@ unsafe extern "C" {
     pub safe fn CFStringGetTypeID() -> usize;
     pub safe fn CFNumberGetTypeID() -> usize;
     pub safe fn CFDictionaryGetTypeID() -> usize;
+    pub safe fn CFArrayGetTypeID() -> usize;
     pub safe fn CFBooleanGetTypeID() -> usize;
     pub safe fn CFDataGetTypeID() -> usize;
     pub fn CFDataGetLength(d: CFTypeRef) -> CFIndex;
@@ -344,8 +345,8 @@ pub fn physical_whole_disks(bsd_name: &str) -> Vec<String> {
     if svc == 0 {
         return out;
     }
-    let k_bsd = CfStr::new("BSD Name");
-    let k_whole = CfStr::new("Whole");
+    let k_bsd = cfstr("BSD Name");
+    let k_whole = cfstr("Whole");
     let mut parents: io_object_t = 0;
     // kIORegistryIterateRecursively (1) | kIORegistryIterateParents (2) = 3
     // SAFETY: `svc` is live, plane is static NUL-terminated, `parents` is out-pointer.
@@ -355,23 +356,12 @@ pub fn physical_whole_disks(bsd_name: &str) -> Vec<String> {
             if obj == 0 {
                 break;
             }
-            // SAFETY: `obj` is live; `k_whole`/`k_bsd` are valid CFStrings.
-            let whole = unsafe { IORegistryEntryCreateCFProperty(obj, k_whole.ptr(), std::ptr::null(), 0) };
-            let is_whole = !whole.is_null() && unsafe { CFGetTypeID(whole) == CFBooleanGetTypeID() && CFBooleanGetValue(whole) != 0 };
-            if !whole.is_null() {
-                // SAFETY: `whole` was retained by CreateCFProperty (+1).
-                unsafe { CFRelease(whole) };
-            }
-            if is_whole {
-                // SAFETY: `obj` is live and `k_bsd` is a valid CFString.
-                let bsd = unsafe { IORegistryEntryCreateCFProperty(obj, k_bsd.ptr(), std::ptr::null(), 0) };
-                if !bsd.is_null() {
-                    let s = to_string(bsd);
-                    // SAFETY: `bsd` was retained by CreateCFProperty (+1).
-                    unsafe { CFRelease(bsd) };
-                    if s.starts_with("disk") && s[4..].bytes().all(|b| b.is_ascii_digit()) && !out.contains(&s) {
-                        out.push(s);
-                    }
+            if io_property(obj, &k_whole).and_then(|p| to_i64(p.ptr())) == Some(1)
+                && let Some(bsd) = io_property(obj, &k_bsd)
+            {
+                let s = to_string(bsd.ptr());
+                if s.starts_with("disk") && s[4..].bytes().all(|b| b.is_ascii_digit()) && !out.contains(&s) {
+                    out.push(s);
                 }
             }
             IOObjectRelease(obj);
@@ -394,8 +384,8 @@ pub fn read_nvme_smart() -> Vec<super::smart_raw::SmartHealth> {
     if unsafe { IOServiceGetMatchingServices(0, IOServiceMatching(c"IOBlockStorageDevice".as_ptr()), &mut iter) } != 0 {
         return out;
     }
-    let k_capable = CfStr::new("NVMe SMART Capable");
-    let k_bsd = CfStr::new("BSD Name");
+    let k_capable = cfstr("NVMe SMART Capable");
+    let k_bsd = cfstr("BSD Name");
     // SAFETY: constant UUID bytes from NVMeSMARTLibExternal.h and IOCFPlugIn.h.
     let (user_client_id, plugin_iid, smart_iid) = unsafe {
         (
@@ -410,27 +400,13 @@ pub fn read_nvme_smart() -> Vec<super::smart_raw::SmartHealth> {
         if obj == 0 {
             break;
         }
-        // SAFETY: `obj` is a live registry entry and `k_capable` is a CFString.
-        let cap = unsafe { IORegistryEntryCreateCFProperty(obj, k_capable.ptr(), std::ptr::null(), 0) };
-        let is_smart = !cap.is_null() && unsafe { CFGetTypeID(cap) == CFBooleanGetTypeID() && CFBooleanGetValue(cap) != 0 };
-        if !cap.is_null() {
-            // SAFETY: `cap` was created by IORegistryEntryCreateCFProperty (+1).
-            unsafe { CFRelease(cap) };
-        }
-        if !is_smart {
+        if io_property(obj, &k_capable).and_then(|p| to_i64(p.ptr())) != Some(1) {
             IOObjectRelease(obj);
             continue;
         }
         // SAFETY: `obj` is live and `k_bsd` is a CFString; opts=1 searches children for IOMedia.
-        let bsd_ref = unsafe { IORegistryEntrySearchCFProperty(obj, c"IOService".as_ptr(), k_bsd.ptr(), std::ptr::null(), 1) };
-        let dev = if !bsd_ref.is_null() {
-            let s = to_string(bsd_ref);
-            // SAFETY: `bsd_ref` was retained by SearchCFProperty (+1).
-            unsafe { CFRelease(bsd_ref) };
-            if s.is_empty() { format!("nvme{idx}") } else { s }
-        } else {
-            format!("nvme{idx}")
-        };
+        let bsd_ref = Cf::new(unsafe { IORegistryEntrySearchCFProperty(obj, c"IOService".as_ptr(), k_bsd.ptr(), std::ptr::null(), 1) });
+        let dev = bsd_ref.map(|b| to_string(b.ptr())).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("nvme{idx}"));
         idx += 1;
 
         let mut plugin: *mut *mut IOCFPlugInInterface = std::ptr::null_mut();
@@ -461,26 +437,6 @@ pub fn read_nvme_smart() -> Vec<super::smart_raw::SmartHealth> {
     }
     IOObjectRelease(iter);
     out
-}
-
-struct CfStr(CFTypeRef);
-impl CfStr {
-    fn new(s: &str) -> Self {
-        let Ok(c) = CString::new(s) else { return CfStr(std::ptr::null()) };
-        // SAFETY: `c` is NUL-terminated UTF-8.
-        CfStr(unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) })
-    }
-    fn ptr(&self) -> CFTypeRef {
-        self.0
-    }
-}
-impl Drop for CfStr {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was created by CFStringCreateWithCString (+1).
-            unsafe { CFRelease(self.0) };
-        }
-    }
 }
 
 // ---------------------------------------------------------------- SMC
@@ -691,5 +647,16 @@ mod tests {
         if let Some(m) = read_power_mode(true) {
             assert!(matches!(m, "Low Power" | "Automatic" | "High Power"), "unexpected power mode: {m}");
         }
+    }
+
+    #[test]
+    fn array_helpers_reject_non_array_cf_types() {
+        let s = cfstr("not-an-array");
+        let mut called = 0usize;
+        for_each_array_item(s.ptr(), |_| called += 1);
+        assert_eq!(called, 0);
+        let mut items = vec![s.ptr()];
+        array_items_into(s.ptr(), &mut items);
+        assert!(items.is_empty());
     }
 }

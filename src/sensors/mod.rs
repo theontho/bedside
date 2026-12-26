@@ -583,7 +583,7 @@ mod tests {
     #[test]
     fn smc_key_groups() {
         use SmcChip::{AppleOther, Intel, M1, M5, M6};
-        use SmcLabel::{Exact, Family, Raw};
+        use SmcLabel::{Named, Raw};
         assert_eq!(SmcChip::from_cpu("Apple M1"), M1);
         assert_eq!(SmcChip::from_cpu("Apple M1 Pro"), M1);
         assert_eq!(SmcChip::from_cpu("Apple M2 Max"), AppleOther);
@@ -591,111 +591,110 @@ mod tests {
         assert_eq!(SmcChip::from_cpu("Apple M6"), M6);
         assert_eq!(SmcChip::from_cpu("Apple M10"), AppleOther);
         assert_eq!(SmcChip::from_cpu("Intel(R) Core(TM) i9-9980HK"), Intel);
-        assert!(is_m1_family("Apple M1") && is_m1_family("Apple M1 Pro") && !is_m1_family("Apple M10") && !is_m1_family("Apple M2 Max"));
+        let smc_describe = |k: &[u8]| smc_describe_for(k, AppleOther);
 
-        assert_eq!(smc_describe(b"Tp01"), Some(("cpu", Family("Performance Core"))));
-        assert_eq!(smc_describe(b"Te05"), Some(("cpu", Family("Efficiency Core"))));
-        assert_eq!(smc_describe(b"Tg0D"), Some(("gpu", Family("GPU Core"))));
-        assert_eq!(smc_describe(b"Ts0P"), Some(("other", Exact("Palm Rest Left"))));
-        assert_eq!(smc_describe(b"Ts1P"), Some(("other", Exact("Palm Rest Right"))));
-        assert_eq!(smc_describe(b"TAOL"), Some(("other", Exact("Ambient"))));
-        assert_eq!(smc_describe(b"TVA0"), Some(("other", Exact("Ambient Virtual"))));
-        assert_eq!(smc_describe(b"TaLP"), Some(("other", Exact("Airflow Left"))));
-        assert_eq!(smc_describe(b"TaRF"), Some(("other", Exact("Airflow Right"))));
-        assert_eq!(smc_describe(b"TaLW"), Some(("other", Exact("Airflow Left Wall"))));
-        assert_eq!(smc_describe(b"TaRW"), Some(("other", Exact("Airflow Right Wall"))));
-        assert_eq!(smc_describe(b"TaLT"), Some(("other", Exact("Thunderbolt Left Proximity"))));
-        assert_eq!(smc_describe(b"TaRT"), Some(("other", Exact("Thunderbolt Right Proximity"))));
-        assert_eq!(smc_describe(b"TaTP"), Some(("other", Exact("Logic Board Top"))));
-        assert_eq!(smc_describe(b"TD00"), Some(("other", Family("Display Zone"))));
-        assert_eq!(smc_describe(b"TDVx"), Some(("other", Exact("Display Peak"))));
-        assert_eq!(smc_describe(b"TDEL"), Some(("other", Exact("Display Edge Left"))));
-        assert_eq!(smc_describe(b"TDeR"), Some(("other", Exact("Enclosure Right"))));
-        assert_eq!(smc_describe(b"TDTC"), Some(("other", Exact("Display TCON"))));
-        assert_eq!(smc_describe(b"TCHP"), Some(("other", Exact("Charger Proximity"))));
-        assert_eq!(smc_describe(b"TCMz"), Some(("cpu", Exact("CPU Die Peak"))));
-        assert_eq!(smc_describe(b"TVV0"), Some(("cpu", Exact("CPU VRM Peak"))));
-        assert_eq!(smc_describe(b"TCDX"), Some(("soc", Exact("VRM Peak"))));
-        assert_eq!(smc_describe(b"TC10"), Some(("cpu", Family("CPU VRM"))));
-        assert_eq!(smc_describe(b"TC21"), Some(("gpu", Family("GPU VRM"))));
-        assert_eq!(smc_describe(b"TC33"), Some(("soc", Family("SoC VRM"))));
-        assert_eq!(smc_describe(b"Th01"), Some(("soc", Family("SoC Heatsink"))));
-        assert_eq!(smc_describe(b"Td05"), Some(("soc", Family("SoC Die"))));
-        assert_eq!(smc_describe(b"TH0a"), Some(("drives", Exact("SSD NAND A"))));
-        assert_eq!(smc_describe(b"TH0x"), Some(("drives", Exact("SSD NAND Peak"))));
-        assert_eq!(smc_describe(b"TR1d"), Some(("other", Family("PMU Die"))));
-        assert_eq!(smc_describe(b"TPDX"), Some(("other", Exact("Power Manager Peak"))));
-        assert_eq!(smc_describe(b"TRDX"), Some(("other", Exact("Aux Power Manager Peak"))));
-        assert_eq!(smc_describe(b"TSVR"), Some(("other", Family("SoC Voltage Regulator"))));
-        assert_eq!(smc_describe(b"TVS1"), Some(("soc", Family("SoC Virtual"))));
-        assert_eq!(smc_describe(b"TVSx"), Some(("soc", Exact("SoC Virtual Peak"))));
-        assert_eq!(smc_describe(b"PSTR"), Some(("power", Exact("System Total"))));
-        assert_eq!(smc_describe(b"PHPC"), Some(("power", Exact("Chip Package"))));
-        assert_eq!(smc_describe(b"PBLR"), Some(("power", Exact("Display Backlight"))));
-        assert_eq!(smc_describe(b"PSVC"), Some(("power", Exact("SoC 3.8V Bus"))));
-        assert_eq!(smc_describe(b"PU1R"), Some(("power", Exact("Thunderbolt Left"))));
-        assert_eq!(smc_describe(b"PP0s"), Some(("power", Family("Power Manager Switch"))));
-        assert_eq!(smc_describe(b"Pb0f"), Some(("power", Family("Battery Rail"))));
-        assert_eq!(smc_describe(b"TVDG"), Some(("gpu", Exact("GPU Die"))));
-        assert_eq!(smc_describe(b"TVDC"), Some(("cpu", Exact("CPU Die"))));
-        assert_eq!(smc_describe(b"TVDA"), Some(("soc", Exact("Neural Engine"))));
-        assert_eq!(smc_describe(b"TVN0"), Some(("drives", Family("SSD NAND"))));
-        assert_eq!(smc_describe(b"TVNS"), Some(("drives", Exact("SSD NAND Average"))));
-        assert_eq!(smc_describe(b"TVS0"), Some(("soc", Exact("SoC Average"))));
-        assert_eq!(smc_describe(b"TN00"), Some(("drives", Family("SSD NAND"))));
-        assert_eq!(smc_describe(b"TPD0"), Some(("other", Family("Power Manager"))));
-        assert_eq!(smc_describe(b"TRD5"), Some(("other", Family("Aux Power Manager"))));
-        assert_eq!(smc_describe(b"TPSD"), Some(("other", Exact("Power Supply"))));
-        assert_eq!(smc_describe(b"TT0P"), Some(("other", Exact("Thunderbolt"))));
-        assert_eq!(smc_describe(b"TfC1"), Some(("other", Family("Fan Intake"))));
-        assert_eq!(smc_describe(b"PPMR"), Some(("power", Exact("SoC Main Rail"))));
-        assert_eq!(smc_describe(b"PUTC"), Some(("power", Exact("USB-C Ports"))));
-        assert_eq!(smc_describe(b"PPjl"), Some(("power", Family("Power Manager LDO"))));
-        assert_eq!(smc_describe(b"PR5b"), Some(("power", Family("Aux Power Rail"))));
-        assert_eq!(smc_describe(b"PZC0"), Some(("power", Family("Power Zone"))));
-        assert_eq!(smc_describe(b"VD0R"), Some(("voltage", Exact("DC Input"))));
-        assert_eq!(smc_describe(b"VDMA"), Some(("voltage", Exact("Main Bus A"))));
-        assert_eq!(smc_describe(b"VC10"), Some(("voltage", Family("CPU Core Rail"))));
-        assert_eq!(smc_describe(b"VC20"), Some(("voltage", Family("GPU Rail"))));
-        assert_eq!(smc_describe(b"VC32"), Some(("voltage", Family("SoC Rail"))));
-        assert_eq!(smc_describe(b"Vb0f"), Some(("voltage", Family("Battery Rail"))));
-        assert_eq!(smc_describe(b"VRTC"), Some(("voltage", Exact("Clock Battery (RTC)"))));
-        assert_eq!(smc_describe(b"VP7l"), Some(("voltage", Family("Power Manager LDO"))));
-        assert_eq!(smc_describe(b"IPMR"), Some(("current", Exact("SoC Main Rail"))));
-        assert_eq!(smc_describe(b"ISVC"), Some(("current", Exact("SoC 3.8V Bus"))));
-        assert_eq!(smc_describe(b"IR8b"), Some(("current", Family("Aux Power Rail"))));
-        assert_eq!(smc_describe(b"PMVR"), Some(("power", Exact("Main Voltage Regulator"))));
-        assert_eq!(smc_describe(b"IDBR"), Some(("current", Exact("Display Backlight"))));
-        assert_eq!(smc_describe(b"VP0R"), Some(("voltage", Exact("Battery Bus"))));
-        assert_eq!(smc_describe(b"Ta00"), Some(("soc", Family("SoC Sensor"))));
+        assert_eq!(smc_describe(b"Tp01"), Some(("cpu", Named("Performance Core"))));
+        assert_eq!(smc_describe(b"Te05"), Some(("cpu", Named("Efficiency Core"))));
+        assert_eq!(smc_describe(b"Tg0D"), Some(("gpu", Named("GPU Core"))));
+        assert_eq!(smc_describe(b"Ts0P"), Some(("other", Named("Palm Rest Left"))));
+        assert_eq!(smc_describe(b"Ts1P"), Some(("other", Named("Palm Rest Right"))));
+        assert_eq!(smc_describe(b"TAOL"), Some(("other", Named("Ambient"))));
+        assert_eq!(smc_describe(b"TVA0"), Some(("other", Named("Ambient Virtual"))));
+        assert_eq!(smc_describe(b"TaLP"), Some(("other", Named("Airflow Left"))));
+        assert_eq!(smc_describe(b"TaRF"), Some(("other", Named("Airflow Right"))));
+        assert_eq!(smc_describe(b"TaLW"), Some(("other", Named("Airflow Left Wall"))));
+        assert_eq!(smc_describe(b"TaRW"), Some(("other", Named("Airflow Right Wall"))));
+        assert_eq!(smc_describe(b"TaLT"), Some(("other", Named("Thunderbolt Left Proximity"))));
+        assert_eq!(smc_describe(b"TaRT"), Some(("other", Named("Thunderbolt Right Proximity"))));
+        assert_eq!(smc_describe(b"TaTP"), Some(("other", Named("Logic Board Top"))));
+        assert_eq!(smc_describe(b"TD00"), Some(("other", Named("Display Zone"))));
+        assert_eq!(smc_describe(b"TDVx"), Some(("other", Named("Display Peak"))));
+        assert_eq!(smc_describe(b"TDEL"), Some(("other", Named("Display Edge Left"))));
+        assert_eq!(smc_describe(b"TDeR"), Some(("other", Named("Enclosure Right"))));
+        assert_eq!(smc_describe(b"TDTC"), Some(("other", Named("Display TCON"))));
+        assert_eq!(smc_describe(b"TCHP"), Some(("other", Named("Charger Proximity"))));
+        assert_eq!(smc_describe(b"TCMz"), Some(("cpu", Named("CPU Die Peak"))));
+        assert_eq!(smc_describe(b"TVV0"), Some(("cpu", Named("CPU VRM Peak"))));
+        assert_eq!(smc_describe(b"TCDX"), Some(("soc", Named("VRM Peak"))));
+        assert_eq!(smc_describe(b"TC10"), Some(("cpu", Named("CPU VRM"))));
+        assert_eq!(smc_describe(b"TC21"), Some(("gpu", Named("GPU VRM"))));
+        assert_eq!(smc_describe(b"TC33"), Some(("soc", Named("SoC VRM"))));
+        assert_eq!(smc_describe(b"Th01"), Some(("soc", Named("SoC Heatsink"))));
+        assert_eq!(smc_describe(b"Td05"), Some(("soc", Named("SoC Die"))));
+        assert_eq!(smc_describe(b"TH0a"), Some(("drives", Named("SSD NAND A"))));
+        assert_eq!(smc_describe(b"TH0x"), Some(("drives", Named("SSD NAND Peak"))));
+        assert_eq!(smc_describe(b"TR1d"), Some(("other", Named("PMU Die"))));
+        assert_eq!(smc_describe(b"TPDX"), Some(("other", Named("Power Manager Peak"))));
+        assert_eq!(smc_describe(b"TRDX"), Some(("other", Named("Aux Power Manager Peak"))));
+        assert_eq!(smc_describe(b"TSVR"), Some(("other", Named("SoC Voltage Regulator"))));
+        assert_eq!(smc_describe(b"TVS1"), Some(("soc", Named("SoC Virtual"))));
+        assert_eq!(smc_describe(b"TVSx"), Some(("soc", Named("SoC Virtual Peak"))));
+        assert_eq!(smc_describe(b"PSTR"), Some(("power", Named("System Total"))));
+        assert_eq!(smc_describe(b"PHPC"), Some(("power", Named("Chip Package"))));
+        assert_eq!(smc_describe(b"PBLR"), Some(("power", Named("Display Backlight"))));
+        assert_eq!(smc_describe(b"PSVC"), Some(("power", Named("SoC 3.8V Bus"))));
+        assert_eq!(smc_describe(b"PU1R"), Some(("power", Named("Thunderbolt Left"))));
+        assert_eq!(smc_describe(b"PP0s"), Some(("power", Named("Power Manager Switch"))));
+        assert_eq!(smc_describe(b"Pb0f"), Some(("power", Named("Battery Rail"))));
+        assert_eq!(smc_describe(b"TVDG"), Some(("gpu", Named("GPU Die"))));
+        assert_eq!(smc_describe(b"TVDC"), Some(("cpu", Named("CPU Die"))));
+        assert_eq!(smc_describe(b"TVDA"), Some(("soc", Named("Neural Engine"))));
+        assert_eq!(smc_describe(b"TVN0"), Some(("drives", Named("SSD NAND"))));
+        assert_eq!(smc_describe(b"TVNS"), Some(("drives", Named("SSD NAND Average"))));
+        assert_eq!(smc_describe(b"TVS0"), Some(("soc", Named("SoC Average"))));
+        assert_eq!(smc_describe(b"TN00"), Some(("drives", Named("SSD NAND"))));
+        assert_eq!(smc_describe(b"TPD0"), Some(("other", Named("Power Manager"))));
+        assert_eq!(smc_describe(b"TRD5"), Some(("other", Named("Aux Power Manager"))));
+        assert_eq!(smc_describe(b"TPSD"), Some(("other", Named("Power Supply"))));
+        assert_eq!(smc_describe(b"TT0P"), Some(("other", Named("Thunderbolt"))));
+        assert_eq!(smc_describe(b"TfC1"), Some(("other", Named("Fan Intake"))));
+        assert_eq!(smc_describe(b"PPMR"), Some(("power", Named("SoC Main Rail"))));
+        assert_eq!(smc_describe(b"PUTC"), Some(("power", Named("USB-C Ports"))));
+        assert_eq!(smc_describe(b"PPjl"), Some(("power", Named("Power Manager LDO"))));
+        assert_eq!(smc_describe(b"PR5b"), Some(("power", Named("Aux Power Rail"))));
+        assert_eq!(smc_describe(b"PZC0"), Some(("power", Named("Power Zone"))));
+        assert_eq!(smc_describe(b"VD0R"), Some(("voltage", Named("DC Input"))));
+        assert_eq!(smc_describe(b"VDMA"), Some(("voltage", Named("Main Bus A"))));
+        assert_eq!(smc_describe(b"VC10"), Some(("voltage", Named("CPU Core Rail"))));
+        assert_eq!(smc_describe(b"VC20"), Some(("voltage", Named("GPU Rail"))));
+        assert_eq!(smc_describe(b"VC32"), Some(("voltage", Named("SoC Rail"))));
+        assert_eq!(smc_describe(b"Vb0f"), Some(("voltage", Named("Battery Rail"))));
+        assert_eq!(smc_describe(b"VRTC"), Some(("voltage", Named("Clock Battery (RTC)"))));
+        assert_eq!(smc_describe(b"VP7l"), Some(("voltage", Named("Power Manager LDO"))));
+        assert_eq!(smc_describe(b"IPMR"), Some(("current", Named("SoC Main Rail"))));
+        assert_eq!(smc_describe(b"ISVC"), Some(("current", Named("SoC 3.8V Bus"))));
+        assert_eq!(smc_describe(b"IR8b"), Some(("current", Named("Aux Power Rail"))));
+        assert_eq!(smc_describe(b"PMVR"), Some(("power", Named("Main Voltage Regulator"))));
+        assert_eq!(smc_describe(b"IDBR"), Some(("current", Named("Display Backlight"))));
+        assert_eq!(smc_describe(b"VP0R"), Some(("voltage", Named("Battery Bus"))));
+        assert_eq!(smc_describe(b"Ta00"), Some(("soc", Named("SoC Sensor"))));
         assert_eq!(smc_describe(b"TX9Z"), Some(("other", Raw)));
-        assert_eq!(Raw.as_str(), "");
 
         // Static calibration constants, power-limit caps, and M1 dead `Ta0<digit>` ADC keys are excluded
         for ignored in [b"F0Ac", b"TR0Z", b"PHPB", b"PHPV", b"PZT0"] {
             assert!(smc_describe(ignored).is_none(), "should skip {:?}", std::str::from_utf8(ignored));
         }
         assert!(smc_describe_for(b"Ta05", M1).is_none() && smc_describe_for(b"Ta06", M1).is_none());
-        assert_eq!(smc_describe_for(b"Ta0O", M6), Some(("soc", Family("SoC Sensor"))));
+        assert_eq!(smc_describe_for(b"Ta0O", M6), Some(("soc", Named("SoC Sensor"))));
         assert!(smc_describe(b"Tp0").is_none());
 
         // Apple Silicon uppercase `TG*` are battery gas-gauge sensors; Intel `TG*` are GPU diodes
-        assert_eq!(smc_describe_for(b"TG0B", M1), Some(("battery", Family("Battery Gas Gauge"))));
-        assert_eq!(smc_describe_for(b"TG0H", M1), Some(("battery", Family("Battery Gas Gauge"))));
-        assert_eq!(smc_describe_for(b"TG0H", Intel), Some(("gpu", Exact("GPU Heatsink"))));
-        assert_eq!(smc_describe_for(b"TG0D", Intel), Some(("gpu", Exact("GPU Diode"))));
-        assert_eq!(smc_describe_for(b"Th1H", Intel), Some(("other", Family("Heatpipe"))));
+        assert_eq!(smc_describe_for(b"TG0B", M1), Some(("battery", Named("Battery Gas Gauge"))));
+        assert_eq!(smc_describe_for(b"TG0H", M1), Some(("battery", Named("Battery Gas Gauge"))));
+        assert_eq!(smc_describe_for(b"TG0H", Intel), Some(("gpu", Named("GPU Heatsink"))));
+        assert_eq!(smc_describe_for(b"TG0D", Intel), Some(("gpu", Named("GPU Diode"))));
+        assert_eq!(smc_describe_for(b"Th1H", Intel), Some(("other", Named("Heatpipe"))));
 
         // Chip-specific CPU core naming: M1 cores/clusters, M5/M6 Super Cores
-        assert_eq!(smc_describe_for(b"Tp09", M1), Some(("cpu", Family("Efficiency Core"))));
-        assert_eq!(smc_describe_for(b"Tp0b", M1), Some(("cpu", Family("Performance Core"))));
-        assert_eq!(smc_describe_for(b"Te01", M1), Some(("cpu", Family("CPU Cluster"))));
-        assert_eq!(smc_describe_for(b"Te01", AppleOther), Some(("cpu", Family("Efficiency Core"))));
-        assert_eq!(smc_describe_for(b"Tg05", M1), Some(("gpu", Family("GPU Core"))));
-        assert_eq!(smc_describe_for(b"Tp0j", M6), Some(("cpu", Family("Super Core"))));
-        assert_eq!(smc_describe_for(b"Tp0m", M6), Some(("cpu", Family("Performance Core"))));
-        assert_eq!(smc_describe_for(b"Tp00", M5), Some(("cpu", Family("Super Core"))));
-        assert_eq!(smc_describe_for(b"Tp0O", M5), Some(("cpu", Family("Performance Core"))));
+        assert_eq!(smc_describe_for(b"Tp09", M1), Some(("cpu", Named("Efficiency Core"))));
+        assert_eq!(smc_describe_for(b"Tp0b", M1), Some(("cpu", Named("Performance Core"))));
+        assert_eq!(smc_describe_for(b"Te01", M1), Some(("cpu", Named("CPU Cluster"))));
+        assert_eq!(smc_describe_for(b"Te01", AppleOther), Some(("cpu", Named("Efficiency Core"))));
+        assert_eq!(smc_describe_for(b"Tg05", M1), Some(("gpu", Named("GPU Core"))));
+        assert_eq!(smc_describe_for(b"Tp0j", M6), Some(("cpu", Named("Super Core"))));
+        assert_eq!(smc_describe_for(b"Tp0m", M6), Some(("cpu", Named("Performance Core"))));
+        assert_eq!(smc_describe_for(b"Tp00", M5), Some(("cpu", Named("Super Core"))));
+        assert_eq!(smc_describe_for(b"Tp0O", M5), Some(("cpu", Named("Performance Core"))));
 
         // M1 stride-4 triplet sibling mapping (`+0` raw and `+2` peak map to `+1` calibrated)
         assert_eq!(m1_triplet_calibrated_sibling(*b"Tp00"), Some(*b"Tp01"));
@@ -714,13 +713,13 @@ mod tests {
         assert_eq!(m1_triplet_calibrated_sibling(*b"Ts0P"), None);
         assert_eq!(m1_triplet_calibrated_sibling(*b"TC10"), None);
 
-        // Three-tier formatting: exact names stay clean, families number 1..N when >1,
-        // singleton families drop "1", and unknown keys fall back to raw 4-char key.
+        // Label formatting: unique names stay clean, repeated names number 1..N,
+        // and unknown keys fall back to raw 4-char key.
         let labels = format_smc_labels(&[
-            ("cpu", Exact("CPU Die"), *b"TVDC"),
-            ("cpu", Family("Efficiency Core"), *b"Te07"),
-            ("cpu", Family("Efficiency Core"), *b"Te08"),
-            ("other", Family("Thunderbolt"), *b"TT01"),
+            ("cpu", Named("CPU Die"), *b"TVDC"),
+            ("cpu", Named("Efficiency Core"), *b"Te07"),
+            ("cpu", Named("Efficiency Core"), *b"Te08"),
+            ("other", Named("Thunderbolt"), *b"TT01"),
             ("other", Raw, *b"TX9Z"),
         ]);
         assert_eq!(labels, ["CPU Die", "Efficiency Core 1", "Efficiency Core 2", "Thunderbolt", "TX9Z"]);
@@ -728,17 +727,17 @@ mod tests {
         // M6 per-core SMC key tables match their respective SmcChip::M6 core families and are disjoint
         let mut seen_m6 = std::collections::HashSet::new();
         for k in M6_E_CORE_KEYS {
-            assert_eq!(smc_describe_for(k, M6), Some(("cpu", Family("Efficiency Core"))));
+            assert_eq!(smc_describe_for(k, M6), Some(("cpu", Named("Efficiency Core"))));
             assert!(seen_m6.insert(*k));
         }
         for grp in M6_S_CORE_KEY_GROUPS {
             for &k in grp {
-                assert_eq!(smc_describe_for(k, M6), Some(("cpu", Family("Super Core"))));
+                assert_eq!(smc_describe_for(k, M6), Some(("cpu", Named("Super Core"))));
                 assert!(seen_m6.insert(*k));
             }
         }
         for k in M6_P_CORE_KEYS {
-            assert_eq!(smc_describe_for(k, M6), Some(("cpu", Family("Performance Core"))));
+            assert_eq!(smc_describe_for(k, M6), Some(("cpu", Named("Performance Core"))));
             assert!(seen_m6.insert(*k));
         }
     }

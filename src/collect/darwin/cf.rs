@@ -132,7 +132,7 @@ pub fn dict_i64(d: CFTypeRef, key: &Cf) -> Option<i64> {
 
 /// Visit each non-null item of a `CFArray` without allocating.
 pub fn for_each_array_item(a: CFTypeRef, mut f: impl FnMut(CFTypeRef)) {
-    if a.is_null() {
+    if type_of(a) != CFArrayGetTypeID() {
         return;
     }
     // SAFETY: a is a CFArray; indices are within its count.
@@ -151,7 +151,7 @@ pub fn for_each_array_item(a: CFTypeRef, mut f: impl FnMut(CFTypeRef)) {
 /// allocation across calls.
 pub fn array_items_into(a: CFTypeRef, out: &mut Vec<CFTypeRef>) {
     out.clear();
-    if a.is_null() {
+    if type_of(a) != CFArrayGetTypeID() {
         return;
     }
     // SAFETY: a is a CFArray; indices are within its count.
@@ -428,16 +428,29 @@ pub fn read_tcp_stats() -> Option<TcpStats> {
 
     let mut need = 0usize;
     let mut estab = None;
-    // SAFETY: null oldp queries required pcblist size.
-    if unsafe { libc::sysctlbyname(c"net.inet.tcp.pcblist".as_ptr(), std::ptr::null_mut(), &mut need, std::ptr::null_mut(), 0) } == 0
-        && need > 48
-        && need < 16 * 1024 * 1024
-    {
-        let mut pbuf = vec![0u8; need + 8192];
+    for _ in 0..4 {
+        // SAFETY: null oldp queries required pcblist size.
+        if unsafe { libc::sysctlbyname(c"net.inet.tcp.pcblist".as_ptr(), std::ptr::null_mut(), &mut need, std::ptr::null_mut(), 0) } != 0
+            || need < 48
+            || need >= 16 * 1024 * 1024
+        {
+            break;
+        }
+        if need == 48 {
+            estab = Some(0);
+            break;
+        }
+        let mut pbuf = vec![0u8; need + 65536];
         let mut cap = pbuf.len();
         // SAFETY: pbuf is writable for cap bytes.
-        if unsafe { libc::sysctlbyname(c"net.inet.tcp.pcblist".as_ptr(), pbuf.as_mut_ptr().cast(), &mut cap, std::ptr::null_mut(), 0) } == 0 {
-            estab = parse_pcblist_established(&pbuf[..cap.min(pbuf.len())]);
+        let r = unsafe { libc::sysctlbyname(c"net.inet.tcp.pcblist".as_ptr(), pbuf.as_mut_ptr().cast(), &mut cap, std::ptr::null_mut(), 0) };
+        if r == 0 {
+            let slice = &pbuf[..cap.min(pbuf.len())];
+            estab = if slice.len() == 48 { Some(0) } else { parse_pcblist_established(slice) };
+            break;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM) {
+            break;
         }
     }
     // On modern macOS, unprivileged callers get redacted all-zero tcp.stats
@@ -446,14 +459,15 @@ pub fn read_tcp_stats() -> Option<TcpStats> {
     if retrans == 0 && active == 0 && passive == 0 {
         return None;
     }
-    Some(TcpStats { estab: estab.unwrap_or(0), retrans, active, passive })
+    let estab = estab?;
+    Some(TcpStats { estab, retrans, active, passive })
 }
 
 /// Read Bluetooth / Apple wireless HID peripheral batteries (Magic Keyboard,
 /// Magic Trackpad, Magic Mouse, etc.) via unprivileged IORegistry
 /// `AppleDeviceManagementHIDEventService` (`Product` + `BatteryPercent`).
 pub fn read_bt_batteries() -> Vec<(String, f64)> {
-    let mut out = Vec::new();
+    let mut out: Vec<(String, f64)> = Vec::new();
     let mut iter: io_object_t = 0;
     // SAFETY: literal class name; matching dict consumed; iter is a valid out-pointer.
     if unsafe { IOServiceGetMatchingServices(0, IOServiceMatching(c"AppleDeviceManagementHIDEventService".as_ptr()), &mut iter) } != 0 {
@@ -461,18 +475,18 @@ pub fn read_bt_batteries() -> Vec<(String, f64)> {
     }
     let k_prod = cfstr("Product");
     let k_pct = cfstr("BatteryPercent");
-    let mut seen: Vec<String> = Vec::new();
+    let mut buf = [0u8; 256];
     loop {
         let obj = IOIteratorNext(iter);
         if obj == 0 {
             break;
         }
-        if let Some(pct) = io_property(obj, &k_pct).and_then(|p| to_i64(p.ptr())).filter(|&v| (0..=100).contains(&v)) {
-            let name = io_property(obj, &k_prod).map(|p| to_string(p.ptr())).unwrap_or_default();
-            let name = name.trim().to_string();
-            if !name.is_empty() && !seen.iter().any(|s| s == &name) && out.len() < 16 {
-                seen.push(name.clone());
-                out.push((name, pct as f64));
+        if let Some(pct) = io_property(obj, &k_pct).and_then(|p| to_i64(p.ptr())).filter(|&v| (0..=100).contains(&v))
+            && let Some(prod) = io_property(obj, &k_prod)
+        {
+            let name = to_str(prod.ptr(), &mut buf).trim();
+            if !name.is_empty() && !out.iter().any(|(s, _)| s == name) && out.len() < 16 {
+                out.push((name.to_owned(), pct as f64));
             }
         }
         IOObjectRelease(obj);

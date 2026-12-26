@@ -729,8 +729,6 @@ impl Mac {
         }
     }
 
-    // ------------------------------------------------------------ setup
-
     fn scan_procs(&mut self, reg: &mut Registry, s: &mut Sample) {
         if let Some(n) = count_procs() {
             s.set(self.id.procs, n);
@@ -829,18 +827,6 @@ impl Mac {
 
     pub fn profile(&self) -> Vec<(&'static str, u64)> {
         self.prof.list()
-    }
-}
-
-#[cfg(test)]
-fn want_channel(group: &str, name: &str) -> bool {
-    match group {
-        "Energy Model" => {
-            !name.contains("DTL") && (name == "CPU Energy" || name == "GPU Energy" || name.starts_with("ANE") || name.starts_with("DRAM") || name == "GPU0")
-        }
-        "GPU Stats" => name == "GPUPH",
-        "CPU Stats" => classify_cpu_dvfs(name).is_some(),
-        _ => false,
     }
 }
 
@@ -968,28 +954,6 @@ mod tests {
         assert_eq!(sig(1234.0, 2), 1200.0);
         assert_eq!(energy_j(5000.0, "mJ"), 5.0);
         assert_eq!(energy_j(5e6, "uJ"), 5.0);
-        assert!(want_channel("Energy Model", "ANE0"));
-        assert!(!want_channel("Energy Model", "GPU SRAM"));
-        assert!(!want_channel("Energy Model", "CPU Energy DTL"));
-        assert!(!want_channel("Energy Model", "ECPU"));
-        assert!(!want_channel("Energy Model", "PCPU1"));
-        assert!(want_channel("GPU Stats", "GPUPH"));
-        assert!(!want_channel("GPU Stats", "GPU0"));
-        assert!(want_channel("CPU Stats", "ECPU"));
-        assert!(want_channel("CPU Stats", "PCPU"));
-        assert!(want_channel("CPU Stats", "PCPU1"));
-        assert!(want_channel("CPU Stats", "DIE_0_PCPU1"));
-        assert!(want_channel("CPU Stats", "EACC"));
-        assert!(want_channel("CPU Stats", "PACC0"));
-        assert!(want_channel("CPU Stats", "DIE_0_PACC0"));
-        assert!(!want_channel("CPU Stats", "ECPM"));
-        assert!(!want_channel("CPU Stats", "PCPM1"));
-        assert!(!want_channel("CPU Stats", "EACC_CPM"));
-        assert!(!want_channel("CPU Stats", "PACC0_CPM_IDLE"));
-        assert!(!want_channel("CPU Stats", "EACC_ECPU0"));
-        assert!(!want_channel("CPU Stats", "PACC0_PCPU0"));
-        assert!(!want_channel("CPU Stats", "PACC0_MCPU2"));
-        assert!(!want_channel("CPU Stats", "ECPU000"));
     }
 
     #[test]
@@ -2048,14 +2012,6 @@ mod tests {
         assert_eq!(d::parse_pcblist_established(&[0u8; 48]), None);
     }
 
-    /// CPU per call of the parts sampled on the collector's tick:
-    /// `cargo test --release call_costs -- --ignored --nocapture`.
-    #[test]
-    fn mac_net_detail_omits_unmeasured_txdrop() {
-        assert!(!MAC_NET_DETAIL.contains(&"txdrop"));
-        assert_eq!(MAC_NET_DETAIL, ["rxpk", "txpk", "rxerr", "txerr", "rxdrop"]);
-    }
-
     #[test]
     fn advance_tcp_rates_uses_capture_timestamps_and_resets_on_failure() {
         let mut prev = None;
@@ -2120,6 +2076,8 @@ mod tests {
         assert!(self_csw >= 1, "expected >= 1 context switch for self, got {self_csw}");
     }
 
+    /// CPU per call of the parts sampled on the collector's tick:
+    /// `cargo test --release call_costs -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn call_costs() {

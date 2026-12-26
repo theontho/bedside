@@ -238,9 +238,9 @@ pub(super) fn list_smc(sm: &d::Smc, chip: crate::sensors::SmcChip) -> Vec<SmcKey
 }
 
 impl Mac {
-    /// SMC power keys (as macmon reads them): PSTR = whole-system power,
-    /// PDBR (M1-M4) or PBwo (M5) = built-in display backlight. Both are
-    /// instantaneous watts, read every sample.
+    /// SMC power keys (as macmon reads them): PSTR = whole-system power (read
+    /// every sample), PDBR (M1-M4) or PBwo (M5) = built-in display backlight
+    /// (refreshed every ~5 s and held in between). Both are instantaneous watts.
     pub(super) fn init_smc(&mut self, reg: &mut Registry) {
         let Some(sm) = d::Smc::open() else { return };
         self.smc_sys = sm.key_info(d::fourcc(*b"PSTR"));
@@ -257,7 +257,7 @@ impl Mac {
         let numeric = |k: &[u8; 4]| sm.key_info(d::fourcc(*k)).filter(|&i| d::Smc::numeric_type(i)).map(|i| (d::fourcc(*k), i));
         // the first `max` of `keys` the SMC has
         let some = |keys: &[&[u8; 4]], max: usize| -> Vec<(u32, [u32; 2])> { keys.iter().filter_map(|k| numeric(k)).take(max).collect() };
-        if crate::sensors::is_m1_family(&self.cpu_name) {
+        if crate::sensors::SmcChip::from_cpu(&self.cpu_name) == crate::sensors::SmcChip::M1 {
             // Separate E-core and P-core keys so E-cores map to `t.c.0..n_e`
             // and P-cores map to `t.c.n_e..ncores` (matching `c.N` ordering).
             let mut e_keys = Vec::new();
