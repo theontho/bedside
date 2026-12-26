@@ -1175,6 +1175,30 @@ fn compact_sensors_box_shows_drive_raid_text_warnings() {
     assert!(out.contains("drives") && out.contains("DEGRADED"), "compact sensors box dropped DEGRADED warning:\n{out}");
 }
 
+/// Excluded filesystem on a 1-disk host without `fs.<label>.dev` metadata must
+/// not leak the sole disk back as a `DiskKind::Bare` row.
+#[test]
+fn excluded_fs_does_not_leak_sole_disk_as_bare() {
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    st.have_data = true;
+    st.hosts.push(Host::new("local", ""));
+    st.info.set(b"host=solo\nos=linux\ncpu=Test\ncores=2\nfs.root=/\n");
+    st.dir.set_all([("cpu", 1), ("fs.root.size", 1), ("fs.root.used", 1), ("d.nvme0n1.u", 1), ("d.nvme0n1.r", 1), ("d.nvme0n1.w", 1)].into_iter());
+    st.dir.vals.copy_from_slice(&[10, 500_000, 100_000, 25, 1024, 512]);
+    st.tracks.sync(&st.dir.names);
+    let to = btheme::TextOpts { disks_filter: "exclude=root".into(), ..Default::default() };
+    st.look.apply_config_in::<String, String>(*st.look.opts(), to, &[], None);
+    let mut s = Screen::default();
+    s.resize(60, 12);
+    s.clipped = 0;
+    let cx = Ctx::DEFAULT;
+    io::disk_box(&st, &cx, &mut s, Rect { x: 0, y: 0, w: 60, h: 10 }, &mut Hits::default(), &mut GraphZones::default());
+    assert_eq!(s.clipped, 0);
+    let out = screen_lines(&s).join("\n");
+    assert!(!out.contains("nvme0n1") && !out.contains("root") && out.contains("no filesystems"), "sole disk leaked as bare entry:\n{out}");
+}
+
 /// Regression suite covering TUI-017, TUI-018, TUI-019, TUI-021, TUI-023,
 /// TUI-067, TUI-068, TUI-070, TUI-076, TUI-079, TUI-082, TUI-084.
 #[test]

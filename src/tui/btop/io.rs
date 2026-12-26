@@ -219,7 +219,7 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
         }
         let Some(label) = name.strip_prefix("fs.").and_then(|x| x.strip_suffix(".size")) else { continue };
         if !disks_filter_allows(filter, label, st.info.get2("fs.", label).unwrap_or("")) {
-            left_out.extend(dev_list(st, label).unwrap_or("").split(','));
+            left_out.extend(dev_list(st, label).or(only_disk).unwrap_or("").split(','));
             continue;
         }
         let mut e = DiskEnt::new(label, DiskKind::Fs);

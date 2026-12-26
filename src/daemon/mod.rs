@@ -1035,16 +1035,26 @@ mod tests {
     fn a_new_series_rebuilds_the_info() {
         let (_root, cfg) = test_cfg("dinfogen");
         let mut d = test_daemon(&cfg);
-        let now = sys::now();
-        d.tick(now).unwrap();
+        let mut t = sys::now();
+        d.tick(t).unwrap();
         assert_eq!(d.info_gen, d.reg.generation);
-        d.info.clear();
-        let g = d.reg.generation;
-        d.tick(now + 1).unwrap();
-        // (a collector may register a series on its second sample)
-        assert!(d.info.is_empty() || d.reg.generation != g, "no rebuild while nothing changed");
+        // Once startup collectors and async helper probes (e.g. macOS Wi-Fi
+        // poller flipping `info_dirty()`) settle, an unchanged tick must skip
+        // rebuilding the cached info.
+        let mut quiet = false;
+        for _ in 0..8 {
+            t += 1;
+            d.info.clear();
+            let g = d.reg.generation;
+            d.tick(t).unwrap();
+            if d.info.is_empty() && d.reg.generation == g {
+                quiet = true;
+                break;
+            }
+        }
+        assert!(quiet, "no rebuild while nothing changed");
         d.reg.add("x.new", 1);
-        d.tick(now + 2).unwrap();
+        d.tick(t + 1).unwrap();
         assert_eq!(d.info_gen, d.reg.generation);
         assert!(String::from_utf8_lossy(&d.info).contains("\nproto=4\n"));
     }

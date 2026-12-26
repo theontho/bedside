@@ -188,8 +188,9 @@ pub fn log_tend() {
 /// daemon checks again as it runs (`log_tend`). Only the user can read it:
 /// messages name clients, addresses and paths.
 pub fn log_to(path: &Path) -> io::Result<()> {
+    let mut l = LOG.lock().unwrap_or_else(|e| e.into_inner());
     open_log(path)?;
-    LOG.lock().unwrap_or_else(|e| e.into_inner()).path = Some(path.to_path_buf());
+    l.path = Some(path.to_path_buf());
     Ok(())
 }
 
@@ -227,10 +228,14 @@ pub(super) fn open_log(path: &Path) -> io::Result<()> {
         use std::os::windows::io::AsRawHandle;
         static LOG_HANDLE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
         let mut prev = LOG_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: `f` stays alive in `LOG_HANDLE` while it is STD_ERROR_HANDLE;
-        // on failure `f` drops and closes immediately; on success replacing `*prev`
-        // closes the previously installed log handle so subsequent rotations can
-        // overwrite `<log>.1`.
+        let _stderr = io::stderr().lock();
+        // SAFETY: `f` stays alive in `LOG_HANDLE` while it is STD_ERROR_HANDLE.
+        // Holding `stderr().lock()` across `SetStdHandle` and `*prev = Some(f)`
+        // ensures `CloseHandle(old_h)` cannot race with concurrent `io::stderr()`
+        // writes on another thread (lock order `LOG -> LOG_HANDLE -> Stderr`).
+        // On failure `f` drops and closes immediately; on success replacing
+        // `*prev` closes the previously installed log handle so subsequent
+        // rotations can overwrite `<log>.1`.
         if unsafe { crate::win::ffi::SetStdHandle(crate::win::ffi::STD_ERROR_HANDLE, f.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
         }
