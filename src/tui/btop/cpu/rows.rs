@@ -237,7 +237,7 @@ pub(in crate::tui::btop) fn gpu_section(st: &State, s: &mut Screen, box_r: Rect,
     graphs.add(g.r.x, g.r.y + 1, w, gh, kind);
     if let Some(col) = st.hover_col(kind, w) {
         graph::draw_crosshair(s, g.r.x, g.r.y + 1, gh, col, cx.th.hi_fg, cx.o.graph_symbol);
-        draw_gpu_hover(st, cx, s, box_r, w, col, &row.generic, &src, hits, graphs);
+        draw_gpu_hover(&mut HoverCtx { st, cx, s, r: box_r, w, col, hits, graphs }, &row.generic, &src);
     }
     let mut y = 1 + gh;
     if mem_on && let Some((u, tt)) = mem {
@@ -248,7 +248,7 @@ pub(in crate::tui::btop) fn gpu_section(st: &State, s: &mut Screen, box_r: Rect,
             graphs.add(g.r.x + sx, g.r.y + y, sw, 1, mkind);
             if let Some(col) = st.hover_col(mkind, sw) {
                 graph::draw_crosshair(s, g.r.x + sx, g.r.y + y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
-                draw_gpu_mem_hover(st, cx, s, box_r, sw, col, &row.generic, mlabel, &msrc, tt, hits, graphs);
+                draw_gpu_mem_hover(&mut HoverCtx { st, cx, s, r: box_r, w: sw, col, hits, graphs }, &row.generic, mlabel, &msrc, tt);
             }
         }
         y += 1;
@@ -382,7 +382,7 @@ pub(in crate::tui::btop) fn cpu_graph_body(
         g.graph_at(s, 0, 0, w, h, &up_src, o);
         if let Some(col) = hover {
             graph::draw_crosshair(s, g.r.x, g.r.y, h, col, cx.th.hi_fg, cx.o.graph_symbol);
-            draw_cpu_hover(st, cx, s, box_r, w, col, up_lbl, &up_src, None, left_keep, hits, graphs);
+            draw_cpu_hover(&mut HoverCtx { st, cx, s, r: box_r, w, col, hits, graphs }, up_lbl, &up_src, None, left_keep);
         }
         return;
     }
@@ -405,7 +405,7 @@ pub(in crate::tui::btop) fn cpu_graph_body(
         g.graph_at(s, 0, up + 1, w, dn, dn_src, graph::Opts { dir: lower_dir, ..o });
         if let Some(col) = hover {
             graph::draw_crosshair(s, g.r.x, g.r.y, h, col, cx.th.hi_fg, cx.o.graph_symbol);
-            draw_cpu_hover(st, cx, s, box_r, w, col, up_lbl, &up_src, Some((dn_lbl, dn_src)), left_keep, hits, graphs);
+            draw_cpu_hover(&mut HoverCtx { st, cx, s, r: box_r, w, col, hits, graphs }, up_lbl, &up_src, Some((dn_lbl, dn_src)), left_keep);
         }
     };
     match bo.cpu_lower {
@@ -445,7 +445,7 @@ pub(in crate::tui::btop) fn cpu_graph_body(
     g.graph_at(s, 0, up, w, h - up, &up_src, graph::Opts { dir: lower_dir, ..o });
     if let Some(col) = hover {
         graph::draw_crosshair(s, g.r.x, g.r.y, h, col, cx.th.hi_fg, cx.o.graph_symbol);
-        draw_cpu_hover(st, cx, s, box_r, w, col, up_lbl, &up_src, None, left_keep, hits, graphs);
+        draw_cpu_hover(&mut HoverCtx { st, cx, s, r: box_r, w, col, hits, graphs }, up_lbl, &up_src, None, left_keep);
     }
 }
 
@@ -504,7 +504,7 @@ pub(in crate::tui::btop) fn cpu_line(st: &State, s: &mut Screen, g: Reg, target:
         graphs.add(g.r.x + x + 1, g.r.y, spark, 1, GraphKind::CpuTemp);
         if let Some(col) = st.hover_col(GraphKind::CpuTemp, spark) {
             graph::draw_crosshair(s, g.r.x + x + 1, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
-            draw_temp_spark_hover(st, cx, s, target, spark, col, "CPU", &src, hits, Some(graphs));
+            draw_temp_spark_hover(SparkHoverCtx { st, cx, s, target, w: spark, col, hits, graphs: Some(graphs) }, "CPU", &src);
         }
         x += spark + 1;
     }
@@ -551,7 +551,7 @@ pub(in crate::tui::btop) fn core_entry(
             graph::draw_crosshair(s, g.r.x + x, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
             let tsrc = track(st, &tname);
             let t_opt = (!matches!(tsrc, BSrc::None)).then_some(&tsrc as &dyn Src);
-            draw_core_cpu_hover(st, cx, s, box_r, gw, col, &lbl, &src, t_opt, bottom_left_keep, hits, graphs);
+            draw_core_cpu_hover(&mut HoverCtx { st, cx, s, r: box_r, w: gw, col, hits, graphs }, &lbl, &src, t_opt, bottom_left_keep);
         }
         x += gw;
     }
@@ -567,7 +567,7 @@ pub(in crate::tui::btop) fn core_entry(
             if let Some(col) = st.hover_col(kind, 5) {
                 graph::draw_crosshair(s, g.r.x + x + 1, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
                 let target = HoverTarget::Box { r: box_r, col: cx.th.cpu_box, bottom_left_keep, bare_left_keep: 9 };
-                draw_temp_spark_hover(st, cx, s, target, 5, col, &lbl, &tsrc, Some(hits), Some(graphs));
+                draw_temp_spark_hover(SparkHoverCtx { st, cx, s, target, w: 5, col, hits: Some(hits), graphs: Some(graphs) }, &lbl, &tsrc);
             }
         }
         x += 6;
@@ -710,7 +710,7 @@ pub(in crate::tui::btop) fn gpu_line(
         graphs.add(g.r.x + x + 1, g.r.y, 5, 1, kind);
         if let Some(col) = st.hover_col(kind, 5) {
             graph::draw_crosshair(s, g.r.x + x + 1, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
-            draw_gpu_util_spark_hover(st, cx, s, target, 5, col, &row.generic, &src, hits.as_deref_mut(), Some(graphs));
+            draw_gpu_util_spark_hover(SparkHoverCtx { st, cx, s, target, w: 5, col, hits: hits.as_deref_mut(), graphs: Some(graphs) }, &row.generic, &src);
         }
         x += 6;
     }
@@ -725,7 +725,7 @@ pub(in crate::tui::btop) fn gpu_line(
         graphs.add(g.r.x + x + 1, g.r.y, 5, 1, kind);
         if let Some(col) = st.hover_col(kind, 5) {
             graph::draw_crosshair(s, g.r.x + x + 1, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
-            draw_temp_spark_hover(st, cx, s, target, 5, col, &row.generic, &tsrc, hits, Some(graphs));
+            draw_temp_spark_hover(SparkHoverCtx { st, cx, s, target, w: 5, col, hits, graphs: Some(graphs) }, &row.generic, &tsrc);
         }
         x += 6;
     }

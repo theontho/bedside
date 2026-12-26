@@ -223,9 +223,9 @@ pub(super) fn cmp_keys(a: &Key, b: &Key, rev: bool) -> std::cmp::Ordering {
 /// - When `sort` is `Some((key_fn, rev))`, clusters are sorted as atomic units
 ///   by their lead/active member's sort key (preserving primary sort order
 ///   while keeping siblings adjacent).
-pub(super) fn cluster_visible(f: &Fleet, v: Vec<usize>, sort: Option<(&dyn Fn(usize) -> Key, bool)>) -> Vec<usize> {
+pub(super) fn cluster_visible(f: &Fleet, v: &[usize], sort: Option<(&dyn Fn(usize) -> Key, bool)>) -> Vec<usize> {
     let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for &hi in &v {
+    for &hi in v {
         let m = f.hosts[hi].machine.as_str();
         if !m.is_empty() {
             *counts.entry(m).or_insert(0) += 1;
@@ -331,9 +331,9 @@ pub(crate) fn order(f: &Fleet, privacy: u8) -> Vec<usize> {
                 Col::Up => Key::Num(r.up),
             }
         };
-        cluster_visible(f, v, Some((&key_fn, f.sort_rev)))
+        cluster_visible(f, &v, Some((&key_fn, f.sort_rev)))
     } else {
-        cluster_visible(f, v, None)
+        cluster_visible(f, &v, None)
     }
 }
 
@@ -353,9 +353,9 @@ pub(super) fn porder(f: &Fleet, privacy: u8, days: u16, now: i64) -> Vec<(usize,
                 PCol::Hours => Key::Num(r.hours),
             }
         };
-        cluster_visible(f, v, Some((&key_fn, f.psort_rev)))
+        cluster_visible(f, &v, Some((&key_fn, f.psort_rev)))
     } else {
-        cluster_visible(f, v, None)
+        cluster_visible(f, &v, None)
     };
     ordered.into_iter().map(|i| (i, rows[i].clone())).collect()
 }

@@ -315,6 +315,7 @@ pub(super) fn fit_gpu_labels(cx: &Ctx, rows: &mut [GpuRow], w: usize) {
     }
 }
 
+#[derive(Clone, Copy)]
 struct CpuPanelLayout {
     graph_w: usize,
     panel_w: usize,
@@ -895,7 +896,7 @@ fn npu_line(st: &State, s: &mut Screen, g: Reg, lw: usize, target: HoverTarget, 
         graphs.add(g.r.x + x + 1, g.r.y, 5, 1, kind);
         if let Some(col) = st.hover_col(kind, 5) {
             graph::draw_crosshair(s, g.r.x + x + 1, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
-            draw_gpu_util_spark_hover(st, cx, s, target, 5, col, "NPU", &src, hits, Some(graphs));
+            draw_gpu_util_spark_hover(SparkHoverCtx { st, cx, s, target, w: 5, col, hits, graphs: Some(graphs) }, "NPU", &src);
         }
         x += 6;
     }

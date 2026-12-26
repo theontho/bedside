@@ -186,15 +186,17 @@ pub fn parse_mdstat(text: &str) -> Vec<MdArray> {
             cur = Some(MdArray { name, level, total: 0, active: 0, degraded: 0, state_name, state });
             continue;
         }
-        let Some(arr) = cur.as_mut() else { continue };
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            out.push(cur.take().unwrap());
-            if out.len() >= MAX_ITEMS {
-                return out;
+            if let Some(arr) = cur.take() {
+                out.push(arr);
+                if out.len() >= MAX_ITEMS {
+                    return out;
+                }
             }
             continue;
         }
+        let Some(arr) = cur.as_mut() else { continue };
         // Look for `[N/M]` and `[UU_]` tokens on the status line.
         for tok in trimmed.split_ascii_whitespace() {
             if let Some(inner) = tok.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {

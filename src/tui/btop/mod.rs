@@ -354,7 +354,7 @@ fn power_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, pw: &Power, hits: &m
         graphs.add(in_.r.x, in_.r.y + y, in_.r.w, gh, GraphKind::Power);
         if let Some(col) = st.hover_col(GraphKind::Power, in_.r.w) {
             graph::draw_crosshair(s, in_.r.x, in_.r.y + y, gh, col, cx.th.hi_fg, cx.o.graph_symbol);
-            draw_power_hover(st, cx, s, r, in_.r.w, col, &src, hits, graphs);
+            draw_power_hover(&mut HoverCtx { st, cx, s, r, w: in_.r.w, col, hits, graphs }, &src);
         }
         y += gh;
     }

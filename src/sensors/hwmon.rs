@@ -790,3 +790,78 @@ impl BatteryFile {
         Self::find_at(POWER_SUPPLY)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qcom_thermal_and_chip_group_classification() {
+        assert!(is_qcom_cpu_thermal("cpu_0_0_0_thermal"));
+        assert!(is_qcom_cpu_thermal("cpu-1-3-0-thermal"));
+        assert!(is_qcom_cpu_thermal("cpuss0_thermal"));
+        assert!(is_qcom_cpu_thermal("cpu0_0_thermal"));
+        assert!(!is_qcom_cpu_thermal("cpu_thermal"));
+        assert!(!is_qcom_cpu_thermal("gpu_0_0_thermal"));
+
+        assert_eq!(parse_qcom_cpu_core_sensor_idx("cpu-1-3-2-thermal"), Some((1, 3, Some(2))));
+        assert_eq!(parse_qcom_cpu_core_sensor_idx("cpu_0_5_thermal"), Some((0, 5, None)));
+        assert_eq!(parse_qcom_cpu_core_sensor_idx("cpu-0-1-2-3-thermal"), None);
+        assert_eq!(parse_qcom_cpu_core_sensor("cpu_2_4_0_thermal"), Some((2, 4)));
+
+        assert!(is_qcom_gpu_thermal("gpu_thermal"));
+        assert!(is_qcom_gpu_thermal("gpu-3-2-thermal"));
+        assert!(is_qcom_gpu_thermal("gpuss-0-thermal"));
+        assert!(!is_qcom_gpu_thermal("amdgpu"));
+
+        assert!(is_qcom_npu_thermal("nsphvx_0_thermal"));
+        assert!(is_qcom_npu_thermal("nsphmx-1-thermal"));
+        assert!(is_qcom_npu_thermal("cdsp_0_thermal"));
+        assert!(is_qcom_npu_thermal("nsp-thermal"));
+        assert!(!is_qcom_npu_thermal("cpu_0_0_thermal"));
+
+        assert_eq!(chip_group("k10temp"), "cpu");
+        assert_eq!(chip_group("cpu-1-2-0-thermal"), "cpu");
+        assert_eq!(chip_group("amdgpu"), "gpu");
+        assert_eq!(chip_group("gpuss_0_thermal"), "gpu");
+        assert_eq!(chip_group("nsphvx_0_thermal"), "npu");
+        assert_eq!(chip_group("nvme"), "drives");
+        assert_eq!(chip_group("spd5118"), "memory");
+        assert_eq!(chip_group("ddr_0_thermal"), "memory");
+        assert_eq!(chip_group("qcom_battmgr_bat"), "battery");
+        assert_eq!(chip_group("BAT0"), "battery");
+        assert_eq!(chip_group("qmx_0_thermal"), "soc");
+        assert_eq!(chip_group("nct6798"), "board");
+        assert_eq!(chip_group("iwlwifi_1"), "board");
+        assert_eq!(chip_group("unknown_sensor"), "other");
+    }
+
+    #[test]
+    fn battery_file_find_at_skips_device_scope_and_picks_system_battery() {
+        let root = crate::store::TmpDir::new("hwmon-batt-find");
+        // Peripheral Bluetooth mouse battery (sorted alphabetically first) must be skipped.
+        let dev = root.0.join("BAT0_mouse");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("type"), "Battery\n").unwrap();
+        std::fs::write(dev.join("scope"), "Device\n").unwrap();
+        std::fs::write(dev.join("uevent"), "POWER_SUPPLY_CAPACITY=42\nPOWER_SUPPLY_STATUS=Discharging\n").unwrap();
+
+        // AC supply must be skipped.
+        let ac = root.0.join("ACAD");
+        std::fs::create_dir_all(&ac).unwrap();
+        std::fs::write(ac.join("type"), "Mains\n").unwrap();
+        std::fs::write(ac.join("uevent"), "POWER_SUPPLY_ONLINE=1\n").unwrap();
+
+        // System laptop battery should be selected.
+        let sys_bat = root.0.join("qcom-battmgr-bat");
+        std::fs::create_dir_all(&sys_bat).unwrap();
+        std::fs::write(sys_bat.join("type"), "Battery\n").unwrap();
+        std::fs::write(sys_bat.join("scope"), "System\n").unwrap();
+        std::fs::write(sys_bat.join("uevent"), "POWER_SUPPLY_CAPACITY=87\nPOWER_SUPPLY_STATUS=Charging\n").unwrap();
+
+        let (bf, b) = BatteryFile::find_at(root.0.to_str().unwrap()).expect("system battery");
+        assert_eq!(b.pct, Some(87.0));
+        assert_eq!(b.state, "charging");
+        assert_eq!(bf.read().and_then(|x| x.pct), Some(87.0));
+    }
+}

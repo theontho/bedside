@@ -170,7 +170,7 @@ impl Input {
     /// The retention the time pass applies to the settings in use
     /// ([`time_retention`]).
     pub fn current_time(&self) -> [i64; 3] {
-        time_retention(&self.current().retention, &self.marks.retention, self.usage[3].budget)
+        time_retention(&self.current().retention, self.marks.retention, self.usage[3].budget)
     }
 
     /// Measured here: the files under `data_dir`, its filesystem, and the
@@ -352,7 +352,7 @@ impl Resolved {
 /// The retention the time pass deletes by: a retention of the planner's
 /// under a total is the tier's ceiling (the total decides, by the budget
 /// rule, weighing each tier by `retention`); others are as set.
-pub fn time_retention(retention: &[i64; 3], auto: &[bool; 3], total: Option<u64>) -> [i64; 3] {
+pub fn time_retention(retention: &[i64; 3], auto: [bool; 3], total: Option<u64>) -> [i64; 3] {
     std::array::from_fn(|c| if auto[c] && total.is_some() { retention[c].max(CEILING_DAYS[c] * DAY) } else { retention[c] })
 }
 

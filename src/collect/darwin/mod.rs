@@ -508,7 +508,7 @@ pub struct SmcKeyData {
 
 const _: () = assert!(std::mem::size_of::<SmcKeyData>() == 80, "SMCKeyData_t must be 80 bytes");
 
-pub const fn fourcc(k: &[u8; 4]) -> u32 {
+pub const fn fourcc(k: [u8; 4]) -> u32 {
     (k[0] as u32) << 24 | (k[1] as u32) << 16 | (k[2] as u32) << 8 | k[3] as u32
 }
 
@@ -581,7 +581,7 @@ impl Smc {
 
     /// Number of keys ('#KEY', big-endian ui32).
     pub fn key_count(&self) -> u32 {
-        let k = fourcc(b"#KEY");
+        let k = fourcc(*b"#KEY");
         let Some(b) = self.key_info(k).and_then(|inf| self.read_bytes(k, inf)) else { return 0 };
         u32::from_be_bytes([b[0], b[1], b[2], b[3]])
     }
@@ -598,33 +598,33 @@ impl Smc {
         if !Smc::numeric_type(info) {
             return None;
         }
-        if info[1] == fourcc(b"flt ") {
+        if info[1] == fourcc(*b"flt ") {
             return self.read_float(key, info).map(f64::from);
         }
         let b = self.read_bytes(key, info)?;
         match info[1] {
-            t if t == fourcc(b"sp78") => Some(i16::from_be_bytes([b[0], b[1]]) as f64 / 256.0),
-            t if t == fourcc(b"fpe2") => Some(u16::from_be_bytes([b[0], b[1]]) as f64 / 4.0),
-            t if t == fourcc(b"ui8 ") => Some(b[0] as f64),
-            t if t == fourcc(b"ui16") => Some(u16::from_be_bytes([b[0], b[1]]) as f64),
-            t if t == fourcc(b"ui32") => Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64),
+            t if t == fourcc(*b"sp78") => Some(i16::from_be_bytes([b[0], b[1]]) as f64 / 256.0),
+            t if t == fourcc(*b"fpe2") => Some(u16::from_be_bytes([b[0], b[1]]) as f64 / 4.0),
+            t if t == fourcc(*b"ui8 ") => Some(b[0] as f64),
+            t if t == fourcc(*b"ui16") => Some(u16::from_be_bytes([b[0], b[1]]) as f64),
+            t if t == fourcc(*b"ui32") => Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64),
             _ => None,
         }
     }
 
     pub fn numeric_type(info: [u32; 2]) -> bool {
         match info[1] {
-            t if t == fourcc(b"flt ") => info[0] == 4,
-            t if t == fourcc(b"sp78") || t == fourcc(b"fpe2") || t == fourcc(b"ui16") => info[0] == 2,
-            t if t == fourcc(b"ui8 ") => info[0] == 1,
-            t if t == fourcc(b"ui32") => info[0] == 4,
+            t if t == fourcc(*b"flt ") => info[0] == 4,
+            t if t == fourcc(*b"sp78") || t == fourcc(*b"fpe2") || t == fourcc(*b"ui16") => info[0] == 2,
+            t if t == fourcc(*b"ui8 ") => info[0] == 1,
+            t if t == fourcc(*b"ui32") => info[0] == 4,
             _ => false,
         }
     }
 
     /// Read a 'flt ' key (little-endian f32). `info` comes from key_info.
     pub fn read_float(&self, key: u32, info: [u32; 2]) -> Option<f32> {
-        if info[0] != 4 || info[1] != fourcc(b"flt ") {
+        if info[0] != 4 || info[1] != fourcc(*b"flt ") {
             return None;
         }
         let b = self.read_bytes(key, info)?;

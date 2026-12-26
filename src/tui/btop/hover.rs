@@ -338,25 +338,36 @@ pub(super) fn fmt_pct_opt(v: Option<f64>) -> crate::tui::SBuf<8> {
     }
 }
 
+/// Shared drawing context for box-border hover readouts.
+pub(super) struct HoverCtx<'a> {
+    pub st: &'a State<'a>,
+    pub cx: &'a Ctx<'a>,
+    pub s: &'a mut Screen,
+    pub r: Rect,
+    pub w: usize,
+    pub col: usize,
+    pub hits: &'a mut Hits,
+    pub graphs: &'a GraphZones,
+}
+
+/// Shared drawing context for sparkline hover readouts targeting a border or row.
+pub(super) struct SparkHoverCtx<'a> {
+    pub st: &'a State<'a>,
+    pub cx: &'a Ctx<'a>,
+    pub s: &'a mut Screen,
+    pub target: HoverTarget,
+    pub w: usize,
+    pub col: usize,
+    pub hits: Option<&'a mut Hits>,
+    pub graphs: Option<&'a GraphZones>,
+}
+
 /// Draw the hover readout for the CPU (or CPU/GPU split) graph.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_cpu_hover(
-    st: &State,
-    cx: &Ctx,
-    s: &mut Screen,
-    r: Rect,
-    w: usize,
-    col: usize,
-    up_lbl: &str,
-    up_src: &dyn Src,
-    dn: Option<(&str, &dyn Src)>,
-    bottom_left_keep: usize,
-    hits: &mut Hits,
-    graphs: &GraphZones,
-) {
+pub(super) fn draw_cpu_hover(hc: &mut HoverCtx<'_>, up_lbl: &str, up_src: &dyn Src, dn: Option<(&str, &dyn Src)>, bottom_left_keep: usize) {
+    let (st, cx) = (hc.st, hc.cx);
     let (n, idx) = match dn {
-        Some((_, dn_src)) => col_sample_idx(&[up_src, dn_src], w, col, cx.o.graph_symbol),
-        None => col_sample_idx(&[up_src], w, col, cx.o.graph_symbol),
+        Some((_, dn_src)) => col_sample_idx(&[up_src, dn_src], hc.w, hc.col, cx.o.graph_symbol),
+        None => col_sample_idx(&[up_src], hc.w, hc.col, cx.o.graph_symbol),
     };
     let z_bucket = match dn {
         Some((_, dn_src)) => zoom_bucket_at(st, &[up_src, dn_src], n, idx),
@@ -380,29 +391,18 @@ pub(super) fn draw_cpu_hover(
         let mid: [Seg; 7] =
             [(&t_comp, cx.title_st()), (" · ", cx.gtext()), (&up_tag, PLAIN), (&up_s, up_st), (" · ", cx.gtext()), (&dn_tag, PLAIN), (&dn_s, dn_st)];
         let comp: [Seg; 6] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), (&up_tag, PLAIN), (&up_s, up_st), (" ", cx.gtext()), (&dn_s, dn_st)];
-        draw_hover_tag(cx, s, r, th.cpu_box, &[&full, &mid, &comp], bottom_left_keep, 9, Some(hits), Some(graphs));
+        draw_hover_tag(cx, hc.s, hc.r, th.cpu_box, &[&full, &mid, &comp], bottom_left_keep, 9, Some(hc.hits), Some(hc.graphs));
     } else {
         let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), (&up_tag, PLAIN), (&up_s, up_st)];
         let comp: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), (&up_s, up_st)];
-        draw_hover_tag(cx, s, r, th.cpu_box, &[&full, &comp], bottom_left_keep, 9, Some(hits), Some(graphs));
+        draw_hover_tag(cx, hc.s, hc.r, th.cpu_box, &[&full, &comp], bottom_left_keep, 9, Some(hc.hits), Some(hc.graphs));
     }
 }
 
 /// Draw the hover readout for a dedicated GPU box graph.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_gpu_hover(
-    st: &State,
-    cx: &Ctx,
-    s: &mut Screen,
-    r: Rect,
-    w: usize,
-    col: usize,
-    label: &str,
-    src: &dyn Src,
-    hits: &mut Hits,
-    graphs: &GraphZones,
-) {
-    let (n, idx) = col_sample_idx(&[src], w, col, cx.o.graph_symbol);
+pub(super) fn draw_gpu_hover(hc: &mut HoverCtx<'_>, label: &str, src: &dyn Src) {
+    let (st, cx) = (hc.st, hc.cx);
+    let (n, idx) = col_sample_idx(&[src], hc.w, hc.col, cx.o.graph_symbol);
     let z_bucket = zoom_bucket_at(st, &[src], n, idx);
     let t_full = sample_time_label(st, cx, n, idx, z_bucket, false);
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
@@ -411,25 +411,14 @@ pub(super) fn draw_gpu_hover(
     let lbl = sf!(16, "{label} ");
     let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&vs, cx.pct_style(v))];
     let comp: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), (&vs, cx.pct_style(v))];
-    draw_hover_tag(cx, s, r, cx.th.cpu_box, &[&full, &comp], 0, 8, Some(hits), Some(graphs));
+    draw_hover_tag(cx, hc.s, hc.r, cx.th.cpu_box, &[&full, &comp], 0, 8, Some(hc.hits), Some(hc.graphs));
 }
 
 /// Draw the hover readout for the stacked Memory graph.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_mem_stacked_hover(
-    st: &State,
-    cx: &Ctx,
-    s: &mut Screen,
-    r: Rect,
-    w: usize,
-    col: usize,
-    srcs: [&dyn Src; 4],
-    total: f64,
-    hits: &mut Hits,
-    graphs: &GraphZones,
-) {
+pub(super) fn draw_mem_stacked_hover(hc: &mut HoverCtx<'_>, srcs: [&dyn Src; 4], total: f64) {
+    let (st, cx) = (hc.st, hc.cx);
     let fallback_ram = pick(st, &st.h_ram, &st.z.ram[..st.z.n]);
-    let (n, idx) = col_sample_idx(&[srcs[0], srcs[1], srcs[2], srcs[3], &fallback_ram], w, col, cx.o.graph_symbol);
+    let (n, idx) = col_sample_idx(&[srcs[0], srcs[1], srcs[2], srcs[3], &fallback_ram], hc.w, hc.col, cx.o.graph_symbol);
     let z_bucket = zoom_bucket_sum(st, &srcs, &fallback_ram, n, idx);
     let t_full = sample_time_label(st, cx, n, idx, z_bucket, false);
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
@@ -463,11 +452,11 @@ pub(super) fn draw_mem_stacked_hover(
                 (&cache_s, PLAIN),
             ];
             let comp: [Seg; 4] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), ("used ", st_(inks[0])), (&comp_used, PLAIN)];
-            draw_hover_tag(cx, s, r, cx.th.mem_box, &[&full, &mid, &comp], 0, 8, Some(hits), Some(graphs));
+            draw_hover_tag(cx, hc.s, hc.r, cx.th.mem_box, &[&full, &mid, &comp], 0, 8, Some(hc.hits), Some(hc.graphs));
         } else {
             let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), ("used ", st_(inks[0])), (&used_s, PLAIN)];
             let comp: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), (&comp_used, PLAIN)];
-            draw_hover_tag(cx, s, r, cx.th.mem_box, &[&full, &comp], 0, 8, Some(hits), Some(graphs));
+            draw_hover_tag(cx, hc.s, hc.r, cx.th.mem_box, &[&full, &comp], 0, 8, Some(hc.hits), Some(hc.graphs));
         }
     } else if let Some(ram_pct) = read_src(&fallback_ram, n, idx, z_bucket) {
         let used_mib = total * ram_pct / 100.0;
@@ -475,30 +464,18 @@ pub(super) fn draw_mem_stacked_hover(
         let comp_s = sf!(16, "{ram_pct:.0}%");
         let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), ("used ", st_(inks[0])), (&used_s, PLAIN)];
         let comp: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), (&comp_s, cx.pct_style(Some(ram_pct)))];
-        draw_hover_tag(cx, s, r, cx.th.mem_box, &[&full, &comp], 0, 8, Some(hits), Some(graphs));
+        draw_hover_tag(cx, hc.s, hc.r, cx.th.mem_box, &[&full, &comp], 0, 8, Some(hc.hits), Some(hc.graphs));
     } else {
         let full: [Seg; 3] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), ("-", cx.inactive())];
         let comp: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), ("-", cx.inactive())];
-        draw_hover_tag(cx, s, r, cx.th.mem_box, &[&full, &comp], 0, 8, Some(hits), Some(graphs));
+        draw_hover_tag(cx, hc.s, hc.r, cx.th.mem_box, &[&full, &comp], 0, 8, Some(hc.hits), Some(hc.graphs));
     }
 }
 
 /// Draw the hover readout for a single split memory graph (`mem_graphs = "split"`).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_mem_split_hover(
-    st: &State,
-    cx: &Ctx,
-    s: &mut Screen,
-    r: Rect,
-    w: usize,
-    col: usize,
-    label: &str,
-    src: &dyn Src,
-    total: f64,
-    hits: &mut Hits,
-    graphs: &GraphZones,
-) {
-    let (n, idx) = col_sample_idx(&[src], w, col, cx.o.graph_symbol);
+pub(super) fn draw_mem_split_hover(hc: &mut HoverCtx<'_>, label: &str, src: &dyn Src, total: f64) {
+    let (st, cx) = (hc.st, hc.cx);
+    let (n, idx) = col_sample_idx(&[src], hc.w, hc.col, cx.o.graph_symbol);
     let z_bucket = zoom_bucket_at(st, &[src], n, idx);
     let t_full = sample_time_label(st, cx, n, idx, z_bucket, false);
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
@@ -510,29 +487,18 @@ pub(super) fn draw_mem_split_hover(
         let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&vs, cx.pct_style(Some(pct)))];
         let mid: [Seg; 4] = [(&t_comp, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&vs, cx.pct_style(Some(pct)))];
         let comp: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), (&vc, PLAIN)];
-        draw_hover_tag(cx, s, r, cx.th.mem_box, &[&full, &mid, &comp], 0, 8, Some(hits), Some(graphs));
+        draw_hover_tag(cx, hc.s, hc.r, cx.th.mem_box, &[&full, &mid, &comp], 0, 8, Some(hc.hits), Some(hc.graphs));
     } else {
         let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), ("-", cx.inactive())];
         let comp: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), ("-", cx.inactive())];
-        draw_hover_tag(cx, s, r, cx.th.mem_box, &[&full, &comp], 0, 8, Some(hits), Some(graphs));
+        draw_hover_tag(cx, hc.s, hc.r, cx.th.mem_box, &[&full, &comp], 0, 8, Some(hc.hits), Some(hc.graphs));
     }
 }
 
 /// Draw the hover readout for the Memory pressure / PSI stall timeline graph.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_mem_press_hover(
-    st: &State,
-    cx: &Ctx,
-    s: &mut Screen,
-    r: Rect,
-    w: usize,
-    col: usize,
-    label: &str,
-    src: &dyn Src,
-    hits: &mut Hits,
-    graphs: &GraphZones,
-) {
-    let (n, idx) = col_sample_idx(&[src], w, col, cx.o.graph_symbol);
+pub(super) fn draw_mem_press_hover(hc: &mut HoverCtx<'_>, label: &str, src: &dyn Src) {
+    let (st, cx) = (hc.st, hc.cx);
+    let (n, idx) = col_sample_idx(&[src], hc.w, hc.col, cx.o.graph_symbol);
     let z_bucket = zoom_bucket_at(st, &[src], n, idx);
     let t_full = sample_time_label(st, cx, n, idx, z_bucket, false);
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
@@ -541,24 +507,13 @@ pub(super) fn draw_mem_press_hover(
     let lbl = sf!(24, "{label} ");
     let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&vs, cx.pct_style(v))];
     let comp: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), (&vs, cx.pct_style(v))];
-    draw_hover_tag(cx, s, r, cx.th.mem_box, &[&full, &comp], 0, 8, Some(hits), Some(graphs));
+    draw_hover_tag(cx, hc.s, hc.r, cx.th.mem_box, &[&full, &comp], 0, 8, Some(hc.hits), Some(hc.graphs));
 }
 
 /// Draw the hover readout for the Network mirrored download/upload graph.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_net_hover(
-    st: &State,
-    cx: &Ctx,
-    s: &mut Screen,
-    r: Rect,
-    w: usize,
-    col: usize,
-    rx_src: &dyn Src,
-    tx_src: &dyn Src,
-    hits: &mut Hits,
-    graphs: &GraphZones,
-) {
-    let (n, idx) = col_sample_idx(&[rx_src, tx_src], w, col, cx.o.graph_symbol);
+pub(super) fn draw_net_hover(hc: &mut HoverCtx<'_>, rx_src: &dyn Src, tx_src: &dyn Src) {
+    let (st, cx) = (hc.st, hc.cx);
+    let (n, idx) = col_sample_idx(&[rx_src, tx_src], hc.w, hc.col, cx.o.graph_symbol);
     let z_bucket = zoom_bucket_at(st, &[rx_src, tx_src], n, idx);
     let t_full = sample_time_label(st, cx, n, idx, z_bucket, false);
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
@@ -573,26 +528,13 @@ pub(super) fn draw_net_hover(
     let full: [Seg; 7] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), ("▼", dn_st), (&rx_s, PLAIN), (" ", cx.gtext()), ("▲", up_st), (&tx_s, PLAIN)];
     let mid: [Seg; 7] = [(&t_comp, cx.title_st()), (" · ", cx.gtext()), ("▼", dn_st), (&rx_s, PLAIN), (" ", cx.gtext()), ("▲", up_st), (&tx_s, PLAIN)];
     let comp: [Seg; 7] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), ("▼", dn_st), (&rx_c, PLAIN), (" ", cx.gtext()), ("▲", up_st), (&tx_c, PLAIN)];
-    draw_hover_tag(cx, s, r, cx.th.net_box, &[&full, &mid, &comp], 0, 8, Some(hits), Some(graphs));
+    draw_hover_tag(cx, hc.s, hc.r, cx.th.net_box, &[&full, &mid, &comp], 0, 8, Some(hc.hits), Some(hc.graphs));
 }
 
 /// Draw the hover readout for the Disks mirrored Read/Write graph (`I` mode).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_disk_io_hover(
-    st: &State,
-    cx: &Ctx,
-    s: &mut Screen,
-    r: Rect,
-    w: usize,
-    col: usize,
-    label: &str,
-    rd_src: &dyn Src,
-    wr_src: &dyn Src,
-    util_src: &dyn Src,
-    hits: &mut Hits,
-    graphs: &GraphZones,
-) {
-    let (n, idx) = col_sample_idx(&[rd_src, wr_src, util_src], w, col, cx.o.graph_symbol);
+pub(super) fn draw_disk_io_hover(hc: &mut HoverCtx<'_>, label: &str, rd_src: &dyn Src, wr_src: &dyn Src, util_src: &dyn Src) {
+    let (st, cx) = (hc.st, hc.cx);
+    let (n, idx) = col_sample_idx(&[rd_src, wr_src, util_src], hc.w, hc.col, cx.o.graph_symbol);
     let z_bucket = zoom_bucket_at(st, &[rd_src, wr_src, util_src], n, idx);
     let t_full = sample_time_label(st, cx, n, idx, z_bucket, false);
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
@@ -621,26 +563,13 @@ pub(super) fn draw_disk_io_hover(
     let mid: [Seg; 8] =
         [(&t_comp, cx.title_st()), (" · ", cx.gtext()), (&lbl, cx.title_st()), ("▲", r_st), (&rd_s, PLAIN), (" ", cx.gtext()), ("▼", w_st), (&wr_s, PLAIN)];
     let comp: [Seg; 7] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), ("▲", r_st), (&rd_c, PLAIN), (" ", cx.gtext()), ("▼", w_st), (&wr_c, PLAIN)];
-    draw_hover_tag(cx, s, r, cx.th.mem_box, &[&full, &mid, &comp], 0, 10, Some(hits), Some(graphs));
+    draw_hover_tag(cx, hc.s, hc.r, cx.th.mem_box, &[&full, &mid, &comp], 0, 10, Some(hc.hits), Some(hc.graphs));
 }
 
 /// Draw the hover readout for a Disks `IO%` sparkline (default mode).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_disk_util_hover(
-    st: &State,
-    cx: &Ctx,
-    s: &mut Screen,
-    r: Rect,
-    w: usize,
-    col: usize,
-    label: &str,
-    util_src: &dyn Src,
-    rd_src: Option<&dyn Src>,
-    wr_src: Option<&dyn Src>,
-    hits: &mut Hits,
-    graphs: &GraphZones,
-) {
-    let (n, idx) = col_sample_idx(&[util_src], w, col, cx.o.graph_symbol);
+pub(super) fn draw_disk_util_hover(hc: &mut HoverCtx<'_>, label: &str, util_src: &dyn Src, rd_src: Option<&dyn Src>, wr_src: Option<&dyn Src>) {
+    let (st, cx) = (hc.st, hc.cx);
+    let (n, idx) = col_sample_idx(&[util_src], hc.w, hc.col, cx.o.graph_symbol);
     let z_bucket = zoom_bucket_at(st, &[util_src], n, idx);
     let t_full = sample_time_label(st, cx, n, idx, z_bucket, false);
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
@@ -667,11 +596,11 @@ pub(super) fn draw_disk_util_hover(
         ];
         let mid: [Seg; 4] = [(&t_comp, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&us, cx.pct_style(u))];
         let comp: [Seg; 4] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), ("IO ", PLAIN), (&us, cx.pct_style(u))];
-        draw_hover_tag(cx, s, r, cx.th.mem_box, &[&full, &mid, &comp], 0, 10, Some(hits), Some(graphs));
+        draw_hover_tag(cx, hc.s, hc.r, cx.th.mem_box, &[&full, &mid, &comp], 0, 10, Some(hc.hits), Some(hc.graphs));
     } else {
         let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&us, cx.pct_style(u))];
         let comp: [Seg; 4] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), ("IO ", PLAIN), (&us, cx.pct_style(u))];
-        draw_hover_tag(cx, s, r, cx.th.mem_box, &[&full, &comp], 0, 10, Some(hits), Some(graphs));
+        draw_hover_tag(cx, hc.s, hc.r, cx.th.mem_box, &[&full, &comp], 0, 10, Some(hc.hits), Some(hc.graphs));
     }
 }
 
@@ -680,9 +609,9 @@ pub(super) fn draw_disk_util_hover(
 /// In zoomed mode, selects the exact underlying bucket `k` that produced the
 /// displayed peak total and reads every power component from that same bucket
 /// so the breakdown is always physically consistent with the total.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_power_hover(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, w: usize, col: usize, total_src: &dyn Src, hits: &mut Hits, graphs: &GraphZones) {
-    let (n, idx) = col_sample_idx(&[total_src], w, col, cx.o.graph_symbol);
+pub(super) fn draw_power_hover(hc: &mut HoverCtx<'_>, total_src: &dyn Src) {
+    let (st, cx) = (hc.st, hc.cx);
+    let (n, idx) = col_sample_idx(&[total_src], hc.w, hc.col, cx.o.graph_symbol);
     let z_bucket = zoom_bucket_at(st, &[total_src], n, idx);
     let t_full = sample_time_label(st, cx, n, idx, z_bucket, false);
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
@@ -713,29 +642,18 @@ pub(super) fn draw_power_hover(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, w:
         let full: [Seg; 6] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), ("↯", cx.warn_st()), (&tot_s, BOLD), (" · ", cx.gtext()), (&parts_buf, PLAIN)];
         let mid: [Seg; 6] = [(&t_comp, cx.title_st()), (" · ", cx.gtext()), ("↯", cx.warn_st()), (&tot_s, BOLD), (" · ", cx.gtext()), (&parts_buf, PLAIN)];
         let comp: [Seg; 4] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), ("↯", cx.warn_st()), (&tot_s, BOLD)];
-        draw_hover_tag(cx, s, r, pcol, &[&full, &mid, &comp], 0, 10, Some(hits), Some(graphs));
+        draw_hover_tag(cx, hc.s, hc.r, pcol, &[&full, &mid, &comp], 0, 10, Some(hc.hits), Some(hc.graphs));
     } else {
         let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), ("↯", cx.warn_st()), (&tot_s, BOLD)];
         let comp: [Seg; 4] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), ("↯", cx.warn_st()), (&tot_s, BOLD)];
-        draw_hover_tag(cx, s, r, pcol, &[&full, &comp], 0, 10, Some(hits), Some(graphs));
+        draw_hover_tag(cx, hc.s, hc.r, pcol, &[&full, &comp], 0, 10, Some(hc.hits), Some(hc.graphs));
     }
 }
 
 /// Draw the hover readout for a temperature sparkline (`t.cpu`, `t.c.{i}`, or `{gpu}.t`).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_temp_spark_hover(
-    st: &State,
-    cx: &Ctx,
-    s: &mut Screen,
-    target: HoverTarget,
-    w: usize,
-    col: usize,
-    label: &str,
-    src: &dyn Src,
-    hits: Option<&mut Hits>,
-    graphs: Option<&GraphZones>,
-) {
-    let (n, idx) = col_sample_idx(&[src], w, col, cx.o.graph_symbol);
+pub(super) fn draw_temp_spark_hover(hc: SparkHoverCtx<'_>, label: &str, src: &dyn Src) {
+    let (st, cx) = (hc.st, hc.cx);
+    let (n, idx) = col_sample_idx(&[src], hc.w, hc.col, cx.o.graph_symbol);
     let z_bucket = zoom_bucket_at(st, &[src], n, idx);
     let t_full = sample_time_label(st, cx, n, idx, z_bucket, false);
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
@@ -748,27 +666,14 @@ pub(super) fn draw_temp_spark_hover(
     let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&vs, vst)];
     let mid: [Seg; 4] = [(&t_comp, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&vs, vst)];
     let comp: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), (&vs, vst)];
-    draw_hover_at(cx, s, target, &[&full, &mid, &comp], hits, graphs);
+    draw_hover_at(cx, hc.s, hc.target, &[&full, &mid, &comp], hc.hits, hc.graphs);
 }
 
 /// Draw the hover readout for a per-core CPU% sparkline (`c.{core_i}`), also showing
 /// that core's temperature at the same sample when tracked.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_core_cpu_hover(
-    st: &State,
-    cx: &Ctx,
-    s: &mut Screen,
-    r: Rect,
-    w: usize,
-    col: usize,
-    core_lbl: &str,
-    src: &dyn Src,
-    temp_src: Option<&dyn Src>,
-    bottom_left_keep: usize,
-    hits: &mut Hits,
-    graphs: &GraphZones,
-) {
-    let (n, idx) = col_sample_idx(&[src], w, col, cx.o.graph_symbol);
+pub(super) fn draw_core_cpu_hover(hc: &mut HoverCtx<'_>, core_lbl: &str, src: &dyn Src, temp_src: Option<&dyn Src>, bottom_left_keep: usize) {
+    let (st, cx) = (hc.st, hc.cx);
+    let (n, idx) = col_sample_idx(&[src], hc.w, hc.col, cx.o.graph_symbol);
     let z_bucket = zoom_bucket_at(st, &[src], n, idx);
     let t_full = sample_time_label(st, cx, n, idx, z_bucket, false);
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
@@ -781,30 +686,19 @@ pub(super) fn draw_core_cpu_hover(
         let full: [Seg; 6] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&vs, cx.pct_style(v)), (" · ", cx.gtext()), (&ts, tst)];
         let mid: [Seg; 6] = [(&t_comp, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&vs, cx.pct_style(v)), (" · ", cx.gtext()), (&ts, tst)];
         let comp: [Seg; 4] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), (&lbl, PLAIN), (&vs, cx.pct_style(v))];
-        draw_hover_tag(cx, s, r, cx.th.cpu_box, &[&full, &mid, &comp], bottom_left_keep, 9, Some(hits), Some(graphs));
+        draw_hover_tag(cx, hc.s, hc.r, cx.th.cpu_box, &[&full, &mid, &comp], bottom_left_keep, 9, Some(hc.hits), Some(hc.graphs));
     } else {
         let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&vs, cx.pct_style(v))];
         let comp: [Seg; 4] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), (&lbl, PLAIN), (&vs, cx.pct_style(v))];
         let tiny: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), (&vs, cx.pct_style(v))];
-        draw_hover_tag(cx, s, r, cx.th.cpu_box, &[&full, &comp, &tiny], bottom_left_keep, 9, Some(hits), Some(graphs));
+        draw_hover_tag(cx, hc.s, hc.r, cx.th.cpu_box, &[&full, &comp, &tiny], bottom_left_keep, 9, Some(hc.hits), Some(hc.graphs));
     }
 }
 
 /// Draw the hover readout for a GPU row utilization sparkline (`gpu_line`).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_gpu_util_spark_hover(
-    st: &State,
-    cx: &Ctx,
-    s: &mut Screen,
-    target: HoverTarget,
-    w: usize,
-    col: usize,
-    label: &str,
-    src: &dyn Src,
-    hits: Option<&mut Hits>,
-    graphs: Option<&GraphZones>,
-) {
-    let (n, idx) = col_sample_idx(&[src], w, col, cx.o.graph_symbol);
+pub(super) fn draw_gpu_util_spark_hover(hc: SparkHoverCtx<'_>, label: &str, src: &dyn Src) {
+    let (st, cx) = (hc.st, hc.cx);
+    let (n, idx) = col_sample_idx(&[src], hc.w, hc.col, cx.o.graph_symbol);
     let z_bucket = zoom_bucket_at(st, &[src], n, idx);
     let t_full = sample_time_label(st, cx, n, idx, z_bucket, false);
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
@@ -814,26 +708,13 @@ pub(super) fn draw_gpu_util_spark_hover(
     let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&vs, cx.pct_style(v))];
     let mid: [Seg; 4] = [(&t_comp, cx.title_st()), (" · ", cx.gtext()), (&lbl, PLAIN), (&vs, cx.pct_style(v))];
     let comp: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), (&vs, cx.pct_style(v))];
-    draw_hover_at(cx, s, target, &[&full, &mid, &comp], hits, graphs);
+    draw_hover_at(cx, hc.s, hc.target, &[&full, &mid, &comp], hc.hits, hc.graphs);
 }
 
 /// Draw the hover readout for a dedicated GPU box VRAM / memory history sparkline.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_gpu_mem_hover(
-    st: &State,
-    cx: &Ctx,
-    s: &mut Screen,
-    r: Rect,
-    w: usize,
-    col: usize,
-    gpu_label: &str,
-    mem_label: &str,
-    src: &dyn Src,
-    total_mib: f64,
-    hits: &mut Hits,
-    graphs: &GraphZones,
-) {
-    let (n, idx) = col_sample_idx(&[src], w, col, cx.o.graph_symbol);
+pub(super) fn draw_gpu_mem_hover(hc: &mut HoverCtx<'_>, gpu_label: &str, mem_label: &str, src: &dyn Src, total_mib: f64) {
+    let (st, cx) = (hc.st, hc.cx);
+    let (n, idx) = col_sample_idx(&[src], hc.w, hc.col, cx.o.graph_symbol);
     let z_bucket = zoom_bucket_at(st, &[src], n, idx);
     let t_full = sample_time_label(st, cx, n, idx, z_bucket, false);
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
@@ -846,11 +727,11 @@ pub(super) fn draw_gpu_mem_hover(
         let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), (&full_lbl, PLAIN), (&vs, cx.pct_style(Some(pct)))];
         let mid: [Seg; 4] = [(&t_comp, cx.title_st()), (" · ", cx.gtext()), (&short_lbl, PLAIN), (&vs, cx.pct_style(Some(pct)))];
         let comp: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), (&vc, PLAIN)];
-        draw_hover_tag(cx, s, r, cx.th.cpu_box, &[&full, &mid, &comp], 0, 8, Some(hits), Some(graphs));
+        draw_hover_tag(cx, hc.s, hc.r, cx.th.cpu_box, &[&full, &mid, &comp], 0, 8, Some(hc.hits), Some(hc.graphs));
     } else {
         let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), (&full_lbl, PLAIN), ("-", cx.inactive())];
         let comp: [Seg; 3] = [(&t_comp, cx.title_st()), (" ", cx.gtext()), ("-", cx.inactive())];
-        draw_hover_tag(cx, s, r, cx.th.cpu_box, &[&full, &comp], 0, 8, Some(hits), Some(graphs));
+        draw_hover_tag(cx, hc.s, hc.r, cx.th.cpu_box, &[&full, &comp], 0, 8, Some(hc.hits), Some(hc.graphs));
     }
 }
 

@@ -198,7 +198,7 @@ pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
     graphs.add(mg.r.x, mg.r.y, mg.r.w, mg.r.h, GraphKind::Mem);
     if let Some(col) = st.hover_col(GraphKind::Mem, mg.r.w) {
         graph::draw_crosshair(s, mg.r.x, mg.r.y, mg.r.h, col, cx.th.hi_fg, cx.o.graph_symbol);
-        draw_mem_stacked_hover(st, cx, s, r, mg.r.w, col, [&app_s, &wired, &comp, &cache_s], total, hits, graphs);
+        draw_mem_stacked_hover(&mut HoverCtx { st, cx, s, r, w: mg.r.w, col, hits, graphs }, [&app_s, &wired, &comp, &cache_s], total);
     }
     if let Some((src, top, label)) = press
         && ph > 0
@@ -220,7 +220,7 @@ pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
         graphs.add(in_.r.x, in_.r.y + y, in_.r.w, ph, GraphKind::MemPress);
         if let Some(col) = st.hover_col(GraphKind::MemPress, in_.r.w) {
             graph::draw_crosshair(s, in_.r.x, in_.r.y + y, ph, col, cx.th.hi_fg, cx.o.graph_symbol);
-            draw_mem_press_hover(st, cx, s, r, in_.r.w, col, label, &src, hits, graphs);
+            draw_mem_press_hover(&mut HoverCtx { st, cx, s, r, w: in_.r.w, col, hits, graphs }, label, &src);
         }
     }
 }
@@ -399,7 +399,7 @@ fn mem_split(st: &State, s: &mut Screen, box_r: Rect, in_: Reg, total: f64, hits
             graphs.add(in_.r.x, in_.r.y + y + 1, in_.r.w, per - 1, kind);
             if let Some(col) = st.hover_col(kind, in_.r.w) {
                 graph::draw_crosshair(s, in_.r.x, in_.r.y + y + 1, per - 1, col, cx.th.hi_fg, cx.o.graph_symbol);
-                draw_mem_split_hover(st, cx, s, box_r, in_.r.w, col, label, &src, total, hits, graphs);
+                draw_mem_split_hover(&mut HoverCtx { st, cx, s, r: box_r, w: in_.r.w, col, hits, graphs }, label, &src, total);
             }
         } else {
             let y = 1 + i;
@@ -418,7 +418,7 @@ fn mem_split(st: &State, s: &mut Screen, box_r: Rect, in_: Reg, total: f64, hits
                 graphs.add(in_.r.x + gx, in_.r.y + y, gw, 1, kind);
                 if let Some(col) = st.hover_col(kind, gw) {
                     graph::draw_crosshair(s, in_.r.x + gx, in_.r.y + y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
-                    draw_mem_split_hover(st, cx, s, box_r, gw, col, label, &src, total, hits, graphs);
+                    draw_mem_split_hover(&mut HoverCtx { st, cx, s, r: box_r, w: gw, col, hits, graphs }, label, &src, total);
                 }
             }
             in_.text_r(s, in_.r.w, y, &val, PLAIN);

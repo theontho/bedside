@@ -1,3 +1,4 @@
+use super::super::SBuf;
 use super::*;
 
 // ---------------------------------------------------------------- drawing
@@ -167,21 +168,21 @@ pub(super) fn group_meta(f: &Fleet, order: &[usize]) -> Vec<GroupMeta> {
 
 /// Compact top-border multi-boot badge for a Fleet card, never leaking raw
 /// `machine` names at `privacy >= 1`.
-pub(super) fn card_group_badge(privacy: u8, machine: &str, meta: GroupMeta, room: usize) -> Option<String> {
+pub(super) fn card_group_badge(privacy: u8, machine: &str, meta: GroupMeta, room: usize) -> Option<SBuf<64>> {
     if meta.group_len < 2 || room < 3 {
         return None;
     }
-    let candidates: [Option<String>; 3] = if meta.vis_len >= 2 {
+    let candidates: [Option<SBuf<64>>; 3] = if meta.vis_len >= 2 {
         let (ord, tot) = (meta.vis_ord, meta.group_len.max(meta.vis_len));
         if privacy == 0 && !machine.is_empty() {
-            [Some(format!("{machine} {ord}/{tot}")), Some(format!("{ord}/{tot} OS")), Some(format!("{ord}/{tot}"))]
+            [Some(sf!(64, "{machine} {ord}/{tot}")), Some(sf!(64, "{ord}/{tot} OS")), Some(sf!(64, "{ord}/{tot}"))]
         } else {
-            [Some(format!("multi-boot {ord}/{tot}")), Some(format!("{ord}/{tot} OS")), Some(format!("{ord}/{tot}"))]
+            [Some(sf!(64, "multi-boot {ord}/{tot}")), Some(sf!(64, "{ord}/{tot} OS")), Some(sf!(64, "{ord}/{tot}"))]
         }
     } else if privacy == 0 && !machine.is_empty() {
-        [Some(format!("{machine} · {} OS", meta.group_len)), Some(machine.to_string()), Some(format!("{} OS", meta.group_len))]
+        [Some(sf!(64, "{machine} · {} OS", meta.group_len)), Some(sf!(64, "{machine}")), Some(sf!(64, "{} OS", meta.group_len))]
     } else {
-        [Some(format!("multi-boot · {} OS", meta.group_len)), Some(format!("{} OS", meta.group_len)), None]
+        [Some(sf!(64, "multi-boot · {} OS", meta.group_len)), Some(sf!(64, "{} OS", meta.group_len)), None]
     };
     candidates.into_iter().flatten().find(|c| ulen(c) <= room)
 }
@@ -320,8 +321,9 @@ pub(super) fn draw_offline_strip(f: &Fleet, folded: &[usize], cx: &Ctx, s: &mut 
 
     // Build strip items, grouping non-disconnected standby siblings that share
     // the same live sibling into one compact entry (`a, b (live on)`).
+    use std::fmt::Write as _;
     let mut consumed = vec![false; folded.len()];
-    let mut items: Vec<(usize, String)> = Vec::new();
+    let mut items: Vec<(usize, SBuf<96>)> = Vec::new();
     for (k, &hi) in folded.iter().enumerate() {
         if consumed[k] {
             continue;
@@ -329,29 +331,31 @@ pub(super) fn draw_offline_strip(f: &Fleet, folded: &[usize], cx: &Ctx, s: &mut 
         let h = &f.hosts[hi];
         if h.is_disconnected() {
             consumed[k] = true;
-            items.push((1, format!("{} (disconnected)", h.label(cx.privacy))));
+            items.push((1, sf!(96, "{} (disconnected)", h.label(cx.privacy))));
         } else if let Some(si) = f.sibling_online(hi) {
-            let mut names = vec![h.label(cx.privacy).into_owned()];
+            let mut buf = sf!(96, "{}", h.label(cx.privacy));
+            let mut cnt = 1usize;
             consumed[k] = true;
             for (j, &hj) in folded.iter().enumerate().skip(k + 1) {
                 if !consumed[j] && !f.hosts[hj].is_disconnected() && f.sibling_online(hj) == Some(si) {
                     consumed[j] = true;
-                    names.push(f.hosts[hj].label(cx.privacy).into_owned());
+                    cnt += 1;
+                    let _ = write!(buf, ", {}", f.hosts[hj].label(cx.privacy));
                 }
             }
-            let cnt = names.len();
-            items.push((cnt, format!("{} ({} on)", names.join(", "), f.hosts[si].label(cx.privacy))));
+            let _ = write!(buf, " ({} on)", f.hosts[si].label(cx.privacy));
+            items.push((cnt, buf));
         } else {
             consumed[k] = true;
-            items.push((1, h.label(cx.privacy).into_owned()));
+            items.push((1, sf!(96, "{}", h.label(cx.privacy))));
         }
     }
 
     let mut shown_hosts = 0;
     for (idx, (cnt, text)) in items.iter().enumerate() {
         let sep = if idx > 0 { " · " } else { "" };
-        let seg = format!("{sep}{text}");
-        if x + ulen(&seg) > left_room {
+        let seg_w = ulen(sep) + ulen(text);
+        if x + seg_w > left_room {
             let rem = folded.len().saturating_sub(shown_hosts);
             let tail = sf!(16, " +{rem}");
             if rem > 0 && x + ulen(&tail) <= left_room {
@@ -359,7 +363,10 @@ pub(super) fn draw_offline_strip(f: &Fleet, folded: &[usize], cx: &Ctx, s: &mut 
             }
             break;
         }
-        x += s.text(x, y, &seg, cx.gtext(), left_room.saturating_sub(x));
+        if !sep.is_empty() {
+            x += s.text(x, y, sep, cx.gtext(), left_room.saturating_sub(x));
+        }
+        x += s.text(x, y, text, cx.gtext(), left_room.saturating_sub(x));
         shown_hosts += cnt;
     }
     if let Some(ht) = hits.as_deref_mut() {

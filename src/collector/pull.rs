@@ -121,6 +121,87 @@ pub(super) fn pull_host_inner(opts: &Opts, t: &Target, stop: fn() -> bool) -> Re
     pull_connected(opts, t, &dir, &mut st, c, stop).map_err(|msg| PullErr { msg, connected: true })
 }
 
+fn pull_marks_history(sub: &mut bedside_client::Subscription, dir: &Path, host_now: i64, keep_ret: i64, p: &mut Pulled, errs: &mut Vec<String>) {
+    let floor = host_now.saturating_sub(keep_ret.max(86400));
+    let mut f = Vec::with_capacity(21);
+    crate::proto::marks::request_frame(&mut f, floor, host_now.saturating_add(60));
+    match sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).request(&f, crate::proto::resp::MARKS) {
+        Ok(raw) => {
+            p.requests += 1;
+            p.bytes = p.bytes.saturating_add(raw.len() as u64);
+            match crate::proto::marks::parse(&raw) {
+                Ok(got) => {
+                    if let Err(e) = crate::marks::merge_to_dir(dir, &got.marks, floor) {
+                        errs.push(format!("marks: {e}"));
+                    }
+                }
+                Err(e) => errs.push(format!("marks: {e}")),
+            }
+        }
+        Err(e) => errs.push(format!("marks: {e}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pull_top_procs_history(
+    sub: &mut bedside_client::Subscription,
+    dir: &Path,
+    st: &mut State,
+    host_now: i64,
+    interval: i64,
+    top_ret: i64,
+    catchup: i64,
+    stop: fn() -> bool,
+    p: &mut Pulled,
+    errs: &mut Vec<String>,
+) {
+    let floor = host_now.saturating_sub(top_ret);
+    let mut from = if st.next_top > 0 && st.next_top <= host_now.saturating_add(MAX_SKEW + 2 * interval) {
+        st.next_top.max(floor)
+    } else {
+        // Start an uninitialized cursor at the retention floor so full
+        // history is backfilled across rounds, bounded per round by catchup.
+        floor
+    };
+    let limit = from.saturating_add(catchup).min(host_now);
+    let top_dir = dir.join(crate::top_procs::DIR);
+    // Pull in 4 h windows: at the minimum supported `[top_procs] every = "10s"`,
+    // 4 h is at most 1,440 snapshots, safely below MAX_SNAPSHOTS (2,048) with
+    // zero downsampling loss.
+    const TOP_SPAN: i64 = 4 * 3600;
+    while from < limit && !stop() {
+        let to = from.saturating_add(TOP_SPAN).min(limit);
+        let mut f = Vec::with_capacity(21);
+        crate::proto::top_procs::request_frame(&mut f, from, to);
+        match sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).request(&f, crate::proto::resp::TOP_PROCS) {
+            Ok(raw) => {
+                p.requests += 1;
+                p.bytes = p.bytes.saturating_add(raw.len() as u64);
+                match crate::proto::top_procs::parse(&raw) {
+                    Ok(got) => match crate::top_procs::merge_snapshots(&top_dir, &got.snapshots) {
+                        Ok(()) => {
+                            from = to;
+                            st.next_top = to;
+                        }
+                        Err(e) => {
+                            errs.push(format!("top_procs: {e}"));
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        errs.push(format!("top_procs: {e}"));
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                errs.push(format!("top_procs: {e}"));
+                break;
+            }
+        }
+    }
+}
+
 pub(super) fn pull_connected(opts: &Opts, t: &Target, dir: &Path, st: &mut State, mut c: Client, stop: fn() -> bool) -> Result<Pulled, String> {
     c.set_timeout(Some(REQ_TIMEOUT));
     let mut b = Vec::with_capacity(8);
@@ -220,78 +301,13 @@ pub(super) fn pull_connected(opts: &Opts, t: &Target, dir: &Path, st: &mut State
         }
     }
     let host_info = crate::proto::info::Info::parse(info.as_bytes());
-    if host_info.serves_marks() && !stop() {
-        let keep_ret = t.m1_retention.max(t.m15_retention);
-        if keep_ret > 0 {
-            let floor = host_now.saturating_sub(keep_ret.max(86400));
-            let mut f = Vec::with_capacity(21);
-            crate::proto::marks::request_frame(&mut f, floor, host_now.saturating_add(60));
-            match sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).request(&f, crate::proto::resp::MARKS) {
-                Ok(raw) => {
-                    p.requests += 1;
-                    p.bytes = p.bytes.saturating_add(raw.len() as u64);
-                    match crate::proto::marks::parse(&raw) {
-                        Ok(got) => {
-                            if let Err(e) = crate::marks::merge_to_dir(dir, &got.marks, floor) {
-                                errs.push(format!("marks: {e}"));
-                            }
-                        }
-                        Err(e) => errs.push(format!("marks: {e}")),
-                    }
-                }
-                Err(e) => errs.push(format!("marks: {e}")),
-            }
-        }
+    let keep_ret = t.m1_retention.max(t.m15_retention);
+    if host_info.serves_marks() && keep_ret > 0 && !stop() {
+        pull_marks_history(&mut sub, dir, host_now, keep_ret, &mut p, &mut errs);
     }
-    if host_info.serves_top_procs() && !stop() {
-        let top_ret = t.m1_retention.min(30 * 86400);
-        if top_ret > 0 {
-            let floor = host_now.saturating_sub(top_ret);
-            let mut from = if st.next_top > 0 && st.next_top <= host_now.saturating_add(MAX_SKEW + 2 * interval) {
-                st.next_top.max(floor)
-            } else {
-                // Start an uninitialized cursor at the retention floor so full
-                // history is backfilled across rounds, bounded per round by catchup.
-                floor
-            };
-            let limit = from.saturating_add(opts.catchup).min(host_now);
-            let top_dir = dir.join(crate::top_procs::DIR);
-            // Pull in 4 h windows: at the minimum supported `[top_procs] every = "10s"`,
-            // 4 h is at most 1,440 snapshots, safely below MAX_SNAPSHOTS (2,048) with
-            // zero downsampling loss.
-            const TOP_SPAN: i64 = 4 * 3600;
-            while from < limit && !stop() {
-                let to = from.saturating_add(TOP_SPAN).min(limit);
-                let mut f = Vec::with_capacity(21);
-                crate::proto::top_procs::request_frame(&mut f, from, to);
-                match sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).request(&f, crate::proto::resp::TOP_PROCS) {
-                    Ok(raw) => {
-                        p.requests += 1;
-                        p.bytes = p.bytes.saturating_add(raw.len() as u64);
-                        match crate::proto::top_procs::parse(&raw) {
-                            Ok(got) => match crate::top_procs::merge_snapshots(&top_dir, &got.snapshots) {
-                                Ok(()) => {
-                                    from = to;
-                                    st.next_top = to;
-                                }
-                                Err(e) => {
-                                    errs.push(format!("top_procs: {e}"));
-                                    break;
-                                }
-                            },
-                            Err(e) => {
-                                errs.push(format!("top_procs: {e}"));
-                                break;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        errs.push(format!("top_procs: {e}"));
-                        break;
-                    }
-                }
-            }
-        }
+    let top_ret = t.m1_retention.min(30 * 86400);
+    if host_info.serves_top_procs() && top_ret > 0 && !stop() {
+        pull_top_procs_history(&mut sub, dir, st, host_now, interval, top_ret, opts.catchup, stop, &mut p, &mut errs);
     }
     st.save(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if errs.is_empty() { Ok(p) } else { Err(errs.join("; ")) }

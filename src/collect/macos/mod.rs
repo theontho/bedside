@@ -1239,20 +1239,20 @@ mod tests {
         // enumerate_smc retains power-gated GPU die temp keys for later wake-up,
         // but rejects dead/unplugged VRM or non-GPU temperature keys (and GPU
         // VRM `TC2*` never counts as a GPU die diode for the IOHID fallback).
-        assert!(smc_is_gpu_die_key("gpu", b"Tg05"));
-        assert!(smc_is_gpu_die_key("gpu", b"TVDG"));
-        assert!(!smc_is_gpu_die_key("gpu", b"TC20"));
-        assert!(!smc_is_gpu_die_key("battery", b"TG0B"));
-        assert!(keep_smc_key_at_init("gpu", b"Tg05", 0.0));
-        assert!(keep_smc_key_at_init("gpu", b"Tg05", 9.2));
-        assert!(!keep_smc_key_at_init("gpu", b"Tg05", -5.0));
-        assert!(!keep_smc_key_at_init("gpu", b"Tg05", 150.0));
-        assert!(!keep_smc_key_at_init("gpu", b"TC20", 0.0));
-        assert!(!keep_smc_key_at_init("gpu", b"TC20", 9.2));
-        assert!(keep_smc_key_at_init("gpu", b"TC20", 46.0));
-        assert!(!keep_smc_key_at_init("other", b"TaLP", 0.0));
-        assert!(!keep_smc_key_at_init("other", b"TaLP", 9.2));
-        assert!(keep_smc_key_at_init("other", b"TaLP", 25.0));
+        assert!(smc_is_gpu_die_key("gpu", *b"Tg05"));
+        assert!(smc_is_gpu_die_key("gpu", *b"TVDG"));
+        assert!(!smc_is_gpu_die_key("gpu", *b"TC20"));
+        assert!(!smc_is_gpu_die_key("battery", *b"TG0B"));
+        assert!(keep_smc_key_at_init("gpu", *b"Tg05", 0.0));
+        assert!(keep_smc_key_at_init("gpu", *b"Tg05", 9.2));
+        assert!(!keep_smc_key_at_init("gpu", *b"Tg05", -5.0));
+        assert!(!keep_smc_key_at_init("gpu", *b"Tg05", 150.0));
+        assert!(!keep_smc_key_at_init("gpu", *b"TC20", 0.0));
+        assert!(!keep_smc_key_at_init("gpu", *b"TC20", 9.2));
+        assert!(keep_smc_key_at_init("gpu", *b"TC20", 46.0));
+        assert!(!keep_smc_key_at_init("other", *b"TaLP", 0.0));
+        assert!(!keep_smc_key_at_init("other", *b"TaLP", 9.2));
+        assert!(keep_smc_key_at_init("other", *b"TaLP", 25.0));
     }
 
     #[test]

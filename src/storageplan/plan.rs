@@ -421,7 +421,7 @@ impl Plan {
 
     /// The retention the time pass applies ([`time_retention`]).
     pub fn time(&self) -> [i64; 3] {
-        time_retention(&self.rows.map(|r| r.retention), &self.rows.map(|r| r.ret_auto), self.total)
+        time_retention(&self.rows.map(|r| r.retention), self.rows.map(|r| r.ret_auto), self.total)
     }
 }
 
@@ -584,7 +584,7 @@ pub fn plan_split(input: &Input, choice: &Choice, total: Option<u64>) -> Plan {
     // under a total the planner's retention is no time limit: its files
     // stay until the total needs the room, so the history grows to the
     // total, or to the ceilings when they hold less
-    let time = time_retention(&retention, &rows.map(|r| r.ret_auto), total);
+    let time = time_retention(&retention, rows.map(|r| r.ret_auto), total);
     let mut steady = 0.0;
     for (c, r) in rows.iter_mut().enumerate() {
         let ret_days = r.retention as f64 / DAY as f64;

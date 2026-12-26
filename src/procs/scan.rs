@@ -380,6 +380,89 @@ impl Scanner {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn read_linux_proc_io(
+        &mut self,
+        pfd: libc::c_int,
+        name: &[u8],
+        same: bool,
+        ticks: u64,
+        dt: f64,
+        o: Prev,
+        mut old_io_fd: Option<OwnedFd>,
+        np: &mut Prev,
+        p: &mut Proc,
+    ) {
+        // storage I/O: readable for our own processes only; a denied
+        // process is not retried. /proc/<pid>/io sums every thread and
+        // costs as much as stat, so a process that used no CPU since the
+        // last scan (it cannot have issued I/O) keeps its counters.
+        let mut io_fd = if same {
+            old_io_fd
+        } else {
+            if old_io_fd.take().is_some() {
+                self.open_fds = self.open_fds.saturating_sub(1);
+            }
+            None
+        };
+        let idle = same && ticks == o.cpu && !o.io_denied;
+        if idle {
+            np.rd = o.rd;
+            np.wr = o.wr;
+            np.io_denied = o.io_denied;
+            np.io_fd = io_fd;
+            if dt > 0.0 && np.rd.is_some() {
+                p.rd = Some(0.0);
+                p.wr = Some(0.0);
+            }
+        } else if !(same && o.io_denied) {
+            let mut ib = [0u8; 512];
+            let mut got = None;
+            if let Some(f) = io_fd.take() {
+                got = pread_all(f.as_fd(), &mut ib);
+                if got.is_some() {
+                    io_fd = Some(f);
+                } else {
+                    self.open_fds = self.open_fds.saturating_sub(1);
+                }
+            }
+            if got.is_none()
+                && let Some(f) = open_at_parts(pfd, name, b"/io")
+            {
+                got = pread_all(f.as_fd(), &mut ib);
+                if got.is_some() && self.open_fds < self.fd_budget {
+                    io_fd = Some(f);
+                    self.open_fds += 1;
+                }
+            }
+            np.io_fd = io_fd;
+            match got {
+                Some(k) => {
+                    if let Some(io) = parse_io(&ib[..k]) {
+                        np.rd = Some(io[0]);
+                        np.wr = Some(io[1]);
+                        if same
+                            && dt > 0.0
+                            && let (Some(r0), Some(w0)) = (o.rd, o.wr)
+                        {
+                            p.rd = Some(io[0].saturating_sub(r0) as f64 / dt);
+                            p.wr = Some(io[1].saturating_sub(w0) as f64 / dt);
+                        }
+                    }
+                }
+                None => np.io_denied = true,
+            }
+        } else {
+            np.io_denied = true;
+            if io_fd.take().is_some() {
+                self.open_fds = self.open_fds.saturating_sub(1);
+            }
+        }
+        p.rdtot = np.rd;
+        p.wrtot = np.wr;
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn scan_linux(&mut self, dt: f64, cpu_w: Option<f64>) {
         let Some(pfd) = self.proc_raw() else {
             self.list.clear();
@@ -407,7 +490,6 @@ impl Scanner {
                     if n.is_some() {
                         fd = Some(f);
                     } else {
-                        // f closes here
                         self.open_fds = self.open_fds.saturating_sub(1);
                     }
                 }
@@ -442,7 +524,7 @@ impl Scanner {
             } else {
                 self.list[n_procs].reset_keep_bufs();
             }
-            let p = &mut self.list[n_procs];
+            let mut p = std::mem::take(&mut self.list[n_procs]);
             p.pid = pid;
             p.ppid = st.ppid;
             p.state = state;
@@ -463,74 +545,8 @@ impl Scanner {
                 dtk_for_energy = dtk;
                 p.cpu = Some((dtk as f64 / self.hz.max(1) as f64 / dt * 100.0) as f32);
             }
-            // storage I/O: readable for our own processes only; a denied
-            // process is not retried. /proc/<pid>/io sums every thread and
-            // costs as much as stat, so a process that used no CPU since the
-            // last scan (it cannot have issued I/O) keeps its counters.
-            let mut io_fd = if same {
-                old_io_fd
-            } else {
-                if old_io_fd.take().is_some() {
-                    self.open_fds = self.open_fds.saturating_sub(1);
-                }
-                None
-            };
-            let idle = same && st.ticks == o.cpu && !o.io_denied;
-            if idle {
-                np.rd = o.rd;
-                np.wr = o.wr;
-                np.io_denied = o.io_denied;
-                np.io_fd = io_fd;
-                if dt > 0.0 && np.rd.is_some() {
-                    p.rd = Some(0.0);
-                    p.wr = Some(0.0);
-                }
-            } else if !(same && o.io_denied) {
-                let mut ib = [0u8; 512];
-                let mut got = None;
-                if let Some(f) = io_fd.take() {
-                    got = pread_all(f.as_fd(), &mut ib);
-                    if got.is_some() {
-                        io_fd = Some(f);
-                    } else {
-                        // f closes here
-                        self.open_fds = self.open_fds.saturating_sub(1);
-                    }
-                }
-                if got.is_none()
-                    && let Some(f) = open_at_parts(pfd, name, b"/io")
-                {
-                    got = pread_all(f.as_fd(), &mut ib);
-                    if got.is_some() && self.open_fds < self.fd_budget {
-                        io_fd = Some(f);
-                        self.open_fds += 1;
-                    }
-                }
-                np.io_fd = io_fd;
-                match got {
-                    Some(k) => {
-                        if let Some(io) = parse_io(&ib[..k]) {
-                            np.rd = Some(io[0]);
-                            np.wr = Some(io[1]);
-                            if same
-                                && dt > 0.0
-                                && let (Some(r0), Some(w0)) = (o.rd, o.wr)
-                            {
-                                p.rd = Some(io[0].saturating_sub(r0) as f64 / dt);
-                                p.wr = Some(io[1].saturating_sub(w0) as f64 / dt);
-                            }
-                        }
-                    }
-                    None => np.io_denied = true,
-                }
-            } else {
-                np.io_denied = true;
-                if io_fd.take().is_some() {
-                    self.open_fds = self.open_fds.saturating_sub(1);
-                }
-            }
-            p.rdtot = np.rd;
-            p.wrtot = np.wr;
+            self.read_linux_proc_io(pfd, name, same, st.ticks, dt, o, old_io_fd, &mut np, &mut p);
+            self.list[n_procs] = p;
             self.next.insert(pid, np);
             n_procs += 1;
             self.dtks.push(dtk_for_energy);

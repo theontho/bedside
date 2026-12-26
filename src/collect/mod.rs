@@ -149,7 +149,7 @@ pub fn clean_cpu_name(raw: &str) -> String {
                 continue 'outer;
             }
         }
-        let ch = rest.chars().next().unwrap();
+        let Some(ch) = rest.chars().next() else { break };
         tmp.push(ch);
         rest = &rest[ch.len_utf8()..];
     }

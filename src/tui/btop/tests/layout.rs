@@ -941,11 +941,11 @@ fn a_page_taller_than_the_window_scrolls_by_keys_and_wheel() {
 #[test]
 fn panel_choices_are_saved_as_panels_in_btop_and_read_back() {
     use crate::tui::btheme;
-    assert_eq!(btheme::panels_str(&[None; BOX_COUNT]), None);
+    assert_eq!(btheme::panels_str([None; BOX_COUNT]), None);
     let mut show = [None; BOX_COUNT];
     show[BOX_PROCS] = Some(false);
     show[BOX_GPU] = Some(true);
-    let v = btheme::panels_str(&show).expect("not the default");
+    let v = btheme::panels_str(show).expect("not the default");
     assert_eq!(v, "cpu mem disks net power sensors gpu");
     let back = btheme::panels_of(&v);
     assert_eq!(back[BOX_PROCS], Some(false));

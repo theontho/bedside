@@ -13,8 +13,9 @@
 //! `u`; a daemon without `storage_cfg=1` on this machine has the file
 //! written here and reloads it, `l`). Over TCP the page is read-only and
 //! names the command to run on that host.
-use super::btop::{Ctx, Rect, panel, tag, tag_r};
+use super::btop::{Ctx, Rect, Reg, panel, tag, tag_r};
 use super::input::{Act, Hits};
+use super::sf;
 use super::term::{Screen, Style};
 use super::ulen;
 use crate::budget::{self, NAMES, Usage};
@@ -457,13 +458,114 @@ fn draw_footer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_storage_cell(
+    v: &View,
+    s: &mut Screen,
+    hits: &mut Hits,
+    in_: Reg,
+    edit: bool,
+    roomy: bool,
+    fill: Style,
+    sel_st: Style,
+    end: usize,
+    y: usize,
+    idx: usize,
+    txt: &str,
+) {
+    let sel = edit && v.cell() == idx && !v.confirm;
+    let shown = if roomy { sf!(48, "‹ {txt} ›") } else { sf!(48, "‹{txt}›") };
+    let n = ulen(&shown);
+    let x = end.saturating_sub(n);
+    if sel {
+        in_.text(s, x, y, &shown, sel_st);
+        hits.add(in_.r.x + x, in_.r.y + y, 1, 1, Act::Key(b'-'));
+        hits.add(in_.r.x + x + n.saturating_sub(1), in_.r.y + y, 1, 1, Act::Key(b'+'));
+        hits.add(in_.r.x + x + 1, in_.r.y + y, n.saturating_sub(2), 1, Act::StorageRow(idx));
+    } else {
+        let pad = if roomy { 2 } else { 1 };
+        in_.text(s, x + pad, y, txt, fill);
+        if edit {
+            hits.add(in_.r.x + x, in_.r.y + y, n, 1, Act::StorageRow(idx));
+        }
+    }
+}
+
+fn draw_storage_note(s: &mut Screen, in_: Reg, input: &Input, ch: &Choice, p: &sp::Plan, rec: &sp::Rec, y: usize) {
+    let cx = in_.cx;
+    let dim = Style { dim: true, ..cx.gtext() };
+    let w = in_.r.w;
+    let (l, st) = if let Some(m) = p.below_minimum().or_else(|| p.over_limit()) {
+        (m, cx.warn_st())
+    } else {
+        // a filesystem mounted in a home directory: "fs 1" at privacy
+        let on = input.fs.as_ref().map_or(String::new(), |f| format!(" for {}", cx.anon.mount(cx.privacy, &f.mount)));
+        let r = budget::fmt_size(rec.bytes());
+        let why = match ch.total {
+            Total::Auto if rec.auto_capped() => format!("auto caps at {} ({r} recommended{on})", budget::fmt_size(sp::AUTO_CAP)),
+            Total::Auto => format!("★auto is the recommended {r}{on}"),
+            _ => format!("★ {r} recommended{on}"),
+        };
+        let l = format!("a limit, not reserved · {why}");
+        (if ulen(&l) < w { l } else { why }, dim)
+    };
+    in_.text(s, 1, y, super::cut(&l, w - 1), st);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_storage_rows(
+    v: &View,
+    cx: &Ctx,
+    s: &mut Screen,
+    hits: &mut Hits,
+    in_: Reg,
+    names: &[String; 3],
+    p: &sp::Plan,
+    edit: bool,
+    roomy: bool,
+    header: bool,
+    fill: Style,
+    sel_st: Style,
+    dim: Style,
+    msg_y: usize,
+    y: &mut usize,
+) {
+    let w = in_.r.w;
+    let (rg, ru) = if roomy { (28, 42) } else { (24, w.min(36)) };
+    let xstat = ru + 3;
+    let status = xstat + 4 <= w;
+    if header {
+        in_.text(s, 1, *y, "detail", dim);
+        in_.text_r(s, rg - usize::from(roomy) - 1, *y, "goes back", dim);
+        in_.text_r(s, ru - usize::from(roomy) - 1, *y, "uses", dim);
+        *y += 1;
+    }
+    for (c, name) in names.iter().enumerate() {
+        if *y >= msg_y {
+            break;
+        }
+        let row = &p.rows[c];
+        let sel_row = edit && v.row == c + 1;
+        if sel_row {
+            in_.put(s, 0, *y, '▶', cx.title_st());
+        }
+        in_.text(s, 1, *y, super::cut(name, rg.saturating_sub(13).max(12)), if sel_row { cx.title_st() } else { fill });
+        draw_storage_cell(v, s, hits, in_, edit, roomy, fill, sel_st, rg, *y, 1 + 2 * c, &sp::goes_back_text(row.days));
+        let u = if row.estimated { sf!(32, "~{}", sp::uses_text(row.proj)) } else { sf!(32, "{}", sp::uses_text(row.proj)) };
+        draw_storage_cell(v, s, hits, in_, edit, roomy, fill, sel_st, ru, *y, 2 + 2 * c, &u);
+        if status {
+            in_.text(s, xstat, *y, if row.set { "set" } else { "auto" }, if row.set { fill } else { dim });
+        }
+        *y += 1;
+    }
+}
+
 /// The page over `s` (a framed panel like the `?` overlay). `figs` is the
 /// use as the daemon reports it (`store.*` in its info), for a page
 /// without its own figures (over TCP).
 pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, figs: Option<([Usage; 4], bool)>, now: i64) {
     hits.clear();
     if s.w < 24 || s.h < 8 {
-        // the page still takes the keys: say so rather than draw nothing
         if s.w > 0 && s.h > 0 {
             let y = s.h / 2;
             s.repeat(0, y, ' ', s.w, Style::PLAIN);
@@ -472,9 +574,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         return;
     }
     let th = cx.th;
-    // the whole width up to 84 columns (the page is laid out for 80)
     let mw = if s.w <= 84 { s.w } else { (s.w - 4).min(100) };
-    // the review takes the height it needs: every line of it, or no `y`
     let review = match (&v.input, v.choice) {
         (Some(i), Some(ch)) if v.confirm && v.editable() => {
             let lw = mw.saturating_sub(4);
@@ -507,12 +607,8 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         hits.add(in_.r.x + 1, in_.r.y + y, 7, 1, Act::Key(b'q'));
     };
     if let Some(secs) = v.memory {
-        // a live-only daemon: read-only, whichever host
-        let lines = [
-            format!("memory only: this daemon keeps the last {} min of samples in memory", secs / 60),
-            "nothing is written to disk: no files, retention or budgets to set".to_string(),
-            "(a daemon built without the storage feature)".to_string(),
-        ];
+        let l0 = sf!(96, "memory only: this daemon keeps the last {} min of samples in memory", secs / 60);
+        let lines = [&*l0, "nothing is written to disk: no files, retention or budgets to set", "(a daemon built without the storage feature)"];
         for (y, l) in lines.iter().enumerate().take(h.saturating_sub(1)) {
             in_.text(s, 1, y, super::cut(l, w - 1), if y == 0 { fill } else { cx.gtext() });
         }
@@ -545,7 +641,6 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     });
     let mut p = sp::plan(input, &ch);
     if v.choice.is_none() {
-        // read-only: whose each row is as the daemon says, not as replanned
         let set = Choice::current(input).set;
         for (r, s) in p.rows.iter_mut().zip(set) {
             r.set = s;
@@ -557,46 +652,17 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     let roomy = w >= 50;
     let sel_st = Style { fg: th.title, bg, bold: true, dim: false };
     let dim = Style { dim: true, ..cx.gtext() };
-    // a selectable value, right-aligned to `end`: ‹ value › when selected
-    let cell = |s: &mut Screen, hits: &mut Hits, end: usize, y: usize, idx: usize, txt: &str| {
-        let sel = edit && v.cell() == idx && !v.confirm;
-        let shown = if roomy { format!("‹ {txt} ›") } else { format!("‹{txt}›") };
-        let n = ulen(&shown);
-        let x = end.saturating_sub(n);
-        if sel {
-            in_.text(s, x, y, &shown, sel_st);
-            hits.add(in_.r.x + x, in_.r.y + y, 1, 1, Act::Key(b'-'));
-            hits.add(in_.r.x + x + n.saturating_sub(1), in_.r.y + y, 1, 1, Act::Key(b'+'));
-            hits.add(in_.r.x + x + 1, in_.r.y + y, n.saturating_sub(2), 1, Act::StorageRow(idx));
-        } else {
-            let pad = if roomy { 2 } else { 1 };
-            in_.text(s, x + pad, y, txt, fill);
-            if edit {
-                hits.add(in_.r.x + x, in_.r.y + y, n, 1, Act::StorageRow(idx));
-            }
-        }
-    };
-    // which optional lines fit: the limit, the slider, three rows and the
-    // keys always; then the note, the column header, the marks, the
-    // message line, the gap and (80 columns and wider) the notch labels
     let spare = h.saturating_sub(6);
-    let note = spare >= 1;
-    let header = spare >= 2;
-    let marks = spare >= 3;
-    let msg_line = spare >= 4;
-    let gap = spare >= 5;
-    let labels = spare >= 6 && w >= 76;
+    let (note, header, marks, msg_line, gap, labels) = (spare >= 1, spare >= 2, spare >= 3, spare >= 4, spare >= 5, spare >= 6 && w >= 76);
     let mut y = 0;
-    // the limit
     let mut x = 1 + in_.text(s, 1, y, "disk limit ", cx.title_st());
     let (lim, by) = limit_text(&p, &ch, &names);
     if edit && v.cell() == 0 {
-        let shown = if roomy { format!("‹ {lim} ›") } else { format!("‹{lim}›") };
+        let shown = if roomy { sf!(48, "‹ {lim} ›") } else { sf!(48, "‹{lim}›") };
         let end = x + ulen(&shown);
-        cell(s, hits, end, y, 0, &lim);
+        draw_storage_cell(v, s, hits, in_, edit, roomy, fill, sel_st, end, y, 0, &lim);
         x = end;
     } else {
-        // not selected: the value as text, no room kept for the arrows
         let n = in_.text(s, x, y, &lim, fill);
         if edit {
             hits.add(in_.r.x + x, in_.r.y + y, n, 1, Act::StorageRow(0));
@@ -609,9 +675,9 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     let used = input.usage[3].bytes as f64;
     let h_ = crate::textfmt::human_bytes;
     let sum = if wide && by.is_empty() {
-        format!("   using {} now · levels off at ~{}", h_(used), h_(p.steady))
+        sf!(64, "   using {} now · levels off at ~{}", h_(used), h_(p.steady))
     } else {
-        format!("  {} now · ~{}", h_(used), h_(p.steady))
+        sf!(64, "  {} now · ~{}", h_(used), h_(p.steady))
     };
     if x + ulen(&sum) <= w {
         in_.text(s, x, y, &sum, cx.gtext());
@@ -623,21 +689,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     }
     draw_slider(cx, s, hits, in_, &p, &rec, used, sel_st, marks, labels, edit, &mut y);
     if note {
-        let (l, st) = if let Some(m) = p.below_minimum().or_else(|| p.over_limit()) {
-            (m, cx.warn_st())
-        } else {
-            // a filesystem mounted in a home directory: "fs 1" at privacy
-            let on = input.fs.as_ref().map_or(String::new(), |f| format!(" for {}", cx.anon.mount(cx.privacy, &f.mount)));
-            let r = budget::fmt_size(rec.bytes());
-            let why = match ch.total {
-                Total::Auto if rec.auto_capped() => format!("auto caps at {} ({r} recommended{on})", budget::fmt_size(sp::AUTO_CAP)),
-                Total::Auto => format!("★auto is the recommended {r}{on}"),
-                _ => format!("★ {r} recommended{on}"),
-            };
-            let l = format!("a limit, not reserved · {why}");
-            (if ulen(&l) < w { l } else { why }, dim)
-        };
-        in_.text(s, 1, y, super::cut(&l, w - 1), st);
+        draw_storage_note(s, in_, input, &ch, &p, &rec, y);
         y += 1;
     }
     if gap {
@@ -645,34 +697,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     }
     let keys_y = h - 1;
     let msg_y = keys_y - usize::from(msg_line);
-    // the rows: name, goes back, uses, whose
-    let (rg, ru) = if roomy { (28, 42) } else { (24, w.min(36)) };
-    let xstat = ru + 3;
-    let status = xstat + 4 <= w;
-    if header {
-        in_.text(s, 1, y, "detail", dim);
-        in_.text_r(s, rg - usize::from(roomy) - 1, y, "goes back", dim);
-        in_.text_r(s, ru - usize::from(roomy) - 1, y, "uses", dim);
-        y += 1;
-    }
-    for (c, name) in names.iter().enumerate() {
-        if y >= msg_y {
-            break;
-        }
-        let row = &p.rows[c];
-        let sel_row = edit && v.row == c + 1;
-        if sel_row {
-            in_.put(s, 0, y, '▶', cx.title_st());
-        }
-        in_.text(s, 1, y, super::cut(name, rg.saturating_sub(13).max(12)), if sel_row { cx.title_st() } else { fill });
-        cell(s, hits, rg, y, 1 + 2 * c, &sp::goes_back_text(row.days));
-        let u = if row.estimated { format!("~{}", sp::uses_text(row.proj)) } else { sp::uses_text(row.proj) };
-        cell(s, hits, ru, y, 2 + 2 * c, &u);
-        if status {
-            in_.text(s, xstat, y, if row.set { "set" } else { "auto" }, if row.set { fill } else { dim });
-        }
-        y += 1;
-    }
+    draw_storage_rows(v, cx, s, hits, in_, &names, &p, edit, roomy, header, fill, sel_st, dim, msg_y, &mut y);
     draw_footer(v, cx, s, hits, in_, fill, dim, edit, wide, msg_line, msg_y, keys_y);
 }
 

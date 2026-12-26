@@ -197,24 +197,24 @@ pub(super) fn fleet_period_total(f: &Fleet, rows: &[(usize, PRow)]) -> (PRow, us
 /// Desired width of a multi-boot rollup row's label in the host column.
 pub(super) fn rollup_cell_want(machine: &str, group_ord: usize, member_count: usize, privacy: u8) -> usize {
     let label =
-        if privacy == 0 && !machine.is_empty() { format!("Σ {machine} ({member_count} OS)") } else { format!("Σ machine {group_ord} ({member_count} OS)") };
+        if privacy == 0 && !machine.is_empty() { sf!(64, "Σ {machine} ({member_count} OS)") } else { sf!(64, "Σ machine {group_ord} ({member_count} OS)") };
     4 + ulen(&label)
 }
 
 /// Format a physical-machine rollup label that fits in `room`, never leaking
 /// raw `machine` names when `privacy >= 1`.
-pub(super) fn rollup_label(privacy: u8, machine: &str, group_ord: usize, member_count: usize, room: usize) -> Option<String> {
+pub(super) fn rollup_label(privacy: u8, machine: &str, group_ord: usize, member_count: usize, room: usize) -> Option<SBuf<64>> {
     if room == 0 {
         return None;
     }
-    let candidates: [Option<String>; 4] = if privacy == 0 && !machine.is_empty() {
-        [Some(format!("Σ {machine} ({member_count} OS)")), Some(format!("Σ {machine}")), Some(format!("Σ {member_count} OS")), Some("Σ".into())]
+    let candidates: [Option<SBuf<64>>; 4] = if privacy == 0 && !machine.is_empty() {
+        [Some(sf!(64, "Σ {machine} ({member_count} OS)")), Some(sf!(64, "Σ {machine}")), Some(sf!(64, "Σ {member_count} OS")), Some(sf!(64, "Σ"))]
     } else {
         [
-            Some(format!("Σ machine {group_ord} ({member_count} OS)")),
-            Some(format!("Σ machine {group_ord}")),
-            Some(format!("Σ {member_count} OS")),
-            Some("Σ".into()),
+            Some(sf!(64, "Σ machine {group_ord} ({member_count} OS)")),
+            Some(sf!(64, "Σ machine {group_ord}")),
+            Some(sf!(64, "Σ {member_count} OS")),
+            Some(sf!(64, "Σ")),
         ]
     };
     candidates.into_iter().flatten().find(|c| ulen(c) <= room)

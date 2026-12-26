@@ -89,7 +89,7 @@ pub(crate) fn masked<'a>(privacy: u8, level: u8, prefix: &str, n: usize, real: &
 }
 
 /// TUI options from the command line.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Opts {
     /// --fleet: start in the fleet view.
     pub fleet: bool,

@@ -43,7 +43,7 @@ pub(super) fn opt_values(o: &Opts) -> Vec<(&'static str, Option<String>)> {
                 f => (f == Follow::On).to_string(),
             }),
         ),
-        ("panels", panels_str(&o.panels).map(|p| q(&p))),
+        ("panels", panels_str(o.panels).map(|p| q(&p))),
     ]);
     v
 }

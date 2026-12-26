@@ -126,8 +126,8 @@ pub(super) fn smc_plausible(kind: u8, v: f64) -> bool {
 /// (`Tg*`, `TVDG`, or Intel `TG*`) rather than a VRM/board sensor (`TC2*`).
 /// Used both to retain idle power-gated GPU die diodes at init and to decide
 /// whether `sensor_list` needs the IOHID `GPU Die` fallback.
-pub(super) fn smc_is_gpu_die_key(group: &str, kb: &[u8; 4]) -> bool {
-    group == "gpu" && kb[0] == b'T' && (matches!(kb[1], b'g' | b'G') || kb == b"TVDG")
+pub(super) fn smc_is_gpu_die_key(group: &str, kb: [u8; 4]) -> bool {
+    group == "gpu" && kb[0] == b'T' && (matches!(kb[1], b'g' | b'G') || kb == *b"TVDG")
 }
 
 /// Whether an SMC key discovered during `enumerate_smc` should be kept in
@@ -135,7 +135,7 @@ pub(super) fn smc_is_gpu_die_key(group: &str, kb: &[u8; 4]) -> bool {
 /// their ~9.2 C unpowered floor when the daemon starts with an idle GPU; keep
 /// them so `sensor_list` (which still filters via `smc_plausible`) shows them
 /// once the GPU wakes up.
-pub(super) fn keep_smc_key_at_init(group: &str, kb: &[u8; 4], v: f64) -> bool {
+pub(super) fn keep_smc_key_at_init(group: &str, kb: [u8; 4], v: f64) -> bool {
     smc_plausible(kb[0], v) || (smc_is_gpu_die_key(group, kb) && (0.0..150.0).contains(&v))
 }
 
@@ -160,8 +160,8 @@ pub(super) fn plausible_temp(v: f64) -> bool {
 }
 
 /// SMC fan key F<n><suffix> (n < MAX_FANS, one digit).
-pub(super) fn fan_key(n: usize, suffix: &[u8; 2]) -> u32 {
-    d::fourcc(&[b'F', b'0' + n as u8, suffix[0], suffix[1]])
+pub(super) fn fan_key(n: usize, suffix: [u8; 2]) -> u32 {
+    d::fourcc([b'F', b'0' + n as u8, suffix[0], suffix[1]])
 }
 
 pub(super) struct SmcKey {
@@ -211,7 +211,7 @@ pub(super) fn list_smc(sm: &d::Smc, chip: crate::sensors::SmcChip) -> Vec<SmcKey
             continue;
         }
         let Some(v) = sm.read_value(key, inf) else { continue };
-        if !keep_smc_key_at_init(group, &kb, v) {
+        if !keep_smc_key_at_init(group, kb, v) {
             continue;
         }
         let unit = match kb[0] {
@@ -226,7 +226,7 @@ pub(super) fn list_smc(sm: &d::Smc, chip: crate::sensors::SmcChip) -> Vec<SmcKey
     // whenever their `+1` calibrated diode sibling is present.
     if chip == crate::sensors::SmcChip::M1 {
         let present: std::collections::HashSet<[u8; 4]> = found.iter().map(|e| e.1).collect();
-        found.retain(|e| crate::sensors::m1_triplet_calibrated_sibling(&e.1).is_none_or(|cal| !present.contains(&cal)));
+        found.retain(|e| crate::sensors::m1_triplet_calibrated_sibling(e.1).is_none_or(|cal| !present.contains(&cal)));
     }
     let desc: Vec<_> = found.iter().map(|e| (e.3, e.4, e.1)).collect();
     let labels = crate::sensors::format_smc_labels(&desc);
@@ -243,8 +243,8 @@ impl Mac {
     /// instantaneous watts, read every sample.
     pub(super) fn init_smc(&mut self, reg: &mut Registry) {
         let Some(sm) = d::Smc::open() else { return };
-        self.smc_sys = sm.key_info(d::fourcc(b"PSTR"));
-        for k in [b"PDBR", b"PBwo"] {
+        self.smc_sys = sm.key_info(d::fourcc(*b"PSTR"));
+        for k in [*b"PDBR", *b"PBwo"] {
             if let Some(inf) = sm.key_info(d::fourcc(k)) {
                 self.smc_disp_key = d::fourcc(k);
                 self.smc_disp = Some(inf);
@@ -254,7 +254,7 @@ impl Mac {
         // CPU temperature: on the M1 family the mean of the core sensors,
         // as iStat Menus shows it (TCMb runs a few degrees above); elsewhere
         // TCMb (the die mean), else a sample of the Tp*/Te* sensors.
-        let numeric = |k: &[u8; 4]| sm.key_info(d::fourcc(k)).filter(|&i| d::Smc::numeric_type(i)).map(|i| (d::fourcc(k), i));
+        let numeric = |k: &[u8; 4]| sm.key_info(d::fourcc(*k)).filter(|&i| d::Smc::numeric_type(i)).map(|i| (d::fourcc(*k), i));
         // the first `max` of `keys` the SMC has
         let some = |keys: &[&[u8; 4]], max: usize| -> Vec<(u32, [u32; 2])> { keys.iter().filter_map(|k| numeric(k)).take(max).collect() };
         if crate::sensors::is_m1_family(&self.cpu_name) {
@@ -351,21 +351,21 @@ impl Mac {
     pub(super) fn init_fans(&mut self, reg: &mut Registry) {
         let Some(sm) = &self.smc else { return };
         let mut n = 0usize;
-        if let Some(inf) = sm.key_info(d::fourcc(b"FNum")) {
-            n = sm.read_value(d::fourcc(b"FNum"), inf).filter(|v| *v >= 0.0).map_or(0, |v| (v as usize).min(MAX_FANS));
+        if let Some(inf) = sm.key_info(d::fourcc(*b"FNum")) {
+            n = sm.read_value(d::fourcc(*b"FNum"), inf).filter(|v| *v >= 0.0).map_or(0, |v| (v as usize).min(MAX_FANS));
         }
         for i in 0..n.min(MAX_FANS) {
-            let key = fan_key(i, b"Ac");
+            let key = fan_key(i, *b"Ac");
             let Some(inf) = sm.key_info(key) else { continue };
             if !d::Smc::numeric_type(inf) {
                 continue;
             }
             let k = self.fan_ids.len();
             self.fan_info.push((key, inf));
-            let tk = fan_key(i, b"Tg");
+            let tk = fan_key(i, *b"Tg");
             self.fan_tg_info.push(sm.key_info(tk).filter(|&ti| d::Smc::numeric_type(ti)).map(|ti| (tk, ti)));
             self.fan_ids.push(reg.add(&format!("fan.{k}"), 1));
-            let mk = fan_key(i, b"Mx");
+            let mk = fan_key(i, *b"Mx");
             self.fan_max.push(sm.key_info(mk).and_then(|li| sm.read_value(mk, li)));
             self.fan_last.push(None);
             self.fan_tg_last.push(None);
@@ -559,7 +559,7 @@ impl Mac {
         let mut have_smc_gpu_die = false;
         for k in &self.smc_list {
             let v = k.value.filter(|x| smc_plausible(k.kind, *x));
-            if smc_is_gpu_die_key(k.group, &k.key.to_be_bytes()) && v.is_some() {
+            if smc_is_gpu_die_key(k.group, k.key.to_be_bytes()) && v.is_some() {
                 have_smc_gpu_die = true;
             }
             write_row(out, k.group, &k.label, k.unit, v, None);
@@ -600,7 +600,7 @@ impl Mac {
         let Some(sm) = &self.smc else { return false };
         let mut sys = false;
         if let Some(inf) = self.smc_sys
-            && let Some(w) = sm.read_float(d::fourcc(b"PSTR"), inf)
+            && let Some(w) = sm.read_float(d::fourcc(*b"PSTR"), inf)
             && w > 0.0
         {
             s.set_f(self.id.p_sys, 10, desktop_wall_watts(w as f64, self.has_batt, self.psu_loss_last));

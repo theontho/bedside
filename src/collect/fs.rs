@@ -173,32 +173,32 @@ impl Fs {
     #[cfg_attr(not(test), allow(dead_code))]
     fn refresh(&mut self, reg: &mut Registry, mnts: Vec<Mnt>) {
         let all = all_mounts(&mnts);
-        self.refresh_in(reg, mnts, &home_path(), &all);
+        self.refresh_in(reg, &mnts, &home_path(), &all);
     }
 
     fn refresh_live(&mut self, reg: &mut Registry) {
         #[cfg(target_os = "macos")]
         {
             let (mnts, all) = mac::list_with_mounts();
-            self.refresh_in(reg, mnts, &home_path(), &all);
+            self.refresh_in(reg, &mnts, &home_path(), &all);
         }
         #[cfg(target_os = "linux")]
         {
             // Read /proc/self/mounts once for both measured mounts and all mount points.
             let (mnts, all) = linux::list_and_all(&mut self.probes);
-            self.refresh_in(reg, mnts, &home_path(), &all);
+            self.refresh_in(reg, &mnts, &home_path(), &all);
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let mnts = list();
             let all = all_mounts(&mnts);
-            self.refresh_in(reg, mnts, &home_path(), &all);
+            self.refresh_in(reg, &mnts, &home_path(), &all);
         }
     }
 
     /// Refresh from `mnts`, with `home` the home directory and `all` every
     /// mount point (measured or not: NFS, tmpfs, ...).
-    fn refresh_in(&mut self, reg: &mut Registry, mnts: Vec<Mnt>, home: &str, all: &[String]) {
+    fn refresh_in(&mut self, reg: &mut Registry, mnts: &[Mnt], home: &str, all: &[String]) {
         for e in self.entries.iter_mut() {
             e.seen = false;
         }
@@ -209,7 +209,7 @@ impl Fs {
         let home_key = home_mnt.and_then(|hm| mnts.iter().find(|m| m.mount == *hm)).map(|m| m.key.clone());
         // the filesystems this refresh will list (one per key) and their
         // labels, made unique among themselves before any is registered
-        for pk in pick_all(&mnts) {
+        for pk in pick_all(mnts) {
             let idx = match self.entries.iter().position(|e| e.key == pk.key) {
                 Some(k) => k,
                 None => {
@@ -987,28 +987,28 @@ mod tests {
             ]
         };
         let all = |extra: &[&str]| -> Vec<String> { mnts().into_iter().map(|m| m.mount).chain(extra.iter().map(|s| s.to_string())).collect() };
-        f.refresh_in(&mut reg, mnts(), "/home/me", &all(&["/proc", "/home/me/.cache"]));
+        f.refresh_in(&mut reg, &mnts(), "/home/me", &all(&["/proc", "/home/me/.cache"]));
         let mut info = String::new();
         f.info(&mut info);
         assert!(info.ends_with("home_fs=home\n"), "{info}");
         assert_eq!((f.entries[1].avail_mib, f.entries[1].used_mib, f.entries[1].size_mib), (Some(150 << 10), Some(50 << 10), Some(200 << 10)));
         assert!(reg.find("fs.home.avail").is_some());
         // a ZFS dataset of a pool mounted elsewhere: the pool's label
-        f.refresh_in(&mut reg, mnts(), "/srv/users/me", &all(&[]));
+        f.refresh_in(&mut reg, &mnts(), "/srv/users/me", &all(&[]));
         let mut info = String::new();
         f.info(&mut info);
         assert!(info.ends_with("home_fs=tank\n"), "{info}");
-        f.refresh_in(&mut reg, mnts(), "/root", &all(&[]));
+        f.refresh_in(&mut reg, &mnts(), "/root", &all(&[]));
         let mut info = String::new();
         f.info(&mut info);
         assert!(info.ends_with("home_fs=root\n"), "{info}");
         // a home on no measured filesystem: no key
-        f.refresh_in(&mut reg, vec![mnt("/dev/sdb1", "/data", false, 10, 5, 5)], "/home/me", &["/data".into()]);
+        f.refresh_in(&mut reg, &[mnt("/dev/sdb1", "/data", false, 10, 5, 5)], "/home/me", &["/data".into()]);
         let mut info = String::new();
         f.info(&mut info);
         assert!(!info.contains("home_fs"), "{info}");
         // on NFS under a measured root: not the root's
-        f.refresh_in(&mut reg, mnts(), "/home/me", &all(&["/home/me"]));
+        f.refresh_in(&mut reg, &mnts(), "/home/me", &all(&["/home/me"]));
         let mut info = String::new();
         f.info(&mut info);
         assert!(!info.contains("home_fs"), "{info}");
@@ -1103,7 +1103,7 @@ mod tests {
         // no home directory to place: no home_fs line
         f.refresh_in(
             &mut reg,
-            vec![
+            &[
                 mnt("/dev/nvme0n1p2", "/home", false, 100, 40, 60),
                 mnt("/dev/nvme0n1p2", "/", false, 100, 40, 60),
                 mnt("tank", "/tank/media", true, 50, 10, 30),

@@ -191,17 +191,21 @@ fn draw_banner(s: &mut Screen, rg: Reg, bg: Ink, small: bool, build: &Build) {
 
 /// `text` in lines of at most `w` columns, broken at spaces.
 fn wrap(text: &str, w: usize) -> Vec<String> {
-    let mut out = vec![String::new()];
+    let mut out: Vec<String> = Vec::new();
     for word in text.split(' ') {
-        let last = out.last_mut().unwrap();
-        if !last.is_empty() && ulen(last) + 1 + ulen(word) > w {
-            out.push(word.to_string());
-        } else {
+        if let Some(last) = out.last_mut()
+            && (last.is_empty() || ulen(last) + 1 + ulen(word) <= w)
+        {
             if !last.is_empty() {
                 last.push(' ');
             }
             last.push_str(word);
+        } else {
+            out.push(word.to_string());
         }
+    }
+    if out.is_empty() {
+        out.push(String::new());
     }
     out
 }

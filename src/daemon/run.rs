@@ -149,36 +149,7 @@ impl<'a> Daemon<'a> {
         self.tick_with_asleep(t, sys::asleep_ns())
     }
 
-    pub(super) fn tick_with_asleep(&mut self, t: i64, asleep: u64) -> io::Result<()> {
-        let t0 = sys::mono_ns();
-        self.sample.reset(self.reg.count(), t);
-        self.col.sample(&mut self.reg, &mut self.sample);
-        if let Some(c) = &mut self.custom {
-            c.sample(&mut self.reg, &mut self.sample);
-        }
-        let now = sys::mono_ns();
-        self.update_power_est(now);
-        if let Some(ai) = self.reg.find("ac")
-            && let Some(ac_val) = crate::collect::sval(&self.reg, &self.sample, ai)
-        {
-            let cur = ac_val >= 0.5;
-            match self.last_ac {
-                None => self.last_ac = Some(cur),
-                Some(prev) if prev != cur => {
-                    // Only advance `last_ac` once the mark is actually recorded;
-                    // if rejected by the 60 s debounce, keep retrying until the
-                    // sustained state can be recorded (while brief glitches revert).
-                    if let Some(m) = self.marks.power_changed(t, cur) {
-                        self.last_ac = Some(cur);
-                        self.new_marks.push(proto::events::EventKind::Mark(m));
-                    }
-                }
-                Some(_) => {}
-            }
-        }
-        if let Some(cg) = &mut self.cgroups {
-            cg.sample(&mut self.reg, &mut self.sample, now);
-        }
+    fn tick_procs_and_top_store(&mut self, t: i64, now: u64) {
         // the 12-hour per-app energy ledger (macOS; once a minute)
         self.procs.tick_ledger(now);
         // processes: while asked, every 2 s, or 4 s on hosts with many
@@ -224,16 +195,9 @@ impl<'a> Daemon<'a> {
                 }
             }
         }
-        // a series registered after reset() but never set must still get an id slot
-        if self.sample.vals.len() < self.reg.count() {
-            self.sample.vals.resize(self.reg.count(), MISSING);
-        }
-        self.mark_suspend(sys::now(), asleep);
-        // a store that fails does not stop what follows: the live stream,
-        // events, the listeners, the token check
-        let stored = self.store_sample(t);
-        self.sample_ns_total += sys::mono_ns() - t0;
-        self.ticks += 1;
+    }
+
+    fn tick_housekeeping(&mut self) {
         self.marks.expire(self.db.kept_from());
         #[cfg(feature = "storage")]
         if sys::mono_ns().saturating_sub(self.replan_ns) >= REPLAN_NS {
@@ -277,9 +241,9 @@ impl<'a> Daemon<'a> {
             self.refresh_tokens();
         }
         self.listening.sweep();
-        // events, for the subscribers that asked for them
-        self.event_pass();
-        // live stream
+    }
+
+    fn broadcast_live_sample(&mut self) {
         let generation = self.reg.generation;
         let mut dir = std::mem::take(&mut self.dir_buf);
         let mut live = std::mem::take(&mut self.live_buf);
@@ -311,6 +275,53 @@ impl<'a> Daemon<'a> {
         self.dir_buf = dir;
         self.live_buf = live;
         self.clients.retain(|c| !c.dead);
+    }
+
+    pub(super) fn tick_with_asleep(&mut self, t: i64, asleep: u64) -> io::Result<()> {
+        let t0 = sys::mono_ns();
+        self.sample.reset(self.reg.count(), t);
+        self.col.sample(&mut self.reg, &mut self.sample);
+        if let Some(c) = &mut self.custom {
+            c.sample(&mut self.reg, &mut self.sample);
+        }
+        let now = sys::mono_ns();
+        self.update_power_est(now);
+        if let Some(ai) = self.reg.find("ac")
+            && let Some(ac_val) = crate::collect::sval(&self.reg, &self.sample, ai)
+        {
+            let cur = ac_val >= 0.5;
+            match self.last_ac {
+                None => self.last_ac = Some(cur),
+                Some(prev) if prev != cur => {
+                    // Only advance `last_ac` once the mark is actually recorded;
+                    // if rejected by the 60 s debounce, keep retrying until the
+                    // sustained state can be recorded (while brief glitches revert).
+                    if let Some(m) = self.marks.power_changed(t, cur) {
+                        self.last_ac = Some(cur);
+                        self.new_marks.push(proto::events::EventKind::Mark(m));
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(cg) = &mut self.cgroups {
+            cg.sample(&mut self.reg, &mut self.sample, now);
+        }
+        self.tick_procs_and_top_store(t, now);
+        // a series registered after reset() but never set must still get an id slot
+        if self.sample.vals.len() < self.reg.count() {
+            self.sample.vals.resize(self.reg.count(), MISSING);
+        }
+        self.mark_suspend(sys::now(), asleep);
+        // a store that fails does not stop what follows: the live stream,
+        // events, the listeners, the token check
+        let stored = self.store_sample(t);
+        self.sample_ns_total += sys::mono_ns() - t0;
+        self.ticks += 1;
+        self.tick_housekeeping();
+        // events, for the subscribers that asked for them
+        self.event_pass();
+        self.broadcast_live_sample();
         stored
     }
 

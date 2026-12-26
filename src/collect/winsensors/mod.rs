@@ -1473,9 +1473,9 @@ mod tests {
     }
 
     /// `Method (seg, 0, Serialized) { terms }` with a one-byte PkgLength.
-    fn aml_method(seg: &[u8; 4], terms: &[u8]) -> Vec<u8> {
+    fn aml_method(seg: [u8; 4], terms: &[u8]) -> Vec<u8> {
         let mut m = vec![0x14, (1 + 4 + 1 + terms.len()) as u8];
-        m.extend_from_slice(seg);
+        m.extend_from_slice(&seg);
         m.push(0x08);
         m.extend_from_slice(terms);
         m
@@ -1511,39 +1511,39 @@ mod tests {
         let one = |body: &[u8]| AcpiThermalZones::from_tables([ssdt(&[thermal_zone(b"TZ00", body)]).as_slice()]).constant_tmp.get("TZ00").copied();
         // Name (_TMP, 0x0BB8) and Method (_TMP) { Return (0x0BB8) }, with each integer encoding.
         assert_eq!(one(&[&[0x08][..], b"_TMP", &[0x0B, 0xB8, 0x0B]].concat()), Some(3000));
-        assert_eq!(one(&aml_method(b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B])), Some(3000));
-        assert_eq!(one(&aml_method(b"_TMP", &[0xA4, 0x0A, 0x64])), Some(100));
-        assert_eq!(one(&aml_method(b"_TMP", &[0xA4, 0x0C, 0xB8, 0x0B, 0, 0])), Some(3000));
-        assert_eq!(one(&aml_method(b"_TMP", &[0xA4, 0x0E, 0xB8, 0x0B, 0, 0, 0, 0, 0, 0])), Some(3000));
-        assert_eq!(one(&aml_method(b"_TMP", &[0xA4, 0x00])), Some(0));
+        assert_eq!(one(&aml_method(*b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B])), Some(3000));
+        assert_eq!(one(&aml_method(*b"_TMP", &[0xA4, 0x0A, 0x64])), Some(100));
+        assert_eq!(one(&aml_method(*b"_TMP", &[0xA4, 0x0C, 0xB8, 0x0B, 0, 0])), Some(3000));
+        assert_eq!(one(&aml_method(*b"_TMP", &[0xA4, 0x0E, 0xB8, 0x0B, 0, 0, 0, 0, 0, 0])), Some(3000));
+        assert_eq!(one(&aml_method(*b"_TMP", &[0xA4, 0x00])), Some(0));
         // The constant itself may contain the ReturnOp byte.
-        assert_eq!(one(&aml_method(b"_TMP", &[0xA4, 0x0B, 0xA4, 0x0B])), Some(0x0BA4));
+        assert_eq!(one(&aml_method(*b"_TMP", &[0xA4, 0x0B, 0xA4, 0x0B])), Some(0x0BA4));
         // Sensor reads: Return (Local0), Return (\_SB.TMPV), Return (Add (…)).
-        assert_eq!(one(&aml_method(b"_TMP", &[0x70, 0x0B, 0xB8, 0x0B, 0x60, 0xA4, 0x60])), None);
-        assert_eq!(one(&aml_method(b"_TMP", &[&[0xA4, 0x5C, 0x2E][..], b"_SB_TMPV"].concat())), None);
-        assert_eq!(one(&aml_method(b"_TMP", &[0xA4, 0x72, 0x60, 0x0B, 0xAC, 0x0A, 0x00])), None);
+        assert_eq!(one(&aml_method(*b"_TMP", &[0x70, 0x0B, 0xB8, 0x0B, 0x60, 0xA4, 0x60])), None);
+        assert_eq!(one(&aml_method(*b"_TMP", &[&[0xA4, 0x5C, 0x2E][..], b"_SB_TMPV"].concat())), None);
+        assert_eq!(one(&aml_method(*b"_TMP", &[0xA4, 0x72, 0x60, 0x0B, 0xAC, 0x0A, 0x00])), None);
         // A sensor read with a constant fallback: If (ECOK) { Return (Local0) } Return (0x0BB8).
-        assert_eq!(one(&aml_method(b"_TMP", &[0xA0, 0x04, 0x45, 0xA4, 0x60, 0xA4, 0x0B, 0xB8, 0x0B])), None);
+        assert_eq!(one(&aml_method(*b"_TMP", &[0xA0, 0x04, 0x45, 0xA4, 0x60, 0xA4, 0x0B, 0xB8, 0x0B])), None);
         // Defined twice, not defined, or a trailing term after the Return.
-        let twice = [aml_method(b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B]), aml_method(b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B])].concat();
+        let twice = [aml_method(*b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B]), aml_method(*b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B])].concat();
         assert_eq!(one(&twice), None);
-        assert_eq!(one(&aml_method(b"_PSV", &[0xA4, 0x0B, 0xB8, 0x0B])), None);
-        assert_eq!(one(&aml_method(b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B, 0x5B, 0x22, 0x0A, 0x0A])), None);
+        assert_eq!(one(&aml_method(*b"_PSV", &[0xA4, 0x0B, 0xB8, 0x0B])), None);
+        assert_eq!(one(&aml_method(*b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B, 0x5B, 0x22, 0x0A, 0x0A])), None);
         // A method whose PkgLength runs past the zone.
-        let mut long = aml_method(b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B]);
+        let mut long = aml_method(*b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B]);
         long[1] += 8;
         assert_eq!(one(&long), None);
         // A reference to _TMP elsewhere in the zone is not a definition.
         let referenced =
-            [aml_method(b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B]), aml_method(b"_CRT", &[&[0xA4, 0x72][..], b"_TMP", &[0x0A, 0x64, 0x00]].concat())].concat();
+            [aml_method(*b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B]), aml_method(*b"_CRT", &[&[0xA4, 0x72][..], b"_TMP", &[0x0A, 0x64, 0x00]].concat())].concat();
         assert_eq!(one(&referenced), Some(3000));
     }
 
     #[test]
     fn constant_tmp_zones_must_agree_across_tables() {
-        let constant = ssdt(&[thermal_zone(b"TZ00", &aml_method(b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B]))]);
-        let other = ssdt(&[thermal_zone(b"TZ00", &aml_method(b"_TMP", &[0xA4, 0x0B, 0x00, 0x0C]))]);
-        let sensor = ssdt(&[thermal_zone(b"\\\x2E_SB_TZ00", &aml_method(b"_TMP", &[0xA4, 0x60]))]);
+        let constant = ssdt(&[thermal_zone(b"TZ00", &aml_method(*b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B]))]);
+        let other = ssdt(&[thermal_zone(b"TZ00", &aml_method(*b"_TMP", &[0xA4, 0x0B, 0x00, 0x0C]))]);
+        let sensor = ssdt(&[thermal_zone(b"\\\x2E_SB_TZ00", &aml_method(*b"_TMP", &[0xA4, 0x60]))]);
         let agree = AcpiThermalZones::from_tables([constant.as_slice(), constant.as_slice()]);
         assert_eq!(agree.constant_tmp.get("TZ00"), Some(&3000));
         for tables in [[constant.as_slice(), sensor.as_slice()], [sensor.as_slice(), constant.as_slice()], [constant.as_slice(), other.as_slice()]] {

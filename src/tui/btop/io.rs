@@ -304,12 +304,17 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
         disk_entry(st, s, r, g, e, ei, mode, hits, graphs);
     }
     if y < in_.r.h && cx.privacy < 2 {
-        let mut extra: Vec<(String, bool)> = Vec::new();
+        let mut line = SBuf::<160>::new();
+        let mut warn = false;
         for (k, v) in st.info.iter() {
             if let Some(pool) = k.strip_prefix("zfs.") {
                 let shown = ents.iter().any(|e| e.kind == DiskKind::Fs && e.label == pool);
                 if !shown {
-                    extra.push((format!("ZFS {pool}:{v}"), v != "ONLINE"));
+                    if !line.is_empty() {
+                        let _ = line.write_str(" · ");
+                    }
+                    let _ = write!(line, "ZFS {pool}:{v}");
+                    warn |= v != "ONLINE";
                 }
             } else if let Some(arr) = k.strip_prefix("md.") {
                 let shown = ents.iter().any(|e| {
@@ -317,15 +322,15 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
                         || (e.kind == DiskKind::Fs && dev_list(st, &e.label).unwrap_or("").split(',').any(|d| d == arr))
                 });
                 if !shown {
-                    let warn = !v.ends_with("clean") && v != "clean";
-                    extra.push((format!("md {arr}:{v}"), warn));
+                    if !line.is_empty() {
+                        let _ = line.write_str(" · ");
+                    }
+                    let _ = write!(line, "md {arr}:{v}");
+                    warn |= !v.ends_with("clean") && v != "clean";
                 }
             }
         }
-        if !extra.is_empty() {
-            let warn = extra.iter().any(|(_, w)| *w);
-            let txt: Vec<&str> = extra.iter().map(|(s, _)| s.as_str()).collect();
-            let line = txt.join(" · ");
+        if !line.is_empty() {
             in_.text(s, 0, y, cut(&line, in_.r.w), if warn { cx.warn_st() } else { cx.gtext() });
         } else if !st.info.iter().any(|(k, _)| k.starts_with("smart."))
             && let Some(note) = st.info.get("note.smart")
@@ -457,18 +462,11 @@ fn io_line(st: &State, s: &mut Screen, box_r: Rect, g: Reg, x0: usize, e: &DiskE
             let rd_scaled = (!e.rd_s.is_empty()).then_some(ScaleSrc(&e.rd_s, 1024.0));
             let wr_scaled = (!e.wr_s.is_empty()).then_some(ScaleSrc(&e.wr_s, 1024.0));
             draw_disk_util_hover(
-                st,
-                cx,
-                s,
-                box_r,
-                gw,
-                col,
+                &mut HoverCtx { st, cx, s, r: box_r, w: gw, col, hits, graphs },
                 &e.label,
                 &e.ms,
                 rd_scaled.as_ref().map(|x| x as &dyn Src),
                 wr_scaled.as_ref().map(|x| x as &dyn Src),
-                hits,
-                graphs,
             );
         }
     }
@@ -524,7 +522,7 @@ fn disk_io_graphs(st: &State, s: &mut Screen, box_r: Rect, in_: Reg, disks: &[&s
         if let Some(col) = st.hover_col(kind, g.r.w) {
             graph::draw_crosshair(s, g.r.x, g.r.y + 1, gh, col, cx.th.hi_fg, cx.o.graph_symbol);
             let util_src = track(st, &sf!(96, "d.{dev}.u"));
-            draw_disk_io_hover(st, cx, s, box_r, g.r.w, col, &lbl, &rd_src, &wr_src, &util_src, hits, graphs);
+            draw_disk_io_hover(&mut HoverCtx { st, cx, s, r: box_r, w: g.r.w, col, hits, graphs }, &lbl, &rd_src, &wr_src, &util_src);
         }
     }
 }
@@ -741,7 +739,7 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, solo: bool,
     graphs.add(graph_in.r.x, graph_in.r.y, gw, gh_total, GraphKind::Net);
     if let Some(col) = st.hover_col(GraphKind::Net, gw) {
         graph::draw_crosshair(s, graph_in.r.x, graph_in.r.y, gh_total, col, cx.th.hi_fg, cx.o.graph_symbol);
-        draw_net_hover(st, cx, s, r, gw, col, rx_src, tx_src, hits, graphs);
+        draw_net_hover(&mut HoverCtx { st, cx, s, r, w: gw, col, hits, graphs }, rx_src, tx_src);
     }
     let rx = pinned.map_or_else(|| der.rx.unwrap_or(0.0), |ifn| d.get(&sf!(96, "n.{ifn}.rx")).unwrap_or(0.0) * 1024.0);
     let tx = pinned.map_or_else(|| der.tx.unwrap_or(0.0), |ifn| d.get(&sf!(96, "n.{ifn}.tx")).unwrap_or(0.0) * 1024.0);

@@ -255,9 +255,9 @@ impl View {
         let x = super::view_title(s, host, " · ports", 0);
         let Some(l) = self.data.as_ref() else {
             let msg = match (&self.err, connected) {
-                (Some(e), _) => format!("cannot list the listening sockets: {}", cx.scrub(e)),
-                (None, false) => "no connection to the host".into(),
-                (None, true) => "loading…".into(),
+                (Some(e), _) => sf!(160, "cannot list the listening sockets: {}", cx.scrub(e)),
+                (None, false) => sf!(160, "no connection to the host"),
+                (None, true) => sf!(160, "loading…"),
             };
             s.text(0, 2.min(s.h - 1), &msg, Style::DIM, w);
             self.footer(s);
@@ -334,9 +334,9 @@ impl View {
     fn footer(&self, s: &mut Screen) {
         let y = s.h - 1;
         if self.filter_edit {
-            s.text(0, y, &format!("filter: {}\u{2588}  Enter keeps · Esc clears", self.filter), Style::BOLD, s.w);
+            s.text(0, y, &sf!(128, "filter: {}\u{2588}  Enter keeps · Esc clears", self.filter), Style::BOLD, s.w);
         } else if !self.filter.is_empty() {
-            s.text(0, y, &format!("b back · q quits · filter \"{}\" (Esc clears) · o port · n program", self.filter), Style::DIM, s.w);
+            s.text(0, y, &sf!(160, "b back · q quits · filter \"{}\" (Esc clears) · o port · n program", self.filter), Style::DIM, s.w);
         } else {
             s.text(0, y, "b back · q quits · o port · n program · / filter · ↑↓ scroll", Style::DIM, s.w);
         }

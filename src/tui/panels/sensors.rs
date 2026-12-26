@@ -113,6 +113,65 @@ struct GroupSpan<'a> {
     temps: bool,
 }
 
+fn collect_sensor_spans(ents: &[Reading]) -> Vec<GroupSpan<'_>> {
+    let mut spans: Vec<GroupSpan> = Vec::with_capacity(12);
+    for (i, ent) in ents.iter().enumerate() {
+        let g = ent.group.name();
+        if spans.last().is_none_or(|sp| sp.name != g) {
+            if spans.len() == 32 {
+                break;
+            }
+            spans.push(GroupSpan { name: g, first: i, n: 0, shown: 0, max: None, temps: false });
+        }
+        if let Some(sp) = spans.last_mut() {
+            sp.n += 1;
+            if let Some(v) = ent.number()
+                && ent.unit == Unit::Celsius
+            {
+                sp.temps = true;
+                sp.max = Some(sp.max.map_or(v, |m| m.max(v)));
+            }
+        }
+    }
+    spans
+}
+
+fn draw_sensors_compact(s: &mut Screen, r: Rect, in_: Reg, ents: &[Reading], spans: &[GroupSpan<'_>], ncols: usize, cw: usize) {
+    let cx = in_.cx;
+    let col = cx.th.cpu_box;
+    let col_reg = |col_i: usize| {
+        let x0 = col_i * cw;
+        let w = if col_i + 1 == ncols { in_.r.w.saturating_sub(x0) } else { cw.saturating_sub(1) };
+        in_.sub(x0, 0, w, in_.r.h)
+    };
+    let ns = spans.len();
+    let shown_groups = ns.min(ncols * in_.r.h);
+    for (gi, sp) in spans.iter().take(shown_groups).enumerate() {
+        let col_i = gi / in_.r.h;
+        let g = col_reg(col_i);
+        let y = gi % in_.r.h;
+        let best = by_urgency(&ents[sp.first..sp.first + sp.n]).first().map(|i| sp.first + i).filter(|&e| ents[e].number().is_some());
+        let val = best.map(|e| (unit_text(cx, &ents[e]), value_style(cx, &ents[e])));
+        let vw = val.as_ref().map_or(0, |(v, _)| ulen(v).min(g.r.w));
+        let name_room = g.r.w.saturating_sub(vw + usize::from(vw > 0));
+        let nw = g.text(s, 0, y, cut(sp.name, name_room), cx.title_st());
+        let cnt = sf!(16, " {}", sp.n);
+        if nw + ulen(&cnt) + usize::from(vw > 0) + vw <= g.r.w {
+            g.text(s, nw, y, &cnt, cx.inactive());
+        }
+        if let Some((v, vst)) = val {
+            g.text_r(s, g.r.w, y, cut(&v, g.r.w), vst);
+        }
+    }
+    if ns > shown_groups {
+        let tag_s = sf!(24, "+{} more", ns - shown_groups);
+        let segs = [(&*tag_s, cx.inactive())];
+        if r.w > 13 + btop::tag_width(&segs) {
+            btop::tag_r(cx, s, r, r.w.saturating_sub(1), 0, col, &segs, false);
+        }
+    }
+}
+
 /// The sensors box: groups (cpu, gpu, soc, memory, drives, battery, fans,
 /// board, power, other, voltage, current) flowing down columns. When not
 /// every reading fits, each group shows its hottest (largest) readings and
@@ -140,64 +199,21 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
         return;
     }
     let ents = &pv.ents;
-    let mut spans: Vec<GroupSpan> = Vec::with_capacity(12);
-    for (i, ent) in ents.iter().enumerate() {
-        let g = ent.group.name();
-        if spans.last().is_none_or(|sp| sp.name != g) {
-            if spans.len() == 32 {
-                break;
-            }
-            spans.push(GroupSpan { name: g, first: i, n: 0, shown: 0, max: None, temps: false });
-        }
-        let sp = spans.last_mut().unwrap();
-        sp.n += 1;
-        if let Some(v) = ent.number()
-            && ent.unit == Unit::Celsius
-        {
-            sp.temps = true;
-            sp.max = Some(sp.max.map_or(v, |m| m.max(v)));
-        }
-    }
+    let mut spans = collect_sensor_spans(ents);
     let ns = spans.len();
     const CW_MIN: usize = 24;
     let ncols = (in_.r.w / CW_MIN).clamp(1, 6);
     let cw = in_.r.w / ncols;
     let budget = ncols * in_.r.h;
+    if budget < 2 * ns {
+        draw_sensors_compact(s, r, in_, ents, &spans, ncols, cw);
+        return;
+    }
     let col_reg = |col_i: usize| {
         let x0 = col_i * cw;
         let w = if col_i + 1 == ncols { in_.r.w.saturating_sub(x0) } else { cw.saturating_sub(1) };
         in_.sub(x0, 0, w, in_.r.h)
     };
-    // too little room for a header and a reading per group: one summary line
-    // per group (its hottest or largest reading)
-    if budget < 2 * ns {
-        let shown_groups = ns.min(budget);
-        for (gi, sp) in spans.iter().take(shown_groups).enumerate() {
-            let col_i = gi / in_.r.h;
-            let g = col_reg(col_i);
-            let y = gi % in_.r.h;
-            let best = by_urgency(&ents[sp.first..sp.first + sp.n]).first().map(|i| sp.first + i).filter(|&e| ents[e].number().is_some());
-            let val = best.map(|e| (unit_text(cx, &ents[e]), value_style(cx, &ents[e])));
-            let vw = val.as_ref().map_or(0, |(v, _)| ulen(v).min(g.r.w));
-            let name_room = g.r.w.saturating_sub(vw + usize::from(vw > 0));
-            let nw = g.text(s, 0, y, cut(sp.name, name_room), cx.title_st());
-            let cnt = sf!(16, " {}", sp.n);
-            if nw + ulen(&cnt) + usize::from(vw > 0) + vw <= g.r.w {
-                g.text(s, nw, y, &cnt, cx.inactive());
-            }
-            if let Some((v, vst)) = val {
-                g.text_r(s, g.r.w, y, cut(&v, g.r.w), vst);
-            }
-        }
-        if ns > shown_groups {
-            let tag_s = sf!(24, "+{} more", ns - shown_groups);
-            let segs = [(&*tag_s, cx.inactive())];
-            if r.w > 13 + btop::tag_width(&segs) {
-                btop::tag_r(cx, s, r, r.w.saturating_sub(1), 0, col, &segs, false);
-            }
-        }
-        return;
-    }
     // one header line per group, then entries round-robin across groups
     let mut left = budget.saturating_sub(ns);
     let mut progress = true;
@@ -231,7 +247,6 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
         }
         drawn_groups += 1;
         let g = col_reg(col_i);
-        // header: name, and "+N" / max temperature when entries are hidden
         g.text(s, 0, cy, cut(sp.name, g.r.w), cx.title_st());
         if sp.shown < sp.n {
             let more = match sp.max {
@@ -246,7 +261,6 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
             }
         }
         cy += 1;
-        // the shown entries: all in order, or the most urgent first
         let sorted = if sp.shown < sp.n { by_urgency(&ents[sp.first..sp.first + sp.n]) } else { Vec::new() };
         for (shown, k) in (0..sp.n).enumerate() {
             if shown == sp.shown {
@@ -520,86 +534,23 @@ fn draw_solo_sensor_pills(
     }
 }
 
-/// Full-screen interactive solo `⁷sensors` view: shows every sensor reading in
-/// a scrollable table with clickable group tabs (`g`/`G`), Simple/All mode
-/// (`d`), `/` live filtering, `s` sort (`group` / `hot` / `name`), temperature
-/// heat meters, and a scrollbar + range indicator.
-fn sensors_box_solo(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
-    let loading = st.loading_msg();
-    st.pv.want_sensors = true;
-    let col = cx.th.cpu_box;
-    let in_ = btop::box_(cx, s, r, col, btop::BOX_SENSORS, "sensors");
-    if in_.r.w < 12 || in_.r.h < 1 {
-        st.pv.sensor_visible = 0;
-        st.pv.sensor_total = 0;
-        return;
-    }
-    if !st.pv.have_sensors {
-        st.pv.sensor_visible = in_.r.h;
-        st.pv.sensor_total = 0;
-        let m = loading.as_deref().unwrap_or("loading…");
-        in_.text_mid(s, m, PLAIN);
-        return;
-    }
-    if st.pv.ents.is_empty() {
-        st.pv.sensor_visible = in_.r.h;
-        st.pv.sensor_total = 0;
-        in_.text(s, 0, 0, "no sensors readable on this host", cx.inactive());
-        return;
-    }
-
-    let needle = st.pv.sensor_filter.to_lowercase();
-    let sort = st.pv.sensor_sort;
-    let detailed = st.pv.sensor_detailed;
-    // Active `/` search always scans all sensors so users can find buck/zone rails without toggling `d`.
-    let show_all = detailed || !needle.is_empty();
-    let hidden_detailed = st.pv.ents.iter().filter(|e| is_detailed_only_sensor(e)).count();
-
-    // Tally visible groups (before active group filter) for the clickable pill bar.
-    let mut group_pills: Vec<(String, usize)> = Vec::new();
-    let mut visible_total = 0usize;
-    for ent in &st.pv.ents {
-        if !show_all && is_detailed_only_sensor(ent) {
-            continue;
-        }
-        visible_total += 1;
-        let gn = ent.group.name();
-        if let Some(slot) = group_pills.iter_mut().find(|(g, _)| g == gn) {
-            slot.1 += 1;
-        } else {
-            group_pills.push((gn.to_owned(), 1));
-        }
-    }
-    st.pv.sensor_groups = group_pills.iter().map(|(g, _)| g.clone()).collect();
-    // If the previously selected group is no longer present, fall back to `all`.
-    let active_group = st.pv.sensor_group.clone().filter(|g| group_pills.iter().any(|(pg, _)| pg == g));
-    st.pv.sensor_group = active_group.clone();
-    let ents = &st.pv.ents;
-    let total_all = ents.len();
-    let (lines, total_matched) = build_solo_sensor_lines(ents, active_group.as_deref(), &needle, show_all, sort, cx.privacy);
-
-    draw_solo_sensor_border_tags(cx, s, r, col, &mut st.hits, &st.pv.sensor_filter, sort, detailed, hidden_detailed, total_matched, total_all);
-
-    let show_pills = group_pills.len() > 1 && in_.r.h >= 4;
-    if show_pills {
-        draw_solo_sensor_pills(cx, s, in_, &mut st.hits, &group_pills, visible_total, active_group.as_deref());
-    }
-
-    let pill_h = usize::from(show_pills);
-    let head = in_.r.h >= pill_h + 3;
-    let head_y = pill_h;
-    let body_y = pill_h + usize::from(head);
-    let body_h = in_.r.h.saturating_sub(body_y);
-    st.pv.sensor_visible = body_h;
-    st.pv.sensor_total = lines.len();
-    let max_scroll = lines.len().saturating_sub(body_h);
-    st.pv.sensor_scroll = st.pv.sensor_scroll.min(max_scroll);
-    let scroll = st.pv.sensor_scroll;
-
-    let has_sb = lines.len() > body_h && body_h >= 2 && in_.r.w >= 20;
-    let content_w = in_.r.w.saturating_sub(usize::from(has_sb) * 2);
-
-    // Columns: GROUP | SENSOR | VALUE | optional BAR (for temps & % / max-bounded sensors)
+#[allow(clippy::too_many_arguments)]
+fn draw_solo_sensor_table(
+    cx: &btop::Ctx,
+    s: &mut Screen,
+    in_: Reg,
+    ents: &[Reading],
+    lines: &[SensorLine<'_>],
+    scroll: usize,
+    head: bool,
+    head_y: usize,
+    body_y: usize,
+    body_h: usize,
+    content_w: usize,
+    filter: &str,
+    detailed: bool,
+    hidden_detailed: usize,
+) {
     let show_group = content_w >= 34;
     let group_w = if show_group { 10 } else { 0 };
     let val_w = 12usize.min(content_w / 3).max(8);
@@ -625,10 +576,10 @@ fn sensors_box_solo(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
     }
 
     if lines.is_empty() && body_h > 0 {
-        let msg = if st.pv.sensor_filter.is_empty() && !detailed && hidden_detailed > 0 {
+        let msg = if filter.is_empty() && !detailed && hidden_detailed > 0 {
             sf!(64, "all sensors hidden in simple mode (press d for all)")
         } else {
-            sf!(64, "no sensor matches \"{}\"", cut(&st.pv.sensor_filter, 32))
+            sf!(64, "no sensor matches \"{}\"", cut(filter, 32))
         };
         in_.text(s, 0, body_y, &msg, cx.inactive());
     }
@@ -679,8 +630,86 @@ fn sensors_box_solo(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
             }
         }
     }
+}
 
-    // Vertical scrollbar + bottom-right range indicator when list exceeds height
+/// Full-screen interactive solo `⁷sensors` view: shows every sensor reading in
+/// a scrollable table with clickable group tabs (`g`/`G`), Simple/All mode
+/// (`d`), `/` live filtering, `s` sort (`group` / `hot` / `name`), temperature
+/// heat meters, and a scrollbar + range indicator.
+fn sensors_box_solo(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
+    let loading = st.loading_msg();
+    st.pv.want_sensors = true;
+    let col = cx.th.cpu_box;
+    let in_ = btop::box_(cx, s, r, col, btop::BOX_SENSORS, "sensors");
+    if in_.r.w < 12 || in_.r.h < 1 {
+        st.pv.sensor_visible = 0;
+        st.pv.sensor_total = 0;
+        return;
+    }
+    if !st.pv.have_sensors {
+        st.pv.sensor_visible = in_.r.h;
+        st.pv.sensor_total = 0;
+        let m = loading.as_deref().unwrap_or("loading…");
+        in_.text_mid(s, m, PLAIN);
+        return;
+    }
+    if st.pv.ents.is_empty() {
+        st.pv.sensor_visible = in_.r.h;
+        st.pv.sensor_total = 0;
+        in_.text(s, 0, 0, "no sensors readable on this host", cx.inactive());
+        return;
+    }
+
+    let needle = st.pv.sensor_filter.to_lowercase();
+    let sort = st.pv.sensor_sort;
+    let detailed = st.pv.sensor_detailed;
+    let show_all = detailed || !needle.is_empty();
+    let hidden_detailed = st.pv.ents.iter().filter(|e| is_detailed_only_sensor(e)).count();
+
+    let mut group_pills: Vec<(String, usize)> = Vec::new();
+    let mut visible_total = 0usize;
+    for ent in &st.pv.ents {
+        if !show_all && is_detailed_only_sensor(ent) {
+            continue;
+        }
+        visible_total += 1;
+        let gn = ent.group.name();
+        if let Some(slot) = group_pills.iter_mut().find(|(g, _)| g == gn) {
+            slot.1 += 1;
+        } else {
+            group_pills.push((gn.to_owned(), 1));
+        }
+    }
+    st.pv.sensor_groups = group_pills.iter().map(|(g, _)| g.clone()).collect();
+    let active_group = st.pv.sensor_group.clone().filter(|g| group_pills.iter().any(|(pg, _)| pg == g));
+    st.pv.sensor_group = active_group.clone();
+    let ents = &st.pv.ents;
+    let total_all = ents.len();
+    let (lines, total_matched) = build_solo_sensor_lines(ents, active_group.as_deref(), &needle, show_all, sort, cx.privacy);
+
+    draw_solo_sensor_border_tags(cx, s, r, col, &mut st.hits, &st.pv.sensor_filter, sort, detailed, hidden_detailed, total_matched, total_all);
+
+    let show_pills = group_pills.len() > 1 && in_.r.h >= 4;
+    if show_pills {
+        draw_solo_sensor_pills(cx, s, in_, &mut st.hits, &group_pills, visible_total, active_group.as_deref());
+    }
+
+    let pill_h = usize::from(show_pills);
+    let head = in_.r.h >= pill_h + 3;
+    let head_y = pill_h;
+    let body_y = pill_h + usize::from(head);
+    let body_h = in_.r.h.saturating_sub(body_y);
+    st.pv.sensor_visible = body_h;
+    st.pv.sensor_total = lines.len();
+    let max_scroll = lines.len().saturating_sub(body_h);
+    st.pv.sensor_scroll = st.pv.sensor_scroll.min(max_scroll);
+    let scroll = st.pv.sensor_scroll;
+
+    let has_sb = lines.len() > body_h && body_h >= 2 && in_.r.w >= 20;
+    let content_w = in_.r.w.saturating_sub(usize::from(has_sb) * 2);
+
+    draw_solo_sensor_table(cx, s, in_, ents, &lines, scroll, head, head_y, body_y, body_h, content_w, &st.pv.sensor_filter, detailed, hidden_detailed);
+
     if has_sb {
         let sx = in_.r.w - 1;
         let thumb = (body_h * body_h).div_ceil(lines.len()).clamp(1, body_h);

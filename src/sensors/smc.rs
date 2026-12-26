@@ -81,7 +81,7 @@ pub(super) fn base62_char(v: u8) -> Option<u8> {
 /// a `+0` or `+2` shadow member so callers can drop duplicates when the `+1`
 /// calibrated sibling is present.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn m1_triplet_calibrated_sibling(key: &[u8; 4]) -> Option<[u8; 4]> {
+pub fn m1_triplet_calibrated_sibling(key: [u8; 4]) -> Option<[u8; 4]> {
     if key[0] != b'T' || !matches!(key[1], b'p' | b'e' | b'g' | b'h' | b'd' | b'm' | b's') || !key[2].is_ascii_digit() {
         return None;
     }

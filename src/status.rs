@@ -580,7 +580,7 @@ fn storage(o: &mut String, cfg: &Config, now: i64, daemon_info: Option<&str>) {
         None => "no limit ([budget] total = \"off\")".to_string(),
     };
     let _ = writeln!(o, "disk limit {limit}");
-    storage_table(o, &u.usage, &crate::storageplan::names_every(u.every), &u.set);
+    storage_table(o, &u.usage, &crate::storageplan::names_every(u.every), u.set);
 }
 
 /// Days of history a tier comes to: its retention, or less when the budget
@@ -590,7 +590,7 @@ fn back_days(x: &budget::Usage) -> f64 {
     x.holds_days().map_or(kept, |d| d.min(kept))
 }
 
-fn storage_table(o: &mut String, u: &[budget::Usage; 4], names: &[String; 3], set: &[bool; 3]) {
+fn storage_table(o: &mut String, u: &[budget::Usage; 4], names: &[String; 3], set: [bool; 3]) {
     let _ = writeln!(o, "{:<13} {:>6} {:>11} {:>12} {:>17}  goes back", "detail", "files", "size", "per day", "oldest");
     for (i, x) in u[..3].iter().enumerate() {
         let _ = writeln!(
@@ -1016,7 +1016,7 @@ mod tests {
             budget::Usage { files: 77, bytes: (10 << 20) + 4096, oldest: 0, per_day: Some(2.0 * 1048576.0 + 1024.0), retention: 0, budget: Some(1 << 30) };
         let mut o = String::new();
         let names = ["every 2 s", "every minute", "every 15 min"].map(String::from);
-        storage_table(&mut o, &[raw, m1, m15, total], &names, &[true, false, true]);
+        storage_table(&mut o, &[raw, m1, m15, total], &names, [true, false, true]);
         let lines: Vec<&str> = o.lines().collect();
         assert_eq!(lines[0], "detail         files        size      per day            oldest  goes back");
         assert!(

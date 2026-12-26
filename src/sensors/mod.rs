@@ -698,21 +698,21 @@ mod tests {
         assert_eq!(smc_describe_for(b"Tp0O", M5), Some(("cpu", Family("Performance Core"))));
 
         // M1 stride-4 triplet sibling mapping (`+0` raw and `+2` peak map to `+1` calibrated)
-        assert_eq!(m1_triplet_calibrated_sibling(b"Tp00"), Some(*b"Tp01"));
-        assert_eq!(m1_triplet_calibrated_sibling(b"Tp01"), None);
-        assert_eq!(m1_triplet_calibrated_sibling(b"Tp02"), Some(*b"Tp01"));
-        assert_eq!(m1_triplet_calibrated_sibling(b"Tp0W"), Some(*b"Tp0X"));
-        assert_eq!(m1_triplet_calibrated_sibling(b"Tp0Y"), Some(*b"Tp0X"));
-        assert_eq!(m1_triplet_calibrated_sibling(b"Tp0a"), Some(*b"Tp0b"));
-        assert_eq!(m1_triplet_calibrated_sibling(b"Tp0c"), Some(*b"Tp0b"));
-        assert_eq!(m1_triplet_calibrated_sibling(b"Tg04"), Some(*b"Tg05"));
-        assert_eq!(m1_triplet_calibrated_sibling(b"Tg05"), None);
-        assert_eq!(m1_triplet_calibrated_sibling(b"Th00"), Some(*b"Th01"));
-        assert_eq!(m1_triplet_calibrated_sibling(b"Td0E"), Some(*b"Td0D"));
-        assert_eq!(m1_triplet_calibrated_sibling(b"Tm06"), Some(*b"Tm05"));
-        assert_eq!(m1_triplet_calibrated_sibling(b"Ts02"), Some(*b"Ts01"));
-        assert_eq!(m1_triplet_calibrated_sibling(b"Ts0P"), None);
-        assert_eq!(m1_triplet_calibrated_sibling(b"TC10"), None);
+        assert_eq!(m1_triplet_calibrated_sibling(*b"Tp00"), Some(*b"Tp01"));
+        assert_eq!(m1_triplet_calibrated_sibling(*b"Tp01"), None);
+        assert_eq!(m1_triplet_calibrated_sibling(*b"Tp02"), Some(*b"Tp01"));
+        assert_eq!(m1_triplet_calibrated_sibling(*b"Tp0W"), Some(*b"Tp0X"));
+        assert_eq!(m1_triplet_calibrated_sibling(*b"Tp0Y"), Some(*b"Tp0X"));
+        assert_eq!(m1_triplet_calibrated_sibling(*b"Tp0a"), Some(*b"Tp0b"));
+        assert_eq!(m1_triplet_calibrated_sibling(*b"Tp0c"), Some(*b"Tp0b"));
+        assert_eq!(m1_triplet_calibrated_sibling(*b"Tg04"), Some(*b"Tg05"));
+        assert_eq!(m1_triplet_calibrated_sibling(*b"Tg05"), None);
+        assert_eq!(m1_triplet_calibrated_sibling(*b"Th00"), Some(*b"Th01"));
+        assert_eq!(m1_triplet_calibrated_sibling(*b"Td0E"), Some(*b"Td0D"));
+        assert_eq!(m1_triplet_calibrated_sibling(*b"Tm06"), Some(*b"Tm05"));
+        assert_eq!(m1_triplet_calibrated_sibling(*b"Ts02"), Some(*b"Ts01"));
+        assert_eq!(m1_triplet_calibrated_sibling(*b"Ts0P"), None);
+        assert_eq!(m1_triplet_calibrated_sibling(*b"TC10"), None);
 
         // Three-tier formatting: exact names stay clean, families number 1..N when >1,
         // singleton families drop "1", and unknown keys fall back to raw 4-char key.

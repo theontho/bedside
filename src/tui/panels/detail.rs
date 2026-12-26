@@ -1,3 +1,4 @@
+use super::super::SBuf;
 use super::*;
 
 /// Click targets of the prompt `pos` drawn at (`x0`, `y`), as far as `w`
@@ -271,8 +272,8 @@ pub(super) fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail, 
     if g.r.h >= 3 {
         let hidden;
         let cmd = if cx.privacy > 0 {
-            hidden = format!("{name} (arguments hidden by privacy mode)");
-            &hidden
+            hidden = sf!(96, "{name} (arguments hidden by privacy mode)");
+            &*hidden
         } else if !row.args.is_empty() {
             &row.args
         } else {
@@ -304,7 +305,8 @@ pub(super) fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail, 
         y += 1;
     }
     if g.r.h > y + 1 && !d.ports.is_empty() {
-        g.text(s, 0, y, &cut_ellip(&format!("listens {}", d.ports), w), cx.title_st());
+        let lp = sf!(160, "listens {}", d.ports);
+        g.text(s, 0, y, &cut_ellip(&lp, w), cx.title_st());
         y += 1;
     }
     if g.r.h > y + 1 && !d.extras.is_empty() {
@@ -393,19 +395,19 @@ pub(super) fn draw_group_detail(
     g.text(s, 0, 1, &l1, PLAIN);
 
     // Format a member PID snippet ("1001 python3 45.0%") respecting privacy.
-    let fmt_member = |m: &procs::Row| -> String {
+    let fmt_member = |m: &procs::Row| -> SBuf<96> {
         let mn = cx.program(&m.name, &m.args);
-        let metric = match sort_key {
-            Key::Mem => m.mem.map(|v| cx.human(v, "").to_string()),
-            Key::Disk => sum_pair(m.rd, m.wr).map(|v| format!("{}/s", rate(cx, Some(v)))),
-            Key::Net => sum_pair(m.rx, m.tx).map(|v| format!("{}/s", rate(cx, Some(v)))),
-            Key::Energy => m.watts.map(|v| format!("{v:.2}W")),
-            Key::Time => m.time.map(|v| fmt_time(v).to_string()),
-            Key::Cpu => cpu_shown(cx.o, m.cpu, cores).map(|v| format!("{v:.1}%")),
+        let metric: Option<SBuf<32>> = match sort_key {
+            Key::Mem => m.mem.map(|v| sf!(32, "{}", cx.human(v, ""))),
+            Key::Disk => sum_pair(m.rd, m.wr).map(|v| sf!(32, "{}/s", rate(cx, Some(v)))),
+            Key::Net => sum_pair(m.rx, m.tx).map(|v| sf!(32, "{}/s", rate(cx, Some(v)))),
+            Key::Energy => m.watts.map(|v| sf!(32, "{v:.2}W")),
+            Key::Time => m.time.map(|v| sf!(32, "{}", fmt_time(v))),
+            Key::Cpu => cpu_shown(cx.o, m.cpu, cores).map(|v| sf!(32, "{v:.1}%")),
         };
         match metric {
-            Some(met) => format!("{} {} {}", m.pid, mn, met),
-            None => format!("{} {}", m.pid, mn),
+            Some(met) => sf!(96, "{} {} {}", m.pid, mn, met),
+            None => sf!(96, "{} {}", m.pid, mn),
         }
     };
     let format_members_line = |prefix: &str, slice: &[&procs::Row], total_remaining_after: usize| -> (String, usize) {
@@ -680,31 +682,43 @@ pub(super) fn group_member_name(s: &mut Screen, in_: Reg, x: usize, y: usize, w:
 /// detail card: GPU %, VRAM, energy over the daemon's 12-hour ledger ("12h",
 /// or the shorter time it has run), and what sleep its power assertions prevent.
 pub(crate) fn mac_extras(row: &procs::Row, e12span: f64) -> String {
-    let mut parts: Vec<String> = Vec::new();
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let sep = |s: &mut String| {
+        if !s.is_empty() {
+            s.push_str(" · ");
+        }
+    };
     if let Some(g) = row.gpu {
-        parts.push(format!("GPU {:.1}%", g));
+        let _ = write!(out, "GPU {g:.1}%");
     }
     if let Some(v) = row.gpu_mem {
-        parts.push(format!("VRAM {}", crate::textfmt::human_bytes(v as f64)));
+        sep(&mut out);
+        let _ = write!(out, "VRAM {}", crate::textfmt::human_bytes(v as f64));
     }
     if let Some(j) = row.e12
         && e12span > 0.0
     {
-        let span = if e12span >= 12.0 * 3600.0 - 60.0 {
-            "12h".to_string()
-        } else if e12span >= 3600.0 {
-            format!("{:.0}h", (e12span / 3600.0).floor())
-        } else {
-            format!("{:.0}m", (e12span / 60.0).max(1.0).floor())
-        };
+        sep(&mut out);
         let wh = j / 3600.0;
-        let e = if wh >= 0.1 { format!("{:.1} Wh", wh) } else { format!("{:.0} J", j) };
-        parts.push(format!("{span} energy {e}"));
+        if e12span >= 12.0 * 3600.0 - 60.0 {
+            let _ = write!(out, "12h energy ");
+        } else if e12span >= 3600.0 {
+            let _ = write!(out, "{:.0}h energy ", (e12span / 3600.0).floor());
+        } else {
+            let _ = write!(out, "{:.0}m energy ", (e12span / 60.0).max(1.0).floor());
+        }
+        if wh >= 0.1 {
+            let _ = write!(out, "{wh:.1} Wh");
+        } else {
+            let _ = write!(out, "{j:.0} J");
+        }
     }
     if !row.sleep.is_empty() {
-        parts.push(format!("preventing {}", crate::appenergy::describe_codes(&row.sleep)));
+        sep(&mut out);
+        let _ = write!(out, "preventing {}", crate::appenergy::describe_codes(&row.sleep));
     }
-    parts.join(" · ")
+    out
 }
 
 /// Program name, then (privacy off, room left) its command line dimmed.

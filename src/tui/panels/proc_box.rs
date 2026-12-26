@@ -1,3 +1,4 @@
+use super::super::input::Hits;
 use super::*;
 
 // ---------------------------------------------------------------- drawing
@@ -537,6 +538,83 @@ pub(super) fn draw_proc_footer(
     w1
 }
 
+fn clamp_scroll_to(scroll: &mut usize, visible: usize, pos: usize) {
+    if pos < *scroll {
+        *scroll = pos;
+    } else if visible > 0 && pos >= *scroll + visible {
+        *scroll = pos + 1 - visible;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_proc_rows(
+    s: &mut Screen,
+    table_in: Reg,
+    cx: &btop::Ctx,
+    pv: &PanelState,
+    hits: &mut Hits,
+    want: &[(Col, usize, bool); 10],
+    on: &[bool; 10],
+    name_w: usize,
+    grouped: bool,
+    groups: &[GroupRollup<'_>],
+    glines: &[GroupLine<'_>],
+    view: &[ViewRow<'_>],
+    cores: f64,
+    mem_total_bytes: Option<f64>,
+) {
+    let (w_, h_) = (table_in.r.w, table_in.r.h);
+    let mut y = 1;
+    let mut ri = pv.scroll;
+    if grouped {
+        while y < h_ && ri < glines.len() {
+            match glines[ri] {
+                GroupLine::Header { group_idx, expanded } => {
+                    let grp = &groups[group_idx];
+                    let selected = pv.selected_group.as_ref() == Some(&grp.id);
+                    hits.add(table_in.r.x, table_in.r.y + y, table_in.r.w, 1, Act::ProcGroup(group_idx));
+                    group_row_name(s, table_in, 0, y, name_w, grp, selected, expanded);
+                    draw_metric_cols(s, table_in, want, on, name_w, y, &grp.agg, pv, cores, mem_total_bytes, selected);
+                }
+                GroupLine::Member { row, is_last } => {
+                    hits.add(table_in.r.x, table_in.r.y + y, table_in.r.w, 1, Act::ProcRow(row.pid));
+                    group_member_name(s, table_in, 0, y, name_w, row, is_last);
+                    draw_metric_cols(s, table_in, want, on, name_w, y, row, pv, cores, mem_total_bytes, false);
+                }
+            }
+            y += 1;
+            ri += 1;
+        }
+        if glines.is_empty() {
+            table_in.text(s, 0, 1, cut(&pv.nothing_shown(), w_), cx.inactive());
+        }
+    } else {
+        while y < h_ && ri < view.len() {
+            let vr = &view[ri];
+            let row = &vr.row;
+            let selected = pv.selected_pid == Some(row.pid);
+            hits.add(table_in.r.x, table_in.r.y + y, table_in.r.w, 1, Act::ProcRow(row.pid));
+            let mut x = 0;
+            if !on[0] {
+                proc_name(s, table_in, 0, y, name_w, vr, selected);
+                x = name_w;
+            } else {
+                let cw = want[0].1;
+                table_in.text_r(s, cw - 1, y, &sf!(24, "{}", row.pid), if selected { cx.hi_st() } else { cx.gtext() });
+                x += cw;
+                proc_name(s, table_in, x, y, name_w, vr, selected);
+                x += name_w;
+            }
+            draw_metric_cols(s, table_in, want, on, x, y, row, pv, cores, mem_total_bytes, selected);
+            y += 1;
+            ri += 1;
+        }
+        if view.is_empty() {
+            table_in.text(s, 0, 1, cut(&pv.nothing_shown(), w_), cx.inactive());
+        }
+    }
+}
+
 pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, solo: bool) {
     let loading = st.loading_msg();
     st.pv.want_procs = true;
@@ -578,11 +656,11 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, 
     let view = if grouped { Vec::new() } else { PanelState::view_of(&pv.rows, pv, cx) };
     let groups = if grouped { PanelState::groups_of(&pv.rows, pv, cx) } else { Vec::new() };
     let mut glines: Vec<GroupLine<'_>> = Vec::new();
+    pv.view_pids.clear();
+    pv.view_groups.clear();
+    pv.view_group_lines.clear();
+    pv.view_line_groups.clear();
     if grouped {
-        pv.view_pids.clear();
-        pv.view_groups.clear();
-        pv.view_group_lines.clear();
-        pv.view_line_groups.clear();
         for (gi, g) in groups.iter().enumerate() {
             pv.view_groups.push(g.id.clone());
             pv.view_group_lines.push(glines.len());
@@ -600,28 +678,15 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, 
         if let Some(ref sg) = pv.selected_group
             && let Some(pos) = glines.iter().position(|it| matches!(it, GroupLine::Header { group_idx, .. } if groups[*group_idx].id == *sg))
         {
-            if pos < pv.scroll {
-                pv.scroll = pos;
-            } else if pv.visible > 0 && pos >= pv.scroll + pv.visible {
-                pv.scroll = pos + 1 - pv.visible;
-            }
+            clamp_scroll_to(&mut pv.scroll, pv.visible, pos);
         }
     } else {
-        pv.view_pids.clear();
         pv.view_pids.extend(view.iter().map(|vr| vr.row.pid));
-        pv.view_groups.clear();
-        pv.view_group_lines.clear();
-        pv.view_line_groups.clear();
         pv.view_len = view.len();
-        // Follow selected PID across refreshes
         if let Some(spid) = pv.selected_pid
             && let Some(pos) = pv.view_pids.iter().position(|&p| p == spid)
         {
-            if pos < pv.scroll {
-                pv.scroll = pos;
-            } else if pv.visible > 0 && pos >= pv.scroll + pv.visible {
-                pv.scroll = pos + 1 - pv.visible;
-            }
+            clamp_scroll_to(&mut pv.scroll, pv.visible, pos);
         }
     }
     let partial_total = pv.partial_total_procs();
@@ -649,8 +714,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, 
     if bare_prompt {
         table_in = table_in.sub(0, 0, table_in.r.w, table_in.r.h - 1);
     }
-    let w_ = table_in.r.w;
-    let h_ = table_in.r.h;
+    let (w_, h_) = (table_in.r.w, table_in.r.h);
     if h_ < 2 {
         return;
     }
@@ -660,15 +724,12 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, 
     }
     let hdr = pv.hdr;
     let has = |k: Key| hdr.keys[k as usize];
-    // command lines come only where the daemon's proc_args allows
     let any_args = pv.rows.iter().any(|r| !r.args.is_empty());
     let net_data = pv.rows.iter().any(|r| r.rx.is_some() || r.tx.is_some());
     let gpu_data = pv.rows.iter().any(|r| r.gpu.is_some());
     let thr_data = pv.rows.iter().any(|r| r.threads > 0);
-    // columns (right to left priority: what is dropped first when narrow).
-    // Full-screen solo `⁶proc` reveals Gpu% and Thr columns when width allows.
     let want: [(Col, usize, bool); 10] = [
-        (Col::Pid, 8, !grouped), // Linux pids reach 7 digits; omitted in Group mode
+        (Col::Pid, 8, !grouped),
         (Col::User, 9, cx.privacy == 0 && w_ >= 66),
         (Col::Cpu, 6, true),
         (Col::Gpu, 6, solo && gpu_data && w_ >= 88),
@@ -677,61 +738,11 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, 
         (Col::Net, 8, has(Key::Net) && (net_data || pv.key == Key::Net)),
         (Col::Energy, 7, has(Key::Energy)),
         (Col::Threads, 5, solo && !grouped && thr_data && w_ >= 104),
-        // TIME+ only when sorting by it or on wide boxes (earlier in solo)
         (Col::Time, 10, has(Key::Time) && (pv.key == Key::Time || w_ >= if solo { 86 } else { 100 })),
     ];
     let (on, name_w) = fit_proc_columns(&want, w_, pv.key);
     draw_proc_table_header(s, table_in, cx, pv, &want, &on, name_w, grouped, any_args, per_core);
-    // rows
-    let mut y = 1;
-    let mut ri = pv.scroll;
-    if grouped {
-        while y < h_ && ri < glines.len() {
-            match glines[ri] {
-                GroupLine::Header { group_idx, expanded } => {
-                    let grp = &groups[group_idx];
-                    let selected = pv.selected_group.as_ref() == Some(&grp.id);
-                    st.hits.add(table_in.r.x, table_in.r.y + y, table_in.r.w, 1, Act::ProcGroup(group_idx));
-                    group_row_name(s, table_in, 0, y, name_w, grp, selected, expanded);
-                    draw_metric_cols(s, table_in, &want, &on, name_w, y, &grp.agg, pv, cores, mem_total_bytes, selected);
-                }
-                GroupLine::Member { row, is_last } => {
-                    st.hits.add(table_in.r.x, table_in.r.y + y, table_in.r.w, 1, Act::ProcRow(row.pid));
-                    group_member_name(s, table_in, 0, y, name_w, row, is_last);
-                    draw_metric_cols(s, table_in, &want, &on, name_w, y, row, pv, cores, mem_total_bytes, false);
-                }
-            }
-            y += 1;
-            ri += 1;
-        }
-        if glines.is_empty() {
-            table_in.text(s, 0, 1, cut(&pv.nothing_shown(), w_), cx.inactive());
-        }
-    } else {
-        while y < h_ && ri < view.len() {
-            let vr = &view[ri];
-            let row = &vr.row;
-            let selected = pv.selected_pid == Some(row.pid);
-            st.hits.add(table_in.r.x, table_in.r.y + y, table_in.r.w, 1, Act::ProcRow(row.pid));
-            let mut x = 0;
-            if !on[0] {
-                proc_name(s, table_in, 0, y, name_w, vr, selected);
-                x = name_w;
-            } else {
-                let cw = want[0].1;
-                table_in.text_r(s, cw - 1, y, &sf!(24, "{}", row.pid), if selected { cx.hi_st() } else { cx.gtext() });
-                x += cw;
-                proc_name(s, table_in, x, y, name_w, vr, selected);
-                x += name_w;
-            }
-            draw_metric_cols(s, table_in, &want, &on, x, y, row, pv, cores, mem_total_bytes, selected);
-            y += 1;
-            ri += 1;
-        }
-        if view.is_empty() {
-            table_in.text(s, 0, 1, cut(&pv.nothing_shown(), w_), cx.inactive());
-        }
-    }
+    draw_proc_rows(s, table_in, cx, pv, &mut st.hits, &want, &on, name_w, grouped, &groups, &glines, &view, cores, mem_total_bytes);
     let n_rows = if grouped { glines.len() } else { view.len() };
     let bottom_left_keep =
         draw_proc_footer(pv, &mut st.hits, cx, s, r, col, prompt_in, prompt_y, bare_prompt, has_prompt, h_, grouped, &groups, n_rows, partial_total);

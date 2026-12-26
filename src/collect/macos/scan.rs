@@ -186,6 +186,104 @@ impl Mac {
         Some(IorIntr { r, sub, chans: ch, _subbed, prev: None, prev_ns: 0, items: Vec::new(), id: reg.add("intr", 1) })
     }
 
+    fn scan_ioreport_catalog(&self, r: &d::IOReport, all: &Cf) -> (bool, bool, bool, bool, bool) {
+        let (mut has_em_cpu, mut has_em_gpu, mut has_em_ane) = (false, false, false);
+        let (mut has_dev_enc, mut has_dev_dec) = (false, false);
+        let (mut gbuf, mut sgbuf, mut nbuf) = ([0u8; 256], [0u8; 256], [0u8; 256]);
+        let arr0 = d::dict_get(all.ptr(), &self.k.channels);
+        if !arr0.is_null() {
+            d::for_each_array_item(arr0, |it| {
+                // SAFETY: it is an IOReport channel dictionary; Get rule (borrowed).
+                let grp = d::to_str(unsafe { (r.channel_get_group)(it) }, &mut gbuf);
+                // SAFETY: as above.
+                let sgrp = d::to_str(unsafe { (r.channel_get_sub_group)(it) }, &mut sgbuf);
+                // SAFETY: as above.
+                let name = d::to_str(unsafe { (r.channel_get_channel_name)(it) }, &mut nbuf);
+                if grp == "SoC Stats" && sgrp == "Device States" {
+                    match classify_soc_device(name) {
+                        Some(ChanKind::MediaEnc) => has_dev_enc = true,
+                        Some(ChanKind::MediaDec) => has_dev_dec = true,
+                        _ => {}
+                    }
+                    return;
+                }
+                if grp != "Energy Model" {
+                    return;
+                }
+                if name == "CPU Energy" {
+                    has_em_cpu = true;
+                } else if name == "GPU Energy" || name == "GPU0" {
+                    has_em_gpu = true;
+                } else if name.starts_with("ANE") && !name.contains("DTL") {
+                    has_em_ane = true;
+                }
+            });
+        }
+        (has_em_cpu, has_em_gpu, has_em_ane, has_dev_enc, has_dev_dec)
+    }
+
+    fn filter_ioreport_channels(&self, r: &d::IOReport, all: &Cf, want_pmp: [bool; 4]) -> Option<Cf> {
+        let [want_pmp_cpu, want_pmp_gpu, want_pmp_enc, want_pmp_dec] = want_pmp;
+        // SAFETY: all is a CFDictionary; the copy is +1.
+        let ch = Cf::new(unsafe { d::CFDictionaryCreateMutableCopy(std::ptr::null(), 0, all.ptr()) })?;
+        let arr = d::dict_get(all.ptr(), &self.k.channels);
+        if !arr.is_null() {
+            let (mut gbuf, mut sgbuf, mut nbuf) = ([0u8; 256], [0u8; 256], [0u8; 256]);
+            // SAFETY: kCFTypeArrayCallBacks is the CF-provided callbacks struct; result is +1.
+            let keep = Cf::new(unsafe { d::CFArrayCreateMutable(std::ptr::null(), 0, &d::kCFTypeArrayCallBacks) })?;
+            d::for_each_array_item(arr, |it| {
+                // SAFETY: it is an IOReport channel dictionary; Get rule (borrowed).
+                let grp = d::to_str(unsafe { (r.channel_get_group)(it) }, &mut gbuf);
+                // SAFETY: as above.
+                let sgrp = d::to_str(unsafe { (r.channel_get_sub_group)(it) }, &mut sgbuf);
+                // SAFETY: as above.
+                let name = d::to_str(unsafe { (r.channel_get_channel_name)(it) }, &mut nbuf);
+                let ok = match classify_channel(grp, sgrp, name) {
+                    ChanKind::Skip => false,
+                    ChanKind::PmpCpu => want_pmp_cpu,
+                    ChanKind::PmpGpu => want_pmp_gpu,
+                    ChanKind::PmpMediaEnc => want_pmp_enc,
+                    ChanKind::PmpMediaDec => want_pmp_dec,
+                    ChanKind::CpuDvfsS | ChanKind::CpuDvfsM => self.n_s > 0,
+                    _ => true,
+                };
+                if ok {
+                    // SAFETY: keep is a mutable CFArray retaining its values.
+                    unsafe { d::CFArrayAppendValue(keep.ptr(), it) };
+                }
+            });
+            // SAFETY: ch is a mutable CFDictionary with CFType callbacks.
+            unsafe { d::CFDictionarySetValue(ch.ptr(), self.k.channels.ptr(), keep.ptr()) };
+        }
+        Some(ch)
+    }
+
+    fn detect_ioreport_caps(&self, r: &d::IOReport, check_arr: CFTypeRef) -> [bool; 7] {
+        let mut caps = [false; 7];
+        if !check_arr.is_null() {
+            let (mut gbuf, mut sgbuf, mut nbuf) = ([0u8; 256], [0u8; 256], [0u8; 256]);
+            d::for_each_array_item(check_arr, |it| {
+                // SAFETY: it is an IOReport channel dictionary; Get rule (borrowed).
+                let grp = d::to_str(unsafe { (r.channel_get_group)(it) }, &mut gbuf);
+                // SAFETY: as above.
+                let sgrp = d::to_str(unsafe { (r.channel_get_sub_group)(it) }, &mut sgbuf);
+                // SAFETY: as above.
+                let name = d::to_str(unsafe { (r.channel_get_channel_name)(it) }, &mut nbuf);
+                match classify_channel(grp, sgrp, name) {
+                    ChanKind::CpuDvfsE => caps[0] = true,
+                    ChanKind::CpuDvfsP | ChanKind::CpuDvfsM => caps[1] = true,
+                    ChanKind::CpuDvfsS => caps[2] = true,
+                    ChanKind::AneDev => caps[3] = true,
+                    ChanKind::MediaEnc | ChanKind::PmpMediaEnc => caps[4] = true,
+                    ChanKind::MediaDec | ChanKind::PmpMediaDec => caps[5] = true,
+                    ChanKind::PmpMemBw | ChanKind::AmcMemBw => caps[6] = true,
+                    _ => {}
+                }
+            });
+        }
+        caps
+    }
+
     pub(super) fn init_ioreport(&self, dvfs: DvfsTables) -> Option<Ior> {
         let r = d::IOReport::load()?;
         let mut groups: Vec<(&str, Option<&str>)> = vec![
@@ -220,94 +318,21 @@ impl Mac {
         let mut all = all?;
         // Detect whether Energy Model exposes CPU / GPU / ANE energy directly (M1–M5),
         // and whether SoC Stats / Device States exposes video encode/decode (M2+).
-        // On M6 (`pmgr2,arch`), Energy Model omits CPU Energy and ANE, so merge `PMP` / `Energy`
-        // and enable `macos-helper` `R` polling. On M1-family SoCs where `SoC Stats` / `Device
-        // States` is absent, merge `PMP` for `AVE*`/`AVD*` floor residency (`ane.u` stays
-        // intentionally omitted on M1–M5 because `Cluster Power States / ANE0` only reflects
-        // power-gate wake state, not compute utilization; see docs/PLATFORM-SUPPORT.md).
-        let (mut has_em_cpu, mut has_em_gpu, mut has_em_ane) = (false, false, false);
-        let (mut has_dev_enc, mut has_dev_dec) = (false, false);
-        let (mut gbuf, mut sgbuf, mut nbuf) = ([0u8; 256], [0u8; 256], [0u8; 256]);
-        let arr0 = d::dict_get(all.ptr(), &self.k.channels);
-        if !arr0.is_null() {
-            d::for_each_array_item(arr0, |it| {
-                // SAFETY: it is an IOReport channel dictionary; Get rule (borrowed).
-                let grp = d::to_str(unsafe { (r.channel_get_group)(it) }, &mut gbuf);
-                // SAFETY: as above.
-                let sgrp = d::to_str(unsafe { (r.channel_get_sub_group)(it) }, &mut sgbuf);
-                // SAFETY: as above.
-                let name = d::to_str(unsafe { (r.channel_get_channel_name)(it) }, &mut nbuf);
-                if grp == "SoC Stats" && sgrp == "Device States" {
-                    match classify_soc_device(name) {
-                        Some(ChanKind::MediaEnc) => has_dev_enc = true,
-                        Some(ChanKind::MediaDec) => has_dev_dec = true,
-                        _ => {}
-                    }
-                    return;
-                }
-                if grp != "Energy Model" {
-                    return;
-                }
-                if name == "CPU Energy" {
-                    has_em_cpu = true;
-                } else if name == "GPU Energy" || name == "GPU0" {
-                    has_em_gpu = true;
-                } else if name.starts_with("ANE") && !name.contains("DTL") {
-                    has_em_ane = true;
-                }
-            });
-        }
-        let want_pmp_cpu = !has_em_cpu;
-        let want_pmp_gpu = !has_em_gpu;
+        let (has_em_cpu, has_em_gpu, has_em_ane, has_dev_enc, has_dev_dec) = self.scan_ioreport_catalog(&r, &all);
+        let want_pmp = [!has_em_cpu, !has_em_gpu, !has_dev_enc, !has_dev_dec];
         let need_helper_power = !has_em_cpu || !has_em_ane;
-        let want_pmp_enc = !has_dev_enc;
-        let want_pmp_dec = !has_dev_dec;
-        if want_pmp_enc || want_pmp_dec {
+        if want_pmp[2] || want_pmp[3] {
             let mut opt = Some(all);
             merge_group(&mut opt, "PMP", None);
             all = opt?;
-        } else if want_pmp_cpu || want_pmp_gpu {
+        } else if want_pmp[0] || want_pmp[1] {
             let mut opt = Some(all);
             merge_group(&mut opt, "PMP", Some("Energy"));
             all = opt?;
         }
         // Subscribe only to the channels we read: sampling cost scales with
         // the channel count (~180 on an M1 Pro, mostly per-state "DTL" ones).
-        // Always keep `PMP / DCS BW` alongside `AMC Stats / Perf Counters / DCS`
-        // because M6 exposes `AMC Stats` in the catalog but silently rejects it
-        // from unprivileged subscriptions (`sample_power` still prefers AMC when
-        // it delivers bytes).
-        // SAFETY: all is a CFDictionary; the copy is +1.
-        let ch = Cf::new(unsafe { d::CFDictionaryCreateMutableCopy(std::ptr::null(), 0, all.ptr()) })?;
-        let arr = d::dict_get(all.ptr(), &self.k.channels);
-        if !arr.is_null() {
-            // SAFETY: kCFTypeArrayCallBacks is the CF-provided callbacks struct; result is +1.
-            let keep = Cf::new(unsafe { d::CFArrayCreateMutable(std::ptr::null(), 0, &d::kCFTypeArrayCallBacks) })?;
-            d::for_each_array_item(arr, |it| {
-                // SAFETY: it is an IOReport channel dictionary; Get rule (borrowed).
-                let grp = d::to_str(unsafe { (r.channel_get_group)(it) }, &mut gbuf);
-                // SAFETY: as above.
-                let sgrp = d::to_str(unsafe { (r.channel_get_sub_group)(it) }, &mut sgbuf);
-                // SAFETY: as above.
-                let name = d::to_str(unsafe { (r.channel_get_channel_name)(it) }, &mut nbuf);
-                let kind = classify_channel(grp, sgrp, name);
-                let ok = match kind {
-                    ChanKind::Skip => false,
-                    ChanKind::PmpCpu => want_pmp_cpu,
-                    ChanKind::PmpGpu => want_pmp_gpu,
-                    ChanKind::PmpMediaEnc => want_pmp_enc,
-                    ChanKind::PmpMediaDec => want_pmp_dec,
-                    ChanKind::CpuDvfsS | ChanKind::CpuDvfsM => self.n_s > 0,
-                    _ => true,
-                };
-                if ok {
-                    // SAFETY: keep is a mutable CFArray retaining its values.
-                    unsafe { d::CFArrayAppendValue(keep.ptr(), it) };
-                }
-            });
-            // SAFETY: ch is a mutable CFDictionary with CFType callbacks.
-            unsafe { d::CFDictionarySetValue(ch.ptr(), self.k.channels.ptr(), keep.ptr()) };
-        }
+        let ch = self.filter_ioreport_channels(&r, &all, want_pmp)?;
         let mut subbed: CFTypeRef = std::ptr::null();
         // SAFETY: ch is a channel dictionary; subbed is a valid out-pointer (+1 on success).
         let sub = unsafe { (r.create_subscription)(std::ptr::null(), ch.ptr(), &mut subbed, 0, std::ptr::null()) };
@@ -317,30 +342,9 @@ impl Mac {
         }
         // Derive capability flags from the channels the kernel actually subscribed
         // (omitting channels rejected unprivileged, e.g. `AMC Stats` on M6).
-        let (mut has_cpu_e_dvfs, mut has_cpu_p_dvfs, mut has_cpu_s_dvfs) = (false, false, false);
-        let (mut has_ane_dev, mut has_media_enc, mut has_media_dec, mut has_mem_bw) = (false, false, false, false);
         let sub_arr = _subbed.as_ref().map_or(std::ptr::null(), |s| d::dict_get(s.ptr(), &self.k.channels));
         let check_arr = if !sub_arr.is_null() { sub_arr } else { d::dict_get(ch.ptr(), &self.k.channels) };
-        if !check_arr.is_null() {
-            d::for_each_array_item(check_arr, |it| {
-                // SAFETY: it is an IOReport channel dictionary; Get rule (borrowed).
-                let grp = d::to_str(unsafe { (r.channel_get_group)(it) }, &mut gbuf);
-                // SAFETY: as above.
-                let sgrp = d::to_str(unsafe { (r.channel_get_sub_group)(it) }, &mut sgbuf);
-                // SAFETY: as above.
-                let name = d::to_str(unsafe { (r.channel_get_channel_name)(it) }, &mut nbuf);
-                match classify_channel(grp, sgrp, name) {
-                    ChanKind::CpuDvfsE => has_cpu_e_dvfs = true,
-                    ChanKind::CpuDvfsP | ChanKind::CpuDvfsM => has_cpu_p_dvfs = true,
-                    ChanKind::CpuDvfsS => has_cpu_s_dvfs = true,
-                    ChanKind::AneDev => has_ane_dev = true,
-                    ChanKind::MediaEnc | ChanKind::PmpMediaEnc => has_media_enc = true,
-                    ChanKind::MediaDec | ChanKind::PmpMediaDec => has_media_dec = true,
-                    ChanKind::PmpMemBw | ChanKind::AmcMemBw => has_mem_bw = true,
-                    _ => {}
-                }
-            });
-        }
+        let [has_cpu_e_dvfs, has_cpu_p_dvfs, has_cpu_s_dvfs, has_ane_dev, has_media_enc, has_media_dec, has_mem_bw] = self.detect_ioreport_caps(&r, check_arr);
         Some(Ior {
             r,
             sub,
