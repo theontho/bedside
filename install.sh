@@ -1,9 +1,11 @@
 #!/bin/sh
 # Build bedside and install it for the current user.
 #
-#   ./install.sh [--service] [PREFIX]     (in any order; PREFIX defaults to ~/.local)
+#   ./install.sh [--fast] [--service] [PREFIX]   (in any order; PREFIX defaults to ~/.local)
 #
-# Installs PREFIX/bin/bedside (release build), and on Linux the three optional
+# Installs PREFIX/bin/bedside (fat-LTO release build by default; pass --fast to
+# build with Cargo's `release-fast` thin-LTO profile, ~3x faster for local dev
+# deploys at a slightly larger binary size), and on Linux the three optional
 # helpers PREFIX/bin/bedside-read (Tier-1 read-only counters),
 # PREFIX/bin/bedside-smart (Tier-2 SMART ioctls) and PREFIX/bin/bedside-vcio
 # (Raspberry Pi PMIC/temperature); see INSTALL.md. With --service it then runs
@@ -14,12 +16,14 @@
 # (`bedside service enable` again). `bedside service disable` stops it.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+fast=
 service=
 prefix=
 while [ $# -gt 0 ]; do
   case $1 in
+    --fast) fast=1 ;;
     --service) service=1 ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
     -*) echo "install.sh: unknown option $1" >&2; exit 2 ;;
     *)
       [ -z "$prefix" ] || { echo "install.sh: more than one PREFIX: $prefix and $1" >&2; exit 2; }
@@ -30,13 +34,19 @@ done
 prefix=${prefix:-$HOME/.local}
 bin=$prefix/bin/bedside
 
-(cd "$here" && cargo build --release --locked)
+if [ -n "$fast" ]; then
+  profile_dir=release-fast
+  (cd "$here" && cargo build --profile release-fast --locked)
+else
+  profile_dir=release
+  (cd "$here" && cargo build --release --locked)
+fi
 # where cargo put it: target/, or CARGO_TARGET_DIR when that is set (a
 # relative one is relative to the checkout, where cargo ran)
 case ${CARGO_TARGET_DIR:-} in
-  "") out=$here/target/release ;;
-  /*) out=$CARGO_TARGET_DIR/release ;;
-  *) out=$here/$CARGO_TARGET_DIR/release ;;
+  "") out=$here/target/$profile_dir ;;
+  /*) out=$CARGO_TARGET_DIR/$profile_dir ;;
+  *) out=$here/$CARGO_TARGET_DIR/$profile_dir ;;
 esac
 mkdir -p "$prefix/bin"
 install -m 0755 "$out/bedside" "$bin.new"

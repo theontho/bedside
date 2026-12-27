@@ -228,10 +228,14 @@ Survey (unprivileged daemon at Medium integrity; ✓ = shipped on `main`,
    python3 tools/check-features.py
    cargo test --locked --workspace
    ```
-2. **Real hardware verification:** Deploy a `--release` build on the target
-   machine, restart its daemon and helper, verify `bench-sample` latency, and
-   inspect `status`, `show`, `summary`, `export --prom`, and `--dump` under
-   both idle and real CPU/GPU/disk/network load.
+2. **Real hardware verification:** Deploy locally on the target machine
+   (`./install.sh --fast --service` or `.\install.ps1 -FromSource -Fast -Service`
+   for fast iterative dev deploys; full fat-LTO `--release` for final
+   verification and `bench-sample` latency baselines), restart its daemon and
+   helper, and inspect `status`, `show`, `summary`, `export --prom`, and
+   `--dump` under both idle and real CPU/GPU/disk/network load. Keep
+   `cargo test --locked --workspace` in the default `test` profile (avoid
+   fat-LTO `--release` for test runs).
 3. **Documentation & fuzzing:** Update [docs/METRICS.md](METRICS.md),
    [docs/PROTOCOL.md](PROTOCOL.md), and [INSTALL.md](../INSTALL.md), and add
    round-trip fuzz coverage in `src/fuzzing.rs` for any new wire format.
