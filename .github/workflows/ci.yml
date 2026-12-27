@@ -39,6 +39,10 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
           targets: aarch64-apple-darwin,x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: msrv
+          cache-on-failure: true
       - name: Check on rust-version ${{ steps.msrv.outputs.version }}
         run: |
           set -euo pipefail
@@ -52,16 +56,24 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      SMOKE_BIN: ${{ github.event_name == 'pull_request' && './target/release-fast/bedside' || './target/release/bedside' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: 1.96.1
           components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust
+          cache-on-failure: true
       - name: Format
         # rustfmt reads every module whatever its cfg, so one OS is enough
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings -D clippy::perf -D clippy::redundant_clone -D clippy::large_stack_arrays -D clippy::unnested_or_patterns -D clippy::or_fun_call -D clippy::inefficient_to_string -D clippy::trivially_copy_pass_by_ref -D clippy::cloned_instead_of_copied -D clippy::flat_map_option -D clippy::implicit_clone
       - name: Unit tests
         # includes every fuzz target over its seeds (fuzzing::tests)
         run: cargo test --locked --workspace
@@ -76,27 +88,32 @@ jobs:
           echo "b4283ec01d8a1a43310c0e3a4f593edd417868e33bc86ff34f87cbbbd6195170  $n.tar.gz" | sha256sum -c
           tar -xzf "$n.tar.gz"
           cd "$GITHUB_WORKSPACE"
-          BEDSIDE_OLD_BIN=$RUNNER_TEMP/$n/bedside cargo test --locked --test disclosure_api -- --ignored --exact protocol_3_peers_are_told_to_upgrade
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings -D clippy::perf -D clippy::redundant_clone -D clippy::large_stack_arrays -D clippy::unnested_or_patterns -D clippy::or_fun_call -D clippy::inefficient_to_string -D clippy::trivially_copy_pass_by_ref -D clippy::cloned_instead_of_copied -D clippy::flat_map_option -D clippy::implicit_clone
+          BEDSIDE_OLD_BIN=$RUNNER_TEMP/$n/bedside cargo test --locked --workspace --test disclosure_api -- --ignored --exact protocol_3_peers_are_told_to_upgrade
       - name: Client without the remote feature
         # bedside-client for the local daemon only: no TCP, no snow/sha2
         run: |
           cargo clippy --locked -p bedside-client --all-targets --no-default-features -- -D warnings -D clippy::perf -D clippy::redundant_clone -D clippy::large_stack_arrays -D clippy::unnested_or_patterns -D clippy::or_fun_call -D clippy::inefficient_to_string -D clippy::trivially_copy_pass_by_ref -D clippy::cloned_instead_of_copied -D clippy::flat_map_option -D clippy::implicit_clone
           cargo test --locked -p bedside-client --no-default-features
+      - name: Release build (release-fast)
+        # thin LTO for pull requests; full fat LTO runs on pushes to main
+        if: github.event_name == 'pull_request'
+        run: cargo build --locked --profile release-fast
       - name: Release build
+        if: github.event_name != 'pull_request'
         run: cargo build --locked --release
       - name: Collector smoke test
-        run: ./target/release/bedside bench-sample -n 3
+        shell: bash
+        run: |
+          "$SMOKE_BIN" bench-sample -n 3
       - name: Daemon smoke test
         shell: bash
         run: |
           set -euo pipefail
           d=$(mktemp -d)
           : > "$d/empty.toml"
-          v() { ./target/release/bedside "$@" --config "$d/empty.toml" --data "$d/data" --socket "$d/sock"; }
+          v() { "$SMOKE_BIN" "$@" --config "$d/empty.toml" --data "$d/data" --socket "$d/sock"; }
           # not through v: $! must be bedside itself, or TERM stops only the subshell
-          ./target/release/bedside daemon --config "$d/empty.toml" --data "$d/data" --socket "$d/sock" > "$d/log" 2>&1 &
+          "$SMOKE_BIN" daemon --config "$d/empty.toml" --data "$d/data" --socket "$d/sock" > "$d/log" 2>&1 &
           pid=$!
           # until it has three samples (under a header and a date), 30 s at most
           for _ in $(seq 60); do
@@ -126,6 +143,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: 1.96.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: package
+          cache-on-failure: true
       - name: Package the crates
         # (a version bump that leaves the "=VERSION" pins between them
         # behind fails here, as everywhere: the pins no longer resolve)
@@ -161,6 +182,10 @@ jobs:
         with:
           toolchain: 1.96.1
           targets: x86_64-apple-darwin,aarch64-unknown-linux-gnu,aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: targets
+          cache-on-failure: true
       - name: Check
         run: |
           set -euo pipefail
@@ -168,28 +193,15 @@ jobs:
             cargo check --locked --workspace --all-targets --target "$t"
             cargo check --locked -p bedside --no-default-features --features storage,net --target "$t"
           done
-  features:
-    # the supported Cargo feature sets (docs/FEATURES.md), each linted for
-    # every OS (clippy links nothing, so Linux does it without waiting for a
-    # macOS runner) and tested on Linux; the default set is the rust job
-    # above. The sets are the bedside program's (-p bedside); `net` turns on
-    # bedside-client's `remote`.
-    strategy:
-      fail-fast: false
-      matrix:
-        features:
-          - "" # --no-default-features: the daemon core
-          - tui
-          - net
-          - storage
-          - collector # the history collector over ssh only
-          - tui,net # a pure remote viewer
-          - storage,net # bedside-lite (release.yml)
-    name: features (${{ matrix.features || 'none' }})
+  features-core:
+    # the supported Cargo feature sets without `net` (docs/FEATURES.md),
+    # grouped so they share one target/ directory and dependency graph:
+    # none (daemon core), tui, storage, and collector (history over ssh only).
+    # Each is linted for every OS (--no-deps: workspace libs are linted in
+    # `rust`) and tested on Linux.
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
-      FEATURES: ${{ matrix.features }}
       TARGETS: x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -198,23 +210,38 @@ jobs:
           toolchain: 1.96.1
           components: clippy
           targets: aarch64-apple-darwin,x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: features-core
+          cache-on-failure: true
       - name: Clippy
         run: |
           set -euo pipefail
+          flags=(-D warnings -D clippy::perf -D clippy::redundant_clone -D clippy::large_stack_arrays -D clippy::unnested_or_patterns -D clippy::or_fun_call -D clippy::inefficient_to_string -D clippy::trivially_copy_pass_by_ref -D clippy::cloned_instead_of_copied -D clippy::flat_map_option -D clippy::implicit_clone)
           for t in $TARGETS; do
-            cargo clippy --locked -p bedside --all-targets --target "$t" --no-default-features --features "$FEATURES" -- -D warnings -D clippy::perf -D clippy::redundant_clone -D clippy::large_stack_arrays -D clippy::unnested_or_patterns -D clippy::or_fun_call -D clippy::inefficient_to_string -D clippy::trivially_copy_pass_by_ref -D clippy::cloned_instead_of_copied -D clippy::flat_map_option -D clippy::implicit_clone
+            echo "::group::clippy $t"
+            cargo clippy --locked -p bedside --no-deps --all-targets --target "$t" --no-default-features -- "${flags[@]}"
+            cargo clippy --locked -p bedside --no-deps --all-targets --target "$t" --no-default-features --features tui -- "${flags[@]}"
+            cargo clippy --locked -p bedside --no-deps --all-targets --target "$t" --no-default-features --features storage -- "${flags[@]}"
+            cargo clippy --locked -p bedside --no-deps --all-targets --target "$t" --no-default-features --features collector -- "${flags[@]}"
+            echo "::endgroup::"
           done
-      - name: Tests
-        run: cargo test --locked -p bedside --no-default-features --features "$FEATURES"
+      - name: Tests (none)
+        run: cargo test --locked -p bedside --no-default-features
+      - name: Tests (tui)
+        run: cargo test --locked -p bedside --no-default-features --features tui
+      - name: Tests (storage)
+        run: cargo test --locked -p bedside --no-default-features --features storage
+      - name: Tests (collector)
+        run: cargo test --locked -p bedside --no-default-features --features collector
       - name: Live-only daemon smoke test
         # no storage: the daemon keeps its history in memory and writes no
         # chunks, and a client asks it like any other
-        if: matrix.features == ''
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --release -p bedside --no-default-features
-          b=./target/release/bedside
+          cargo build --locked --profile release-fast -p bedside --no-default-features
+          b=./target/release-fast/bedside
           d=$(mktemp -d)
           : > "$d/empty.toml"
           v() { "$b" "$@" --config "$d/empty.toml" --data "$d/data" --socket "$d/sock"; }
@@ -234,3 +261,40 @@ jobs:
           wait "$pid" || true
           cat "$d/log"
           test ! -e "$d/data/wal" && test ! -d "$d/data/raw"
+  features-net:
+    # the supported Cargo feature sets with `net` (which turns on
+    # bedside-client's `remote`), grouped so they share one target/ directory
+    # and crypto dependency graph: net, tui,net (pure remote viewer), and
+    # storage,net (bedside-lite in release.yml).
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TARGETS: x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: 1.96.1
+          components: clippy
+          targets: aarch64-apple-darwin,x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: features-net
+          cache-on-failure: true
+      - name: Clippy
+        run: |
+          set -euo pipefail
+          flags=(-D warnings -D clippy::perf -D clippy::redundant_clone -D clippy::large_stack_arrays -D clippy::unnested_or_patterns -D clippy::or_fun_call -D clippy::inefficient_to_string -D clippy::trivially_copy_pass_by_ref -D clippy::cloned_instead_of_copied -D clippy::flat_map_option -D clippy::implicit_clone)
+          for t in $TARGETS; do
+            echo "::group::clippy $t"
+            cargo clippy --locked -p bedside --no-deps --all-targets --target "$t" --no-default-features --features net -- "${flags[@]}"
+            cargo clippy --locked -p bedside --no-deps --all-targets --target "$t" --no-default-features --features tui,net -- "${flags[@]}"
+            cargo clippy --locked -p bedside --no-deps --all-targets --target "$t" --no-default-features --features storage,net -- "${flags[@]}"
+            echo "::endgroup::"
+          done
+      - name: Tests (net)
+        run: cargo test --locked -p bedside --no-default-features --features net
+      - name: Tests (tui,net)
+        run: cargo test --locked -p bedside --no-default-features --features tui,net
+      - name: Tests (storage,net)
+        run: cargo test --locked -p bedside --no-default-features --features storage,net
