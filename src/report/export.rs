@@ -53,7 +53,7 @@ pub(super) fn push_u64(out: &mut Vec<u8>, mut v: u64) {
 }
 
 #[inline]
-pub(super) fn push_i64(out: &mut Vec<u8>, v: i64) {
+pub(crate) fn push_i64(out: &mut Vec<u8>, v: i64) {
     if v < 0 {
         out.push(b'-');
         push_u64(out, v.unsigned_abs());
@@ -65,7 +65,7 @@ pub(super) fn push_i64(out: &mut Vec<u8>, v: i64) {
 /// Format `(v as f64) / (scale as f64)` byte-identically to Rust's `f64`
 /// `Display`, without invoking `std::fmt` for the standard power-of-10 scales.
 #[inline]
-pub(super) fn push_scaled(out: &mut Vec<u8>, v: i32, scale: u32) {
+pub(crate) fn push_scaled(out: &mut Vec<u8>, v: i32, scale: u32) {
     match scale {
         1 => push_i64(out, v as i64),
         10 => {
@@ -122,13 +122,13 @@ pub(super) fn push_scaled(out: &mut Vec<u8>, v: i32, scale: u32) {
 }
 
 #[inline]
-pub(super) fn push_2d(out: &mut Vec<u8>, v: u32) {
+pub(crate) fn push_2d(out: &mut Vec<u8>, v: u32) {
     out.push(b'0' + ((v / 10) % 10) as u8);
     out.push(b'0' + (v % 10) as u8);
 }
 
 #[inline]
-pub(super) fn push_4d(out: &mut Vec<u8>, v: i32) {
+pub(crate) fn push_4d(out: &mut Vec<u8>, v: i32) {
     if !(0..=9999).contains(&v) {
         let _ = write!(out, "{v:04}");
         return;
