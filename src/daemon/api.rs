@@ -65,6 +65,15 @@ fn reader_request(ty: u8, payload: &[u8]) -> bool {
     }
 }
 
+/// Cap retained `Daemon::query_res` capacity after answering a `QUERY` so a
+/// single oversized request does not pin tens of MiB of RSS until the idle
+/// cache sweep runs.
+const QUERY_RES_KEEP_BYTES: usize = 4 << 20;
+
+fn query_res_bytes(res: &proto::QueryResult) -> usize {
+    res.series.iter().map(|s| s.aggs.capacity() * std::mem::size_of::<proto::Agg>()).sum()
+}
+
 /// A request that takes no payload: one with a payload is malformed.
 fn no_payload(payload: &[u8]) -> Result<(), &'static str> {
     if payload.is_empty() { Ok(()) } else { Err("Corrupt") }
@@ -460,7 +469,12 @@ impl Daemon<'_> {
                 let names: Vec<&str> = raw.iter().map(|b| std::str::from_utf8(b).unwrap_or("\0")).collect();
                 self.db.query_into(&self.reg, &names, start, stop, step, &mut self.query_res);
                 self.query_res_last_ns = sys::mono_ns();
-                proto::history_frame(out, &self.query_res, Some(&raw)).map_err(|_| proto::err::TOO_LARGE)?;
+                let res = proto::history_frame(out, &self.query_res, Some(&raw)).map_err(|_| proto::err::TOO_LARGE);
+                if query_res_bytes(&self.query_res) > QUERY_RES_KEEP_BYTES {
+                    self.query_res.clear_and_shrink();
+                    sys::release_heap();
+                }
+                res?;
             }
             req::PROCS => {
                 let session = self.clients[ci].session();
@@ -2211,5 +2225,31 @@ mod tests {
         assert_eq!(parsed.snapshots[0].t, 1_800_000_060);
         assert_eq!(parsed.snapshots[0].procs[0].name, "python3");
         assert_eq!(parsed.snapshots[0].procs[0].cpu, Some(75.5));
+    }
+
+    #[test]
+    fn oversized_query_shrinks_query_res_and_normal_query_reuses_it() {
+        let (_root, cfg) = test_cfg("query-res-trim");
+        let mut d = test_daemon(&cfg);
+        let _c = attach(&mut d);
+        let now = sys::now();
+        let mut out = Vec::new();
+
+        // Small query stays under QUERY_RES_KEEP_BYTES and keeps its buffer for reuse.
+        let mut small = Vec::new();
+        proto::query_frame(&mut small, now - 60, now, 1, &["cpu"]);
+        d.handle(0, req::QUERY, &small[5..], &mut out).unwrap();
+        let kept = query_res_bytes(&d.query_res);
+        assert!(kept > 0 && kept <= QUERY_RES_KEEP_BYTES, "kept={kept}");
+
+        // Oversized query (> QUERY_RES_KEEP_BYTES of Aggs: 10 series * 12,000 buckets * 40 B = 4.8 MiB)
+        // answers cleanly and immediately releases `query_res` capacity.
+        let series: Vec<String> = (0..10).map(|i| format!("s{i}")).collect();
+        let srefs: Vec<&str> = series.iter().map(String::as_str).collect();
+        let mut big = Vec::new();
+        proto::query_frame(&mut big, now - 12_000, now, 1, &srefs);
+        out.clear();
+        d.handle(0, req::QUERY, &big[5..], &mut out).unwrap();
+        assert_eq!(query_res_bytes(&d.query_res), 0, "oversized query_res must be shrunk immediately");
     }
 }
