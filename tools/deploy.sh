@@ -11,8 +11,11 @@
 # Docker container here (Debian bookworm, glibc 2.36, so they run on any
 # distribution with glibc 2.36 or newer); a macOS host other than this one is
 # built for on this Mac. Each host gets ~/.local/bin/bedside (and bedside-read,
-# bedside-smart, bedside-vcio on Linux) and its user service restarted. An
-# unchanged helper is left in place, keeping its file capabilities (the
+# bedside-smart, bedside-vcio on Linux) and its user service restarted. Remote
+# operations reuse one multiplexed SSH ControlMaster connection per host,
+# compare binary checksums before streaming only changed files in a single
+# tar|ssh stream, and poll `bedside status` for readiness instead of sleeping.
+# An unchanged helper is left in place, keeping its file capabilities (the
 # capability belongs to the file); a changed one that had it gets it back
 # through `sudo -n` or an active sudo-session there, else the command to run
 # is printed. On macOS the root helper's copy is updated the same way.
@@ -24,7 +27,7 @@ while [ $# -gt 0 ]; do
   case $1 in
     --no-build) build= ;;
     --fast) fast=1 ;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
     --) shift; break ;;
     -*) echo "deploy.sh: unknown option $1" >&2; exit 2 ;;
     *) break ;;
@@ -32,7 +35,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 if [ $# -eq 0 ]; then
-  sed -n '2,18p' "$0" >&2
+  sed -n '2,21p' "$0" >&2
   exit 2
 fi
 
@@ -48,6 +51,45 @@ image=bedside-build:bookworm
 out=$here/target/docker
 linux_bin() { echo "$out/$1/$profile_dir"; }
 
+ctl_dir=
+cleanup() {
+  if [ -n "${ctl_dir:-}" ] && [ -d "$ctl_dir" ]; then
+    for s in "$ctl_dir"/*; do
+      [ -S "$s" ] || continue
+      ssh -o BatchMode=yes -S "$s" -O exit _ > /dev/null 2>&1 || true
+    done
+    rm -rf -- "$ctl_dir"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+has_remote=
+for h in "$@"; do
+  if [ "$h" != local ]; then
+    has_remote=1
+    break
+  fi
+done
+if [ -n "$has_remote" ]; then
+  ctl_dir=$(mktemp -d "/tmp/bs-dep.XXXXXX")
+fi
+
+ssh_run() {
+  ssh -o BatchMode=yes -o ControlMaster=auto -o "ControlPath=$ctl_dir/%C" -o ControlPersist=60 "$@"
+}
+
+file_hash() {
+  if command -v sha256sum > /dev/null 2>&1; then
+    printf 'sha256:%s\n' "$(sha256sum "$1" | awk '{print $1}')"
+  elif command -v shasum > /dev/null 2>&1; then
+    printf 'sha256:%s\n' "$(shasum -a 256 "$1" | awk '{print $1}')"
+  else
+    printf 'cksum:%s\n' "$(cksum "$1" | awk '{print $1 ":" $2}')"
+  fi
+}
+
 tab=$(printf '\t')
 nl='
 '
@@ -56,7 +98,7 @@ need_linux_aarch64=
 host_sys_map=
 for h in "$@"; do
   [ "$h" = local ] && continue
-  sys=$(ssh -o BatchMode=yes "$h" 'uname -sm')
+  sys=$(ssh_run "$h" 'uname -sm')
   host_sys_map="${host_sys_map}${h}${tab}${sys}${nl}"
   case $sys in
     "Linux x86_64") need_linux_x86_64=1 ;;
@@ -64,11 +106,11 @@ for h in "$@"; do
   esac
 done
 
-lookup_sys() {
-  target_h=$1
-  printf '%s' "$host_sys_map" | while IFS="$tab" read -r mh msys; do
-    if [ "$mh" = "$target_h" ]; then
-      printf '%s\n' "$msys"
+lookup_map() {
+  target_k=$1
+  printf '%s\n' "$2" | while IFS="$tab" read -r mk mv; do
+    if [ "$mk" = "$target_k" ]; then
+      printf '%s\n' "$mv"
       break
     fi
   done
@@ -129,7 +171,7 @@ for h in "$@"; do
     fi
     continue
   fi
-  sys=$(lookup_sys "$h")
+  sys=$(lookup_map "$h" "$host_sys_map")
   case $sys in
     "Linux x86_64") build_linux; dir=$(linux_bin x86_64-unknown-linux-gnu); files="bedside bedside-read bedside-smart bedside-vcio" ;;
     "Linux aarch64") build_linux; dir=$(linux_bin aarch64-unknown-linux-gnu); files="bedside bedside-read bedside-smart bedside-vcio" ;;
@@ -137,7 +179,7 @@ for h in "$@"; do
       if [ -n "$build" ] && [ -z "$built_mac" ]; then
         built_mac=1
         # shellcheck disable=SC2086 # $cargo_profile_args is 1 or 2 words
-        (cd "$here" && cargo build -q --locked $cargo_profile_args)
+        (cd "$here" && cargo build -q --locked $cargo_profile_args --bin bedside)
       fi
       case ${CARGO_TARGET_DIR:-} in
         "") dir=$here/target/$profile_dir ;;
@@ -150,11 +192,44 @@ for h in "$@"; do
   for f in $files; do
     [ -x "$dir/$f" ] || { echo "  missing $dir/$f (run without --no-build)"; exit 1; }
   done
-  ssh -o BatchMode=yes "$h" 'mkdir -p ~/.local/bin'
+  # shellcheck disable=SC2086 # $files is space-separated binary basenames
+  remote_hashes=$(ssh_run "$h" sh -s -- $files <<'HASH_EOF'
+set -eu
+mkdir -p "$HOME/.local/bin"
+cd "$HOME/.local/bin"
+for f in "$@"; do
+  [ -f "$f" ] || continue
+  if command -v sha256sum > /dev/null 2>&1; then
+    printf '%s\tsha256:%s\n' "$f" "$(sha256sum "$f" | awk '{print $1}')"
+  elif command -v shasum > /dev/null 2>&1; then
+    printf '%s\tsha256:%s\n' "$f" "$(shasum -a 256 "$f" | awk '{print $1}')"
+  else
+    printf '%s\tcksum:%s\n' "$f" "$(cksum "$f" | awk '{print $1 ":" $2}')"
+  fi
+done
+HASH_EOF
+)
+  to_send=
+  skipped=
   for f in $files; do
-    scp -q "$dir/$f" "$h:.local/bin/$f.new"
+    local_h=$(file_hash "$dir/$f")
+    remote_h=$(lookup_map "$f" "$remote_hashes")
+    if [ -n "$remote_h" ] && [ "$local_h" = "$remote_h" ]; then
+      skipped="${skipped:+$skipped }$f"
+    else
+      to_send="${to_send:+$to_send }$f"
+    fi
   done
-  ssh -o BatchMode=yes "$h" sh -s <<'EOF'
+  if [ -n "$skipped" ]; then
+    echo "  unchanged: $skipped"
+  fi
+  if [ -n "$to_send" ]; then
+    echo "  copying: $to_send"
+    # shellcheck disable=SC2086 # $to_send is space-separated binary basenames
+    COPYFILE_DISABLE=1 tar -cf - -C "$dir" $to_send \
+      | ssh_run "$h" 'sh -c '\''d="$HOME/.local/bin/.deploy.$$"; (set -eu; mkdir -p "$d"; tar -xf - -C "$d"; for f in "$d"/*; do [ -f "$f" ] || continue; chmod 0755 "$f"; mv -f "$f" "$HOME/.local/bin/$(basename "$f").new"; done); rc=$?; rm -rf -- "$d"; exit "$rc"'\'''
+  fi
+  ssh_run "$h" sh -s <<'EOF'
 set -eu
 cd ~/.local/bin
 # root without a password prompt: sudo -n, or an active sudo-session
@@ -238,7 +313,16 @@ if [ -f "$helper" ]; then
     echo "  root helper still runs the old binary: sudo install -o root -g wheel -m 755 ~/.local/bin/bedside $copy && sudo launchctl kickstart -k system/com.theontho.bedside-helper"
   fi
 fi
-sleep 2
-echo "  $(./bedside --version) · $(./bedside status 2> /dev/null | grep -E '^  (rapl|note.rapl|qcom|note.qcom)=' | sed 's/^ *//' | head -1)"
+status_out=
+i=0
+while [ "$i" -lt 50 ]; do
+  if status_out=$(./bedside status 2> /dev/null); then
+    break
+  fi
+  i=$((i + 1))
+  sleep 0.1 2> /dev/null || sleep 1
+done
+note=$(printf '%s\n' "$status_out" | grep -E '^  (rapl|note.rapl|qcom|note.qcom)=' | sed 's/^ *//' | head -1 || true)
+echo "  $(./bedside --version) · $note"
 EOF
 done
