@@ -1107,11 +1107,13 @@ mod tests {
         let (mut s, _d) = subscribed();
         s.set_timeout(None);
         let h = s.cancel_handle().unwrap();
+        let t0 = Instant::now();
         let t = std::thread::spawn(move || s.next().err());
         std::thread::sleep(Duration::from_millis(100));
         h.cancel().unwrap();
         let e = t.join().unwrap();
         assert!(matches!(e, Some(ConnError::Closed | ConnError::Io(_))), "{e:?}");
+        assert!(t0.elapsed() < Duration::from_secs(15), "cancel took {:?}", t0.elapsed());
     }
 
     #[test]
@@ -1662,11 +1664,13 @@ mod tests {
         let (mut s, _d) = subscribed();
         s.set_timeout(None);
         let h = s.cancel_handle().unwrap();
+        let t0 = Instant::now();
         let t = std::thread::spawn(move || s.info().err());
         std::thread::sleep(Duration::from_millis(100));
         h.cancel().unwrap();
         let e = t.join().unwrap();
         assert!(matches!(e, Some(ConnError::Closed | ConnError::Io(_))), "{e:?}");
+        assert!(t0.elapsed() < Duration::from_secs(15), "cancel took {:?}", t0.elapsed());
     }
 
     /// A client whose request timed out: the late answer (even an `E`)
