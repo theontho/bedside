@@ -73,7 +73,7 @@ for h in "$@"; do
   fi
 done
 if [ -n "$has_remote" ]; then
-  ctl_dir=$(mktemp -d "${TMPDIR:-/tmp}/bedside-deploy.XXXXXX")
+  ctl_dir=$(mktemp -d "/tmp/bs-dep.XXXXXX")
 fi
 
 ssh_run() {
