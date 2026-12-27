@@ -119,24 +119,30 @@ impl Copy {
 
     /// The series the copy holds: those of the newest chunks of each tier.
     pub fn names(&self) -> Vec<String> {
-        let mut list: Vec<String> = Vec::new();
-        let mut seen: std::collections::HashSet<String, crate::sys::FastBuildHasher> = std::collections::HashSet::default();
-        for (t, n) in [(M1, 2), (M15, 1)] {
-            let dir = store::tier_dir(&self.dir, t.name);
-            for &start in store::list_chunks(&dir).iter().rev().take(n) {
-                let Ok(data) = store::read_chunk(&dir, start) else { continue };
-                let Ok(mut cr) = store::ChunkReader::open(&data) else { continue };
-                while let Ok(Some(e)) = cr.next_entry() {
-                    if !seen.contains(e.name.as_ref()) {
-                        let name = e.name.into_owned();
-                        seen.insert(name.clone());
-                        list.push(name);
-                    }
+        names_in_dir(&self.dir)
+    }
+}
+
+/// The series a collector copy directory holds: those of the newest chunks of
+/// each tier, deduplicated in first-seen order.
+pub fn names_in_dir(root: &Path) -> Vec<String> {
+    let mut list: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String, crate::sys::FastBuildHasher> = std::collections::HashSet::default();
+    for (t, n) in [(M1, 2), (M15, 1)] {
+        let dir = store::tier_dir(root, t.name);
+        for &start in store::list_chunks(&dir).iter().rev().take(n) {
+            let Ok(data) = store::read_chunk(&dir, start) else { continue };
+            let Ok(mut cr) = store::ChunkReader::open(&data) else { continue };
+            while let Ok(Some(e)) = cr.next_entry() {
+                if !seen.contains(e.name.as_ref()) {
+                    let name = e.name.into_owned();
+                    seen.insert(name.clone());
+                    list.push(name);
                 }
             }
         }
-        list
     }
+    list
 }
 
 #[cfg(test)]
@@ -176,5 +182,48 @@ mod tests {
         store::merge_pulled(&mut scratch, &td.0, &M15, w0, &p2).unwrap();
         let c = Copy { dir: td.0.clone(), info: String::new(), state: String::new() };
         assert_eq!(c.names(), vec!["p.sys", "g0.pw", "cpu", "batt.w"]);
+    }
+
+    #[test]
+    fn names_dedup_preserves_first_seen_order_at_scale() {
+        let dir = store::TmpDir::new("copy-names-scale");
+        let mut scratch = crate::codec::Scratch::new();
+        let day = 1_800_000_000 - (1_800_000_000 % 86400);
+        let week = day - (day % (7 * 86400));
+
+        let m1_dir = store::tier_dir(&dir.0, M1.name);
+        let m15_dir = store::tier_dir(&dir.0, M15.name);
+        crate::sys::mkdirp(&m1_dir).unwrap();
+        crate::sys::mkdirp(&m15_dir).unwrap();
+
+        let write_chunk = |tier_dir: &Path, start: i64, interval: u32, names: &[String], scratch: &mut crate::codec::Scratch| {
+            let hour =
+                store::Hour { start, interval, series: names.iter().map(|n| store::OwnedSeries { name: n.clone(), scale: 10, vals: vec![42] }).collect() };
+            std::fs::write(tier_dir.join(store::chunk_name(start)), hour.encode(scratch).unwrap()).unwrap();
+        };
+
+        let shared: Vec<String> = (0..5_000).map(|i| format!("s.{i:04}")).collect();
+        let mut newest_m1 = vec!["only.new_m1".to_string()];
+        newest_m1.extend(shared.iter().cloned());
+        let mut older_m1 = shared.clone();
+        older_m1.push("only.old_m1".into());
+        let mut oldest_m1 = vec!["ignored.third_m1".to_string()];
+        oldest_m1.extend(shared.iter().take(10).cloned());
+        let mut newest_m15 = shared.clone();
+        newest_m15.push("only.m15".into());
+
+        write_chunk(&m1_dir, day - 2 * 86400, 60, &oldest_m1, &mut scratch);
+        write_chunk(&m1_dir, day - 86400, 60, &older_m1, &mut scratch);
+        write_chunk(&m1_dir, day, 60, &newest_m1, &mut scratch);
+        write_chunk(&m15_dir, week, 900, &newest_m15, &mut scratch);
+
+        let c = Copy { dir: dir.0.clone(), info: String::new(), state: String::new() };
+        let got = c.names();
+        let mut expected = Vec::with_capacity(5_003);
+        expected.push("only.new_m1".to_string());
+        expected.extend(shared);
+        expected.push("only.old_m1".to_string());
+        expected.push("only.m15".to_string());
+        assert_eq!(got, expected);
     }
 }

@@ -562,20 +562,25 @@ impl Rows {
 
 fn fetch(src: &mut Source, cols: &Cols, start: i64, end: i64) -> io::Result<Rows> {
     let names: Vec<&str> = cols.query.iter().map(String::as_str).collect();
-    let step = src.interval.max(1);
-    let start = start - start.rem_euclid(step as i64);
-    if end <= start {
+    let base_step = src.interval.max(1);
+    let orig_start = start - start.rem_euclid(base_step as i64);
+    if end <= orig_start {
         return Ok(Rows::default());
     }
     let mut rows = Rows::default();
     if !src.is_remote() {
+        let (start, step) = src.local_fetch_grid(orig_start, base_step);
+        let max_slice = (327_680 / names.len().max(1)).clamp(1440, 3600);
         let mut has = Vec::new();
-        report::query_local_sliced(src, &names, start, end, step, 3600, |res| {
+        report::query_local_sliced(src, &names, start, end, step, max_slice, |res| {
             rows.push_result(res, &mut has);
             Ok(())
         })?;
+        if start < orig_start {
+            rows.drop_le(orig_start - 1);
+        }
     } else {
-        report::query_time_sliced_ref(src, &names, start, end, step, |f| {
+        report::query_time_sliced_ref(src, &names, orig_start, end, base_step, |f| {
             rows.push_frame(f);
             Ok(())
         })?;
@@ -644,13 +649,22 @@ fn latest(src: &mut Source, cols: &Cols, n: usize, now: i64) -> io::Result<Rows>
             from = from.max(t);
         }
         if from < end {
-            let f = src.query(&["cpu"], from - from.rem_euclid(60), end, 60)?;
-            let has = |i: usize| f.series[0].buckets[i].n > 0;
-            if let Some(i) = (0..f.nb as usize).rev().find(|&i| has(i)) {
-                let last = f.start + (i as i64 + 1) * 60;
-                // no point looking back past the first minute with data
-                let first = f.start + (0..f.nb as usize).find(|&i| has(i)).unwrap_or(0) as i64 * 60;
-                let mut w = want.max(120);
+            let bounds = if !src.is_remote() {
+                src.local_last_cpu_minute(from, end)?
+            } else {
+                let f = src.query(&["cpu"], from - from.rem_euclid(60), end, 60)?;
+                let has = |i: usize| f.series[0].buckets[i].n > 0;
+                (0..f.nb as usize).rev().find(|&i| has(i)).map(|i| {
+                    let last = f.start + (i as i64 + 1) * 60;
+                    // no point looking back past the first minute with data
+                    let first = f.start + (0..f.nb as usize).find(|&i| has(i)).unwrap_or(0) as i64 * 60;
+                    (first, last)
+                })
+            };
+            if let Some((first, last)) = bounds {
+                let slot = if !src.is_remote() { src.local_slot((last - want.max(120)).max(first), src.interval.max(1)) as i64 } else { iv };
+                let tier_want = (n as i64 + 2).saturating_mul(slot).min(MAX_WINDOW);
+                let mut w = want.max(tier_want).max(120);
                 let target_end = last.min(end);
                 // Reuse already-fetched slices when the window overlaps [fetched_start, end),
                 // fetching only the earlier prefix that has not been read yet.
@@ -1700,5 +1714,189 @@ mod tests {
                 assert_eq!(text.lines().count(), 20);
             }
         }
+    }
+
+    /// Regression: a recent gap (e.g. 102 recent samples before `now`, a 5-minute
+    /// gap, and 200 earlier samples) must NOT truncate `latest(..., 200, now)` at
+    /// 102 samples even when `last` rounds up to minute-end `>= end`.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn latest_expands_across_recent_gap_without_truncating() {
+        let dir = TmpDir::new("show-recent-gap");
+        let now = sys::now();
+        let hour = now - now.rem_euclid(3600);
+        let raw_dir = crate::store::tier_dir(&dir.0, "raw");
+        sys::mkdirp(&raw_dir).unwrap();
+        let mut scratch = crate::codec::Scratch::new();
+
+        // Write two hours of raw data covering `[now - 900, now]` with a
+        // 5-minute gap `[now - 402, now - 102)` so only 102 samples sit in
+        // `[now - 202, now]` while 200+ samples exist before the gap.
+        let gap_start = now - 402;
+        let gap_end = now - 102;
+        let data_start = now - 900;
+        for h in [hour - 3600, hour] {
+            let mut vals = vec![crate::codec::MISSING; 3600];
+            for (i, v) in vals.iter_mut().enumerate() {
+                let t = h + i as i64;
+                if t >= data_start && t <= now && !(gap_start..gap_end).contains(&t) {
+                    *v = 250;
+                }
+            }
+            let hr =
+                crate::store::Hour { start: h, interval: 1, series: vec![crate::store::OwnedSeries { name: "cpu".into(), scale: 10, vals: vals.clone() }] };
+            std::fs::write(raw_dir.join(crate::store::chunk_name(h)), hr.encode(&mut scratch).unwrap()).unwrap();
+            let raw = [crate::store::RawSeries { name: "cpu", scale: 10, vals: &vals }];
+            crate::store::rollup_into(&mut scratch, &dir.0, &Tiers::default().m1, h, 1, &raw).unwrap();
+        }
+
+        let cfg = Config { data_dir: dir.0.clone(), socket: dir.0.join("no.sock").to_string_lossy().into_owned(), interval: 1, ..Config::default() };
+        let mut src = Source::open(&cfg, None).unwrap();
+        let cols = cols_of(&src);
+        let rows = latest(&mut src, &cols, 200, now).unwrap();
+        let mut times = Vec::new();
+        rows.for_each(|_, t, _, _| {
+            times.push(t);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(times.len(), 200, "must expand across recent gap to reach -n 200, got {}", times.len());
+        assert!(times.windows(2).all(|w| w[0] < w[1]), "timestamps must remain strictly ascending");
+        assert!(times.first().copied().unwrap() < gap_start, "must include pre-gap samples");
+        assert_eq!(times.last().copied(), Some(now));
+    }
+
+    /// Regression: `local_fetch_grid` must NOT align `orig_start` down across a
+    /// tier retention boundary (which would silently downgrade `1m` -> `15m`).
+    #[cfg(feature = "storage")]
+    #[test]
+    fn fetch_does_not_downgrade_tier_across_retention_boundary() {
+        let dir = TmpDir::new("show-tier-boundary");
+        let now = sys::now();
+        let mut cfg = Config { data_dir: dir.0.clone(), socket: dir.0.join("no.sock").to_string_lossy().into_owned(), interval: 1, ..Config::default() };
+        cfg.tiers.raw.retention = 3600;
+        cfg.tiers.m1.retention = 86_400;
+        let boundary = now - cfg.tiers.m1.retention;
+        let mut scratch = crate::codec::Scratch::new();
+        let day = (boundary - 86_400) - (boundary - 86_400).rem_euclid(86_400);
+        let week = day - day.rem_euclid(7 * 86_400);
+        let m1_dir = crate::store::tier_dir(&dir.0, "1m");
+        let m15_dir = crate::store::tier_dir(&dir.0, "15m");
+        sys::mkdirp(&m1_dir).unwrap();
+        sys::mkdirp(&m15_dir).unwrap();
+        let mut mk = |start: i64, iv: u32| {
+            crate::store::Hour { start, interval: iv, series: vec![crate::store::OwnedSeries { name: "cpu".into(), scale: 10, vals: vec![100] }] }
+                .encode(&mut scratch)
+                .unwrap()
+        };
+        std::fs::write(m1_dir.join(crate::store::chunk_name(day)), mk(day, 60)).unwrap();
+        std::fs::write(m15_dir.join(crate::store::chunk_name(week)), mk(week, 900)).unwrap();
+
+        let src = Source::open(&cfg, None).unwrap();
+        // Pick an unaligned timestamp just inside the 1m retention window whose
+        // 60 s floor falls strictly before the 1m retention cutoff (every `now`).
+        let orig = if (boundary + 1).rem_euclid(60) == 0 { boundary + 2 } else { boundary + 1 };
+        assert_eq!(crate::store::pick_tier(&cfg.tiers, orig, 1, now).name, "1m");
+        assert_eq!(crate::store::pick_tier(&cfg.tiers, orig - orig.rem_euclid(60), 60, now).name, "15m");
+        let (start, step) = src.local_fetch_grid(orig, 1);
+        assert_eq!(crate::store::pick_tier(&cfg.tiers, start, step, now).name, "1m");
+        assert_eq!((start, step), (orig, 1));
+    }
+
+    /// Offline collector copies (`1m` with/without tail lag, and `15m`-only):
+    /// chunk-aligned `fetch`/`latest` produces the exact same rows as a
+    /// direct `step = 1` query, including unaligned `start` boundaries.
+    #[cfg(feature = "collector")]
+    #[test]
+    fn show_offline_copy_1m_and_15m_matches_step_1_parity() {
+        use crate::store::{RawSeries, rollup_into};
+
+        let dir = TmpDir::new("show-copy-parity");
+        let now = sys::now();
+        let day = now - now.rem_euclid(86400);
+        let copy_root = dir.0.join("collector");
+        let mut scratch = crate::codec::Scratch::new();
+
+        // Build a 1m copy with 4 hours of data ending 10 minutes before `now` (tail lag).
+        let h_m1 = copy_root.join("box1m");
+        let lag_end = ((now - 600) / 3600) * 3600;
+        for h in 0..4 {
+            let start = lag_end - (4 - h) * 3600;
+            let cpu: Vec<i64> = (0..3600).map(|i| 100 + ((h * 37 + i / 60) % 500)).collect();
+            let load: Vec<i64> = (0..3600).map(|i| 50 + ((h * 13 + i / 60) % 200)).collect();
+            let raw = [RawSeries { name: "cpu", scale: 10, vals: &cpu }, RawSeries { name: "load1", scale: 100, vals: &load }];
+            rollup_into(&mut scratch, &h_m1, &crate::collector::copy::M1, start, 1, &raw).unwrap();
+        }
+        std::fs::write(h_m1.join("info"), "host=box1m\ninterval=1\n").unwrap();
+        std::fs::write(h_m1.join("state"), format!("next.1m={lag_end}\nok={lag_end}\n")).unwrap();
+
+        // Build a 15m-only copy covering 3 hours in the past day.
+        let h_m15 = copy_root.join("box15m");
+        let start15 = (day - 86400).max(now - 3 * 86400);
+        for h in 0..3 {
+            let start = start15 + h * 3600;
+            let cpu: Vec<i64> = (0..3600).map(|i| 200 + ((h * 29 + i / 900) % 400)).collect();
+            let raw = [RawSeries { name: "cpu", scale: 10, vals: &cpu }];
+            rollup_into(&mut scratch, &h_m15, &crate::collector::copy::M15, start, 1, &raw).unwrap();
+        }
+        std::fs::write(h_m15.join("info"), "host=box15m\ninterval=1\n").unwrap();
+        std::fs::write(h_m15.join("state"), format!("next.15m={}\nok={}\n", start15 + 3 * 3600, start15 + 3 * 3600)).unwrap();
+
+        let mut cfg = Config { data_dir: dir.0.join("data"), socket: dir.0.join("no.sock").to_string_lossy().into_owned(), ..Config::default() };
+        cfg.collector.enabled = Some(true);
+        cfg.collector.dir = copy_root;
+        for name in ["box1m", "box15m"] {
+            cfg.hosts.push(crate::config::Host {
+                name: name.into(),
+                addr: dir.0.join(format!("{name}-down.sock")).to_string_lossy().into_owned(),
+                token: String::new(),
+                machine: String::new(),
+                disconnected: false,
+            });
+        }
+
+        let dump = |rows: &Rows| {
+            let mut out = Vec::new();
+            rows.for_each(|_, t, v, sc| {
+                out.push((t, v.to_vec(), sc.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            out
+        };
+
+        // 1m copy: verify unaligned fetch boundary + latest(-n 30 / -n 1000 / -n 100000)
+        let mut src1 = Source::open(&cfg, Some("box1m")).unwrap();
+        let cols1 = cols_of(&src1);
+        let qnames1: Vec<&str> = cols1.query.iter().map(String::as_str).collect();
+        // Unaligned start (+23s inside a minute) must drop the earlier minute slot
+        let unaligned_start = lag_end - 1800 + 23;
+        let got_unaligned = dump(&fetch(&mut src1, &cols1, unaligned_start, lag_end).unwrap());
+        let mut ref_unaligned = Rows::default();
+        ref_unaligned.push_frame(&src1.query(&qnames1, unaligned_start, lag_end, 1).unwrap());
+        assert_eq!(got_unaligned, dump(&ref_unaligned));
+        assert!(got_unaligned.iter().all(|(t, _, _)| *t >= unaligned_start));
+
+        for n in [5usize, 30, 1000, 100_000] {
+            let got = dump(&latest(&mut src1, &cols1, n, now).unwrap());
+            let want_len = n.min(240); // 4 hours = 240 1-minute samples
+            assert_eq!(got.len(), want_len, "box1m n={n}");
+            assert_eq!(got.last().unwrap().0, lag_end - 60);
+        }
+
+        // Verify mid-minute `now` boundary trimming (e.g. now at :40 inside the latest minute).
+        let mid_min_now = lag_end - 60 + 40;
+        let got_mid = dump(&latest(&mut src1, &cols1, 100_000, mid_min_now).unwrap());
+        let expected_start = (lag_end - (100_000 + 2)).max(lag_end - 4 * 3600);
+        assert!(got_mid.iter().all(|(t, _, _)| *t >= expected_start && *t <= mid_min_now));
+        assert_eq!(got_mid.last().unwrap().0, lag_end - 60);
+
+        // 15m-only copy: 3 hours = 12 15-minute samples
+        let mut src15 = Source::open(&cfg, Some("box15m")).unwrap();
+        let cols15 = cols_of(&src15);
+        let got15 = dump(&latest(&mut src15, &cols15, 30, now).unwrap());
+        assert_eq!(got15.len(), 12);
+        assert_eq!(got15.first().unwrap().0, start15);
+        assert_eq!(got15.last().unwrap().0, start15 + 3 * 3600 - 900);
     }
 }

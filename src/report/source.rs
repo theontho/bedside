@@ -1,5 +1,12 @@
 use super::*;
 
+/// Latest sample captured from the daemon's initial `L` frame on subscribe
+/// (`export --prom` seeds dense series from this instead of querying 120 s).
+pub(super) struct LiveSample {
+    pub(super) t: i64,
+    pub(super) vals: std::collections::HashMap<String, (i32, u32), sys::FastBuildHasher>,
+}
+
 pub struct Source<'a> {
     cfg: &'a Config,
     pub(crate) conn: Option<Conn>,
@@ -16,6 +23,11 @@ pub struct Source<'a> {
     /// its tiers, or a host's copy in the collector's store
     pub(super) root: std::path::PathBuf,
     pub(super) tiers: store::Tiers,
+    /// true when reading a host's offline copy in the collector's store
+    #[cfg(feature = "collector")]
+    is_copy: bool,
+    /// latest sample captured from the daemon's initial `L` frame (for `export --prom`)
+    pub(super) live_sample: Option<LiveSample>,
     /// reusable buffer for outgoing request frames
     req_buf: Vec<u8>,
 }
@@ -42,21 +54,71 @@ pub(super) fn host_of<'a>(cfg: &'a Config, host: Option<&'a str>) -> (&'a str, &
     }
 }
 
-/// Read and sanitize the series directory frame returned for `req::SUBSCRIBE`.
-fn decode_live_directory(cn: &mut Conn) -> Result<Vec<String>, proto::ConnError> {
-    let names = cn.await_any_with(&[resp::DIRECTORY], proto::ms(5000), |_, dir| {
+/// Read a `DIRECTORY` frame from `cn` into `(name, scale)` pairs in wire order.
+fn read_directory(cn: &mut Conn) -> Result<Vec<(String, u32)>, proto::ConnError> {
+    cn.await_any_with(&[resp::DIRECTORY], proto::ms(5000), |_, dir| {
         let mut r = crate::codec::Reader::new(dir);
         let corrupt = |_| proto::ConnError::corrupt("directory");
         r.u32le().map_err(corrupt)?;
         let n = r.u16le().map_err(corrupt)?;
-        let mut names = Vec::with_capacity(n as usize);
+        let mut out = Vec::with_capacity(n as usize);
         for _ in 0..n {
-            names.push(proto::read_str16(&mut r).map_err(corrupt)?.to_string());
-            r.u32le().map_err(corrupt)?;
+            let name = proto::read_str16(&mut r).map_err(corrupt)?.to_string();
+            let scale = r.u32le().map_err(corrupt)?;
+            out.push((name, scale));
         }
-        Ok::<_, proto::ConnError>(names)
-    })??;
-    Ok(clean_names(names))
+        Ok::<_, proto::ConnError>(out)
+    })?
+}
+
+/// Read the `L` live frame that the daemon emits immediately after `D` on
+/// subscribe (if it has already taken a sample). Returns `Some(secs)` on
+/// success, or `None` if no `L` frame arrives promptly (so the caller falls
+/// back to a normal history query).
+fn read_initial_live(cn: &mut Conn, vals: &mut Vec<i32>) -> Option<i64> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+    let mut saw_progress = false;
+    loop {
+        while let Ok(Some((ty, p))) = cn.poll_frame_ref() {
+            if ty == resp::LIVE {
+                return proto::decode_live(p, vals).ok().map(|lt| lt.secs);
+            }
+            if ty == resp::ERR {
+                return None;
+            }
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let step_ms = if saw_progress { 500 } else { 150 };
+        let wait = std::time::Duration::from_millis(step_ms).min(deadline - now);
+        match cn.fill(Some(wait)) {
+            Ok(proto::Fill::Ready) => saw_progress = true,
+            Ok(proto::Fill::WouldBlock | proto::Fill::Eof) | Err(_) => return None,
+        }
+    }
+}
+
+/// Filter control-character names out of `dir` without shifting `live_vals`
+/// indices, returning sanitized names and an optional seeded `LiveSample`.
+fn finish_live_directory(dir: Vec<(String, u32)>, live_t: Option<i64>, live_vals: &[i32]) -> (Vec<String>, Option<LiveSample>) {
+    let mut names = Vec::with_capacity(dir.len());
+    let mut live_map = live_t.map(|_| std::collections::HashMap::with_capacity_and_hasher(live_vals.len(), sys::FastBuildHasher::default()));
+    for (i, (name, scale)) in dir.into_iter().enumerate() {
+        if name.contains(char::is_control) {
+            continue;
+        }
+        if let Some(map) = &mut live_map
+            && let Some(&v) = live_vals.get(i)
+            && v != proto::NONE
+        {
+            let scale = scale.max(1);
+            map.entry(name.clone()).or_insert((v, scale));
+        }
+        names.push(name);
+    }
+    (names, live_t.and_then(|t| live_map.map(|vals| LiveSample { t, vals })))
 }
 
 impl<'a> Source<'a> {
@@ -64,20 +126,22 @@ impl<'a> Source<'a> {
     /// names yet.
     #[cfg(windows)]
     pub(super) fn from_daemon(cfg: &'a Config, at: (&'a str, &'a str), cn: Conn) -> io::Result<Source<'a>> {
-        Self::from_daemon_inner(cfg, at, cn, false, false).map_err(io::Error::from)
+        Self::from_daemon_inner(cfg, at, cn, false, false, false).map_err(io::Error::from)
     }
 
     /// The daemon at `at`, over the new connection `cn`: its info, and (when
     /// `with_live` is set) its live directory pipelined in the same round trip.
-    /// When `keep_subscribed` is false, drops the subscribed connection and
-    /// opens a fresh unsubscribed one so long-lived polling callers do not
-    /// receive unused `LIVE` push frames every tick.
+    /// When `capture_live` is also set, captures the immediately-following `L`
+    /// frame for `export --prom`. When `keep_subscribed` is false, drops the
+    /// subscribed connection and opens a fresh unsubscribed one so long-lived
+    /// polling callers do not receive unused `LIVE` push frames every tick.
     fn from_daemon_inner(
         cfg: &'a Config,
         at: (&'a str, &'a str),
         mut cn: Conn,
         with_live: bool,
         keep_subscribed: bool,
+        capture_live: bool,
     ) -> Result<Source<'a>, proto::ConnError> {
         let mut req_buf = Vec::with_capacity(256);
         proto::empty_frame(&mut req_buf, proto::req::INFO);
@@ -86,7 +150,18 @@ impl<'a> Source<'a> {
         }
         cn.send(&req_buf)?;
         let info = cn.await_any_with(&[resp::INFO], proto::ms(5000), |_, p| clean_info(&String::from_utf8_lossy(p)))?;
-        let names = if with_live { decode_live_directory(&mut cn)? } else { Vec::new() };
+        let (names, live_sample) = if with_live {
+            let dir = read_directory(&mut cn)?;
+            if capture_live {
+                let mut live_vals = Vec::new();
+                let live_t = read_initial_live(&mut cn, &mut live_vals);
+                finish_live_directory(dir, live_t, &live_vals)
+            } else {
+                (clean_names(dir.into_iter().map(|(n, _)| n).collect()), None)
+            }
+        } else {
+            (Vec::new(), None)
+        };
         let (cn, subscribed) = if with_live && !keep_subscribed {
             drop(cn);
             (crate::auth::open(at.0, at.1, 5000)?, false)
@@ -105,6 +180,9 @@ impl<'a> Source<'a> {
             label: String::new(),
             root: cfg.data_dir.clone(),
             tiers: cfg.tiers,
+            #[cfg(feature = "collector")]
+            is_copy: false,
+            live_sample,
             req_buf,
         };
         s.interval = remote_interval(s.num("interval"));
@@ -112,23 +190,59 @@ impl<'a> Source<'a> {
         Ok(s)
     }
 
-    /// Make `names` the series the daemon has now, its directory (without
-    /// a daemon they are those of the newest files). Keeps the existing
-    /// connection open (`await_any_with` skips any subsequent live frames)
-    /// to avoid a second TCP + Noise handshake.
-    pub(super) fn list_live(&mut self) -> io::Result<()> {
-        let Some(cn) = &mut self.conn else {
+    /// Populate `names` from local files or a collector copy when no daemon
+    /// connection is open.
+    fn load_offline_names(&mut self) {
+        if self.names.is_empty() {
+            #[cfg(feature = "collector")]
+            if self.is_copy {
+                self.names = clean_names(crate::collector::copy::names_in_dir(&self.root));
+                return;
+            }
             #[cfg(feature = "storage")]
-            if self.names.is_empty() {
+            {
                 self.names = local_names(&self.root, self.wal.as_ref().map(|(_, r)| r));
             }
+        }
+    }
+
+    /// Make `names` the series the daemon has now, its directory (without
+    /// a daemon they are those of the newest local/copy chunks). Keeps the
+    /// existing connection open (`await_any_with` skips any subsequent live
+    /// frames) to avoid a second TCP + Noise handshake.
+    pub(super) fn list_live(&mut self) -> io::Result<()> {
+        let Some(cn) = &mut self.conn else {
+            self.load_offline_names();
             return Ok(());
         };
         self.req_buf.clear();
         proto::empty_frame(&mut self.req_buf, proto::req::SUBSCRIBE);
         cn.send(&self.req_buf)?;
         self.subscribed = true;
-        self.names = decode_live_directory(cn).map_err(io::Error::from)?;
+        let dir = read_directory(cn).map_err(io::Error::from)?;
+        self.names = clean_names(dir.into_iter().map(|(n, _)| n).collect());
+        Ok(())
+    }
+
+    /// Like [`Source::list_live`], but also captures the daemon's immediately-
+    /// following `L` live frame (when available) so `export --prom` avoids a
+    /// 120 s history download for dense series already present in `L`.
+    #[cfg(all(test, unix))]
+    pub(super) fn list_live_sample(&mut self) -> io::Result<()> {
+        let Some(cn) = &mut self.conn else {
+            self.load_offline_names();
+            return Ok(());
+        };
+        self.req_buf.clear();
+        proto::empty_frame(&mut self.req_buf, proto::req::SUBSCRIBE);
+        cn.send(&self.req_buf)?;
+        self.subscribed = true;
+        let dir = read_directory(cn).map_err(io::Error::from)?;
+        let mut live_vals = Vec::new();
+        let live_t = read_initial_live(cn, &mut live_vals);
+        let (names, live_sample) = finish_live_directory(dir, live_t, &live_vals);
+        self.names = names;
+        self.live_sample = live_sample;
         Ok(())
     }
 
@@ -170,33 +284,40 @@ impl<'a> Source<'a> {
     pub fn reconnect(cfg: &'a Config, host: Option<&'a str>) -> Result<Source<'a>, proto::ConnError> {
         let (addr, token) = host_of(cfg, host);
         let cn = crate::auth::open(addr, token, 5000)?;
-        Self::from_daemon_inner(cfg, (addr, token), cn, true, false)
+        Self::from_daemon_inner(cfg, (addr, token), cn, true, false, false)
     }
 
     /// The history of `host` (None: this machine), with the series it has
     /// now as `names`. Suitable for short-lived one-shot commands: pipelines
     /// `INFO` + `SUBSCRIBE` over a single connection.
     pub fn open(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
-        Self::open_inner(cfg, host, true, true)
+        Self::open_inner(cfg, host, true, true, false)
+    }
+
+    /// Like [`Source::open`], and also captures the daemon's initial `L` frame
+    /// in the same pipelined `INFO` + `SUBSCRIBE` round trip so `export --prom`
+    /// seeds dense series with zero `QUERY` RPCs.
+    pub(super) fn open_live_sample(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
+        Self::open_inner(cfg, host, true, true, true)
     }
 
     /// Like [`Source::open`], but closes the `SUBSCRIBE` stream once the
     /// directory is read so long-lived polling callers (`bedside tail`) do not
     /// have the daemon push unused `LIVE` frames every tick.
     pub fn open_unsubscribed(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
-        Self::open_inner(cfg, host, true, false)
+        Self::open_inner(cfg, host, true, false, false)
     }
 
-    /// [`Source::open`], leaving a daemon's `names` to
+    /// [`Source::open`], leaving `names` to [`Source::list_live`] or
     /// [`Source::list_recorded`].
     pub(super) fn open_unlisted(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
-        Self::open_inner(cfg, host, false, false)
+        Self::open_inner(cfg, host, false, false, false)
     }
 
-    fn open_inner(cfg: &'a Config, host: Option<&'a str>, with_live: bool, keep_subscribed: bool) -> io::Result<Source<'a>> {
+    fn open_inner(cfg: &'a Config, host: Option<&'a str>, with_live: bool, keep_subscribed: bool, capture_live: bool) -> io::Result<Source<'a>> {
         let (addr, token) = host_of(cfg, host);
         match crate::auth::open(addr, token, 5000) {
-            Ok(cn) => Self::from_daemon_inner(cfg, (addr, token), cn, with_live, keep_subscribed).map_err(io::Error::from),
+            Ok(cn) => Self::from_daemon_inner(cfg, (addr, token), cn, with_live, keep_subscribed, capture_live).map_err(io::Error::from),
             Err(e) => {
                 if let proto::ConnError::Auth(m) = &e {
                     elog!("{addr}: auth failed: {}", proto::why(m));
@@ -204,7 +325,7 @@ impl<'a> Source<'a> {
                 }
                 if let Some(h) = host {
                     #[cfg(feature = "collector")]
-                    if let Some(s) = Self::open_copy(cfg, h, &e) {
+                    if let Some(s) = Self::open_copy(cfg, h, &e, with_live) {
                         return Ok(s);
                     }
                     let _ = h;
@@ -234,6 +355,9 @@ impl<'a> Source<'a> {
                     label: format!("{} (files, no daemon)", sys::hostname()),
                     root: cfg.data_dir.clone(),
                     tiers: store::held_tiers(&cfg.data_dir, &cfg.tiers, sys::now()),
+                    #[cfg(feature = "collector")]
+                    is_copy: false,
+                    live_sample: None,
                     req_buf: Vec::new(),
                 })
             }
@@ -242,9 +366,11 @@ impl<'a> Source<'a> {
 
     /// Host `h` did not answer: its copy in the collector's store, when
     /// this machine runs a collector that has one (said on stderr, and in
-    /// the label every report prints).
+    /// the label every report prints). When `with_live` is false, `names` is
+    /// left empty until [`Source::list_live`] or [`Source::list_recorded`]
+    /// needs it, so commands like `marks` and `top` never open metric chunks.
     #[cfg(feature = "collector")]
-    fn open_copy(cfg: &'a Config, h: &str, e: &proto::ConnError) -> Option<Source<'a>> {
+    fn open_copy(cfg: &'a Config, h: &str, e: &proto::ConnError, with_live: bool) -> Option<Source<'a>> {
         if !cfg.collector.on() {
             return None;
         }
@@ -256,17 +382,20 @@ impl<'a> Source<'a> {
         if !info.is_empty() && !info.ends_with('\n') {
             info.push('\n');
         }
+        let names = if with_live { clean_names(c.names()) } else { Vec::new() };
         Some(Source {
             cfg,
             conn: None,
             subscribed: false,
             #[cfg(feature = "storage")]
             wal: None,
-            names: clean_names(c.names()),
+            names,
             interval: c.interval(),
             label,
             tiers: c.tiers(now),
             root: c.dir,
+            is_copy: true,
+            live_sample: None,
             info,
             req_buf: Vec::new(),
         })
@@ -481,6 +610,78 @@ impl<'a> Source<'a> {
         if store::pick_tier(&self.tiers, aligned, step, now).name == tier.name { aligned } else { t }
     }
 
+    /// Stored slot interval (in seconds) of the local/copy tier that answers a
+    /// query starting at `start` with `step`. Only meaningful when `!is_remote()`.
+    pub(crate) fn local_slot(&self, start: i64, step: u32) -> u32 {
+        store::pick_tier(&self.tiers, start, step, sys::now()).interval.max(1)
+    }
+
+    /// Tier-checked `(start, step)` for offline `show::fetch` over `[orig_start, end)`:
+    /// clamps `step` to the answering tier's slot interval (e.g. 60 s on a 1m copy,
+    /// 900 s on a 15m copy) and aligns `start` down to a `step` boundary only when
+    /// the aligned start remains on the exact same tier (never downgrading across
+    /// a retention boundary).
+    pub(crate) fn local_fetch_grid(&self, orig_start: i64, base_step: u32) -> (i64, u32) {
+        let now = sys::now();
+        let tier = store::pick_tier(&self.tiers, orig_start, base_step, now);
+        let step = tier.interval.max(base_step).max(1);
+        let aligned = orig_start - orig_start.rem_euclid(step as i64);
+        if store::pick_tier(&self.tiers, aligned, step, now).name == tier.name { (aligned, step) } else { (orig_start, base_step) }
+    }
+
+    /// Find the newest minute with `"cpu"` data in `[from, end)` on a
+    /// local/copy source, scanning chunks newest-to-oldest so a recent sample
+    /// opens only 1 chunk instead of all 7 days. Returns `Some((first, last))`
+    /// where `last` is the end of the newest 60 s bucket with data and `first`
+    /// is the 60 s-aligned lower bound of `[from, end)`.
+    pub(crate) fn local_last_cpu_minute(&self, from: i64, end: i64) -> io::Result<Option<(i64, i64)>> {
+        self.files_readable()?;
+        let start = from - from.rem_euclid(60);
+        if end <= start {
+            return Ok(None);
+        }
+        #[cfg(feature = "storage")]
+        let mut best_last: Option<i64> = if let Some((db, reg)) = &self.wal {
+            let mut res = QueryResult::new(&["cpu"], start, end, 60, "raw");
+            db.add_open_to_result(reg, &mut res);
+            res.series[0].aggs.iter().rposition(|a| a.n > 0).map(|i| res.start + (i as i64 + 1) * 60)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "storage"))]
+        let mut best_last: Option<i64> = None;
+
+        let tier = store::pick_tier(&self.tiers, start, 60, sys::now());
+        let dir = store::tier_dir(&self.root, tier.name);
+        let chunk_secs = tier.chunk_secs as i64;
+        let chunks = store::list_chunks(&dir);
+        let mut session = store::FileQuerySession::new(&self.root, tier, &["cpu"]);
+        for &cstart in chunks.iter().rev() {
+            let cend = cstart.saturating_add(chunk_secs);
+            if cstart >= end {
+                continue;
+            }
+            if cend <= best_last.unwrap_or(start) {
+                break;
+            }
+            let s0 = start.max(cstart - cstart.rem_euclid(60));
+            let s1 = end.min(cend);
+            if s1 <= s0 {
+                continue;
+            }
+            let mut res = QueryResult::new(&["cpu"], s0, s1, 60, tier.name);
+            if let Ok(data) = store::read_chunk(&dir, cstart) {
+                session.fold_chunk(&data, &mut res);
+            }
+            if let Some(i) = res.series[0].aggs.iter().rposition(|a| a.n > 0) {
+                let last = res.start + (i as i64 + 1) * 60;
+                best_last = Some(best_last.map_or(last, |b| b.max(last)));
+                break;
+            }
+        }
+        Ok(best_last.map(|last| (start, last)))
+    }
+
     /// Earliest timestamp this source may hold across all tiers (`raw`, `1m`,
     /// `15m`, and the open hour / live ring), so `show -n N` on a fresh store
     /// does not query hours of empty buckets.
@@ -528,9 +729,10 @@ pub(crate) enum HistoryFloor {
     Unknown,
 }
 
-/// Series names from the WAL and the newest raw chunks (no daemon running).
+/// Series names from the WAL and the newest raw chunks (no daemon running),
+/// deduplicated in first-seen order.
 #[cfg(feature = "storage")]
-fn local_names(root: &std::path::Path, wal_reg: Option<&crate::series::Registry>) -> Vec<String> {
+pub(super) fn local_names(root: &std::path::Path, wal_reg: Option<&crate::series::Registry>) -> Vec<String> {
     let dir = store::tier_dir(root, "raw");
     let mut list: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String, sys::FastBuildHasher> = std::collections::HashSet::default();

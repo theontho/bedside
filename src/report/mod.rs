@@ -354,9 +354,13 @@ pub(crate) fn query_time_sliced_ref(
     if names.is_empty() || end <= start {
         return Ok(());
     }
+    let slice_nb = query_slice_buckets(names);
+    if src.conn.is_none() {
+        query_local_sliced(src, names, start, end, step, slice_nb, |res| on_slice(&RFrame::from_result(res)))?;
+        return Ok(());
+    }
     let step64 = step.max(1) as i64;
     let nb = (end - start + step64 - 1).div_euclid(step64) as usize;
-    let slice_nb = query_slice_buckets(names);
     let chunk_secs: i64 = if step < 60 {
         3600
     } else if step < 900 {
@@ -1891,5 +1895,243 @@ mod tests {
                 vec![proto::auth::req::HELLO, proto::req::QUERY],
             ]
         );
+    }
+
+    #[cfg(feature = "storage")]
+    #[test]
+    fn local_names_dedup_preserves_first_seen_order_at_scale() {
+        let data = crate::store::TmpDir::new("report-local-names-scale");
+        let dir = store::tier_dir(&data.0, "raw");
+        sys::mkdirp(&dir).unwrap();
+        let mut scratch = crate::codec::Scratch::new();
+        let hour = 1_800_000_000;
+
+        let write_raw = |start: i64, names: &[String], scratch: &mut crate::codec::Scratch| {
+            let h =
+                store::Hour { start, interval: 1, series: names.iter().map(|n| store::OwnedSeries { name: n.clone(), scale: 10, vals: vec![1] }).collect() };
+            std::fs::write(dir.join(store::chunk_name(start)), h.encode(scratch).unwrap()).unwrap();
+        };
+
+        let shared: Vec<String> = (0..5_000).map(|i| format!("m.{i:04}")).collect();
+        let mut h0 = vec!["first.newest".to_string(), "tok.cost".to_string()];
+        h0.extend(shared.iter().cloned());
+        let mut h1 = shared.clone();
+        h1.push("second.chunk".into());
+        let mut h2 = shared.clone();
+        h2.push("third.chunk".into());
+        let h3 = vec!["ignored.fourth".to_string()];
+
+        write_raw(hour - 3 * 3600, &h3, &mut scratch);
+        write_raw(hour - 2 * 3600, &h2, &mut scratch);
+        write_raw(hour - 3600, &h1, &mut scratch);
+        write_raw(hour, &h0, &mut scratch);
+
+        let mut reg = crate::series::Registry::new();
+        reg.add("m.0000", 10);
+        reg.add("wal.only", 1);
+
+        let got = source::local_names(&data.0, Some(&reg));
+        let mut expected = Vec::with_capacity(5_004);
+        expected.push("first.newest".to_string());
+        expected.extend(shared);
+        expected.push("second.chunk".to_string());
+        expected.push("third.chunk".to_string());
+        expected.push("wal.only".to_string());
+        assert_eq!(got, expected);
+    }
+
+    #[cfg(feature = "collector")]
+    #[test]
+    fn open_unlisted_is_lazy_on_offline_sources() {
+        let data = crate::store::TmpDir::new("report-lazy-open");
+        let now = sys::now();
+        let hour = now - now.rem_euclid(3600);
+        let day = now - now.rem_euclid(86400);
+        let mut scratch = crate::codec::Scratch::new();
+
+        // 1. Local no-daemon store
+        let raw_dir = store::tier_dir(&data.0, "raw");
+        sys::mkdirp(&raw_dir).unwrap();
+        let raw = store::Hour { start: hour, interval: 1, series: vec![store::OwnedSeries { name: "cpu".into(), scale: 10, vals: vec![100] }] };
+        std::fs::write(raw_dir.join(store::chunk_name(hour)), raw.encode(&mut scratch).unwrap()).unwrap();
+
+        // 2. Collector copy store
+        let copy_root = data.0.join("collector");
+        let host_dir = copy_root.join("box1");
+        let m1_dir = store::tier_dir(&host_dir, "1m");
+        sys::mkdirp(&m1_dir).unwrap();
+        let m1 = store::Hour { start: day, interval: 60, series: vec![store::OwnedSeries { name: "cpu".into(), scale: 10, vals: vec![200] }] };
+        std::fs::write(m1_dir.join(store::chunk_name(day)), m1.encode(&mut scratch).unwrap()).unwrap();
+        std::fs::write(host_dir.join("info"), "host=box1\ninterval=1\n").unwrap();
+        std::fs::write(host_dir.join("state"), format!("next.1m={now}\nok={now}\n")).unwrap();
+
+        let mut cfg = local_cfg(&data.0);
+        cfg.collector.enabled = Some(true);
+        cfg.collector.dir = copy_root;
+        cfg.hosts.push(crate::config::Host {
+            name: "box1".into(),
+            addr: data.0.join("down.sock").to_string_lossy().into_owned(),
+            token: String::new(),
+            machine: String::new(),
+            disconnected: false,
+        });
+
+        let mut local_src = Source::open_unlisted(&cfg, None).unwrap();
+        assert!(local_src.names.is_empty(), "open_unlisted should not eagerly scan local chunks");
+        local_src.list_live().unwrap();
+        assert_eq!(local_src.names, ["cpu"]);
+
+        let mut copy_src = Source::open_unlisted(&cfg, Some("box1")).unwrap();
+        assert!(copy_src.names.is_empty(), "open_unlisted should not eagerly scan collector copy chunks");
+        copy_src.list_live().unwrap();
+        assert_eq!(copy_src.names, ["cpu"]);
+    }
+
+    /// `export --prom` seeds dense series from the initial `L` frame on subscribe
+    /// (zero `QUERY` RPCs when all series are present), queries ONLY missing
+    /// sparse (`NONE`) series, handles control-character names without shifting
+    /// indices, and falls back to full `QUERY` when no fresh `L` frame arrives.
+    #[cfg(unix)]
+    #[test]
+    fn prometheus_seeds_dense_series_from_live_frame_with_fallback() {
+        use std::io::Read;
+
+        #[derive(Clone)]
+        struct MockSpec {
+            dir_entries: Vec<(&'static str, u32)>,
+            live: Option<(i64, Vec<i32>)>,
+            history: Vec<(&'static str, u32, i64, i32)>,
+        }
+
+        let dir = crate::store::TmpDir::new("report-prom-live");
+        let now = 1_790_000_000i64;
+
+        let run_mock = |tag: &str, spec: MockSpec, metrics: Option<&str>, with_wall: bool, eval_now: i64, pipelined: bool| -> (String, Vec<Vec<String>>) {
+            let sock = std::path::PathBuf::from(format!("/tmp/bs-prom-{}-{tag}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock);
+            let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            let serve = std::thread::spawn(move || {
+                let (mut c, _) = listener.accept().unwrap();
+                let mut queried: Vec<Vec<String>> = Vec::new();
+                loop {
+                    let mut head = [0u8; 5];
+                    if c.read_exact(&mut head).is_err() {
+                        break;
+                    }
+                    let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize - 1;
+                    let mut p = vec![0u8; len];
+                    c.read_exact(&mut p).unwrap();
+                    let mut b = Vec::new();
+                    match head[4] {
+                        proto::auth::req::HELLO => proto::auth::challenge_frame(&mut b, proto::auth::Mode::Off, None),
+                        proto::req::INFO => proto::frame(&mut b, resp::INFO, b"host=livebox\nproto=4\ninterval=1\n"),
+                        proto::req::SUBSCRIBE => {
+                            let mut dp = Vec::new();
+                            dp.extend_from_slice(&1u32.to_le_bytes());
+                            dp.extend_from_slice(&(spec.dir_entries.len() as u16).to_le_bytes());
+                            for &(name, scale) in &spec.dir_entries {
+                                dp.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                                dp.extend_from_slice(name.as_bytes());
+                                dp.extend_from_slice(&scale.to_le_bytes());
+                            }
+                            proto::frame(&mut b, resp::DIRECTORY, &dp);
+                            if let Some((t, ref vals)) = spec.live {
+                                proto::live_frame(&mut b, t * 1000, vals.iter().copied());
+                            }
+                        }
+                        proto::req::QUERY => {
+                            let q = proto::decode_query(&p).unwrap();
+                            let qnames: Vec<String> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap().to_string()).collect();
+                            queried.push(qnames.clone());
+                            let qrefs: Vec<&str> = qnames.iter().map(String::as_str).collect();
+                            let mut res = QueryResult::new(&qrefs, q.start, q.stop, q.step.max(1), "raw");
+                            for (si, &nm) in qrefs.iter().enumerate() {
+                                for &(hn, sc, st, v) in &spec.history {
+                                    if hn == nm {
+                                        res.series[si].scale = sc;
+                                        if st >= q.start && st < q.stop {
+                                            let idx = ((st - q.start) / q.step.max(1) as i64) as usize;
+                                            if let Some(a) = res.series[si].aggs.get_mut(idx) {
+                                                a.add_raw(v as i64);
+                                                a.add_secs(1);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            proto::history_frame(&mut b, &res, Some(&q.names)).unwrap();
+                        }
+                        other => panic!("unexpected req {other}"),
+                    }
+                    c.write_all(&b).unwrap();
+                }
+                queried
+            });
+
+            let cfg = Config { socket: sock.to_string_lossy().into_owned(), ..local_cfg(&dir.0) };
+            let mut src = if pipelined {
+                Source::open_live_sample(&cfg, None).unwrap()
+            } else {
+                let mut s = Source::open_unlisted(&cfg, None).unwrap();
+                s.list_live_sample().unwrap();
+                s
+            };
+            let text = prometheus(&mut src, metrics, with_wall, eval_now).unwrap();
+            drop(src);
+            let _ = std::fs::remove_file(&sock);
+            (text, serve.join().unwrap())
+        };
+
+        // 1. All dense series present in L -> 0 QUERY RPCs (both pipelined open_live_sample and list_live_sample)!
+        let spec_all = MockSpec {
+            dir_entries: vec![("cpu", 10), ("p.sys", 1), ("load1", 100)],
+            live: Some((now, vec![345, 92, 125])),
+            history: vec![("cpu", 10, now, 345), ("p.sys", 1, now, 92), ("load1", 100, now, 125)],
+        };
+        let (out_all, q_all) = run_mock("all", spec_all.clone(), None, true, now, true);
+        assert!(q_all.is_empty(), "expected 0 QUERY RPCs, got {q_all:?}");
+        assert!(out_all.contains("series=\"cpu\",unit=\"%\"} 34.5\n"), "{out_all}");
+        assert!(out_all.contains("series=\"p.sys\",unit=\"W\"} 92\n"), "{out_all}");
+        assert!(out_all.contains("series=\"load1\",unit=\"\"} 1.25\n"), "{out_all}");
+        assert!(out_all.contains("bedside_wall_watts{host=\"livebox\"} 92.0\n"), "{out_all}");
+        assert!(out_all.ends_with(&format!("}} {now}\n")), "{out_all}");
+
+        // Compare byte-for-byte with fallback when daemon sends no L frame!
+        let spec_no_l = MockSpec { live: None, ..spec_all };
+        let (out_no_l, q_no_l) = run_mock("nolive", spec_no_l, None, true, now, false);
+        assert_eq!(out_all, out_no_l, "live-seeded prom output must match full QUERY byte-for-byte");
+        assert_eq!(q_no_l, vec![vec!["cpu", "p.sys", "load1"]]);
+
+        // 2. Dense + sparse mix: ONLY missing (NONE) sparse series are queried!
+        let spec_mix = MockSpec {
+            dir_entries: vec![("cpu", 10), ("p.sys", 1), ("fs.root.used", 10), ("batt.pct", 10)],
+            live: Some((now, vec![250, 80, proto::NONE, proto::NONE])),
+            history: vec![("cpu", 10, now, 250), ("p.sys", 1, now, 80), ("fs.root.used", 10, now - 45, 612), ("batt.pct", 10, now - 30, 885)],
+        };
+        let (out_mix, q_mix) = run_mock("mix", spec_mix.clone(), None, true, now, true);
+        assert_eq!(q_mix, vec![vec!["fs.root.used", "batt.pct"]], "should query ONLY missing sparse series");
+        let (out_mix_nolive, _) = run_mock("mix-nolive", MockSpec { live: None, ..spec_mix.clone() }, None, true, now, true);
+        assert_eq!(out_mix, out_mix_nolive);
+
+        // 3. --metrics filtering to a dense series present in L -> 0 QUERY RPCs!
+        let (out_filt, q_filt) = run_mock("filt", spec_mix, Some("cpu"), false, now, true);
+        assert!(q_filt.is_empty(), "filtered dense series needs 0 QUERY RPCs, got {q_filt:?}");
+        assert!(out_filt.contains("series=\"cpu\",unit=\"%\"} 25\n") && !out_filt.contains("fs.root.used"), "{out_filt}");
+
+        // 4. Control-character name in DIRECTORY does not shift live value indices!
+        let spec_ctrl =
+            MockSpec { dir_entries: vec![("bad\x1bname", 1), ("cpu", 10), ("load1", 100)], live: Some((now, vec![999, 415, 225])), history: vec![] };
+        let (out_ctrl, q_ctrl) = run_mock("ctrl", spec_ctrl, None, false, now, true);
+        assert!(q_ctrl.is_empty());
+        assert!(
+            !out_ctrl.contains("bad") && out_ctrl.contains("series=\"cpu\",unit=\"%\"} 41.5\n") && out_ctrl.contains("series=\"load1\",unit=\"\"} 2.25\n"),
+            "{out_ctrl}"
+        );
+
+        // 5. Stale L frame (older than PROM_WINDOW) is ignored and falls back to QUERY!
+        let spec_stale = MockSpec { dir_entries: vec![("cpu", 10)], live: Some((now - 500, vec![111])), history: vec![("cpu", 10, now - 10, 777)] };
+        let (out_stale, q_stale) = run_mock("stale", spec_stale, None, false, now, true);
+        assert_eq!(q_stale, vec![vec!["cpu"]]);
+        assert!(out_stale.contains("series=\"cpu\",unit=\"%\"} 77.7\n"), "{out_stale}");
     }
 }

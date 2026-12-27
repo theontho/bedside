@@ -192,7 +192,7 @@ pub fn export(cfg: &Config, host: Option<&str>, a: ExportArgs) -> io::Result<()>
         return Err(bad_args("--prom writes the newest values: --since, --until and --step do not apply".into()));
     }
     if a.format == Format::Prom {
-        let mut src = Source::open(cfg, host)?;
+        let mut src = Source::open_live_sample(cfg, host)?;
         let text = prometheus(&mut src, a.metrics, a.wall, sys::now())?;
         return write_out(&text);
     }
@@ -469,16 +469,32 @@ pub(super) fn prometheus(src: &mut Source, metrics: Option<&str>, with_wall: boo
     };
     let plan = export_plan(&src.names, names, start, end, step, with_wall)?;
     let query_names: Vec<&str> = plan.query_names.iter().map(String::as_str).collect();
-    // (bucket, value) of each series' newest sample
+    // (bucket, value, scale) of each series' newest sample
     let mut last: Vec<Option<(i64, i32, u32)>> = vec![None; query_names.len()];
-    query_time_sliced_ref(src, &query_names, start, end, step, |f| {
-        for (l, s) in last.iter_mut().zip(&f.series) {
-            if let Some((i, b)) = s.buckets.iter().enumerate().rev().find(|(_, b)| b.n > 0) {
-                *l = Some((f.start + i as i64 * f.step as i64, b.avg, s.scale.max(1)));
+    if src.num("interval").is_none_or(|iv| iv >= 1.0)
+        && let Some(live) = &src.live_sample
+    {
+        let bucket = live.t - live.t.rem_euclid(step as i64);
+        if bucket >= start && bucket < end {
+            for (l, &nm) in last.iter_mut().zip(&query_names) {
+                if let Some(&(v, scale)) = live.vals.get(nm) {
+                    *l = Some((bucket, v, scale));
+                }
             }
         }
-        Ok(())
-    })?;
+    }
+    let missing_idx: Vec<usize> = last.iter().enumerate().filter_map(|(i, l)| l.is_none().then_some(i)).collect();
+    if !missing_idx.is_empty() {
+        let missing_names: Vec<&str> = missing_idx.iter().map(|&i| query_names[i]).collect();
+        query_time_sliced_ref(src, &missing_names, start, end, step, |f| {
+            for (&mi, s) in missing_idx.iter().zip(&f.series) {
+                if let Some((i, b)) = s.buckets.iter().enumerate().rev().find(|(_, b)| b.n > 0) {
+                    last[mi] = Some((f.start + i as i64 * f.step as i64, b.avg, s.scale.max(1)));
+                }
+            }
+            Ok(())
+        })?;
+    }
     let Some(newest) = last[..plan.names.len()].iter().flatten().map(|l| l.0).max() else {
         return Err(bad_args(format!("{}: no samples in the last {} s (is the daemon running? see bedside status)", src.label, end - start)));
     };
