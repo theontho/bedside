@@ -31,12 +31,15 @@ After finishing code changes (features, fixes, or UI updates), build and deploy
 the updated binary locally on this machine by default so the owner can test
 immediately without asking.
 
-- Prefer `./install.sh --fast --service` (or `.\install.ps1 -FromSource -Fast -Service`
-  on Windows, or `tools/deploy.sh --fast ...` for remote dev hosts) for routine
-  iterative dev deploys. It builds with Cargo's `release-fast` thin-LTO profile
-  (~3x faster than fat-LTO `--release`, with a slightly larger binary and
-  identical collector cost). Reserve fat-LTO `--release` (`./install.sh --service`
-  / `.\install.ps1 -FromSource -Service`) for benchmarks or final verification.
+- Prefer `./install.sh --fast --service` (or `./install.sh --fast --bin-only --service`
+  on Linux for routine daemon/TUI dev deploys when the helper binaries have not
+  changed; `install.sh` already passes `--bin bedside` automatically on macOS
+  and other non-Linux hosts; use `.\install.ps1 -FromSource -Fast -Service` on
+  Windows, or `tools/deploy.sh --fast ...` for remote dev hosts). `--fast`
+  builds with Cargo's `release-fast` thin-LTO profile (~3x faster than fat-LTO
+  `--release`, with a slightly larger binary and identical collector cost).
+  Reserve fat-LTO `--release` (`./install.sh --service` /
+  `.\install.ps1 -FromSource -Service`) for benchmarks or final verification.
 - Atomically install the built binary to the active install path (e.g.,
   `~/.local/bin/bedside` on macOS/Linux or `C:\Program Files\bedside\bin\bedside.exe`
   on Windows), update any privileged helper binary when privileges are already
@@ -50,10 +53,18 @@ immediately without asking.
 
 Keep local builds, tests, and multi-worktree sessions fast and lean:
 
-- **Use the `test` profile for tests, not `--release`.** Run
-  `cargo test --locked --workspace` in the default `test` profile (matching CI).
-  When an optimized test run is genuinely needed (e.g., stress or timing
-  checks), use `--profile release-fast` instead of `--release` (fat LTO with
+- **Use `./tools/verify.sh` for one-shot verification (always `test` profile,
+  never `--release`).** Default `./tools/verify.sh` runs `cargo fmt --all -- --check`,
+  `tools/check-links.py`, `tools/check-features.py`,
+  `cargo clippy --locked --workspace --all-targets -- -D warnings`, and
+  `cargo test --locked --workspace`. Pass `--features` to add the 7 CI
+  feature-combo clippy checks, `bedside-client --no-default-features`, and
+  rustdoc (`RUSTDOCFLAGS="-D warnings"`); `--targets` to run cross-target
+  clippy for any installed `rustup` targets; and `--remote HOST` (with optional
+  `--remote-dir` / `--remote-target-dir`) to sync via `rsync` and verify in one
+  SSH session reusing a persistent `CARGO_TARGET_DIR`. When an optimized test
+  run is genuinely needed (e.g., stress or timing checks), use
+  `--profile release-fast` instead of `--release` (fat LTO with
   `codegen-units = 1` serializes codegen across every test binary).
 - **Keep Cargo fingerprints stable.** Leave `RUSTFLAGS` unset locally — do not
   toggle `RUSTFLAGS="-D warnings"` between commands, which invalidates
@@ -73,8 +84,12 @@ Keep local builds, tests, and multi-worktree sessions fast and lean:
   faster local links or warm multi-worktree builds can configure `ld.lld`
   (e.g., `rustflags = ["-C", "link-arg=-fuse-ld=lld"]` for their Linux target)
   or `RUSTC_WRAPPER = "sccache"` in their personal `~/.cargo/config.toml`.
-  Keep linker overrides out of the repository's `.cargo/config.toml` so
-  external `cargo install` users without `lld` are unaffected.
+  When using `sccache` in ephemeral git worktrees (starting from a cold
+  `target/`), export `CARGO_INCREMENTAL=0` so `sccache` caches workspace
+  dependencies across worktrees instead of bypassing incremental compilation;
+  keep `CARGO_INCREMENTAL=1` in long-lived checkouts. Keep linker overrides out
+  of the repository's `.cargo/config.toml` so external `cargo install` users
+  without `lld` are unaffected.
 
 ## Adding new hardware or OS support
 
