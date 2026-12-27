@@ -34,7 +34,11 @@ pub enum Fill {
 
 /// A handle that cancels a [`Conn`]'s blocking calls from another thread
 /// ([`Conn::cancel_handle`]).
-pub struct CancelHandle(Stream);
+pub struct CancelHandle {
+    stream: Stream,
+    #[cfg(windows)]
+    wake: std::sync::Arc<crate::win::net::CancelWake>,
+}
 
 impl CancelHandle {
     /// Shut the connection down in both directions: a call blocked on it
@@ -44,7 +48,10 @@ impl CancelHandle {
     /// [`ConnError::Exited`] if the child ends within 200 ms), and so does
     /// every later one. The connection cannot be used again; open a new one.
     pub fn cancel(&self) -> io::Result<()> {
-        self.0.shutdown_both()
+        let res = self.stream.shutdown_both();
+        #[cfg(windows)]
+        self.wake.cancel();
+        res
     }
 }
 
@@ -65,6 +72,11 @@ pub struct Conn {
     write_timeout: Option<Duration>,
     /// what the stream's own write timeout was last set to
     write_set: Option<Option<Duration>>,
+    /// Lazily created on the first [`Conn::cancel_handle`] call so Windows
+    /// `WSAPoll` wakes immediately on cancel without overhead for connections
+    /// that never create a [`CancelHandle`].
+    #[cfg(windows)]
+    cancel: std::sync::Mutex<Option<std::sync::Arc<crate::win::net::CancelWake>>>,
 }
 
 impl Conn {
@@ -79,6 +91,8 @@ impl Conn {
             sec: None,
             write_timeout: Some(crate::DEFAULT_TIMEOUT),
             write_set: None,
+            #[cfg(windows)]
+            cancel: std::sync::Mutex::new(None),
         }
     }
 
@@ -132,7 +146,23 @@ impl Conn {
     /// A handle that cancels this connection's blocking calls from another
     /// thread; see [`CancelHandle::cancel`].
     pub fn cancel_handle(&self) -> io::Result<CancelHandle> {
-        self.stream.try_clone().map(CancelHandle)
+        let stream = self.stream.try_clone()?;
+        #[cfg(windows)]
+        let wake = {
+            let mut slot = self.cancel.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(w) = slot.as_ref() {
+                std::sync::Arc::clone(w)
+            } else {
+                let w = std::sync::Arc::new(crate::win::net::CancelWake::new()?);
+                *slot = Some(std::sync::Arc::clone(&w));
+                w
+            }
+        };
+        Ok(CancelHandle {
+            stream,
+            #[cfg(windows)]
+            wake,
+        })
     }
 
     /// The descriptor to poll for input.
@@ -193,6 +223,10 @@ impl Conn {
         match r {
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
                 let _ = self.stream.shutdown_both();
+                #[cfg(windows)]
+                if let Some(wake) = self.cancel.get_mut().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    wake.cancel();
+                }
                 Err(io::Error::new(io::ErrorKind::TimedOut, "the daemon does not read what is sent to it"))
             }
             r => r,
@@ -277,7 +311,19 @@ impl Conn {
             self.start = 0;
         }
         frame_size(&self.inbuf, MAX_FRAME as usize)?;
-        if !wait_readable(self.fd(), timeout)? {
+        let fd = self.fd();
+        #[cfg(windows)]
+        if let Some(wake) = self.cancel.get_mut().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            match crate::win::net::wait_readable_with_cancel(fd, wake, timeout)? {
+                crate::win::net::WaitReady::Ready => {}
+                crate::win::net::WaitReady::TimedOut => return Ok(Fill::WouldBlock),
+                crate::win::net::WaitReady::Canceled => return Ok(Fill::Eof),
+            }
+        } else if !wait_readable(fd, timeout)? {
+            return Ok(Fill::WouldBlock);
+        }
+        #[cfg(not(windows))]
+        if !wait_readable(fd, timeout)? {
             return Ok(Fill::WouldBlock);
         }
         match self.stream.read(&mut self.read_buf[..]) {
@@ -298,7 +344,13 @@ impl Conn {
                 Ok(Fill::Ready)
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted || e.kind() == io::ErrorKind::WouldBlock => Ok(Fill::Ready),
-            Err(e) => Err(self.io_error(e)),
+            Err(e) => {
+                #[cfg(windows)]
+                if self.cancel.get_mut().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.is_canceled()) {
+                    return Ok(Fill::Eof);
+                }
+                Err(self.io_error(e))
+            }
         }
     }
 
@@ -453,5 +505,62 @@ mod tests {
         let mut cn = Conn::new(Stream::Local(b));
         Stream::Local(a).write_all(&[0, 0, 0, 0, 9]).unwrap();
         assert!(matches!(cn.fill(SEC), Err(ConnError::Corrupt { .. })));
+    }
+
+    #[test]
+    fn cancel_handle_wakes_fill_and_survives_conn_drop() {
+        fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+        assert_send_sync_static::<Conn>();
+        assert_send_sync_static::<CancelHandle>();
+
+        // Blocking infinite fill(None) wakes promptly when cancelled.
+        let (_peer, b) = LocalStream::pair().unwrap();
+        let mut cn = Conn::new(Stream::Local(b));
+        let h = cn.cancel_handle().unwrap();
+        let h2 = cn.cancel_handle().unwrap();
+        let t = std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let res = cn.fill(None);
+            (res, t0.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        h.cancel().unwrap();
+        let (res, elapsed) = t.join().unwrap();
+        assert!(matches!(res, Ok(Fill::Eof) | Err(ConnError::Io(_))), "{res:?}");
+        assert!(elapsed < Duration::from_secs(5), "cancel of fill(None) took {elapsed:?}");
+        // Repeated cancel through a second handle is safe.
+        let _ = h2.cancel();
+
+        // Finite timeout fill(Some(60s)) also wakes promptly.
+        let (_peer, b) = LocalStream::pair().unwrap();
+        let mut cn = Conn::new(Stream::Local(b));
+        let h = cn.cancel_handle().unwrap();
+        let t = std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let res = cn.fill(Some(Duration::from_secs(60)));
+            (res, t0.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        h.cancel().unwrap();
+        let (res, elapsed) = t.join().unwrap();
+        assert!(matches!(res, Ok(Fill::Eof) | Err(ConnError::Io(_))), "{res:?}");
+        assert!(elapsed < Duration::from_secs(5), "cancel of fill(Some) took {elapsed:?}");
+
+        // Pre-cancel before fill() returns immediately.
+        let (_peer, b) = LocalStream::pair().unwrap();
+        let mut cn = Conn::new(Stream::Local(b));
+        let h = cn.cancel_handle().unwrap();
+        h.cancel().unwrap();
+        let t0 = std::time::Instant::now();
+        let res = cn.fill(None);
+        assert!(matches!(res, Ok(Fill::Eof) | Err(ConnError::Io(_))), "{res:?}");
+        assert!(t0.elapsed() < Duration::from_secs(2), "pre-cancelled fill took {:?}", t0.elapsed());
+
+        // Cancelling after Conn is dropped is race- and leak-free.
+        let (_peer, b) = LocalStream::pair().unwrap();
+        let cn = Conn::new(Stream::Local(b));
+        let h = cn.cancel_handle().unwrap();
+        drop(cn);
+        let _ = h.cancel();
     }
 }
