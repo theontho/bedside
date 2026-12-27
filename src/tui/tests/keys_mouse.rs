@@ -18,22 +18,6 @@ fn keys_zoom_direction() {
 }
 
 #[test]
-fn escape_sequences_are_parsed_whole() {
-    use input::parse_key;
-    assert!(matches!(parse_key(b"\x1bOQ").0, Key::Ss3(b'Q')));
-    assert_eq!(parse_key(b"\x1bOQq").1, 3);
-    let (k, n) = parse_key(b"\x1b[1;2Cx");
-    assert_eq!(n, 6);
-    assert!(matches!(k, Key::Csi { params: b"1;2", fin: b'C' }));
-    assert_eq!(parse_key(b"\x1b[15~").1, 5);
-    assert!(matches!(parse_key(b"\x1b[1;").0, Key::Incomplete));
-    assert!(matches!(parse_key(b"\x1bO").0, Key::Incomplete));
-    assert_eq!(parse_key(b"\x1bq").1, 2); // alt+q: not q
-    assert_eq!(parse_key(b"\x1b\x1b[C").1, 1);
-    assert!(matches!(parse_key(b"q").0, Key::Byte(b'q')));
-}
-
-#[test]
 fn f1_f2_and_modified_arrows_are_not_read_as_their_bytes() {
     // regression: F1 (ESC O P) cycled privacy, F2 (ESC O Q) quit and
     // shift+right (ESC [ 1 ; 2 C) switched to host 2
@@ -83,42 +67,6 @@ fn scrolling_back_stops_at_the_longest_retention() {
         st.scroll(-1);
     }
     assert_eq!(st.offset, 0);
-}
-
-#[test]
-fn mouse_reports_sgr_and_legacy_releases_big_coordinates_split_reads() {
-    use input::parse_key;
-    let m = |b: &[u8]| match parse_key(b).0 {
-        Key::Mouse(m) => m,
-        k => panic!("{k:?}"),
-    };
-    // SGR press, release (final m), wheel, drag; 1-based in, 0-based out
-    let (k, n) = parse_key(b"\x1b[<0;12;5Mq");
-    assert_eq!(n, 10);
-    assert!(matches!(k, Key::Mouse(Mouse { ev: Ev::Press, button: 0, x: 11, y: 4 })));
-    assert_eq!(m(b"\x1b[<0;12;5m"), Mouse { ev: Ev::Release, button: 0, x: 11, y: 4 });
-    assert_eq!(m(b"\x1b[<64;1;1M").ev, Ev::WheelUp);
-    assert_eq!(m(b"\x1b[<65;1;1M").ev, Ev::WheelDown);
-    assert_eq!(m(b"\x1b[<69;1;1M").ev, Ev::WheelDown); // with shift
-    assert_eq!(m(b"\x1b[<32;3;8M"), Mouse { ev: Ev::Drag, button: 0, x: 2, y: 7 });
-    assert_eq!(m(b"\x1b[<2;3;8m").ev, Ev::Release); // right button
-    // coordinates past 223 (where legacy reports end)
-    assert_eq!(m(b"\x1b[<0;300;250M"), Mouse { ev: Ev::Press, button: 0, x: 299, y: 249 });
-    // malformed reports are dropped whole, never typed
-    for b in [&b"\x1b[<0;1M"[..], b"\x1b[<0;1;2;3M", b"\x1b[<;1;1M", b"\x1b[<99999999999;1;1M"] {
-        let (k, n) = parse_key(b);
-        assert!(matches!(k, Key::Ignored));
-        assert_eq!(n, b.len());
-    }
-    assert!(matches!(parse_key(b"\x1b[<0;12").0, Key::Incomplete));
-    // legacy (X10): ESC [ M and three bytes + 32; release is button 3
-    let (k, n) = parse_key(&[0x1b, b'[', b'M', 32, 32 + 10, 32 + 5, b'z']);
-    assert_eq!(n, 6);
-    assert!(matches!(k, Key::Mouse(Mouse { ev: Ev::Press, button: 0, x: 9, y: 4 })));
-    assert_eq!(m(&[0x1b, b'[', b'M', 35, 33, 33]).ev, Ev::Release);
-    assert_eq!(m(&[0x1b, b'[', b'M', 97, 33, 33]).ev, Ev::WheelDown);
-    assert!(matches!(parse_key(&[0x1b, b'[', b'M', 32]).0, Key::Incomplete));
-    assert!(matches!(parse_key(b"\x1b[M").0, Key::Incomplete));
 }
 
 #[test]
@@ -350,14 +298,14 @@ fn transient_notices_expire_and_clear_on_esc_zoom_or_host_switch() {
     // 1. Auto-expiry restores the bottom keybinding guide even without keys.
     trigger_zoom_notice(&mut st);
     st.draw(&mut s);
-    let foot = screen_row(&s, s.h - 1);
+    let foot = s.row_text(s.h - 1);
     assert!(foot.contains("history starts "), "{foot}");
     assert!(!foot.contains("q quits"), "{foot}");
     assert!(!st.expire_notice(st.status_until_ns.saturating_sub(1)));
     assert!(st.expire_notice(st.status_until_ns));
     assert!(st.status.is_empty());
     st.draw(&mut s);
-    let foot = screen_row(&s, s.h - 1);
+    let foot = s.row_text(s.h - 1);
     assert!(foot.contains("q quits") && foot.contains("? help"), "{foot}");
 
     // 2. Pressing Esc (when no overlay/filter consumes it first) clears the notice immediately.
@@ -376,7 +324,7 @@ fn transient_notices_expire_and_clear_on_esc_zoom_or_host_switch() {
     assert!(st.take_lone_esc());
     assert!(st.status.is_empty());
     st.draw(&mut s);
-    assert!(screen_row(&s, s.h - 1).contains("q quits"));
+    assert!(s.row_text(s.h - 1).contains("q quits"));
 
     // 3. Zooming back in (+) or returning to Live (L) clears stale zoom notices immediately.
     trigger_zoom_notice(&mut st);
@@ -603,7 +551,7 @@ fn marks_show_on_the_zoomed_cpu_graph() {
     let mut draw = |st: &mut State| {
         scr.clear();
         st.draw(&mut scr);
-        frame_text(&scr)
+        scr.frame_text()
     };
     assert!(draw(&mut st).contains('▾'));
     let w = st.graphs.items.iter().find(|g| g.kind == GraphKind::Cpu).unwrap().w;
@@ -726,7 +674,7 @@ fn zoom_goes_to_the_hovered_column_and_to_a_typed_time() {
     // `@`: digits are text, not panel toggles; a wrong time keeps the prompt
     st.on_keys(b"@12x\r");
     st.draw(&mut s);
-    let last = |s: &Screen| screen_row(s, s.h - 1);
+    let last = |s: &Screen| s.row_text(s.h - 1);
     assert!(last(&s).contains("go to: 12x") && last(&s).contains("not a time"), "{}", last(&s));
     assert!(st.on_esc() && st.goto.is_none() && st.mode == Mode::Live);
     st.on_keys(b"@3h\r");
@@ -949,14 +897,14 @@ fn subhour_scroll_offset_formats_minutes_in_footer_and_touch_menu() {
     let mut s = Screen::default();
     s.resize(120, 30);
     st.draw(&mut s);
-    let foot = screen_row(&s, s.h - 1);
+    let foot = s.row_text(s.h - 1);
     assert!(foot.contains("1h -30m") && !foot.contains("-0h"), "footer: {foot}");
 
     st.overlay = Overlay::Menu;
     s.resize(44, 36);
     s.clear();
     st.draw(&mut s);
-    let menu = frame_text(&s);
+    let menu = s.frame_text();
     assert!(menu.contains("HISTORY · 1h -30m") && !menu.contains("-0h"), "touch menu:\n{menu}");
 }
 

@@ -952,14 +952,6 @@ mod tests {
         o.iter().map(|&i| f.hosts[i].label(0).into_owned()).collect()
     }
 
-    fn line(s: &Screen, y: usize) -> String {
-        s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect()
-    }
-
-    fn all(s: &Screen) -> String {
-        (0..s.h).map(|y| line(s, y) + "\n").collect()
-    }
-
     #[test]
     fn table_sorts_by_any_column_missing_values_last_and_turns_around() {
         let mut f = fleet(5);
@@ -1056,7 +1048,7 @@ mod tests {
         s.resize(120, 40);
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert!(f.table_on);
-        assert!(line(&s, 0).contains("host") && line(&s, 0).contains("cpu"), "{}", all(&s));
+        assert!(s.row_text(0).contains("host") && s.row_text(0).contains("cpu"), "{}", s.frame_text());
         // v: the cards (they scroll), v again: back to choosing by size
         assert!(f.on_key(b'v'));
         assert_eq!(f.layout, Layout::Cards);
@@ -1069,7 +1061,7 @@ mod tests {
         f.filter = "host-0".into();
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(!f.table_on, "{}", all(&s));
+        assert!(!f.table_on, "{}", s.frame_text());
     }
 
     #[test]
@@ -1093,16 +1085,16 @@ mod tests {
             draw(&mut f, &Ctx::DEFAULT, &mut s, "", Some(&mut hits), None, None);
             assert_eq!(s.clipped, 0, "{w}x{h}");
             if h >= 3 && w >= 40 {
-                let txt = all(&s);
-                assert!(line(&s, 0).contains("cpu▼"), "{w}x{h}\n{txt}");
+                let txt = s.frame_text();
+                assert!(s.row_text(0).contains("cpu▼"), "{w}x{h}\n{txt}");
                 // the busiest host first: host-23 has 99%
-                assert!(line(&s, 1).contains("host-23") && line(&s, 1).contains("99%"), "{w}x{h}\n{txt}");
-                assert_eq!(s.h - 2 < 60, line(&s, s.h - 1).contains("▼ ") && line(&s, s.h - 1).contains("more"), "{w}x{h}\n{txt}");
+                assert!(s.row_text(1).contains("host-23") && s.row_text(1).contains("99%"), "{w}x{h}\n{txt}");
+                assert_eq!(s.h - 2 < 60, s.row_text(s.h - 1).contains("▼ ") && s.row_text(s.h - 1).contains("more"), "{w}x{h}\n{txt}");
                 assert_eq!(hits.at(3, 1), Some(Act::Host(23)));
                 assert_eq!(hits.at(1, 0), Some(Act::FleetSort(0)));
             }
             if w >= 300 {
-                assert!(line(&s, 0).contains("cpu history") && line(&s, 0).contains("up"), "{}", line(&s, 0));
+                assert!(s.row_text(0).contains("cpu history") && s.row_text(0).contains("up"), "{}", s.row_text(0));
             }
         }
         // scrolling to the end shows the last host and nothing below
@@ -1110,7 +1102,7 @@ mod tests {
         assert!(f.nav(Nav::End));
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(line(&s, 23).contains("▲") && !line(&s, 23).contains("▼"), "{}", all(&s));
+        assert!(s.row_text(23).contains("▲") && !s.row_text(23).contains("▼"), "{}", s.frame_text());
         assert!(!f.nav(Nav::Down));
     }
 
@@ -1144,14 +1136,7 @@ mod tests {
     }
 
     #[test]
-    fn period_start_is_local_midnight_days_back() {
-        let now = sys::now();
-        let t0 = period_start(1, now);
-        assert!(t0 <= now && now - t0 < 86400 + 3600);
-        let tm = sys::local_tm(t0);
-        assert_eq!((tm.hour, tm.min, tm.sec), (0, 0, 0));
-        let t7 = period_start(7, now);
-        assert!((t0 - t7 - 6 * 86400).abs() <= 3600, "{t0} {t7}");
+    fn energy_step_buckets_fit_span() {
         assert_eq!(energy_step(86400), 900);
         assert_eq!(energy_step(30 * 86400), 1800);
         assert!(energy_step(3650 * 86400) as i64 * ENERGY_BUCKETS as i64 >= 3650 * 86400);
@@ -1224,14 +1209,14 @@ mod tests {
             draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
             assert_eq!(s.clipped, 0, "{w}x{h}");
             if h >= 6 && w >= 40 {
-                let txt = all(&s);
-                assert!(line(&s, 0).contains("today"), "{txt}");
-                assert!(line(&s, 1).contains("kWh▼"), "{txt}");
-                assert!(line(&s, 2).contains("host-29") && line(&s, 2).contains("30.0"), "the most energy first\n{txt}");
+                let txt = s.frame_text();
+                assert!(s.row_text(0).contains("today"), "{txt}");
+                assert!(s.row_text(1).contains("kWh▼"), "{txt}");
+                assert!(s.row_text(2).contains("host-29") && s.row_text(2).contains("30.0"), "the most energy first\n{txt}");
                 // the fleet's total: 1+2+...+30 = 465 kWh, at 0.25 = $116
-                assert!(line(&s, h - 2).contains("Σ 30 hosts") && line(&s, h - 2).contains("465"), "{txt}");
+                assert!(s.row_text(h - 2).contains("Σ 30 hosts") && s.row_text(h - 2).contains("465"), "{txt}");
                 if w >= 80 {
-                    assert!(line(&s, h - 2).contains("$116") && line(&s, 2).contains("$7.50"), "{txt}");
+                    assert!(s.row_text(h - 2).contains("$116") && s.row_text(2).contains("$7.50"), "{txt}");
                 }
             }
         }
@@ -1241,7 +1226,7 @@ mod tests {
         s.resize(120, 40);
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(line(&s, 0).contains("last 7 days") && !line(&s, 2).contains("30.0"), "{}", all(&s));
+        assert!(s.row_text(0).contains("last 7 days") && !s.row_text(2).contains("30.0"), "{}", s.frame_text());
         f.on_key(b'd');
         f.on_key(b'd');
         assert_eq!(f.period_days(), 1, "1, 7, 30 and around");
@@ -1266,7 +1251,7 @@ mod tests {
                 s.clear();
                 let mut hits = Hits::default();
                 draw(f, &Ctx::DEFAULT, s, "", Some(&mut hits), None, None);
-                (0..s.h).map(|y| line(s, y)).collect::<Vec<_>>().join("\n")
+                s.frame_text()
             };
             assert!(!frame(&mut f, &mut s).contains('▶'), "{view}: no cursor until an arrow is pressed");
             assert_eq!(f.picked(), None);
@@ -1311,7 +1296,7 @@ mod tests {
         s.resize(80, 6);
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let t = line(&s, 1);
+        let t = s.row_text(1);
         assert!(t.contains(" ##### ") && !t.contains("123"), "{t}");
         assert!(t.contains("30%"), "{t}");
         f.period_on = true;
@@ -1319,7 +1304,7 @@ mod tests {
         f.hosts[0].energy = Some(Energy { start: period_start(1, sys::now()), wh: 5000.0, covered_s: 3600.0, estimated: false, gpu_only: false });
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let t = line(&s, 2);
+        let t = s.row_text(2);
         assert!(t.contains("#########") && !t.contains("CHF") && t.contains("5.00"), "{t}");
     }
 
@@ -1403,7 +1388,7 @@ mod tests {
         assert_eq!(s.clipped, 0);
         let tz0 = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetTableCpu(0)).expect("table sparkline");
         let want_braille = format!("cpu history ({})", crate::tui::live_span_str((tz0.w * 2) as u64 * 1000));
-        assert!(line(&s, 0).contains(&want_braille), "uniform 1s braille expected {want_braille}:\n{}", line(&s, 0));
+        assert!(s.row_text(0).contains(&want_braille), "uniform 1s braille expected {want_braille}:\n{}", s.row_text(0));
 
         // Block mode halves sample span.
         let blk_o = crate::tui::btheme::Opts { graph_symbol: graph::Symbol::Block, ..crate::tui::btheme::Opts::DEFAULT };
@@ -1411,14 +1396,14 @@ mod tests {
         s.clear();
         draw(&mut f, &blk_cx, &mut s, "", None, None, None);
         let want_blk = format!("cpu history ({})", crate::tui::live_span_str(tz0.w as u64 * 1000));
-        assert!(line(&s, 0).contains(&want_blk), "uniform 1s block expected {want_blk}:\n{}", line(&s, 0));
+        assert!(s.row_text(0).contains(&want_blk), "uniform 1s block expected {want_blk}:\n{}", s.row_text(0));
 
         // Mixed intervals (1s + 2s) keep header crisp without a misleading single span.
         f.hosts[1].info.set(b"host=mac-2\ninterval=2\n");
         f.hosts[1].interval_s = 2;
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let mixed_hdr = line(&s, 0);
+        let mixed_hdr = s.row_text(0);
         assert!(mixed_hdr.contains("cpu history") && !mixed_hdr.contains("cpu history ("), "mixed intervals:\n{mixed_hdr}");
 
         // Hovering a table row sparkline cleanly replaces the header with the hover readout.
@@ -1428,7 +1413,7 @@ mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetTableCpu(0), col: tz0.w - 1 }), None);
         assert_eq!(s.clipped, 0);
-        let hover_hdr = line(&s, 0);
+        let hover_hdr = s.row_text(0);
         assert!(hover_hdr.contains("┆ ") && hover_hdr.contains("linux-1") && !hover_hdr.contains("cpu history"), "table hover:\n{hover_hdr}");
     }
 
@@ -1463,7 +1448,7 @@ mod tests {
         s.resize(120, 24);
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let cards = all(&s);
+        let cards = s.frame_text();
         assert!(cards.contains("↯100W") && cards.contains("↯GPU 133W"), "cards:\n{cards}");
 
         // 2. Table: GPU 133W (not bare 133W)
@@ -1471,7 +1456,7 @@ mod tests {
         s.resize(120, 10);
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let tbl = all(&s);
+        let tbl = s.frame_text();
         assert!(tbl.contains("GPU 133W") && tbl.contains("100W"), "table:\n{tbl}");
 
         // 3. Period energy_of: GPU-only buckets compute true GPU board Wh (no baseline inflation) and set gpu_only
@@ -1501,7 +1486,7 @@ mod tests {
         s.resize(100, 10);
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let per = all(&s);
+        let per = s.frame_text();
         // GPU-only row is qualified with GPU 0.05 / GPU 50W and no host cost; Σ sums only the 1 full host (0.100 kWh, 100W, $0.05)
         assert!(per.contains("GPU 0.05") && per.contains("GPU 50W"), "period GPU row:\n{per}");
         assert!(per.contains("Σ 1/2 hosts") && per.contains("0.100") && per.contains("$0.05"), "period Σ total:\n{per}");
@@ -1533,7 +1518,7 @@ mod tests {
         s.resize(120, 14);
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let tbl_off = all(&s);
+        let tbl_off = s.frame_text();
         assert!(!tbl_off.contains('┌') && !tbl_off.contains('├') && !tbl_off.contains('└'), "no dangling bracket when folded:\n{tbl_off}");
         assert!(tbl_off.contains("ubu-ws [ws · 3 OS]"), "folded table shows group badge:\n{tbl_off}");
         assert!(!tbl_off.contains("lone"), "single-host machine gets no multi-boot badge:\n{tbl_off}");
@@ -1566,13 +1551,13 @@ mod tests {
             s.clipped = 0;
             draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
             assert_eq!(s.clipped, 0, "table clipped at {w}x{h}");
-            let txt = all(&s);
+            let txt = s.frame_text();
             assert!(txt.contains('┌') && txt.contains('├') && txt.contains('└'), "missing brackets at {w}x{h}:\n{txt}");
         }
         s.resize(120, 14);
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let tbl_on = all(&s);
+        let tbl_on = s.frame_text();
         assert!(tbl_on.contains("┌ ubu-ws [ws · 3 OS]"), "{tbl_on}");
         assert!(tbl_on.contains("├ arch-ws"), "{tbl_on}");
         assert!(tbl_on.contains("└ win-ws"), "{tbl_on}");
@@ -1580,7 +1565,7 @@ mod tests {
         // Privacy >= 1 hides raw machine name "ws" while keeping brackets and generic multi-boot badge.
         s.clear();
         draw(&mut f, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "", None, None, None);
-        let tbl_priv = all(&s);
+        let tbl_priv = s.frame_text();
         assert!(!tbl_priv.contains("ws") && !tbl_priv.contains("ubu"), "{tbl_priv}");
         assert!(tbl_priv.contains("┌ host 6 [multi-boot · 3 OS]"), "{tbl_priv}");
         assert!(tbl_priv.contains("├ host 2") && tbl_priv.contains("└ host 4"), "{tbl_priv}");
@@ -1653,7 +1638,7 @@ mod tests {
         s.clear();
         let mut hits = Hits::default();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", Some(&mut hits), None, None);
-        let txt = all(&s);
+        let txt = s.frame_text();
         assert!(txt.contains("┌ win-minipc [minipc · 2 OS]"), "{txt}");
         assert!(txt.contains("├ lin-minipc"), "{txt}");
         assert!(txt.contains("└ Σ minipc (2 OS)") && txt.contains("0.800") && txt.contains("80W") && txt.contains("$0.40"), "{txt}");
@@ -1672,7 +1657,7 @@ mod tests {
         // 4. Privacy >= 1 hides raw machine name ("minipc") in rollup row, using generic "Σ machine 1 (2 OS)".
         s.clear();
         draw(&mut f, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "", None, None, None);
-        let ptxt = all(&s);
+        let ptxt = s.frame_text();
         assert!(!ptxt.contains("minipc") && !ptxt.contains("win-") && !ptxt.contains("lin-"), "privacy 1 leaked:\n{ptxt}");
         assert!(ptxt.contains("Σ machine 1 (2 OS)"), "privacy 1 rollup label:\n{ptxt}");
 
@@ -1696,5 +1681,39 @@ mod tests {
         assert!(!no_mix.gpu_only && (no_mix.kwh.unwrap() - 0.5).abs() < 1e-9, "never mix GPU-only into whole-host rollup");
         let (all_gpu, _) = period_rollup(&[&r_gpu, &r_gpu]);
         assert!(all_gpu.gpu_only && all_gpu.cost.is_none() && (all_gpu.kwh.unwrap() - 0.8).abs() < 1e-9);
+    }
+
+    /// TUI-046: `fleet_period_total` propagates `watts_est` when any host is estimated.
+    #[test]
+    fn fleet_period_total_propagates_watts_est() {
+        let f = fleet(2);
+        let rows = vec![
+            (0, PRow { kwh: Some(0.1), watts: Some(100.0), watts_est: true, gpu_only: false, cost: Some(0.02), cur: "$".into(), hours: Some(1.0) }),
+            (1, PRow { kwh: Some(0.1), watts: Some(100.0), watts_est: false, gpu_only: false, cost: Some(0.02), cur: "$".into(), hours: Some(1.0) }),
+        ];
+        let (tot, n_host, one_cur) = fleet_period_total(&f, &rows);
+        assert_eq!(n_host, 2);
+        assert!(one_cur);
+        assert!(tot.watts_est, "fleet_period_total must propagate watts_est when any host is estimated");
+    }
+
+    /// TUI-050: narrow `copy_shown` multi-boot cell must not fall through to render `[ws]` badge.
+    #[test]
+    fn narrow_copy_cell_suppresses_multiboot_badge() {
+        let hs = vec![
+            CfgHost { name: "lin-ws".into(), addr: "127.0.0.1:1".into(), machine: "ws".into(), ..Default::default() },
+            CfgHost { name: "win-ws".into(), addr: "127.0.0.1:2".into(), machine: "ws".into(), ..Default::default() },
+        ];
+        let mut fc = Fleet::new(&hs);
+        fc.hosts[0].state = HostState::Down;
+        fc.hosts[0].copy = Some(Box::new(CopyView { pulled: 100, until: 100, period: 0 }));
+        assert!(fc.hosts[0].copy_shown());
+        let meta = group_meta(&fc, &[0, 1])[0];
+        let mut cs = Screen::default();
+        cs.resize(30, 2);
+        // cw = 15 leaves 5 cols after "▸ ┌ lin-ws": too tight for " (copy)" (7 cols), enough for " [ws]" (5 cols)
+        host_cell(&Ctx::DEFAULT, &mut cs, 0, 15, &fc.hosts[0], false, false, meta, true);
+        let row_txt = cs.row_text(0);
+        assert!(!row_txt.contains("[ws]"), "narrow copy_shown row fell through to multi-boot badge: {row_txt:?}");
     }
 }

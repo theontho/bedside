@@ -849,6 +849,57 @@ impl<'c> State<'c> {
     }
 }
 
+#[cfg(test)]
+impl Dir {
+    /// Insert or update a series value (and scale) in place.
+    pub(crate) fn set(&mut self, name: &str, scale: u32, val: i64) {
+        let sc = scale.max(1);
+        if let Some(&i) = self.map.get(name) {
+            self.scales[i] = sc;
+            self.vals[i] = val;
+        } else {
+            let i = self.names.len();
+            self.names.push(name.to_string());
+            self.scales.push(sc);
+            self.vals.push(val);
+            self.map.insert(name.to_string(), i);
+        }
+    }
+}
+
+#[test]
+fn chip_power_includes_ane_in_parts() {
+    let mut info = Info::default();
+    info.set(b"os=macos\n");
+    let pw = power_of(&info, &|n| match n {
+        "p.cpu" => Some(5.0),
+        "p.gpu" => Some(2.0),
+        "p.ane" => Some(1.5),
+        _ => None,
+    });
+    assert_eq!(pw.total, Some(8.5));
+    assert!(pw.parts.iter().any(|p| p.label == "ANE" && p.w == Some(1.5)));
+}
+
+#[test]
+fn graph_names_have_no_duplicates() {
+    let cfg = crate::config::Config::default();
+    let st = btop::tests::fake_state(&cfg, false);
+    let names = st.graph_names();
+    let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
+    assert_eq!(names.len(), unique.len(), "duplicate graph_names: {names:?}");
+}
+
+#[test]
+fn cost_line_clamps_zero_psu_efficiency() {
+    let cfg = crate::config::Config::default();
+    let mut st = btop::tests::fake_state(&cfg, false);
+    st.info.set(b"host=x\nprice_per_kwh=0.25\npsu_efficiency=0\nbaseline_watts=30\n");
+    let pw = power_of(&st.info, &|n| (n == "p.pkg").then_some(50.0));
+    let line = st.cost_line(&pw).expect("cost_line");
+    assert!(line.contains("800W") && !line.contains("inf") && !line.contains("NaN"), "{line}");
+}
+
 #[test]
 fn windows_meter_power() {
     let mut info = Info::default();

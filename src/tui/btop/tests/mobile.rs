@@ -40,7 +40,7 @@ fn the_touch_dock_names_the_menu_at_every_width() {
         s.clear();
         s.clipped = 0;
         st.draw(&mut s);
-        assert!(screen_has(&s, "MENU") && s.clipped == 0, "{w} columns:\n{}", screen_lines(&s).join("\n"));
+        assert!(screen_has(&s, "MENU") && s.clipped == 0, "{w} columns:\n{}", s.frame_text());
     }
 }
 
@@ -183,72 +183,6 @@ fn mobile_graphs_are_tall_and_layout_is_clean() {
         let p92 = plan_with(40, 92, o);
         assert!(p92.gpu.h >= p91.gpu.h && p92.gpu.h >= 12, "p91.gpu={} p92.gpu={}", p91.gpu.h, p92.gpu.h);
     }
-
-    // core_summary_fit preserves max core label when no core >= 90%
-    let mut st = fake_state(&cfg, true);
-    for v in &mut st.dir.vals {
-        *v = (*v).min(60);
-    }
-    assert!(core_summary_fit(&st, 10, 20).contains("max E"));
-    assert_eq!(&*cpu::core_label(&st, 0), "E0");
-    assert_eq!(&*cpu::core_label(&st, 1), "E1");
-    assert_eq!(&*cpu::core_label(&st, 2), "P2");
-
-    // Homogeneous CPU keeps C0..CN and max cN
-    let linux_st = fake_state(&cfg, false);
-    assert_eq!(&*cpu::core_label(&linux_st, 0), "C0");
-    assert!(core_summary_fit(&linux_st, 8, 40).contains("max c"));
-
-    // 3-tier Apple Silicon (E / S / P) shows E/S/P core labels, S% in summary, and two cluster breaks
-    st.info.set(b"host=mac-mini-m6\nos=macos\ncpu=Apple M6\ncores=12\ncores.e=6\ncores.s=2\ngpu.m0=Apple M6 GPU\n");
-    assert_eq!(&*cpu::core_label(&st, 5), "E5");
-    assert_eq!(&*cpu::core_label(&st, 6), "S6");
-    assert_eq!(&*cpu::core_label(&st, 7), "S7");
-    assert_eq!(&*cpu::core_label(&st, 8), "P8");
-    assert_eq!(&*cpu::core_label(&st, 11), "P11");
-    with_series(&mut st, &[("cpu.e", 12.0, 1), ("cpu.p", 34.0, 1), ("cpu.s", 88.0, 1)]);
-    let sum3 = core_summary_fit(&st, 10, 80);
-    assert!(sum3.contains("E 12% S 88% P 34%"), "{sum3}");
-
-    // Per-tier CPU clocks, Apple ANE/media detail, and unified memory bandwidth
-    with_series(
-        &mut st,
-        &[
-            ("cpu.mhz", 1800.0, 1),
-            ("cpu.e.mhz", 1000.0, 1),
-            ("cpu.s.mhz", 3200.0, 1),
-            ("cpu.p.mhz", 2400.0, 1),
-            ("ane.u", 42.0, 1),
-            ("p.ane", 1.8, 10),
-            ("media.enc", 15.0, 1),
-            ("media.dec", 30.0, 1),
-            ("mem.bw", 96.8, 10),
-        ],
-    );
-    assert_eq!(&*cpu::cpu_freq_tag(&st.dir, true, 56, 8), "E 1.0 S 3.2 P 2.4 GHz");
-    assert_eq!(&*cpu::cpu_freq_tag(&st.dir, true, 24, 8), "1.8 GHz");
-    assert_eq!(&*cpu::cpu_freq_tag(&st.dir, false, 56, 8), "");
-    let mut ms = Screen::default();
-    ms.resize(120, 48);
-    st.draw(&mut ms);
-    let rendered = screen_lines(&ms).join("\n");
-    assert!(rendered.contains("E 1.0 S 3.2 P 2.4 GHz"), "per-tier clocks:\n{rendered}");
-    assert!(rendered.contains("ANE 42% 1.8W") && rendered.contains("enc 15% dec 30%"), "ANE/media detail:\n{rendered}");
-    assert!(rendered.contains("96.8 GB/s"), "mem.bw tag:\n{rendered}");
-    let mut wr = CoreWrap::new(80, &[(0, Some('E')), (6, Some('S')), (8, Some('P'))]);
-    let mut seps = Vec::new();
-    let mut tags = Vec::new();
-    for i in 0..12 {
-        let (_, sx, tag, _) = wr.place(i, 2);
-        if sx.is_some() {
-            seps.push(i);
-        }
-        if let Some((_, ch)) = tag {
-            tags.push((i, ch));
-        }
-    }
-    assert_eq!(seps, vec![6, 8]);
-    assert_eq!(tags, vec![(0, 'E'), (6, 'S'), (8, 'P')]);
 }
 
 #[test]
@@ -281,7 +215,7 @@ fn mobile_44x42_procs_detail_and_sensors_audit() {
             assert!(screen_has(&s, "sshd-session"), "proc rows visible at {w}x{h}");
             if w == 44 && h == 42 {
                 // fake_panels has 9 sensor groups; MOBILE_TALL_H[7] = 9 (8 inner rows) -> +1 more indicator
-                assert!(screen_has(&s, "+1 more"), "sensors overflow indicator at 44x42:\n{}", screen_lines(&s).join("\n"));
+                assert!(screen_has(&s, "+1 more"), "sensors overflow indicator at 44x42:\n{}", s.frame_text());
             }
 
             // Long filter badge must stay visible (truncated on narrow screens) instead of vanishing.
@@ -292,7 +226,7 @@ fn mobile_44x42_procs_detail_and_sensors_audit() {
             st.draw(&mut s);
             assert_eq!(s.clipped, 0, "long filter {w}x{h}");
             if w < BARE_BELOW {
-                assert!(screen_has(&s, "/…"), "long filter truncated cleanly at {w}x{h}:\n{}", screen_lines(&s).join("\n"));
+                assert!(screen_has(&s, "/…"), "long filter truncated cleanly at {w}x{h}:\n{}", s.frame_text());
             } else {
                 assert!(screen_has(&s, "/very-long-process-filter"), "full filter at {w}x{h}");
             }
@@ -307,7 +241,7 @@ fn mobile_44x42_procs_detail_and_sensors_audit() {
             st.draw(&mut s);
             assert_eq!(s.clipped, 0, "tree+mine {w}x{h}");
             if w < BARE_BELOW {
-                let proc_hdr = screen_lines(&s).into_iter().find(|l| l.contains("⁶proc")).unwrap();
+                let proc_hdr = s.lines().into_iter().find(|l| l.contains("⁶proc")).unwrap();
                 assert!(!proc_hdr.contains("┐mine┌"), "no duplicate mine tag at {w}x{h}: {proc_hdr}");
             }
             st.pv.tree = false;
@@ -320,7 +254,7 @@ fn mobile_44x42_procs_detail_and_sensors_audit() {
             s.clipped = 0;
             st.draw(&mut s);
             assert_eq!(s.clipped, 0, "proc detail {w}x{h}");
-            let lines = screen_lines(&s);
+            let lines = s.lines();
             let joined = lines.join("\n");
             assert!(joined.contains("sshd-session pid 1000"), "{w}x{h}:\n{joined}");
             assert!(joined.contains("CPU ") && joined.contains("MEM "), "{w}x{h}:\n{joined}");
@@ -341,7 +275,7 @@ fn mobile_44x42_procs_detail_and_sensors_audit() {
             assert!(
                 screen_has(&s, if sys::IS_WINDOWS { "1end" } else { "1term" }) || (!sys::IS_WINDOWS && screen_has(&s, "1trm")),
                 "sig menu visible at {w}x{h}:\n{}",
-                screen_lines(&s).join("\n")
+                s.frame_text()
             );
             assert!(st.hits.has(Act::Key(b'1')) && st.hits.has(Act::Key(b'+')) && st.hits.has(Act::Key(b'-')), "tappable sig menu entries and +/- at {w}x{h}");
             if !sys::IS_WINDOWS {
@@ -366,7 +300,7 @@ fn mobile_44x42_procs_detail_and_sensors_audit() {
         s.clipped = 0;
         st.draw(&mut s);
         assert_eq!(s.clipped, 0, "tall detail 44x42 mac={mac}");
-        assert!(screen_has(&s, "TIME+ 2:05.50"), "tall detail totals at 44x42:\n{}", screen_lines(&s).join("\n"));
+        assert!(screen_has(&s, "TIME+ 2:05.50"), "tall detail totals at 44x42:\n{}", s.frame_text());
     }
 
     // Sensors expanded mode (few groups so readings fit) at 44x42 and 50x30.
@@ -380,7 +314,7 @@ fn mobile_44x42_procs_detail_and_sensors_audit() {
         s.clipped = 0;
         st.draw(&mut s);
         assert_eq!(s.clipped, 0, "sensors expanded {w}x{h}");
-        assert!(screen_has(&s, "k10temp Tctl") && screen_has(&s, "72°C"), "expanded readings at {w}x{h}:\n{}", screen_lines(&s).join("\n"));
+        assert!(screen_has(&s, "k10temp Tctl") && screen_has(&s, "72°C"), "expanded readings at {w}x{h}:\n{}", s.frame_text());
     }
 }
 
@@ -399,7 +333,7 @@ fn mobile_44x42_help_audit() {
         s.clipped = 0;
         st.draw(&mut s);
         assert_eq!(s.clipped, 0, "help {w}x{h}");
-        let lines = screen_lines(&s);
+        let lines = s.lines();
         let top = lines.iter().find(|l| l.contains("? help")).unwrap_or_else(|| panic!("no help title at {w}x{h}:\n{}", lines.join("\n")));
         assert!(top.contains('×'), "close tag intact without overlap at {w}x{h}: {top:?}");
         if w == 44 && h == 42 {
@@ -412,15 +346,28 @@ fn mobile_44x42_help_audit() {
             assert!(st.hits.has(Act::HelpPanel(BOX_GPU)));
         }
         if w == 44 && h == 18 {
-            // Short viewport scrolls options and shows range indicator.
-            assert!(screen_has(&s, "1-11/") || screen_has(&s, "1-12/"), "scroll range at 44x18:\n{}", lines.join("\n"));
+            // Short viewport scrolls options and shows a `1-<vis>/<total>` range indicator.
+            let hdr = lines.iter().find(|l| l.contains("Options")).unwrap_or_else(|| panic!("no Options header at 44x18:\n{}", lines.join("\n")));
+            let range = hdr.split_whitespace().find_map(|tok| {
+                let tok = tok.trim_end_matches(|c: char| !c.is_ascii_digit());
+                let (span, tot) = tok.split_once('/')?;
+                let (lo, hi) = span.split_once('-')?;
+                Some((lo.parse::<usize>().ok()?, hi.parse::<usize>().ok()?, tot.parse::<usize>().ok()?))
+            });
+            let (lo, hi, tot) = range.unwrap_or_else(|| panic!("missing scroll range indicator at 44x18: {hdr:?}"));
+            assert_eq!(lo, 1, "scroll range should start at 1: {hdr:?}");
+            assert!(
+                hi > 0 && hi < tot && hi <= HELP_OPT_COUNT && tot >= st.help_rows,
+                "unexpected range {lo}-{hi}/{tot} (opts={HELP_OPT_COUNT}, rows={})",
+                st.help_rows
+            );
         }
         // every option and every key can be scrolled to
         let mut all = String::new();
         for _ in 0..st.help_rows {
             s.clear();
             st.draw(&mut s);
-            all.push_str(&screen_lines(&s).join("\n"));
+            all.push_str(&s.frame_text());
             assert!(st.on_keys(b"\x1b[B"));
         }
         assert_eq!((s.clipped, st.help_sel), (0, 0), "back at the top at {w}x{h}");

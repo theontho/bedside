@@ -196,18 +196,13 @@ pub(crate) fn fake_panels(st: &mut State) {
 /// with time left.
 fn fake_state_extras(cfg: &Config, mac: bool) -> State<'_> {
     let mut st = fake_state(cfg, mac);
-    let mut names: Vec<String> = st.dir.names.clone();
     let extra: &[(&str, i64)] = if mac {
         &[("mem.press.pct", 64), ("mem.press", 2), ("wifi.rssi", -58), ("wifi.noise", -92), ("wifi.rate", 866), ("batt", 80), ("ac", 0), ("batt.min", 188)]
     } else {
         &[("psi.mem", 3), ("arc.size", 8000), ("arc.hit", 97), ("wifi.rssi", -72), ("wifi.noise", -95), ("batt", 60), ("ac", 1), ("batt.min", 70)]
     };
-    names.extend(extra.iter().map(|(n, _)| n.to_string()));
-    let old: Vec<i64> = st.dir.vals.clone();
-    st.dir.set_all(names.iter().map(|n| (n.as_str(), 1)));
-    st.dir.vals[..old.len()].copy_from_slice(&old);
-    for (k, (_, v)) in extra.iter().enumerate() {
-        st.dir.vals[old.len() + k] = *v;
+    for &(n, v) in extra {
+        st.dir.set(n, 1, v);
     }
     let info = st.info.as_str().replace("if.eno1=ether", "if.eno1=wifi");
     st.info.set(info.as_bytes());
@@ -221,18 +216,12 @@ fn fake_state_extras(cfg: &Config, mac: bool) -> State<'_> {
 
 /// gpu-box plus a utilization-only GPU (a Raspberry Pi's V3D).
 fn fake_two_gpus(st: &mut State) {
-    let mut names = st.dir.names.clone();
-    names.extend(["g0.sm", "g0.mclk", "g0.fan", "g0.enc", "g0.dec", "g0.pl", "g0.ps", "v0.u"].map(String::from));
-    st.dir.set_all(names.iter().map(|n| (n.as_str(), 1)));
-    for (i, v) in st.dir.vals.iter_mut().enumerate() {
-        *v = (10 + (i * 37) % 90) as i64;
+    let base = st.dir.names.len();
+    for (k, n) in ["g0.sm", "g0.mclk", "g0.fan", "g0.enc", "g0.dec", "g0.pl", "g0.ps", "v0.u"].into_iter().enumerate() {
+        st.dir.set(n, 1, (10 + ((base + k) * 37) % 90) as i64);
     }
-    if let Some(i) = st.dir.names.iter().position(|n| n == "g0.memt") {
-        st.dir.vals[i] = 24576;
-    }
-    if let Some(i) = st.dir.names.iter().position(|n| n == "g0.pl") {
-        st.dir.vals[i] = 350;
-    }
+    st.dir.set("g0.memt", 1, 24576);
+    st.dir.set("g0.pl", 1, 350);
     st.tracks.sync(&st.dir.names);
     let cur = st.info.as_str().to_string();
     st.info.set(format!("{cur}gpu.v0=V3D\n").as_bytes());
@@ -246,7 +235,7 @@ fn fake_two_gpus(st: &mut State) {
 }
 
 pub(crate) fn screen_has(s: &Screen, needle: &str) -> bool {
-    (0..s.h).any(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>().contains(needle))
+    (0..s.h).any(|y| s.row_text(y).contains(needle))
 }
 
 fn dummy_conn() -> Conn {
@@ -321,20 +310,10 @@ fn titles_seen(st: &mut State, s: &mut Screen) -> Vec<&'static str> {
 }
 
 /// Add series with their values (`scale` as the daemon's directory has it).
-fn with_series(st: &mut State, extra: &[(&str, f64, u32)]) {
-    let mut list: Vec<(String, u32)> = st.dir.names.iter().cloned().zip(st.dir.scales.iter().copied()).collect();
-    let old: Vec<i64> = st.dir.vals.clone();
-    for (n, _, sc) in extra {
-        if !list.iter().any(|(x, _)| x == n) {
-            list.push((n.to_string(), *sc));
-        }
-    }
-    st.dir.set_all(list.iter().map(|(n, sc)| (n.as_str(), *sc)));
-    st.dir.vals[..old.len()].copy_from_slice(&old);
-    for (n, v, sc) in extra {
-        let i = st.dir.names.iter().position(|x| x == n).unwrap();
-        st.dir.scales[i] = (*sc).max(1);
-        st.dir.vals[i] = (v * *sc as f64).round() as i64;
+pub(crate) fn with_series(st: &mut State, extra: &[(&str, f64, u32)]) {
+    for &(n, v, sc) in extra {
+        let sc = sc.max(1);
+        st.dir.set(n, sc, (v * sc as f64).round() as i64);
     }
     st.tracks.sync(&st.dir.names);
     for _ in 0..50 {
@@ -399,16 +378,7 @@ const MAC: &[(&str, f64, u32)] = &[
     ("majflt", 2100.0, 1),
 ];
 
-fn rows_of(s: &Screen) -> Vec<String> {
-    (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>().trim_end().to_string()).collect()
-}
-
-/// The screen's rows as text.
-fn screen_lines(s: &Screen) -> Vec<String> {
-    (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect()).collect()
-}
-
 /// The row that has `needle`, and the column of the needle's first char.
 fn find(s: &Screen, needle: &str) -> Option<(String, usize)> {
-    screen_lines(s).into_iter().find_map(|l| l.find(needle).map(|b| (l.clone(), l[..b].chars().count())))
+    s.lines().into_iter().find_map(|l| l.find(needle).map(|b| (l.clone(), l[..b].chars().count())))
 }

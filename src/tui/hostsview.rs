@@ -574,10 +574,6 @@ fn fit_status(status: &str, room: usize) -> &str {
 mod tests {
     use super::*;
 
-    fn screen_lines(s: &Screen) -> Vec<String> {
-        (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>()).collect()
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn row(idx: usize, name: &str, addr: &str, machine: &str, status: &str, disconnected: bool, is_local: bool, live: bool) -> RowInfo {
         RowInfo {
@@ -687,7 +683,7 @@ mod tests {
             let mut hits = Hits::default();
             draw(&mut v, &rows, &cx, &mut s, &mut hits);
             assert_eq!(s.clipped, 0, "{sw}x{sh}");
-            let out = screen_lines(&s).join("\n");
+            let out = s.frame_text();
             assert!(out.contains("Address"), "{sw}x{sh}:\n{out}");
             assert!(out.contains("┌ lin-minipc [minipc · 2 OS]"), "{sw}x{sh}:\n{out}");
             assert!(out.contains("└ win-minipc"), "{sw}x{sh}:\n{out}");
@@ -706,7 +702,7 @@ mod tests {
             let mut hits = Hits::default();
             draw(&mut v, &rows, &cx, &mut s, &mut hits);
             assert_eq!(s.clipped, 0, "80x24");
-            let out = screen_lines(&s).join("\n");
+            let out = s.frame_text();
             assert!(out.contains("Address"), "80x24:\n{out}");
             assert!(out.contains("┌ lin-minipc"), "80x24:\n{out}");
             assert!(out.contains("└ win-minipc"), "80x24:\n{out}");
@@ -722,7 +718,7 @@ mod tests {
             let mut hits = Hits::default();
             draw(&mut v, &rows, &cx, &mut s, &mut hits);
             assert_eq!(s.clipped, 0, "{sw}x{sh}");
-            let out = screen_lines(&s).join("\n");
+            let out = s.frame_text();
             assert!(!out.contains("Address"), "{sw}x{sh}:\n{out}");
             assert!(out.contains("┌ lin-minipc"), "{sw}x{sh}:\n{out}");
             assert!(out.contains("└ win-minipc"), "{sw}x{sh}:\n{out}");
@@ -749,7 +745,7 @@ mod tests {
         let mut hits = Hits::default();
         draw(&mut View { sel: 1, ..View::default() }, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
         assert_eq!(s.clipped, 0);
-        let out = screen_lines(&s).join("\n");
+        let out = s.frame_text();
         assert!(out.contains("┌ ubu-box [ws · 3 OS]"), "{out}");
         assert!(out.contains("├ arch-box"), "{out}");
         assert!(out.contains("└ win-box"), "{out}");
@@ -764,7 +760,7 @@ mod tests {
         s.clear();
         draw(&mut v_scroll, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
         assert_eq!(s.clipped, 0);
-        let scrolled = screen_lines(&s).join("\n");
+        let scrolled = s.frame_text();
         assert!(scrolled.contains("├ arch-box [ws · 3 OS]"), "scrolled split cluster keeps badge:\n{scrolled}");
         assert!(scrolled.contains("└ win-box"), "{scrolled}");
 
@@ -783,7 +779,7 @@ mod tests {
             let priv_cx = Ctx { privacy, ..Ctx::DEFAULT };
             draw(&mut View::default(), &priv_rows, &priv_cx, &mut s, &mut hits);
             assert_eq!(s.clipped, 0);
-            let pout = screen_lines(&s).join("\n");
+            let pout = s.frame_text();
             assert!(!pout.contains("ws") && !pout.contains("lone-hw") && !pout.contains("Address"), "privacy {privacy} leaked:\n{pout}");
             assert!(pout.contains("┌ host 5 [multi-boot · 3 OS]"), "privacy {privacy}:\n{pout}");
             assert!(pout.contains("├ host 2"), "privacy {privacy}:\n{pout}");
@@ -804,7 +800,7 @@ mod tests {
             let mut hits = Hits::default();
             draw(&mut v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
             assert_eq!(s.clipped, 0, "{sw}x{sh}");
-            let out = screen_lines(&s).join("\n");
+            let out = s.frame_text();
             assert!(out.contains("Host"), "{sw}x{sh}:\n{out}");
             assert!(!out.contains("Address"), "{sw}x{sh}:\n{out}");
             assert!(out.contains("┌"), "{sw}x{sh}:\n{out}");
@@ -818,7 +814,7 @@ mod tests {
         let priv_cx = Ctx { privacy: 1, ..Ctx::DEFAULT };
         draw(&mut v, &rows, &priv_cx, &mut s, &mut hits);
         assert_eq!(s.clipped, 0);
-        let out = screen_lines(&s).join("\n");
+        let out = s.frame_text();
         assert!(!out.contains("Address"), "{out}");
         assert!(!out.contains("[minipc"), "{out}");
         assert!(out.contains("multi-boot · 2 OS"), "{out}");
@@ -843,7 +839,7 @@ mod tests {
             let mut hits = Hits::default();
             draw(&mut v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
             assert_eq!(s.clipped, 0, "{sw}x{sh}");
-            let out = screen_lines(&s).join("\n");
+            let out = s.frame_text();
             assert!(out.contains("m group"), "missing m group footer at {sw}x{sh}:\n{out}");
             assert!(hits.has(Act::Key(b'm')), "m group should be clickable at {sw}x{sh}");
             assert!(out.contains("live (!HELPER)"), "missing health warning at {sw}x{sh}:\n{out}");
@@ -857,7 +853,7 @@ mod tests {
             let mut hits = Hits::default();
             draw(&mut v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
             assert_eq!(s.clipped, 0);
-            let out = screen_lines(&s).join("\n");
+            let out = s.frame_text();
             assert!(!out.contains("m group"), "very narrow footer omits m group:\n{out}");
         }
 
@@ -868,7 +864,7 @@ mod tests {
         let mut hits = Hits::default();
         draw(&mut v_edit, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
         assert_eq!(s.clipped, 0);
-        let edit_out = screen_lines(&s).join("\n");
+        let edit_out = s.frame_text();
         assert!(edit_out.contains("group (lin-minipc): secret-box▏"), "{edit_out}");
         assert!(edit_out.contains("Enter save (empty clears)") && edit_out.contains("Esc cancel"), "{edit_out}");
         assert!(!hits.has(Act::HostToggle(1)), "row toggle hits disabled while editing");
@@ -877,7 +873,7 @@ mod tests {
         hits.clear();
         draw(&mut v_edit, &rows, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, &mut hits);
         assert_eq!(s.clipped, 0);
-        let priv_edit = screen_lines(&s).join("\n");
+        let priv_edit = s.frame_text();
         assert!(!priv_edit.contains("secret-box"), "privacy >= 1 must never render raw draft:\n{priv_edit}");
         assert!(priv_edit.contains("hidden in privacy mode"), "{priv_edit}");
 
@@ -893,7 +889,7 @@ mod tests {
             let mut nhits = Hits::default();
             draw(&mut v_long, &long_rows, &Ctx::DEFAULT, &mut ns, &mut nhits);
             assert_eq!(ns.clipped, 0, "{sw}x{sh}");
-            let nout = screen_lines(&ns).join("\n");
+            let nout = ns.frame_text();
             assert!(nout.contains("gpu-box▏"), "draft + cursor must stay visible with long hostname at {sw}x{sh}:\n{nout}");
         }
     }
@@ -924,7 +920,7 @@ mod tests {
             let mut hits = Hits::default();
             draw(&mut v, &rows, &cx, &mut s, &mut hits);
             assert_eq!(s.clipped, 0, "{sw}x{sh}");
-            let out = screen_lines(&s).join("\n");
+            let out = s.frame_text();
             assert!(out.contains(expect), "missing {expect} at {sw}x{sh}:\n{out}");
             if sw >= 56 {
                 assert!(out.contains("local (!DISK)"), "missing local (!DISK) at {sw}x{sh}:\n{out}");

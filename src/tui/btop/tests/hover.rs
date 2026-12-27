@@ -13,13 +13,13 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    assert!(screen_lines(&s)[0].contains("┐live 46s┌"), "23x20 1s braille:\n{}", screen_lines(&s)[0]);
+    assert!(s.row_text(0).contains("┐live 46s┌"), "23x20 1s braille:\n{}", s.row_text(0));
 
     // Switching graph symbol to Block halves sample count -> 23s.
     st.look.update_opts(|o| o.graph_symbol = graph::Symbol::Block);
     s.clear();
     st.draw(&mut s);
-    assert!(screen_lines(&s)[0].contains("┐live 23s┌"), "23x20 1s block:\n{}", screen_lines(&s)[0]);
+    assert!(s.row_text(0).contains("┐live 23s┌"), "23x20 1s block:\n{}", s.row_text(0));
     st.look.update_opts(|o| o.graph_symbol = graph::Symbol::Braille);
 
     // 2. Host intervals: 2s macOS host shows 2x span of 1s Linux host; 0.5s host shows 0.5x span; 0.1s tiny host degrades cleanly.
@@ -28,13 +28,13 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     s.resize(45, 30);
     s.clear();
     st_mac.draw(&mut s);
-    assert!(screen_lines(&s)[0].contains("┐live 3m┌"), "45x30 2s macOS (90 * 2s = 3m):\n{}", screen_lines(&s)[0]);
+    assert!(s.row_text(0).contains("┐live 3m┌"), "45x30 2s macOS (90 * 2s = 3m):\n{}", s.row_text(0));
 
     let mut st_1s = fake_state(&cfg, false);
     st_1s.info.set(format!("{}interval=1\n", st_1s.info.as_str()).as_bytes());
     s.clear();
     st_1s.draw(&mut s);
-    assert!(screen_lines(&s)[0].contains("┐live 1m30s┌"), "45x30 1s Linux (90 * 1s = 1m30s):\n{}", screen_lines(&s)[0]);
+    assert!(s.row_text(0).contains("┐live 1m30s┌"), "45x30 1s Linux (90 * 1s = 1m30s):\n{}", s.row_text(0));
 
     // Sub-second daemon (`interval=0.5`): `State::on_live` retains 1 graph point/s, so 90 points span 1m30s.
     let mut st_half = fake_state(&cfg, false);
@@ -54,7 +54,7 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     assert_eq!(st_half.h_cpu.len(), 2, "on_live retains one graph point per second for interval<1");
     s.clear();
     st_half.draw(&mut s);
-    assert!(screen_lines(&s)[0].contains("┐live 1m30s┌"), "45x30 0.5s daemon retains 1s graph cadence:\n{}", screen_lines(&s)[0]);
+    assert!(s.row_text(0).contains("┐live 1m30s┌"), "45x30 0.5s daemon retains 1s graph cadence:\n{}", s.row_text(0));
 
     // Standalone local mode: `update_ms = 0` uses scheduler's `interval_s` (even if `cfg.subsec_ms` is set),
     // while `update_ms > 0` (e.g. 500ms / 200ms) samples at `update_ms`.
@@ -67,12 +67,12 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     s.resize(45, 30);
     s.clear();
     st_local.draw(&mut s);
-    assert!(screen_lines(&s)[0].contains("┐live 1m30s┌"), "local update_ms=0 uses 1s scheduler cadence:\n{}", screen_lines(&s)[0]);
+    assert!(s.row_text(0).contains("┐live 1m30s┌"), "local update_ms=0 uses 1s scheduler cadence:\n{}", s.row_text(0));
 
     st_local.look.update_opts(|o| o.update_ms = 500);
     s.clear();
     st_local.draw(&mut s);
-    assert!(screen_lines(&s)[0].contains("┐live 45s┌"), "local update_ms=500 -> 0.5x span (90 * 0.5s = 45s):\n{}", screen_lines(&s)[0]);
+    assert!(s.row_text(0).contains("┐live 45s┌"), "local update_ms=500 -> 0.5x span (90 * 0.5s = 45s):\n{}", s.row_text(0));
 
     st_local.look.update_opts(|o| {
         o.update_ms = 200;
@@ -80,7 +80,7 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     });
     s.clear();
     st_local.draw(&mut s);
-    assert!(screen_lines(&s)[0].contains("┐live 9s┌"), "local update_ms=200 block (45 * 0.2s = 9s):\n{}", screen_lines(&s)[0]);
+    assert!(s.row_text(0).contains("┐live 9s┌"), "local update_ms=200 block (45 * 0.2s = 9s):\n{}", s.row_text(0));
     assert_eq!(&*crate::tui::live_span_str(4 * 100), "<1s");
 
     // 3. Fallback when info omits interval: uses cfg.interval (and 1000ms default).
@@ -89,7 +89,7 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     s.resize(23, 20);
     s.clear();
     st_cfg.draw(&mut s);
-    assert!(screen_lines(&s)[0].contains("┐live 1m32s┌"), "cfg.interval=2 fallback (46 * 2s = 1m32s):\n{}", screen_lines(&s)[0]);
+    assert!(s.row_text(0).contains("┐live 1m32s┌"), "cfg.interval=2 fallback (46 * 2s = 1m32s):\n{}", s.row_text(0));
 
     // 4. Desktop widths & resize: verify exact rendered graph_w * 2 * interval, and wider terminal -> larger span.
     let mut spans_ms = Vec::new();
@@ -99,7 +99,7 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
         s.clipped = 0;
         st_1s.draw(&mut s);
         assert_eq!(s.clipped, 0, "{w}x{h}");
-        let lines = screen_lines(&s);
+        let lines = s.lines();
         let top = &lines[0];
         let p = plan_with(w, h, st_1s.box_opts(st_1s.has_power()));
         let narrow = p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90);
@@ -121,7 +121,7 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     s.resize(23, 20);
     s.clear();
     st_1s.draw(&mut s);
-    assert!(screen_lines(&s)[0].contains("┐live 46s┌"), "resized back to 23x20:\n{}", screen_lines(&s)[0]);
+    assert!(s.row_text(0).contains("┐live 46s┌"), "resized back to 23x20:\n{}", s.row_text(0));
 
     // 5. Ultra-tiny terminal (16x6): never overflows or overwrites '¹cpu', degrades cleanly.
     s.resize(16, 6);
@@ -129,7 +129,7 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     s.clipped = 0;
     st_1s.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let tiny_top = &screen_lines(&s)[0];
+    let tiny_top = &s.row_text(0);
     assert!(tiny_top.contains("┐¹cpu┌"), "16x6 keeps ¹cpu intact: {tiny_top}");
     assert!(tiny_top.contains("┐32s┌"), "16x6 degrades 'live 32s' -> '32s': {tiny_top}");
 
@@ -140,13 +140,13 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     st_1s.z.cpu[..10].fill(25.0);
     s.clear();
     st_1s.draw(&mut s);
-    assert!(screen_lines(&s)[0].contains("┐zoom 1h┌"), "zoomed top-right unchanged:\n{}", screen_lines(&s)[0]);
+    assert!(s.row_text(0).contains("┐zoom 1h┌"), "zoomed top-right unchanged:\n{}", s.row_text(0));
 
     st_1s.mode = Mode::Live;
     s.clear();
     st_1s.draw(&mut s);
-    assert!(!screen_lines(&s)[0].contains("zoom 1h"));
-    assert!(screen_lines(&s)[0].contains("┐live "), "back to live:\n{}", screen_lines(&s)[0]);
+    assert!(!s.row_text(0).contains("zoom 1h"));
+    assert!(s.row_text(0).contains("┐live "), "back to live:\n{}", s.row_text(0));
 }
 
 #[test]
@@ -183,10 +183,8 @@ fn hover_exact_sample_lookup_braille_block_tty_and_gaps() {
     }
 }
 
-#[test]
-fn graph_hover_crosshair_and_exact_readouts_live_and_zoomed() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
+fn seed_hover_metrics(cfg: &Config) -> State<'_> {
+    let mut st = fake_state(cfg, false);
     st.last_t = sys::now();
     st.interval_s = 1;
     // Populate distinct, verifiable values at the rightmost column (newest sample)
@@ -222,9 +220,14 @@ fn graph_hover_crosshair_and_exact_readouts_live_and_zoomed() {
             hist.push(v);
         }
     }
-    if let Some(&i) = st.dir.map.get("mem.total") {
-        st.dir.vals[i] = 65536; // 64 GiB
-    }
+    st.dir.set("mem.total", 1, 65536); // 64 GiB
+    st
+}
+
+#[test]
+fn graph_hover_crosshair_and_exact_readouts_live() {
+    let cfg = Config::default();
+    let mut st = seed_hover_metrics(&cfg);
 
     let mut s = Screen::default();
     s.resize(160, 50);
@@ -239,9 +242,8 @@ fn graph_hover_crosshair_and_exact_readouts_live_and_zoomed() {
     assert!(st.on_keys(format!("\x1b[<35;{};{}M", cz.x + col + 1, cz.y + 1).as_bytes()));
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let txt = screen_lines(&s).join("\n");
+    let txt = s.frame_text();
     assert!(txt.contains("CPU 73%") && txt.contains("GPU 41%"), "CPU/GPU live hover readout:\n{txt}");
-    // Crosshair highlights the hovered column across the graph in hi_fg.
     let hi_fg = st.look.theme().hi_fg;
     assert_eq!(s.back[cz.y * s.w + cz.x + col].st.fg, hi_fg);
 
@@ -251,7 +253,7 @@ fn graph_hover_crosshair_and_exact_readouts_live_and_zoomed() {
     assert!(st.on_keys(format!("\x1b[<35;{};{}M", mz.x + mcol + 1, mz.y + 1).as_bytes()));
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let txt = screen_lines(&s).join("\n");
+    let txt = s.frame_text();
     assert!(txt.contains("used 20.0G (31%)") && txt.contains("cache 8.0G"), "Memory live hover readout:\n{txt}");
 
     // 3. Network graph (live): hover rightmost column -> ▼2.00 MiB/s ▲512 KiB/s
@@ -260,7 +262,7 @@ fn graph_hover_crosshair_and_exact_readouts_live_and_zoomed() {
     assert!(st.on_keys(format!("\x1b[<35;{};{}M", nz.x + ncol + 1, nz.y + 1).as_bytes()));
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let txt = screen_lines(&s).join("\n");
+    let txt = s.frame_text();
     assert!(txt.contains("▼2.00 MiB/s") && txt.contains("▲512 KiB/s"), "Network live hover readout:\n{txt}");
 
     // 4. Power graph (live): hover rightmost column -> ↯145W + CPU 65W GPU 80W
@@ -269,7 +271,7 @@ fn graph_hover_crosshair_and_exact_readouts_live_and_zoomed() {
     assert!(st.on_keys(format!("\x1b[<35;{};{}M", pz.x + pcol + 1, pz.y + 1).as_bytes()));
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let txt = screen_lines(&s).join("\n");
+    let txt = s.frame_text();
     assert!(txt.contains("↯145W") && txt.contains("CPU 65W") && txt.contains("GPU 80W"), "Power live hover readout:\n{txt}");
 
     // 5. Disk I/O mirrored graph (`I` mode, live) + privacy 2 masking
@@ -281,20 +283,48 @@ fn graph_hover_crosshair_and_exact_readouts_live_and_zoomed() {
     assert!(st.on_keys(format!("\x1b[<35;{};{}M", dz.x + dcol + 1, dz.y + 1).as_bytes()));
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let txt = screen_lines(&s).join("\n");
+    let txt = s.frame_text();
     assert!(txt.contains("nvme0n1") && txt.contains("▲4.00 MiB/s") && txt.contains("▼1.00 MiB/s"), "Disk I/O hover readout:\n{txt}");
 
     // Privacy 2 hides real device name (`nvme0n1` -> `disk1`) in the hover readout.
     st.privacy = 2;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let txt_priv = screen_lines(&s).join("\n");
+    let txt_priv = s.frame_text();
     assert!(!txt_priv.contains("nvme0n1") && txt_priv.contains("disk1"), "privacy 2 must mask disk name:\n{txt_priv}");
+
+    // 6. Disk default IO% sparkline, split memory, dedicated GPU box (`8`), and TTY ASCII crosshair
     st.privacy = 0;
     st.disk_io_mode = false;
     st.hover = None;
+    st.panel_show[BOX_GPU] = Some(true);
+    st.mem_split = true;
+    st.draw(&mut s);
+    let uz = zone_of(&st, GraphKind::DiskUtil(0));
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", uz.x + uz.w, uz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    assert!(s.frame_text().contains("IO 67%"));
 
-    // 6. Zoomed mode: populate zoom buckets across CPU/GPU, Mem, Net, Power and verify hovered values + gap (`-`).
+    let ms_z = zone_of(&st, GraphKind::MemSplit(0));
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", ms_z.x + ms_z.w, ms_z.y + 1).as_bytes()));
+    st.draw(&mut s);
+    assert!(s.frame_text().contains("Used 16.0G (25%)"));
+
+    let gz = zone_of(&st, GraphKind::Gpu(0));
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", gz.x + gz.w, gz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    assert!(s.frame_text().contains("GPU 41%"));
+
+    // TTY graph symbol mode renders pure-ASCII crosshair (`|`) and readout prefix (`| `).
+    st.look.update_opts(|o| o.graph_symbol = graph::Symbol::Tty);
+    st.draw(&mut s);
+    assert!(s.frame_text().contains("| "));
+}
+
+#[test]
+fn graph_hover_exact_readouts_and_gaps_zoomed() {
+    let cfg = Config::default();
+    let mut st = seed_hover_metrics(&cfg);
     st.mode = Mode::H1;
     st.z.n = 40;
     st.z.start = 1_700_000_000;
@@ -323,58 +353,36 @@ fn graph_hover_crosshair_and_exact_readouts_live_and_zoomed() {
         };
         zv.resize(40, val);
     }
-    st.draw(&mut s);
 
-    // Zoomed CPU rightmost column shows CPU 88% · GPU 55% AND keeps the zoom range label side-by-side on wide screens!
+    let mut s = Screen::default();
+    s.resize(160, 50);
+    st.draw(&mut s);
+    let zone_of = |st: &State, kind: GraphKind| st.graphs.items.iter().copied().find(|z| z.kind == kind).expect("graph zone");
+
+    // Zoomed CPU rightmost column shows CPU 88% · GPU 55% AND keeps the zoom range label side-by-side on wide screens.
     let cz = zone_of(&st, GraphKind::Cpu);
     assert!(st.on_keys(format!("\x1b[<35;{};{}M", cz.x + cz.w, cz.y + 1).as_bytes()));
     st.draw(&mut s);
-    let txt = screen_lines(&s).join("\n");
+    let txt = s.frame_text();
     assert!(txt.contains("CPU 88%") && txt.contains("GPU 55%") && txt.contains("(1m"), "Zoomed CPU/GPU hover readout:\n{txt}");
 
-    // Zoomed CPU leftmost gap column shows CPU - · GPU - cleanly!
+    // Zoomed CPU leftmost gap column shows CPU - · GPU - cleanly.
     assert!(st.on_keys(format!("\x1b[<35;{};{}M", cz.x + 1, cz.y + 1).as_bytes()));
     st.draw(&mut s);
-    let txt_gap = screen_lines(&s).join("\n");
+    let txt_gap = s.frame_text();
     assert!(txt_gap.contains("CPU -") && txt_gap.contains("GPU -"), "Zoomed gap must render '-':\n{txt_gap}");
 
-    // Zoomed Memory & Power & Net hover
+    // Zoomed Power & Net hover
     let pz = zone_of(&st, GraphKind::Power);
     assert!(st.on_keys(format!("\x1b[<35;{};{}M", pz.x + pz.w, pz.y + 1).as_bytes()));
     st.draw(&mut s);
-    assert!(screen_lines(&s).join("\n").contains("↯210W"));
+    assert!(s.frame_text().contains("↯210W"));
 
     let nz = zone_of(&st, GraphKind::Net);
     assert!(st.on_keys(format!("\x1b[<35;{};{}M", nz.x + nz.w, nz.y + 1).as_bytes()));
     st.draw(&mut s);
-    let txt_net = screen_lines(&s).join("\n");
+    let txt_net = s.frame_text();
     assert!(txt_net.contains("▼8.00 MiB/s") && txt_net.contains("▲3.00 MiB/s"), "Zoomed net hover:\n{txt_net}");
-
-    // 7. Disk default IO% sparkline, split memory, dedicated GPU box (`8`), and TTY ASCII crosshair
-    st.mode = Mode::Live;
-    st.hover = None;
-    st.panel_show[BOX_GPU] = Some(true);
-    st.mem_split = true;
-    st.draw(&mut s);
-    let uz = zone_of(&st, GraphKind::DiskUtil(0));
-    assert!(st.on_keys(format!("\x1b[<35;{};{}M", uz.x + uz.w, uz.y + 1).as_bytes()));
-    st.draw(&mut s);
-    assert!(screen_lines(&s).join("\n").contains("IO 67%"));
-
-    let ms_z = zone_of(&st, GraphKind::MemSplit(0));
-    assert!(st.on_keys(format!("\x1b[<35;{};{}M", ms_z.x + ms_z.w, ms_z.y + 1).as_bytes()));
-    st.draw(&mut s);
-    assert!(screen_lines(&s).join("\n").contains("Used 16.0G (25%)"));
-
-    let gz = zone_of(&st, GraphKind::Gpu(0));
-    assert!(st.on_keys(format!("\x1b[<35;{};{}M", gz.x + gz.w, gz.y + 1).as_bytes()));
-    st.draw(&mut s);
-    assert!(screen_lines(&s).join("\n").contains("GPU 41%"));
-
-    // TTY graph symbol mode renders pure-ASCII crosshair (`|`) and readout prefix (`| `).
-    st.look.update_opts(|o| o.graph_symbol = graph::Symbol::Tty);
-    st.draw(&mut s);
-    assert!(screen_lines(&s).join("\n").contains("| "));
 }
 
 #[test]
@@ -451,7 +459,7 @@ fn graph_hover_review_edge_cases_zoom_bucket_staleness_scroll_hits_and_sumsrc() 
     // Hover rightmost column: slot covers bucket 38 & 39; bucket 38 (CPU 100W, GPU 0W) is chosen consistently.
     assert!(st.on_keys(format!("\x1b[<35;{};{}M", pz.x + pz.w, pz.y + 1).as_bytes()));
     st.draw(&mut s);
-    let txt = screen_lines(&s).join("\n");
+    let txt = s.frame_text();
     assert!(txt.contains("↯100W") && !(txt.contains("CPU 100W") && txt.contains("GPU 100W")), "consistent zoomed power breakdown:\n{txt}");
 
     // 2. Stale / cached live host: newest sample from 3 minutes ago must NOT say "now".
@@ -489,7 +497,7 @@ fn graph_hover_review_edge_cases_zoom_bucket_staleness_scroll_hits_and_sumsrc() 
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let scrolled_txt = screen_lines(&s).join("\n");
+    let scrolled_txt = s.frame_text();
     assert!(scrolled_txt.contains("┆ "), "scrolled bare viewport must still show hover readout:\n{scrolled_txt}");
 
     // 4. SumSrc overflow beyond 8 backing devices retains all sources.
@@ -511,29 +519,12 @@ fn graph_hover_all_sparklines_core_temp_gpu_vram_ticker_and_proc_detail() {
     st.last_t = sys::now();
     // Ensure dedicated GPU box (`8`) is hidden first so gpu_line renders inside CPU box.
     st.panel_show[7] = Some(false);
-    // Ensure per-core temperature series `t.c.0` is present in `st.dir` and `st.tracks`.
-    if !st.dir.has("t.c.0") {
-        let mut names = st.dir.names.clone();
-        let old_vals = st.dir.vals.clone();
-        let old_scales = st.dir.scales.clone();
-        names.push("t.c.0".into());
-        st.dir.set_all(names.iter().enumerate().map(|(i, n)| (n.as_str(), old_scales.get(i).copied().unwrap_or(1))));
-        st.dir.vals[..old_vals.len()].copy_from_slice(&old_vals);
-        st.tracks.sync(&st.dir.names);
-    }
     // Give known final values to CPU temp, core 0 util & temp, GPU 0 util, temp & VRAM.
-    let set_dir = |st: &mut State, name: &str, v: f64| {
-        if let Some(&i) = st.dir.map.get(name) {
-            st.dir.vals[i] = (v * st.dir.scales[i] as f64).round() as i64;
-        }
-    };
-    set_dir(&mut st, "t.cpu", 68.0);
-    set_dir(&mut st, "c.0", 54.0);
-    set_dir(&mut st, "t.c.0", 61.0);
-    set_dir(&mut st, "g0.u", 37.0);
-    set_dir(&mut st, "g0.t", 72.0);
-    set_dir(&mut st, "g0.mem", 8192.0);
-    set_dir(&mut st, "g0.memt", 24576.0);
+    for (name, val) in [("t.cpu", 68), ("c.0", 54), ("t.c.0", 61), ("g0.u", 37), ("g0.t", 72), ("g0.mem", 8192), ("g0.memt", 24576)] {
+        let sc = st.dir.map.get(name).map_or(1, |&i| st.dir.scales[i]);
+        st.dir.set(name, sc, val * sc as i64);
+    }
+    st.tracks.sync(&st.dir.names);
     st.push_hist();
 
     // 1. Wide host view: CpuTemp, CoreCpu(0), CoreTemp(0), GpuUtilSpark(0), GpuTempSpark(0)
@@ -555,7 +546,7 @@ fn graph_hover_all_sparklines_core_temp_gpu_vram_ticker_and_proc_detail() {
         s.clipped = 0;
         st.draw(&mut s);
         assert_eq!(s.clipped, 0, "clipped on {kind:?}");
-        let txt = screen_lines(&s).join("\n");
+        let txt = s.frame_text();
         assert!(txt.contains("┆ ") && txt.contains(expect), "{kind:?} expected {expect}:\n{txt}");
     }
 
@@ -568,7 +559,7 @@ fn graph_hover_all_sparklines_core_temp_gpu_vram_ticker_and_proc_detail() {
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let vtxt = screen_lines(&s).join("\n");
+    let vtxt = s.frame_text();
     assert!(vtxt.contains("┆ ") && (vtxt.contains("VRAM") || vtxt.contains("MEM")), "VRAM sparkline hover:\n{vtxt}");
 
     // 3. Ticker mode (80x5): CpuTemp and GpuUtilSpark(0) render inline hover readout on row 0.
@@ -581,7 +572,7 @@ fn graph_hover_all_sparklines_core_temp_gpu_vram_ticker_and_proc_detail() {
         s.clipped = 0;
         st.draw(&mut s);
         assert_eq!(s.clipped, 0, "ticker clipped on {kind:?}");
-        let row0 = screen_lines(&s)[0].clone();
+        let row0 = s.row_text(0);
         assert!(row0.contains("┆ ") && row0.contains(expect), "ticker {kind:?} expected {expect} in row 0:\n{row0}");
     }
 
@@ -613,7 +604,7 @@ fn graph_hover_all_sparklines_core_temp_gpu_vram_ticker_and_proc_detail() {
     st.draw(&mut s);
     let t_after = sys::now();
     assert_eq!(s.clipped, 0);
-    let ptxt = screen_lines(&s).join("\n");
+    let ptxt = s.frame_text();
     let tm0 = sys::local_tm(base_ts);
     let clock0 = format!("{:02}:{:02}:{:02}", tm0.hour, tm0.min, tm0.sec);
     let age0_ok = (t_before..=t_after).any(|t| ptxt.contains(&format!("-{}", crate::tui::live_span_str(((t - base_ts).max(0) as u64) * 1000))));
@@ -623,7 +614,7 @@ fn graph_hover_all_sparklines_core_temp_gpu_vram_ticker_and_proc_detail() {
     st.pv.paused = true;
     assert!(st.on_keys(format!("\x1b[<35;{};{}M", pz.x + 2, pz.y + 1).as_bytes()));
     st.draw(&mut s);
-    let paused_txt = screen_lines(&s).join("\n");
+    let paused_txt = s.frame_text();
     let tm1 = sys::local_tm(base_ts + 1);
     let clock1 = format!("{:02}:{:02}:{:02}", tm1.hour, tm1.min, tm1.sec);
     assert!(paused_txt.contains("┆ ") && paused_txt.contains(&clock1), "paused proc detail hover must keep sample timestamp:\n{paused_txt}");
@@ -632,7 +623,7 @@ fn graph_hover_all_sparklines_core_temp_gpu_vram_ticker_and_proc_detail() {
     // Kill confirmation prompt in proc box bottom border must not be overwritten by hover readout.
     st.pv.kill_confirm = Some((42, crate::procs::PAction::Signal(crate::procs::TERM.0, crate::procs::TERM.1)));
     st.draw(&mut s);
-    let ktxt = screen_lines(&s).join("\n");
+    let ktxt = s.frame_text();
     assert!(ktxt.contains("y/n"), "kill confirmation prompt must remain visible:\n{ktxt}");
     st.pv.kill_confirm = None;
 

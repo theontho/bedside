@@ -243,8 +243,8 @@ fn detail_card_shows_totals_inspector_and_prompts() {
     st.pv.selected_pid = Some(me);
     st.pv.detail = true;
     st.draw(&mut s);
-    assert!(screen_has(&s, "TIME+ 1:23.50"), "{}", frame_text(&s));
-    assert!(screen_has(&s, if sys::IS_WINDOWS { " handles" } else { "fds (" }), "{}", frame_text(&s));
+    assert!(screen_has(&s, "TIME+ 1:23.50"), "{}", s.frame_text());
+    assert!(screen_has(&s, if sys::IS_WINDOWS { " handles" } else { "fds (" }), "{}", s.frame_text());
     assert!(hit_of(&st, Act::Key(b'X')).is_some());
     st.on_keys(b"X");
     st.draw(&mut s);
@@ -254,7 +254,7 @@ fn detail_card_shows_totals_inspector_and_prompts() {
     for pid in [2345, 7, 1] {
         st.pv.sig_menu = Some(pid);
         st.draw(&mut s);
-        let (x, y) = (0..s.h).find_map(|y| screen_row(&s, y).find(&format!("{pid}: 1")).map(|b| (ulen(&screen_row(&s, y)[..b]), y))).expect("prompt");
+        let (x, y) = (0..s.h).find_map(|y| s.row_text(y).find(&format!("{pid}: 1")).map(|b| (ulen(&s.row_text(y)[..b]), y))).expect("prompt");
         assert!(matches!(st.hits.at(x, y), None | Some(Act::Procs)), "pid {pid}: {:?}", st.hits.at(x, y));
     }
     let k2 = hit_of(&st, Act::Key(b'2')).expect("menu entry hit");
@@ -312,7 +312,7 @@ fn fleet_table_and_period_view_keep_their_last_rows_above_the_touch_dock() {
         assert!(st.fleet.as_ref().unwrap().table_on);
         st.on_keys(b"\x1b[F"); // End
         st.draw(&mut s);
-        let rows: Vec<String> = (0..h).map(|y| screen_row(&s, y)).collect();
+        let rows = s.lines();
         let all = rows.join("\n");
         let last = rows.iter().position(|r| r.contains("h29")).unwrap_or_else(|| panic!("{w}x{h}: last host hidden\n{all}"));
         assert!(last < h - 4, "{w}x{h}\n{all}");
@@ -321,7 +321,7 @@ fn fleet_table_and_period_view_keep_their_last_rows_above_the_touch_dock() {
         st.draw(&mut s);
         st.on_keys(b"\x1b[F");
         st.draw(&mut s);
-        let rows: Vec<String> = (0..h).map(|y| screen_row(&s, y)).collect();
+        let rows = s.lines();
         let all = rows.join("\n");
         let last = rows.iter().position(|r| r.contains("h29")).unwrap_or_else(|| panic!("{w}x{h}: last host hidden\n{all}"));
         let tot = rows.iter().position(|r| r.contains("Σ 30")).unwrap_or_else(|| panic!("{w}x{h}: totals hidden\n{all}"));
@@ -345,14 +345,8 @@ pub(super) fn privacy_state(cfg: &Config) -> State<'_> {
     let cur = st.info.as_str().to_string();
     st.info.set(format!("{cur}fs.zqmount=/home/u/zqmount\n").as_bytes());
     // a filesystem mounted in a home directory (its label is its last part)
-    let mut names = st.dir.names.clone();
-    names.extend(["fs.zqmount.size", "fs.zqmount.used"].map(String::from));
-    let old = st.dir.vals.clone();
-    st.dir.set_all(names.iter().map(|n| (n.as_str(), 1)));
-    st.dir.vals[..old.len()].copy_from_slice(&old);
-    let n = st.dir.vals.len();
-    st.dir.vals[n - 2] = 500_000;
-    st.dir.vals[n - 1] = 120_000;
+    st.dir.set("fs.zqmount.size", 1, 500_000);
+    st.dir.set("fs.zqmount.used", 1, 120_000);
     st.tracks.sync(&st.dir.names);
     // programs: one in a home directory, one running a script from one
     let mut pb = String::from("sort=cpu\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=4\nwindow=2.00\n\n");
@@ -414,13 +408,13 @@ fn privacy_shows_no_work_names_in_any_view() {
             setup(&mut st);
             s.resize(200, 55);
             st.draw(&mut s);
-            assert!(frame_text(&s).contains(shown), "{name}: {shown}\n{}", frame_text(&s));
+            assert!(s.frame_text().contains(shown), "{name}: {shown}\n{}", s.frame_text());
             st.privacy = lvl;
             for (w, h) in [(200, 55), (120, 40), (80, 24), (50, 30)] {
                 s.resize(w, h);
                 s.clear();
                 st.draw(&mut s);
-                let all = frame_text(&s);
+                let all = s.frame_text();
                 for bad in PRIVACY_SECRETS {
                     assert!(!all.to_lowercase().contains(bad), "{name} at privacy {lvl}, {w}x{h}: {bad}\n{all}");
                 }
@@ -429,7 +423,7 @@ fn privacy_shows_no_work_names_in_any_view() {
         // the labels show in their place
         s.resize(200, 55);
         st.draw(&mut s);
-        let all = frame_text(&s);
+        let all = s.frame_text();
         let want = if lvl == 1 { ["process 1", "python3"] } else { ["process 1", "process 2"] };
         assert!(want.iter().all(|w| all.contains(w)), "{all}");
         assert!(all.contains(if lvl == 1 { "fs 1" } else { "disk" }), "{all}");
@@ -450,13 +444,13 @@ fn ports_view_and_detail_card_ports_keys() {
     st.on_keys(b"b");
     assert!(st.view == View::Ports && st.want_ports());
     st.draw(&mut s);
-    assert!(frame_text(&s).starts_with("gpu-box · ports · 80 listening"), "{}", frame_text(&s));
+    assert!(s.frame_text().starts_with("gpu-box · ports · 80 listening"), "{}", s.frame_text());
     assert!(hit_of(&st, Act::Key(b'b')).is_some(), "the footer's b back");
     // the filter takes every key, also the view's own and the global ones
     st.on_keys(b"/termshare");
     assert!(st.view == View::Ports && st.ports.filter == "termshare");
     st.draw(&mut s);
-    assert!(frame_text(&s).starts_with("gpu-box · ports · 24 of 80"), "{}", frame_text(&s));
+    assert!(s.frame_text().starts_with("gpu-box · ports · 24 of 80"), "{}", s.frame_text());
     assert!(st.on_esc());
     assert!(st.view == View::Ports && st.ports.filter.is_empty());
     assert!(st.on_esc());
@@ -468,7 +462,7 @@ fn ports_view_and_detail_card_ports_keys() {
     st.pv.detail = true;
     assert!(st.want_ports());
     st.draw(&mut s);
-    assert!(frame_text(&s).contains("listens tcp :22 · udp 127.0.0.1:5353"), "{}", frame_text(&s));
+    assert!(s.frame_text().contains("listens tcp :22 · udp 127.0.0.1:5353"), "{}", s.frame_text());
     st.pv.detail = false;
     assert!(!st.want_ports());
 }
@@ -542,7 +536,7 @@ fn fleet_hover_motion_scroll_and_esc_clear() {
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let scrolled_txt = frame_text(&s);
+    let scrolled_txt = s.frame_text();
     let expect_cpu = format!("CPU {:.0}%", 20.0 + scrolled_first as f64 * 15.0);
     assert!(scrolled_txt.contains("┆ ") && scrolled_txt.contains(&expect_cpu), "scrolled Fleet card hover expected {expect_cpu}:\n{scrolled_txt}");
 
@@ -589,7 +583,7 @@ fn fleet_hover_clears_on_view_switches_privacy_and_help_modal() {
     assert!(st.on_keys(b"p"));
     assert_eq!(st.privacy, 1);
     st.draw(&mut s);
-    let priv_txt = frame_text(&s);
+    let priv_txt = s.frame_text();
     assert!(priv_txt.contains("host 1") && !priv_txt.contains("gpu-box"), "privacy mode in Fleet table hover:\n{priv_txt}");
     assert!(st.on_keys(b"pp")); // cycle back to privacy 0
     assert_eq!(st.privacy, 0);
@@ -648,7 +642,7 @@ fn fleet_cards_show_timespan_with_dev_bar_and_hover_coexistence() {
     assert_eq!(s.clipped, 0);
 
     // Row 0 is dev bar; row 1 is Fleet cards top border with 1s (2m36s) and 2s (5m12s) live spans.
-    let card_top = fleet::tests::screen_line(&s, 1);
+    let card_top = s.row_text(1);
     assert!(card_top.contains("┐live 2m36s┌") && card_top.contains("┐live 5m12s┌"), "dev bar shifted card top:\n{card_top}");
 
     // Hovering host 0 graph shows readout on bottom border while preserving `live 2m36s` on top border.
@@ -657,8 +651,8 @@ fn fleet_cards_show_timespan_with_dev_bar_and_hover_coexistence() {
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let hovered_top = fleet::tests::screen_line(&s, 1);
-    let all: String = (0..s.h).map(|y| fleet::tests::screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+    let hovered_top = s.row_text(1);
+    let all = s.frame_text();
     assert!(hovered_top.contains("┐live 2m36s┌"), "top span preserved under hover:\n{hovered_top}");
     assert!(all.contains("┆ ") && all.contains("CPU 42%") && all.contains("GPU 15%"), "hover readout:\n{all}");
 }
@@ -1083,16 +1077,8 @@ fn cgroups_box_hides_raw_path_at_privacy_1() {
     let mut info = st.info.as_str().to_string();
     info.push_str("cg.secret-db=/system.slice/docker-secret-db-99.scope\n");
     st.info.set(info.as_bytes());
-    let mut names: Vec<(&str, u32)> = st.dir.names.iter().zip(&st.dir.scales).map(|(n, &sc)| (n.as_str(), sc)).collect();
-    names.extend([("cg.secret-db.cpu", 10), ("cg.secret-db.mem", 1)]);
-    let owned: Vec<(String, u32)> = names.into_iter().map(|(n, sc)| (n.to_string(), sc)).collect();
-    let old = st.dir.vals.clone();
-    st.dir.set_all(owned.iter().map(|(n, sc)| (n.as_str(), *sc)));
-    st.dir.vals[..old.len()].copy_from_slice(&old);
-    let ci = st.dir.names.iter().position(|n| n == "cg.secret-db.cpu").unwrap();
-    let mi = st.dir.names.iter().position(|n| n == "cg.secret-db.mem").unwrap();
-    st.dir.vals[ci] = 420;
-    st.dir.vals[mi] = 512;
+    st.dir.set("cg.secret-db.cpu", 10, 420);
+    st.dir.set("cg.secret-db.mem", 1, 512);
     st.tracks.sync(&st.dir.names);
     st.pv.units_mode = true;
     st.focus_panel = Some(btop::BOX_PROCS);

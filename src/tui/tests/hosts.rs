@@ -8,8 +8,8 @@ fn after_a_reconnect_the_status_says_so_until_data_arrives() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     // a daemon that answers the local opening probe and then nothing
-    let path = format!("/tmp/bedside-test-stall-{}.sock", std::process::id());
-    let _ = std::fs::remove_file(&path);
+    let dir = crate::store::TmpDir::new("stall");
+    let path = dir.0.join("s.sock");
     let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let _t = std::thread::spawn(move || {
         let mut held = Vec::new();
@@ -32,7 +32,7 @@ fn after_a_reconnect_the_status_says_so_until_data_arrives() {
         }
         std::thread::sleep(std::time::Duration::from_secs(5));
     });
-    st.hosts[0].addr = path.clone();
+    st.hosts[0].addr = path.to_string_lossy().into_owned();
     st.loaded = Some(0);
     st.have_data = true;
     st.conn_lost("went silent");
@@ -50,7 +50,6 @@ fn after_a_reconnect_the_status_says_so_until_data_arrives() {
     st.connect_host();
     assert!(st.status.is_empty(), "{}", st.status);
     st.conn = None;
-    let _ = std::fs::remove_file(&path);
 }
 
 /// SEC-3: the daemon's rate limit passes, so the host view tries again by
@@ -195,76 +194,6 @@ fn the_host_view_connects_beside_the_loop() {
     }
 }
 
-#[test]
-fn host_view_a_narrow_window_too_short_for_every_box_scrolls_the_page() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, true);
-    fake_panels(&mut st);
-    let mut s = Screen::default();
-    // everything fits: the page does not scroll, keys behave as before
-    for (w, h) in [(40, 80), (50, 100), (200, 55), (120, 40), (100, 30)] {
-        s.resize(w, h);
-        st.draw(&mut s);
-        assert_eq!(st.vmax, 0, "{w}x{h}");
-        assert!(!st.on_keys(b"\x1b[H"));
-        assert!(!st.on_keys(b"\x1b[1;2B"));
-    }
-    // phone portrait, short: a page taller than the window (3-row touch dock at bottom)
-    s.resize(60, 40);
-    st.vscroll = 0;
-    st.draw(&mut s);
-    assert!(st.vmax > 0);
-    assert_eq!(st.vpage, 37);
-    let foot = screen_row(&s, 38);
-    assert!(foot.contains('▼') && !foot.contains('▲'), "{foot}");
-    // the wheel outside the process box scrolls the page by 3 rows
-    assert!(st.on_keys(b"\x1b[<65;5;3M"));
-    assert_eq!(st.vscroll, 3);
-    assert!(st.on_keys(b"\x1b[<64;5;3M"));
-    assert_eq!(st.vscroll, 0);
-    assert!(!st.on_keys(b"\x1b[<64;5;3M")); // at the top: nothing
-    // End / Home, shift+arrows, shift+PgDn
-    st.on_keys(b"\x1b[F");
-    assert_eq!(st.vscroll, st.vmax);
-    st.draw(&mut s);
-    let foot2 = screen_row(&s, 38);
-    assert!(foot2.contains('▲') && !foot2.contains('▼'), "{foot2}");
-    st.on_keys(b"\x1b[H");
-    assert_eq!(st.vscroll, 0);
-    st.on_keys(b"\x1b[1;2B");
-    assert_eq!(st.vscroll, 1);
-    st.on_keys(b"\x1b[6;2~");
-    assert_eq!(st.vscroll, (1 + 36).min(st.vmax));
-    st.on_keys(b"\x1b[H");
-    st.draw(&mut s);
-    // the process box is off screen: ↓ and PgDn scroll the page
-    assert!(!st.procs_on_screen);
-    st.on_keys(b"\x1b[B");
-    assert_eq!(st.vscroll, 1);
-    assert_eq!(st.pv.scroll, 0);
-    // scrolled to it: the wheel over the box scrolls the list, ↓ too
-    st.on_keys(b"\x1b[F");
-    st.draw(&mut s);
-    assert!(st.procs_on_screen);
-    let pr = hit_of(&st, Act::Procs).expect("process box");
-    assert!(st.on_keys(format!("\x1b[<65;{};{}M", pr.x + 3, pr.y + 2).as_bytes()));
-    assert_eq!(st.pv.scroll, 3);
-    assert_eq!(st.vscroll, st.vmax);
-    st.on_keys(b"\x1b[B");
-    assert_eq!(st.pv.scroll, 4);
-    // at the top of the list, ↑ goes on to the page
-    st.on_keys(b"\x1b[A\x1b[A\x1b[A\x1b[A");
-    assert_eq!(st.pv.scroll, 0);
-    assert_eq!(st.vscroll, st.vmax);
-    st.on_keys(b"\x1b[A");
-    assert_eq!(st.vscroll, st.vmax - 1);
-    // sort tags scrolled out of view are not clickable
-    st.on_keys(b"\x1b[H");
-    st.draw(&mut s);
-    assert!(hit_of(&st, Act::Key(b'm')).is_none());
-    assert!(screen_has(&s, "cpu"));
-}
-
 /// Right after connecting, the history fill-in's query is out and live
 /// samples arrive: their numbers show at once (the first frame never waits
 /// for the history, which a busy daemon can be slow to answer), and their
@@ -323,8 +252,8 @@ fn live_numbers_show_before_the_history_fill_in_answers() {
 fn a_daemon_of_another_protocol_says_to_upgrade_it() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    let path = format!("/tmp/bedside-test-v3-{}.sock", std::process::id());
-    let _ = std::fs::remove_file(&path);
+    let dir = crate::store::TmpDir::new("v3");
+    let path = dir.0.join("s.sock");
     let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let t = std::thread::spawn(move || {
         let (mut s, _) = l.accept().unwrap();
@@ -333,7 +262,7 @@ fn a_daemon_of_another_protocol_says_to_upgrade_it() {
         // protocol 3's answer on the local socket: mode 0, nothing more
         std::io::Write::write_all(&mut s, &[2, 0, 0, 0, b'A', 0]).unwrap();
     });
-    st.hosts[0].addr = path.clone();
+    st.hosts[0].addr = path.to_string_lossy().into_owned();
     // sampling here as before, while no daemon answered
     st.start_local();
     st.local_sample(false);
@@ -345,7 +274,6 @@ fn a_daemon_of_another_protocol_says_to_upgrade_it() {
     assert!(st.status.contains("protocol 3") && st.status.contains("upgrade bedside on the daemon's host"), "{}", st.status);
     assert_eq!(st.reconnect_at_ns, 0, "no retry on its own");
     assert!(st.loading_msg().is_some_and(|m| m.contains("upgrade bedside there")));
-    let _ = std::fs::remove_file(&path);
 }
 
 /// Holding Tab/Shift-Tab rapidly across local + slow remotes must never poison

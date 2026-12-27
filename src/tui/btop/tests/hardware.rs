@@ -67,7 +67,7 @@ fn pi_under_voltage_reads_no_now_or_ago() {
             s.resize(w, h);
             s.clear();
             st.draw(&mut s);
-            let row = (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>()).find(|l| l.contains("Under-voltage"));
+            let row = s.lines().into_iter().find(|l| l.contains("Under-voltage"));
             let row = row.unwrap_or_else(|| panic!("no under-voltage row at {w}x{h}"));
             let after = row.split("Under-voltage").nth(1).unwrap();
             assert!(after.trim_start().starts_with(want), "{w}x{h}: {row:?}");
@@ -102,7 +102,7 @@ fn battery_only_host_renders_power_graph_box_on_battery_and_ac() {
     s.resize(160, 44);
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let out = screen_lines(&s).join("\n");
+    let out = s.frame_text();
     assert!(out.contains("⁵power"), "power box missing:\n{out}");
     assert!(out.contains("6.8W total · battery"), "battery total missing:\n{out}");
     assert!(out.contains("at 6.8W") && !out.contains("wall est."), "cost line should not add desktop baseline:\n{out}");
@@ -113,7 +113,7 @@ fn battery_only_host_renders_power_graph_box_on_battery_and_ac() {
     st.dir.vals[8] = 1; // ac=1
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let out_ac = screen_lines(&s).join("\n");
+    let out_ac = s.frame_text();
     assert!(out_ac.contains("↯+24W") && out_ac.contains("+24W · charging") && out_ac.contains("Charge"), "AC charging view:\n{out_ac}");
 
     // On AC with self-calibrated power_est in INFO: shows ≈ estimated watts in corner & power box + Charge bar.
@@ -121,51 +121,9 @@ fn battery_only_host_renders_power_graph_box_on_battery_and_ac() {
     st.info.set(format!("{cur}power_est=4.5,40.0\n").as_bytes());
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let out_est = screen_lines(&s).join("\n");
+    let out_est = s.frame_text();
     // cpu=12% -> 4.5 + 40*0.12 = 9.3W
     assert!(out_est.contains("↯≈9.3W") && out_est.contains("≈9.3W total · est. from battery") && out_est.contains("Charge"), "AC estimated view:\n{out_est}");
-}
-
-#[test]
-fn heterogeneous_cores_label_e_p_s_and_summarize_clusters() {
-    let cfg = Config::default();
-    let mut st = State::new(&cfg);
-    st.build = crate::sys::Build { dev: false, label: "", bar: "", ..crate::sys::BUILD };
-    st.prefill_ns = 100_000_000;
-    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), ..Default::default() });
-    let mut names: Vec<String> = ["cpu", "cpu.e", "cpu.p", "cpu.s", "mem.total", "mem.used", "mem.avail"].into_iter().map(String::from).collect();
-    names.extend((0..10).map(|i| format!("c.{i}")));
-    st.dir.set_all(names.iter().map(|n| (n.as_str(), 1)));
-    // cpu=25, E=12, P=30, S=75, mem=16G/4G/12G, c.0..9 (c.8 = S0 is busiest at 80%)
-    st.dir.vals = vec![25, 12, 30, 75, 16000, 4000, 12000, 10, 14, 11, 13, 25, 35, 28, 32, 80, 70];
-    st.info.set(b"host=tri\nos=linux\ncpu=TriCluster\ncores=10\ncores.types=EEEEPPPPSS\nboot=1700000000\n");
-    st.tracks.sync(&st.dir.names);
-    st.have_data = true;
-    st.hist_upto = Some(sys::now());
-
-    // Per-core labels: E0..E3, P4..P7, S8..S9.
-    let got: Vec<String> = (0..10).map(|i| cpu::core_label(&st, i).to_string()).collect();
-    assert_eq!(got, ["E0", "E1", "E2", "E3", "P4", "P5", "P6", "P7", "S8", "S9"]);
-
-    let mut s = Screen::default();
-    s.resize(160, 40);
-    st.draw(&mut s);
-    assert_eq!(s.clipped, 0);
-    let out = screen_lines(&s).join("\n");
-    assert!(out.contains("E0") && out.contains("P4") && out.contains("S8") && out.contains("S9"), "missing E/P/S labels:\n{out}");
-    assert!(out.contains("E 12% S 75% P 30% · max S8 80%"), "missing E/P/S summary:\n{out}");
-
-    // Narrow compact view draws both E|P and P|S cluster breaks with tier tags.
-    s.resize(80, 40);
-    st.draw(&mut s);
-    assert_eq!(s.clipped, 0);
-    let narrow = screen_lines(&s).join("\n");
-    assert!(narrow.contains("E 10 14 11 13 │ P 25 35 28 32 │ S 80 70"), "missing dual cluster breaks:\n{narrow}");
-
-    // Non-contiguous cores.types (P-first Intel hybrid): P0..P3 then E4..E7.
-    st.info.set(b"host=intel\nos=linux\ncpu=Hybrid\ncores=8\ncores.types=PPPPEEEE\nboot=1700000000\n");
-    let intel: Vec<String> = (0..8).map(|i| cpu::core_label(&st, i).to_string()).collect();
-    assert_eq!(intel, ["P0", "P1", "P2", "P3", "E4", "E5", "E6", "E7"]);
 }
 
 #[test]
@@ -182,7 +140,7 @@ fn pressure_nice_and_paging_show_on_linux_and_fit_every_size() {
         st.draw(&mut s);
         assert_eq!(s.clipped, 0, "clipped writes at {w}x{h}");
         if std::env::var_os("BEDSIDE_TEST_DUMP").is_some() {
-            eprintln!("--- gpu-box {w}x{h}\n{}", rows_of(&s).join("\n"));
+            eprintln!("--- gpu-box {w}x{h}\n{}", s.frame_text());
         }
     }
     s.resize(200, 50);
@@ -197,13 +155,13 @@ fn pressure_nice_and_paging_show_on_linux_and_fit_every_size() {
         "│zram 654M (1.3G, 2.0×)",
         "swap ──",
     ] {
-        assert!(screen_has(&s, want), "{want}\n{}", rows_of(&s).join("\n"));
+        assert!(screen_has(&s, want), "{want}\n{}", s.frame_text());
     }
     // 80x24: the core panel has no room to spare, the extras go first
     s.resize(80, 24);
     s.clear();
     st.draw(&mut s);
-    assert!(screen_has(&s, "Load avg: 64.04"), "{}", rows_of(&s).join("\n"));
+    assert!(screen_has(&s, "Load avg: 64.04"), "{}", s.frame_text());
 }
 
 #[test]
@@ -225,7 +183,7 @@ fn a_host_without_psi_has_no_pressure_line_and_shows_its_compressor() {
     s.resize(200, 50);
     s.clear();
     st.draw(&mut s);
-    let all = rows_of(&s).join("\n");
+    let all = s.frame_text();
     assert!(screen_has(&s, "usr 22%  sys 12%  nice 0%"), "{all}");
     assert!(screen_has(&s, "swap in 0/s out 0/s  faults 2.1k/s"), "{all}");
     assert!(screen_has(&s, "comp 7.8G (16.3G, 2.1×)  dcmp 12k/s"), "{all}");
@@ -254,13 +212,13 @@ fn line_parts_drop_from_the_right_and_rates_stay_short() {
     let r = Rect { x: 0, y: 0, w: 40, h: 1 };
     let n = draw_parts(&mut s, Ctx::DEFAULT.reg(r), &parts, 2, false);
     assert_eq!(n, 4, "pressure, cpu, mem, io fit 40 columns");
-    assert_eq!(rows_of(&s)[0], "pressure  cpu 76%  mem 3%  io 4%");
+    assert_eq!(s.row_text(0).trim_end(), "pressure  cpu 76%  mem 3%  io 4%");
     // wide: the largest stall and the "full" shares that are not zero
     s.resize(100, 1);
     s.clear();
     let r = Rect { x: 0, y: 0, w: 100, h: 1 };
     assert_eq!(draw_parts(&mut s, Ctx::DEFAULT.reg(r), &parts, 2, true), parts.len());
-    assert_eq!(rows_of(&s)[0].trim_start(), "pressure  cpu 76%  mem 3%  io 4%  stall cpu 758ms/s  full mem 3%");
+    assert_eq!(s.row_text(0).trim(), "pressure  cpu 76%  mem 3%  io 4%  stall cpu 758ms/s  full mem 3%");
     // the CPU time split names nice and irq and both are graph choices too
     assert_eq!(btheme::CpuStat::parse("nice"), Some(btheme::CpuStat::Nice));
     assert_eq!(btheme::CpuStat::System.next(), btheme::CpuStat::Nice);
@@ -302,7 +260,7 @@ fn an_apple_gpu_is_named_on_the_cpu_graph_and_its_row() {
     let mut s = Screen::default();
     s.resize(200, 50);
     st.draw(&mut s);
-    assert!(screen_has(&s, "total ▲▼ Apple M1 Pro GPU"), "{:#?}", screen_lines(&s));
+    assert!(screen_has(&s, "total ▲▼ Apple M1 Pro GPU"), "{:#?}", s.lines());
     assert!(!screen_has(&s, "gpu-totals"));
     let (row, _) = find(&s, "GPU ■").unwrap();
     assert!(row.contains("│Apple M1 Pro GPU ■"), "{row}");
@@ -310,13 +268,13 @@ fn an_apple_gpu_is_named_on_the_cpu_graph_and_its_row() {
     s.resize(80, 24);
     s.clear();
     st.draw(&mut s);
-    assert!(screen_has(&s, "▲▼ Apple M1 Pro GPU"), "{:#?}", screen_lines(&s));
-    assert!(screen_has(&s, "M1 Pro GPU ■"), "{:#?}", screen_lines(&s));
+    assert!(screen_has(&s, "▲▼ Apple M1 Pro GPU"), "{:#?}", s.lines());
+    assert!(screen_has(&s, "M1 Pro GPU ■"), "{:#?}", s.lines());
     // too narrow for the model and a meter: "GPU"
     s.resize(20, 24);
     s.clear();
     st.draw(&mut s);
-    assert!(screen_lines(&s).iter().any(|l| l.starts_with("GPU ■")) && !screen_has(&s, "M1 Pro"), "{:#?}", screen_lines(&s));
+    assert!(s.lines().iter().any(|l| l.starts_with("GPU ■")) && !screen_has(&s, "M1 Pro"), "{:#?}", s.lines());
 }
 
 #[test]
@@ -330,7 +288,7 @@ fn an_nvidia_gpu_is_named_like_the_cpu_and_without_vendor_words() {
         s.resize(w, h);
         s.clear();
         st.draw(&mut s);
-        let lines = screen_lines(&s);
+        let lines = s.lines();
         assert!(screen_has(&s, "Ryzen 5 5600X 6-Core"), "{w}x{h}");
         assert!(screen_has(&s, "total ▲▼ NVIDIA GeForce RTX 3090") || screen_has(&s, "total ▲▼ RTX 3090"), "{w}x{h} {lines:#?}");
         let (row, _) = find(&s, "RTX 3090 ■").unwrap_or_else(|| panic!("{w}x{h} {lines:#?}"));
@@ -342,13 +300,13 @@ fn an_nvidia_gpu_is_named_like_the_cpu_and_without_vendor_words() {
     s.resize(200, 50);
     s.clear();
     st.draw(&mut s);
-    assert!(screen_has(&s, "⁸gpu") && screen_has(&s, "NVIDIA GeForce RTX 3090"), "{:#?}", screen_lines(&s));
+    assert!(screen_has(&s, "⁸gpu") && screen_has(&s, "NVIDIA GeForce RTX 3090"), "{:#?}", s.lines());
     // and the ticker labels its row
     st.panel_show[BOX_GPU] = None;
     s.resize(60, 5);
     s.clear();
     st.draw(&mut s);
-    assert!(screen_has(&s, "RTX 3090 ■"), "{:#?}", screen_lines(&s));
+    assert!(screen_has(&s, "RTX 3090 ■"), "{:#?}", s.lines());
 }
 
 #[test]
@@ -429,16 +387,9 @@ fn privacy_2_hides_the_gpu_model_like_the_cpu_model() {
 fn disk_box_shows_smart_zfs_and_md_health() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    let mut names = st.dir.names.clone();
-    let mut vals = st.dir.vals.clone();
-    let mut scales = st.dir.scales.clone();
     for (k, v) in [("d.nvme0.health", 0), ("d.nvme0.wear", 8), ("d.sda.health", 1), ("d.sda.err", 3)] {
-        names.push(k.into());
-        vals.push(v);
-        scales.push(1);
+        st.dir.set(k, 1, v);
     }
-    st.dir.set_all(names.iter().zip(scales.iter()).map(|(n, &s)| (n.as_str(), s)));
-    st.dir.vals = vals;
     st.tracks.sync(&st.dir.names);
     let base_info = st.info.as_str().to_string();
     st.info.set(
@@ -455,7 +406,7 @@ fn disk_box_shows_smart_zfs_and_md_health() {
     s.resize(140, 42);
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let txt = screen_lines(&s).join("\n");
+    let txt = s.frame_text();
     assert!(txt.contains("ok 8%w"), "expected NVMe SMART badge via nvme0n1 -> nvme0:\n{txt}");
     assert!(txt.contains("SMART WARN"), "expected SMART WARN badge on sda:\n{txt}");
     assert!(txt.contains("ZFS tank:DEGRADED") && txt.contains("md md0:raid1 2/2 clean"), "expected unshown pool/md health summary:\n{txt}");
@@ -463,7 +414,7 @@ fn disk_box_shows_smart_zfs_and_md_health() {
     st.info.set(format!("{base_info}smart.nvme0=ok\nsmart.sda=warn(0x04)\nzfs.root=ONLINE\nzfs.tank=DEGRADED\n").as_bytes());
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let txt2 = screen_lines(&s).join("\n");
+    let txt2 = s.frame_text();
     assert!(txt2.contains("ZFS ONLINE"), "expected ZFS ONLINE badge:\n{txt2}");
 }
 
@@ -472,16 +423,9 @@ fn proc_box_renders_recorded_top_history_cgroups_and_drive_sensors() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     fake_panels(&mut st);
-    let mut names = st.dir.names.clone();
-    let mut vals = st.dir.vals.clone();
-    let mut scales = st.dir.scales.clone();
     for (k, v, sc) in [("cg.docker.cpu", 420, 10), ("cg.docker.mem", 512, 1), ("cg.docker.r", 2, 1), ("cg.docker.w", 1, 1)] {
-        names.push(k.into());
-        vals.push(v);
-        scales.push(sc);
+        st.dir.set(k, sc, v);
     }
-    st.dir.set_all(names.iter().zip(scales.iter()).map(|(n, &s)| (n.as_str(), s)));
-    st.dir.vals = vals;
     st.tracks.sync(&st.dir.names);
     let dir = &st.dir;
     st.tracks.push(&|n| dir.get(n));
@@ -494,7 +438,7 @@ fn proc_box_renders_recorded_top_history_cgroups_and_drive_sensors() {
     s.resize(140, 42);
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let live_txt = screen_lines(&s).join("\n");
+    let live_txt = s.frame_text();
     assert!(
         live_txt.contains("Units") && live_txt.contains("6761h") && live_txt.contains("DEGRADED"),
         "expected Units tag, hours unit, and DEGRADED status:\n{live_txt}"
@@ -504,7 +448,7 @@ fn proc_box_renders_recorded_top_history_cgroups_and_drive_sensors() {
     assert!(st.on_keys(b"U"));
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let cg_txt = screen_lines(&s).join("\n");
+    let cg_txt = s.frame_text();
     assert!(cg_txt.contains("units") && cg_txt.contains("docker") && cg_txt.contains("42.0"), "expected cgroup unit view:\n{cg_txt}");
     assert!(st.on_esc());
     assert!(!st.pv.units_mode);
@@ -533,20 +477,20 @@ fn proc_box_renders_recorded_top_history_cgroups_and_drive_sensors() {
     st.mode = Mode::H1;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let hist_txt = screen_lines(&s).join("\n");
+    let hist_txt = s.frame_text();
     assert!(hist_txt.contains("hist 1h (2)") && hist_txt.contains("train.py"), "expected aggregated top history:\n{hist_txt}");
 
     assert!(st.on_keys(b"V"));
     assert_eq!(st.pv.hist_sort, 3);
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let gpu_txt = screen_lines(&s).join("\n");
+    let gpu_txt = s.frame_text();
     assert!(gpu_txt.contains("Gpu%") && gpu_txt.contains("94.0"), "expected GPU sort columns in top history:\n{gpu_txt}");
 
     st.hover = Some(crate::tui::input::GraphHover { kind: GraphKind::Cpu, col: 0 });
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let hov_txt = screen_lines(&s).join("\n");
+    let hov_txt = s.frame_text();
     let tm0 = sys::local_tm(1_700_000_000);
     let clock0 = format!("{:02}:{:02}", tm0.hour, tm0.min);
     assert!(
@@ -568,7 +512,7 @@ fn pi4_modeled_power_renders_squiggly_estimate_indicators() {
     s.resize(120, 42);
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let txt = screen_lines(&s).join("\n");
+    let txt = s.frame_text();
     assert!(txt.contains("↯≈3.2W"), "expected squiggly CPU/header power tag:\n{txt}");
     assert!(txt.contains("≈3.2W total · board (est.)"), "expected power box est header:\n{txt}");
     assert!(txt.contains("at ≈3.2W wall est."), "expected cost line without +30W baseline:\n{txt}");
@@ -672,7 +616,7 @@ npu=Qualcomm Hexagon NPU\n",
     s.resize(160, 44);
     s.clear();
     st.draw(&mut s);
-    let txt = screen_lines(&s).join("\n");
+    let txt = s.frame_text();
     assert!(txt.contains("E 25% P 8%"), "expected E/P summary:\n{txt}");
     assert!(txt.contains("E0 ") && txt.contains("E5 ") && txt.contains("P6 ") && txt.contains("P17"), "expected E/P core labels:\n{txt}");
     assert!(txt.contains("Adreno(TM) X2-90 GPU"), "expected Qualcomm GPU row:\n{txt}");
@@ -685,7 +629,7 @@ npu=Qualcomm Hexagon NPU\n",
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let nhtxt = screen_lines(&s).join("\n");
+    let nhtxt = s.frame_text();
     assert!(nhtxt.contains("NPU 42%"), "expected NPU hover readout:\n{nhtxt}");
 }
 
@@ -719,7 +663,7 @@ fn windows_arm64_x2_parity_shows_gpu_subline_temp_sparkline_and_npu_temp() {
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let txt = screen_lines(&s).join("\n");
+    let txt = s.frame_text();
     assert!(txt.contains("Adreno X2-90"), "expected clean Adreno label:\n{txt}");
     assert!(txt.contains("310 MHz · dec 0%"), "expected GPU clock and video decoder subline:\n{txt}");
     assert!(txt.contains("47°C"), "expected GPU temp:\n{txt}");
@@ -741,7 +685,20 @@ fn windows_arm64_x2_parity_shows_gpu_subline_temp_sparkline_and_npu_temp() {
 fn hybrid_core_labels_support_ep_eps_and_p_first_layouts() {
     let cfg = Config::default();
 
-    // 1. 3-tier E/S/P via cores.e / cores.s (Apple M6)
+    // 1. Homogeneous CPU keeps C0..CN and max cN; 2-tier E/P preserves max E when no core >= 90%.
+    let linux_st = fake_state(&cfg, false);
+    assert_eq!(&*cpu::core_label(&linux_st, 0), "C0");
+    assert!(core_summary_fit(&linux_st, 8, 40).contains("max c"));
+    let mut mac_st = fake_state(&cfg, true);
+    for v in &mut mac_st.dir.vals {
+        *v = (*v).min(60);
+    }
+    assert!(core_summary_fit(&mac_st, 10, 20).contains("max E"));
+    assert_eq!(&*cpu::core_label(&mac_st, 0), "E0");
+    assert_eq!(&*cpu::core_label(&mac_st, 1), "E1");
+    assert_eq!(&*cpu::core_label(&mac_st, 2), "P2");
+
+    // 2. 3-tier E/S/P via cores.e / cores.s (Apple M6): labels, summary, narrow cluster tags, and CoreCpu(4) hover.
     let mut st = fake_state(&cfg, true);
     st.info.set(b"os=macos\nhost=m6\ncpu=Apple M6 Max\ncores=12\ncores.e=4\ncores.s=4\n");
     let mut series: Vec<(&str, u32, i64)> =
@@ -774,23 +731,23 @@ fn hybrid_core_labels_support_ep_eps_and_p_first_layouts() {
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let txt = screen_lines(&s).join("\n");
+    let txt = s.frame_text();
     assert!(txt.contains("E0 ") && txt.contains("E3 "), "expected E0..E3:\n{txt}");
     assert!(txt.contains("S4 ") && txt.contains("S7 "), "expected S4..S7:\n{txt}");
     assert!(txt.contains("P8 ") && txt.contains("P11"), "expected P8..P11:\n{txt}");
     assert!(txt.contains("E 15% S 85% P 40%"), "expected E/S/P summary:\n{txt}");
     assert!(txt.contains("max S4"), "expected S-core max label:\n{txt}");
 
-    // Narrow layout renders E | S | P cluster tags without clipping
+    // Narrow layout renders E | S | P cluster tags without clipping.
     s.resize(50, 32);
     s.clear();
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let ntxt = screen_lines(&s).join("\n");
+    let ntxt = s.frame_text();
     assert!(ntxt.contains("E 15") && ntxt.contains("S 85") && ntxt.contains("P 40"), "expected narrow E/S/P tags:\n{ntxt}");
 
-    // Hover on CoreCpu(4) uses S4 instead of C4
+    // Hover on CoreCpu(4) uses S4 instead of C4.
     s.resize(160, 44);
     st.draw(&mut s);
     let z = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::CoreCpu(4)).expect("CoreCpu(4) zone");
@@ -798,12 +755,35 @@ fn hybrid_core_labels_support_ep_eps_and_p_first_layouts() {
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let htxt = screen_lines(&s).join("\n");
+    let htxt = s.frame_text();
     assert!(htxt.contains("S4 85%"), "expected S4 hover label:\n{htxt}");
 
-    // 2. P-first Intel Hybrid via cores.types (P0..P3, E4..E7)
+    // 3. Explicit 3-tier cores.types=EEEEPPPPSS draws dual narrow cluster breaks.
+    let mut tri = State::new(&cfg);
+    tri.build = crate::sys::Build { dev: false, label: "", bar: "", ..crate::sys::BUILD };
+    tri.prefill_ns = 100_000_000;
+    tri.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), ..Default::default() });
+    let mut tnames: Vec<String> = ["cpu", "cpu.e", "cpu.p", "cpu.s", "mem.total", "mem.used", "mem.avail"].into_iter().map(String::from).collect();
+    tnames.extend((0..10).map(|i| format!("c.{i}")));
+    tri.dir.set_all(tnames.iter().map(|n| (n.as_str(), 1)));
+    tri.dir.vals = vec![25, 12, 30, 75, 16000, 4000, 12000, 10, 14, 11, 13, 25, 35, 28, 32, 80, 70];
+    tri.info.set(b"host=tri\nos=linux\ncpu=TriCluster\ncores=10\ncores.types=EEEEPPPPSS\nboot=1700000000\n");
+    tri.tracks.sync(&tri.dir.names);
+    tri.have_data = true;
+    tri.hist_upto = Some(sys::now());
+    let got: Vec<String> = (0..10).map(|i| cpu::core_label(&tri, i).to_string()).collect();
+    assert_eq!(got, ["E0", "E1", "E2", "E3", "P4", "P5", "P6", "P7", "S8", "S9"]);
+    s.resize(80, 40);
+    tri.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let tri_narrow = s.frame_text();
+    assert!(tri_narrow.contains("E 10 14 11 13 │ P 25 35 28 32 │ S 80 70"), "missing dual cluster breaks:\n{tri_narrow}");
+
+    // 4. P-first Intel Hybrid via cores.types (P0..P3, E4..E7).
     let mut intel = fake_state(&cfg, false);
     intel.info.set(b"os=windows\nhost=x86\ncpu=Intel Core Ultra\ncores=8\ncores.types=PPPPEEEE\n");
+    let intel_labels: Vec<String> = (0..8).map(|i| cpu::core_label(&intel, i).to_string()).collect();
+    assert_eq!(intel_labels, ["P0", "P1", "P2", "P3", "E4", "E5", "E6", "E7"]);
     let mut iseries: Vec<(&str, u32, i64)> = vec![("cpu", 10, 300), ("mem.total", 1, 32768), ("mem.used", 1, 10000), ("mem.avail", 1, 22768)];
     let icnames: Vec<String> = (0..8).map(|i| format!("c.{i}")).collect();
     for (i, cn) in icnames.iter().enumerate() {
@@ -821,10 +801,10 @@ fn hybrid_core_labels_support_ep_eps_and_p_first_layouts() {
     s.clipped = 0;
     intel.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let itxt = screen_lines(&s).join("\n");
+    let itxt = s.frame_text();
     assert!(itxt.contains("P0 ") && itxt.contains("P3 ") && itxt.contains("E4 ") && itxt.contains("E7 "), "expected P-first labels:\n{itxt}");
 
-    // 3. Overflowing remote cluster counts fall back safely without panicking
+    // 5. Overflowing remote cluster counts fall back safely without panicking.
     let mut bad = fake_state(&cfg, false);
     bad.info.set(b"os=linux\nhost=bad\ncpu=Test\ncores=8\ncores.e=1e30\ncores.p=1e30\ncores.s=1\n");
     assert_eq!(cpu::core_kind(&bad, 0, 8), 'C');
@@ -832,19 +812,64 @@ fn hybrid_core_labels_support_ep_eps_and_p_first_layouts() {
 }
 
 #[test]
+fn apple_silicon_tier_clocks_ane_media_mem_bw_and_core_wrap() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, true);
+    st.info.set(b"host=mac-mini-m6\nos=macos\ncpu=Apple M6\ncores=12\ncores.e=6\ncores.s=2\ngpu.m0=Apple M6 GPU\n");
+    with_series(
+        &mut st,
+        &[
+            ("cpu.e", 12.0, 1),
+            ("cpu.p", 34.0, 1),
+            ("cpu.s", 88.0, 1),
+            ("cpu.mhz", 1800.0, 1),
+            ("cpu.e.mhz", 1000.0, 1),
+            ("cpu.s.mhz", 3200.0, 1),
+            ("cpu.p.mhz", 2400.0, 1),
+            ("ane.u", 42.0, 1),
+            ("p.ane", 1.8, 10),
+            ("media.enc", 15.0, 1),
+            ("media.dec", 30.0, 1),
+            ("mem.bw", 96.8, 10),
+        ],
+    );
+    assert_eq!(&*cpu::cpu_freq_tag(&st.dir, true, 56, 8), "E 1.0 S 3.2 P 2.4 GHz");
+    assert_eq!(&*cpu::cpu_freq_tag(&st.dir, true, 24, 8), "1.8 GHz");
+    assert_eq!(&*cpu::cpu_freq_tag(&st.dir, false, 56, 8), "");
+
+    let mut ms = Screen::default();
+    ms.resize(120, 48);
+    ms.clipped = 0;
+    st.draw(&mut ms);
+    assert_eq!(ms.clipped, 0);
+    let rendered = ms.frame_text();
+    assert!(rendered.contains("E 1.0 S 3.2 P 2.4 GHz"), "per-tier clocks:\n{rendered}");
+    assert!(rendered.contains("ANE 42% 1.8W") && rendered.contains("enc 15% dec 30%"), "ANE/media detail:\n{rendered}");
+    assert!(rendered.contains("96.8 GB/s"), "mem.bw tag:\n{rendered}");
+
+    let mut wr = CoreWrap::new(80, &[(0, Some('E')), (6, Some('S')), (8, Some('P'))]);
+    let mut seps = Vec::new();
+    let mut tags = Vec::new();
+    for i in 0..12 {
+        let (_, sx, tag, _) = wr.place(i, 2);
+        if sx.is_some() {
+            seps.push(i);
+        }
+        if let Some((_, ch)) = tag {
+            tags.push((i, ch));
+        }
+    }
+    assert_eq!(seps, vec![6, 8]);
+    assert_eq!(tags, vec![(0, 'E'), (6, 'S'), (8, 'P')]);
+}
+
+#[test]
 fn npu_row_renders_temp_and_zoom_when_present() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    let mut names = st.dir.names.clone();
-    let mut vals = st.dir.vals.clone();
-    let mut scales = st.dir.scales.clone();
     for (k, v, sc) in [("npu.u", 27, 1), ("npu.mem", 512, 1), ("npu.memt", 8192, 1), ("t.npu", 36, 1), ("p.npu", 12, 10)] {
-        names.push(k.into());
-        vals.push(v);
-        scales.push(sc);
+        st.dir.set(k, sc, v);
     }
-    st.dir.set_all(names.iter().zip(scales.iter()).map(|(n, &s)| (n.as_str(), s)));
-    st.dir.vals = vals;
     st.tracks.sync(&st.dir.names);
     let dir = &st.dir;
     st.tracks.push(&|n| dir.get(n));
@@ -855,7 +880,7 @@ fn npu_row_renders_temp_and_zoom_when_present() {
     s.resize(160, 42);
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let txt = screen_lines(&s).join("\n");
+    let txt = s.frame_text();
     assert!(txt.contains("NPU") && txt.contains("27%") && txt.contains("36°C"), "expected NPU util and temp:\n{txt}");
 
     // Hovering the NPU utilization sparkline renders a tooltip with the NPU %.
@@ -864,7 +889,7 @@ fn npu_row_renders_temp_and_zoom_when_present() {
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let hov = screen_lines(&s).join("\n");
+    let hov = s.frame_text();
     assert!(hov.contains("┆ ") && hov.contains("NPU 27%"), "expected NPU hover tooltip:\n{hov}");
 
     // Zoomed mode reads NPU history buckets rather than live dir value.
@@ -877,7 +902,7 @@ fn npu_row_renders_temp_and_zoom_when_present() {
     st.hover = None;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let zoomed = screen_lines(&s).join("\n");
+    let zoomed = s.frame_text();
     assert!(zoomed.contains("64%"), "expected zoomed NPU %:\n{zoomed}");
 
     // Narrow layout also renders cleanly with zero clipping.
@@ -885,7 +910,7 @@ fn npu_row_renders_temp_and_zoom_when_present() {
     s.resize(80, 40);
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let narrow = screen_lines(&s).join("\n");
+    let narrow = s.frame_text();
     assert!(narrow.contains("27%"), "expected NPU util in narrow layout:\n{narrow}");
 }
 
@@ -928,7 +953,7 @@ fn solo_net_table_columns_never_overlap_across_supported_widths() {
         let mut graphs = GraphZones::default();
         io::net_box(&st, &Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w, h }, true, &mut hits, &mut graphs);
         assert_eq!(s.clipped, 0, "clipped at tbl_w={tbl_w}");
-        let lines = screen_lines(&s);
+        let lines = s.lines();
         let ts_row = lines.iter().find(|r| r.contains("tailscale0")).unwrap_or_else(|| panic!("tailscale0 missing at tbl_w={tbl_w}"));
         let wg_row = lines.iter().find(|r| r.contains("wg0")).unwrap_or_else(|| panic!("wg0 missing at tbl_w={tbl_w}"));
         assert!(
@@ -947,10 +972,8 @@ fn solo_net_table_columns_never_overlap_across_supported_widths() {
     }
 }
 
-#[test]
-fn cpu_cluster_temps_render_cleanly_across_widths_and_hide_when_per_core_temps_exist() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
+fn seed_cluster_temp_state(cfg: &Config) -> (State<'_>, Vec<(&'static str, u32, i64)>) {
+    let mut st = fake_state(cfg, false);
     let series = seed_x2_elite(
         &mut st,
         X2_PARITY_INFO,
@@ -974,8 +997,15 @@ fn cpu_cluster_temps_render_cleanly_across_widths_and_hide_when_per_core_temps_e
         1,
         4,
     );
+    (st, series)
+}
 
+#[test]
+fn cpu_cluster_temps_render_across_desktop_narrow_and_solo_widths() {
+    let cfg = Config::default();
+    let (mut st, _) = seed_cluster_temp_state(&cfg);
     let mut s = Screen::default();
+
     // Sweep desktop and narrow dashboard widths: zero clipping everywhere; desktop views show bottom border tag
     for (w, h) in [(120, 60), (100, 44), (80, 40), (60, 40), (52, 40), (50, 40), (24, 24), (16, 20)] {
         s.resize(w, h);
@@ -983,7 +1013,7 @@ fn cpu_cluster_temps_render_cleanly_across_widths_and_hide_when_per_core_temps_e
         s.clipped = 0;
         st.draw(&mut s);
         assert_eq!(s.clipped, 0, "clipped in normal view at {w}x{h}");
-        let txt = screen_lines(&s).join("\n");
+        let txt = s.frame_text();
         if w >= 100 {
             assert!(txt.contains("E 7% 35°C P 1% 82°C · max E0 9%"), "expected cluster temps in desktop view at {w}x{h}:\n{txt}");
         }
@@ -999,7 +1029,7 @@ fn cpu_cluster_temps_render_cleanly_across_widths_and_hide_when_per_core_temps_e
         let mut graphs = GraphZones::default();
         cpu::cpu_box(&st, &Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w, h }, true, true, false, &mut hits, &mut graphs);
         assert_eq!(s.clipped, 0, "clipped in narrow cpu_box at {w}x{h}");
-        let txt = screen_lines(&s).join("\n");
+        let txt = s.frame_text();
         if w >= 50 {
             assert!(txt.contains("E 7% 35°C P 1% 82°C · max E0 9%"), "expected cluster temps in narrow cpu_box at {w}x{h}:\n{txt}");
         } else {
@@ -1011,7 +1041,7 @@ fn cpu_cluster_temps_render_cleanly_across_widths_and_hide_when_per_core_temps_e
     s.resize(120, 60);
     s.clear();
     st.draw(&mut s);
-    let lines = screen_lines(&s);
+    let lines = s.lines();
     let sum_y = lines.iter().position(|l| l.contains("E 7% 35°C P 1% 82°C")).expect("summary row");
     let e_x = lines[sum_y][..lines[sum_y].find("35°C").unwrap()].chars().count();
     let p_x = lines[sum_y][..lines[sum_y].find("82°C").unwrap()].chars().count();
@@ -1025,7 +1055,7 @@ fn cpu_cluster_temps_render_cleanly_across_widths_and_hide_when_per_core_temps_e
         s.clipped = 0;
         st.draw(&mut s);
         assert_eq!(s.clipped, 0, "clipped in solo CPU at {w}x{h}");
-        let txt = screen_lines(&s).join("\n");
+        let txt = s.frame_text();
         assert!(txt.contains("E 7% 35°C P 1% 82°C"), "expected cluster temps in solo CPU at {w}x{h}:\n{txt}");
         if w >= 100 {
             assert!(
@@ -1034,16 +1064,17 @@ fn cpu_cluster_temps_render_cleanly_across_widths_and_hide_when_per_core_temps_e
             );
         }
     }
+}
+
+#[test]
+fn cpu_cluster_temps_tri_tier_fallback_and_thermal_critical_priority() {
+    let cfg = Config::default();
+    let (mut st, series) = seed_cluster_temp_state(&cfg);
+    let mut s = Screen::default();
 
     // 3-tier E/S/P cluster temps degrade gracefully at tight 44-col inner panel (box w=94 -> max_panel=44)
-    st.focus_panel = None;
-    let mut tri_series = series.clone();
-    tri_series.push(("cpu.s", 1, 15));
-    tri_series.push(("t.cpu.s", 1, 58));
-    st.dir.set_all(tri_series.iter().map(|&(n, sc, _)| (n, sc)));
-    for (i, &(_, _, v)) in tri_series.iter().enumerate() {
-        st.dir.vals[i] = v;
-    }
+    st.dir.set("cpu.s", 1, 15);
+    st.dir.set("t.cpu.s", 1, 58);
     s.resize(94, 24);
     s.clear();
     s.clipped = 0;
@@ -1051,7 +1082,7 @@ fn cpu_cluster_temps_render_cleanly_across_widths_and_hide_when_per_core_temps_e
     let mut graphs = GraphZones::default();
     cpu::cpu_box(&st, &Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w: 94, h: 24 }, false, true, false, &mut hits, &mut graphs);
     assert_eq!(s.clipped, 0);
-    let tri_txt = screen_lines(&s).join("\n");
+    let tri_txt = s.frame_text();
     assert!(tri_txt.contains("E 7% 35°C S 15% 58°C P 1% 82°C"), "expected 3-tier cluster temps even in tight 44-col panel:\n{tri_txt}");
 
     // 3-tier narrow 24-col box falls back to temp-only "E 35°C S 58°C P 82°C" instead of losing temps
@@ -1062,20 +1093,15 @@ fn cpu_cluster_temps_render_cleanly_across_widths_and_hide_when_per_core_temps_e
     let mut graphs = GraphZones::default();
     cpu::cpu_box(&st, &Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w: 24, h: 24 }, true, true, false, &mut hits, &mut graphs);
     assert_eq!(s.clipped, 0);
-    let tri_narrow = screen_lines(&s).join("\n");
+    let tri_narrow = s.frame_text();
     assert!(tri_narrow.contains("E 35°C S 58°C P 82°C"), "expected temp-only 3-tier fallback at 24 cols:\n{tri_narrow}");
 
     // Solo CPU strip keeps Thermal critical visible when narrow width (80 cols) would crowd it out with optional cluster temps
-    let mut crit_series = series.clone();
-    for entry in &mut crit_series {
-        if entry.0 == "thermal" {
-            entry.2 = 3;
-        }
-    }
-    st.dir.set_all(crit_series.iter().map(|&(n, sc, _)| (n, sc)));
-    for (i, &(_, _, v)) in crit_series.iter().enumerate() {
+    st.dir.set_all(series.iter().map(|&(n, sc, _)| (n, sc)));
+    for (i, &(_, _, v)) in series.iter().enumerate() {
         st.dir.vals[i] = v;
     }
+    st.dir.set("thermal", 1, 3);
     s.resize(80, 24);
     s.clear();
     s.clipped = 0;
@@ -1083,61 +1109,59 @@ fn cpu_cluster_temps_render_cleanly_across_widths_and_hide_when_per_core_temps_e
     let mut graphs = GraphZones::default();
     cpu::cpu_box(&st, &Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w: 80, h: 24 }, false, true, true, &mut hits, &mut graphs);
     assert_eq!(s.clipped, 0);
-    let crit_solo = screen_lines(&s).join("\n");
+    let crit_solo = s.frame_text();
     assert!(crit_solo.contains("Thermal critical"), "optional cluster temps must not crowd out Thermal critical:\n{crit_solo}");
+}
 
-    // Registered-but-MISSING t.c.0 does not hide cluster temps; live t.c.1 suppresses them
-    let mut missing_c0 = series.clone();
-    missing_c0.push(("t.c.0", 1, crate::series::MISSING));
-    st.dir.set_all(missing_c0.iter().map(|&(n, sc, _)| (n, sc)));
-    for (i, &(_, _, v)) in missing_c0.iter().enumerate() {
-        st.dir.vals[i] = v;
-    }
+#[test]
+fn cpu_cluster_temps_hide_when_per_core_temps_or_coretemp_off() {
+    let cfg = Config::default();
+    let (mut st, series) = seed_cluster_temp_state(&cfg);
+    let mut s = Screen::default();
+
+    // Registered-but-MISSING t.c.0 does not hide cluster temps
+    st.dir.set("t.c.0", 1, crate::series::MISSING);
     s.resize(120, 60);
     s.clear();
     st.draw(&mut s);
-    let miss_txt = screen_lines(&s).join("\n");
+    let miss_txt = s.frame_text();
     assert!(miss_txt.contains("E 7% 35°C P 1% 82°C"), "MISSING t.c.0 must not suppress cluster temps:\n{miss_txt}");
 
-    let mut live_c1 = series.clone();
-    live_c1.push(("t.c.1", 1, 44));
-    st.dir.set_all(live_c1.iter().map(|&(n, sc, _)| (n, sc)));
-    for (i, &(_, _, v)) in live_c1.iter().enumerate() {
-        st.dir.vals[i] = v;
-    }
+    // Live t.c.1 suppresses cluster temps
+    st.dir.set("t.c.1", 1, 44);
     s.resize(120, 60);
     s.clear();
     st.draw(&mut s);
-    let c1_txt = screen_lines(&s).join("\n");
+    let c1_txt = s.frame_text();
     assert!(!c1_txt.contains("E 7% 35°C"), "live t.c.1 must suppress cluster temps:\n{c1_txt}");
 
-    // When per-core t.c.0 IS present (e.g. Apple Silicon / Linux Zenbook), suppress redundant cluster temps
-    let mut with_core_temps = series.clone();
-    with_core_temps.push(("t.c.0", 1, 44));
-    st.dir.set_all(with_core_temps.iter().map(|&(n, sc, _)| (n, sc)));
-    for (i, &(_, _, v)) in with_core_temps.iter().enumerate() {
+    // Live t.c.0 suppresses redundant cluster temps in both desktop summary and solo strip
+    st.dir.set_all(series.iter().map(|&(n, sc, _)| (n, sc)));
+    for (i, &(_, _, v)) in series.iter().enumerate() {
         st.dir.vals[i] = v;
     }
+    st.dir.set("t.c.0", 1, 44);
     st.tracks.sync(&st.dir.names);
     s.resize(120, 60);
     s.clear();
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let ct_txt = screen_lines(&s).join("\n");
+    let ct_txt = s.frame_text();
     assert!(ct_txt.contains("E 7% P 1% · max E0 9%"), "expected clean summary without cluster temps when t.c.0 exists:\n{ct_txt}");
     assert!(!ct_txt.contains("E 7% 35°C"), "must not clutter summary with cluster temps when t.c.0 exists:\n{ct_txt}");
+
     st.focus_panel = Some(BOX_CPU);
     s.resize(120, 40);
     s.clear();
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let ct_solo = screen_lines(&s).join("\n");
+    let ct_solo = s.frame_text();
     assert!(ct_solo.contains("E-cores 7% · 2.50 GHz"), "solo strip should keep standard format when t.c.0 exists:\n{ct_solo}");
     assert!(!ct_solo.contains("E-cores 7% 2.50 GHz 35°C"), "must not show cluster temps in solo strip when t.c.0 exists:\n{ct_solo}");
 
-    // When show_coretemp = false, hide cluster temps even without t.c.0
+    // When show_coretemp = false, hide cluster temps even without per-core temps
     st.dir.set_all(series.iter().map(|&(n, sc, _)| (n, sc)));
     for (i, &(_, _, v)) in series.iter().enumerate() {
         st.dir.vals[i] = v;
@@ -1151,7 +1175,7 @@ fn cpu_cluster_temps_render_cleanly_across_widths_and_hide_when_per_core_temps_e
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let no_ct = screen_lines(&s).join("\n");
+    let no_ct = s.frame_text();
     assert!(no_ct.contains("E 7% P 1% · max E0 9%"), "expected summary without cluster temps when coretemp=false:\n{no_ct}");
     assert!(!no_ct.contains("E 7% 35°C"), "must hide cluster temps when coretemp=false:\n{no_ct}");
 }
@@ -1171,7 +1195,7 @@ fn compact_sensors_box_shows_drive_raid_text_warnings() {
     let cx = Ctx::DEFAULT;
     crate::tui::panels::sensors_box(&mut st, &cx, &mut s, Rect { x: 0, y: 0, w: 44, h: 5 }, false);
     assert_eq!(s.clipped, 0);
-    let out = screen_lines(&s).join("\n");
+    let out = s.frame_text();
     assert!(out.contains("drives") && out.contains("DEGRADED"), "compact sensors box dropped DEGRADED warning:\n{out}");
 }
 
@@ -1195,172 +1219,104 @@ fn excluded_fs_does_not_leak_sole_disk_as_bare() {
     let cx = Ctx::DEFAULT;
     io::disk_box(&st, &cx, &mut s, Rect { x: 0, y: 0, w: 60, h: 10 }, &mut Hits::default(), &mut GraphZones::default());
     assert_eq!(s.clipped, 0);
-    let out = screen_lines(&s).join("\n");
+    let out = s.frame_text();
     assert!(!out.contains("nvme0n1") && !out.contains("root") && out.contains("no filesystems"), "sole disk leaked as bare entry:\n{out}");
 }
 
-/// Regression suite covering TUI-017, TUI-018, TUI-019, TUI-021, TUI-023,
-/// TUI-067, TUI-068, TUI-070, TUI-076, TUI-079, TUI-082, TUI-084.
+/// TUI-017: single-disk host with no filesystems shows bare disk I/O entry, not "no filesystems".
 #[test]
-fn btop_and_panel_bug_regressions() {
+fn bare_single_disk_without_filesystems_shows_io_entry() {
     let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    st.have_data = true;
+    st.hosts.push(Host::new("local", ""));
+    st.info.set(b"host=raw\nos=linux\ncpu=Test\ncores=2\n");
+    st.dir.set_all([("cpu", 1), ("d.nvme0n1.u", 1), ("d.nvme0n1.r", 1), ("d.nvme0n1.w", 1)].into_iter());
+    st.dir.vals.copy_from_slice(&[10, 25, 1024, 512]);
+    st.tracks.sync(&st.dir.names);
+    let mut s = Screen::default();
+    s.resize(60, 12);
+    s.clipped = 0;
+    io::disk_box(&st, &Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w: 60, h: 10 }, &mut Hits::default(), &mut GraphZones::default());
+    assert_eq!(s.clipped, 0);
+    let out = s.frame_text();
+    assert!(out.contains("nvme0n1") && !out.contains("no filesystems"), "{out}");
+}
 
-    // TUI-017: single-disk host with no filesystems shows bare disk I/O entry, not "no filesystems"
-    {
-        let mut st = State::new(&cfg);
-        st.have_data = true;
-        st.hosts.push(Host::new("local", ""));
-        st.info.set(b"host=raw\nos=linux\ncpu=Test\ncores=2\n");
-        st.dir.set_all([("cpu", 1), ("d.nvme0n1.u", 1), ("d.nvme0n1.r", 1), ("d.nvme0n1.w", 1)].into_iter());
-        st.dir.vals.copy_from_slice(&[10, 25, 1024, 512]);
-        st.tracks.sync(&st.dir.names);
-        let mut s = Screen::default();
-        s.resize(60, 12);
-        s.clipped = 0;
-        let cx = Ctx::DEFAULT;
-        io::disk_box(&st, &cx, &mut s, Rect { x: 0, y: 0, w: 60, h: 10 }, &mut Hits::default(), &mut GraphZones::default());
-        assert_eq!(s.clipped, 0);
-        let out = screen_lines(&s).join("\n");
-        assert!(out.contains("nvme0n1") && !out.contains("no filesystems"), "{out}");
-    }
+/// TUI-018: narrow mode==1 disk rows never clip on long labels.
+#[test]
+fn narrow_disk_rows_never_clip_on_long_labels() {
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    st.have_data = true;
+    st.hosts.push(Host::new("local", ""));
+    st.info.set(b"host=narrow\nos=linux\ncpu=Test\ncores=2\n");
+    st.dir.set_all(
+        [
+            ("fs.verylonglabel.size", 1),
+            ("fs.verylonglabel.used", 1),
+            ("fs.secondlabel.size", 1),
+            ("fs.secondlabel.used", 1),
+            ("fs.thirdlabel.size", 1),
+            ("fs.thirdlabel.used", 1),
+            ("fs.fourthlabel.size", 1),
+            ("fs.fourthlabel.used", 1),
+        ]
+        .into_iter(),
+    );
+    st.dir.vals.copy_from_slice(&[1000, 50, 1000, 50, 1000, 50, 1000, 50]);
+    let mut s = Screen::default();
+    s.resize(16, 7);
+    s.clipped = 0;
+    let cx = Ctx { bare: true, ..Ctx::DEFAULT };
+    io::disk_box(&st, &cx, &mut s, Rect { x: 0, y: 0, w: 16, h: 6 }, &mut Hits::default(), &mut GraphZones::default());
+    assert_eq!(s.clipped, 0, "narrow disk mode==1 clipped:\n{}", s.frame_text());
+}
 
-    // TUI-018: narrow mode==1 disk rows never clip on long labels
-    {
-        let mut st = State::new(&cfg);
-        st.have_data = true;
-        st.hosts.push(Host::new("local", ""));
-        st.info.set(b"host=narrow\nos=linux\ncpu=Test\ncores=2\n");
-        st.dir.set_all(
-            [
-                ("fs.verylonglabel.size", 1),
-                ("fs.verylonglabel.used", 1),
-                ("fs.secondlabel.size", 1),
-                ("fs.secondlabel.used", 1),
-                ("fs.thirdlabel.size", 1),
-                ("fs.thirdlabel.used", 1),
-                ("fs.fourthlabel.size", 1),
-                ("fs.fourthlabel.used", 1),
-            ]
-            .into_iter(),
-        );
-        st.dir.vals.copy_from_slice(&[1000, 50, 1000, 50, 1000, 50, 1000, 50]);
-        let mut s = Screen::default();
-        s.resize(16, 7);
-        s.clipped = 0;
-        let cx = Ctx { bare: true, ..Ctx::DEFAULT };
-        io::disk_box(&st, &cx, &mut s, Rect { x: 0, y: 0, w: 16, h: 6 }, &mut Hits::default(), &mut GraphZones::default());
-        assert_eq!(s.clipped, 0, "narrow disk mode==1 clipped:\n{}", screen_lines(&s).join("\n"));
-    }
+/// TUI-019: `psi.mem` without `psi.io` does not fabricate "io 0%".
+#[test]
+fn psi_mem_without_psi_io_does_not_fabricate_zero_io() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    with_series(&mut st, &[("psi.mem", 12.0, 1)]);
+    let mut s = Screen::default();
+    s.resize(80, 14);
+    mem::mem_box(&st, &Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w: 80, h: 14 }, &mut Hits::default(), &mut GraphZones::default());
+    let out = s.frame_text();
+    assert!(out.contains("memory pressure 12% stalled") && !out.contains("io 0%"), "{out}");
+}
 
-    // TUI-019: psi.mem without psi.io does not fabricate "io 0%"
-    {
-        let mut st = fake_state(&cfg, false);
-        with_series(&mut st, &[("psi.mem", 12.0, 1)]);
-        let mut s = Screen::default();
-        s.resize(80, 14);
-        let cx = Ctx::DEFAULT;
-        mem::mem_box(&st, &cx, &mut s, Rect { x: 0, y: 0, w: 80, h: 14 }, &mut Hits::default(), &mut GraphZones::default());
-        let out = screen_lines(&s).join("\n");
-        assert!(out.contains("memory pressure 12% stalled") && !out.contains("io 0%"), "{out}");
-    }
+/// TUI-021: Windows `mem_split` plots Compressed (`mem.comp`) instead of empty Zram.
+#[test]
+fn windows_mem_split_plots_compressed_instead_of_zram() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.info.set(b"host=win\nos=windows\ncpu=Test\ncores=4\n");
+    st.mem_split = true;
+    with_series(&mut st, &[("mem.comp", 512.0, 1)]);
+    let mut s = Screen::default();
+    s.resize(80, 20);
+    mem::mem_box(&st, &Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w: 80, h: 20 }, &mut Hits::default(), &mut GraphZones::default());
+    let out = s.frame_text();
+    assert!(out.contains("Compressed:") && !out.contains("Zram:"), "{out}");
+}
 
-    // TUI-021: Windows mem_split plots Compressed (mem.comp) instead of empty Zram
-    {
-        let mut st = fake_state(&cfg, false);
-        st.info.set(b"host=win\nos=windows\ncpu=Test\ncores=4\n");
-        st.mem_split = true;
-        with_series(&mut st, &[("mem.comp", 512.0, 1)]);
-        let mut s = Screen::default();
-        s.resize(80, 20);
-        let cx = Ctx::DEFAULT;
-        mem::mem_box(&st, &cx, &mut s, Rect { x: 0, y: 0, w: 80, h: 20 }, &mut Hits::default(), &mut GraphZones::default());
-        let out = screen_lines(&s).join("\n");
-        assert!(out.contains("Compressed:") && !out.contains("Zram:"), "{out}");
-    }
-
-    // TUI-023: zero power total / zero power limit never renders NaN%
-    {
-        let mut st = State::new(&cfg);
-        st.have_data = true;
-        st.hosts.push(Host::new("local", ""));
-        st.info.set(b"host=zero\nos=linux\ncpu=Test\ncores=2\ngpu.g0=RTX\n");
-        st.dir.set_all([("p.pkg", 10), ("g0.pw", 10), ("g0.pl", 10)].into_iter());
-        st.dir.vals.copy_from_slice(&[0, 0, 0]);
-        let mut s = Screen::default();
-        s.resize(60, 10);
-        s.clipped = 0;
-        let cx = Ctx::DEFAULT;
-        let pw = st.power(&|n| st.dir.get(n));
-        power_box(&st, &cx, &mut s, Rect { x: 0, y: 0, w: 60, h: 10 }, &pw, &mut Hits::default(), &mut GraphZones::default());
-        assert_eq!(s.clipped, 0);
-        let out = screen_lines(&s).join("\n");
-        assert!(!out.contains("NaN") && !out.contains("inf"), "power_box rendered NaN/inf:\n{out}");
-    }
-
-    // TUI-067: p.cpu chip-power branch includes ANE in parts
-    {
-        let mut info = crate::tui::Info::default();
-        info.set(b"os=macos\n");
-        let pw = crate::tui::power_of(&info, &|n| match n {
-            "p.cpu" => Some(5.0),
-            "p.gpu" => Some(2.0),
-            "p.ane" => Some(1.5),
-            _ => None,
-        });
-        assert_eq!(pw.total, Some(8.5));
-        assert!(pw.parts.iter().any(|p| p.label == "ANE" && p.w == Some(1.5)));
-    }
-
-    // TUI-068: State::graph_names has no duplicates
-    {
-        let st = fake_state(&cfg, false);
-        let names = st.graph_names();
-        let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
-        assert_eq!(names.len(), unique.len(), "duplicate graph_names: {names:?}");
-    }
-
-    // TUI-070: cost_line clamps psu_efficiency=0 instead of producing inf/NaN
-    {
-        let mut st = fake_state(&cfg, false);
-        st.info.set(b"host=x\nprice_per_kwh=0.25\npsu_efficiency=0\nbaseline_watts=30\n");
-        let pw = crate::tui::power_of(&st.info, &|n| if n == "p.pkg" { Some(50.0) } else { None });
-        let line = st.cost_line(&pw).expect("cost_line");
-        assert!(!line.contains("inf") && !line.contains("NaN"), "{line}");
-    }
-
-    // TUI-082: wide CJK characters in process filter edit fit inside narrow box without vanishing
-    {
-        let mut st = fake_state(&cfg, false);
-        st.pv.filter_edit = true;
-        st.pv.filter = "日本語テスト".into();
-        let mut s = Screen::default();
-        s.resize(24, 12);
-        s.clipped = 0;
-        let cx = Ctx::DEFAULT;
-        crate::tui::panels::proc_box(&mut st, &cx, &mut s, Rect { x: 0, y: 0, w: 24, h: 12 }, false);
-        assert_eq!(s.clipped, 0);
-        let top_row = screen_lines(&s)[0].clone();
-        assert!(top_row.contains("/…") && top_row.contains('_'), "CJK filter badge vanished:\n{top_row}");
-    }
-
-    // TUI-084: opening proc detail pane clamps scroll using the shrunk table height on the same frame
-    {
-        let mut st = fake_state(&cfg, false);
-        let mut payload = String::from("sort=cpu\nkeys=cpu,mem\n\n");
-        for i in 1..=20 {
-            let _ = writeln!(payload, "{i}\tu\t{:.1}\t1000\t0\t0\t-\t-\t1\tproc{i}\tproc{i}", 21.0 - i as f64);
-        }
-        st.pv.on_procs(payload.as_bytes());
-        st.pv.visible = 15; // stale previous-frame visible count before detail pane opens
-        st.pv.scroll = 0;
-        st.pv.selected_pid = Some(13); // row index 12 (visible when visible=15, off-screen once detail shrinks table)
-        st.pv.detail = true;
-        let mut s = Screen::default();
-        s.resize(80, 17);
-        s.clipped = 0;
-        let cx = Ctx::DEFAULT;
-        crate::tui::panels::proc_box(&mut st, &cx, &mut s, Rect { x: 0, y: 0, w: 80, h: 17 }, false);
-        assert_eq!(s.clipped, 0);
-        assert!(st.pv.scroll + st.pv.visible > 12, "selected row 12 off-screen: scroll={} visible={}", st.pv.scroll, st.pv.visible);
-    }
+/// TUI-023: zero power total / zero GPU power limit never renders `NaN%`, `inf`, or `of 0W`.
+#[test]
+fn zero_power_total_and_zero_gpu_limit_render_cleanly() {
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    st.have_data = true;
+    st.hosts.push(Host::new("local", ""));
+    st.info.set(b"host=zero\nos=linux\ncpu=Test\ncores=2\ngpu.g0=RTX\n");
+    st.dir.set_all([("p.pkg", 10), ("g0.pw", 10), ("g0.pl", 10)].into_iter());
+    st.dir.vals.copy_from_slice(&[0, 0, 0]);
+    let mut s = Screen::default();
+    s.resize(60, 10);
+    s.clipped = 0;
+    let pw = st.power(&|n| st.dir.get(n));
+    power_box(&st, &Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w: 60, h: 10 }, &pw, &mut Hits::default(), &mut GraphZones::default());
+    assert_eq!(s.clipped, 0);
+    let out = s.frame_text();
+    assert!(!out.contains("NaN") && !out.contains("inf") && !out.contains("of 0W"), "power_box rendered bogus zero limit/ratio:\n{out}");
 }

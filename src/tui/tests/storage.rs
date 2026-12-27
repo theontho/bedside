@@ -130,8 +130,8 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     s.clear();
     st.draw(&mut s);
     // raw's 30 d by hand (90M) under ★auto: it keeps them, the others share the rest
-    assert!(screen_has(&s, "disk limit ‹ 256M ★auto ›") && screen_has(&s, "★ 512M recommended"), "{}", frame_text(&s));
-    assert!(screen_has(&s, "30 days") && screen_has(&s, "90 MiB") && screen_has(&s, " set "), "raw: 3 MiB a day, 30 d by hand\n{}", frame_text(&s));
+    assert!(screen_has(&s, "disk limit ‹ 256M ★auto ›") && screen_has(&s, "★ 512M recommended"), "{}", s.frame_text());
+    assert!(screen_has(&s, "30 days") && screen_has(&s, "90 MiB") && screen_has(&s, " set "), "raw: 3 MiB a day, 30 d by hand\n{}", s.frame_text());
     assert!(st.hits.has(Act::StorageNotch(0)) && st.hits.has(Act::StorageNotch(NO_LIMIT)) && st.hits.has(Act::StorageRow(1)));
     // ← from auto (256M) is 128M, every row halved; a tap on a notch picks it
     let before = st.storage.plan().unwrap().rows.map(|r| r.proj);
@@ -142,7 +142,7 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     assert!(st.act(Act::StorageNotch(3)));
     s.clear();
     st.draw(&mut s);
-    assert!(screen_has(&s, "disk limit ‹ 64M ›") && screen_has(&s, "unsaved"), "{}", frame_text(&s));
+    assert!(screen_has(&s, "disk limit ‹ 64M ›") && screen_has(&s, "unsaved"), "{}", s.frame_text());
     // a drag along the slider from the first notch to the 1G one
     let at = |st: &State, a: Act| st.hits.items.iter().find(|h| h.act == a).map(|h| (h.x + h.w / 2 + 1, h.y + 1)).unwrap();
     let (x0, y0) = at(&st, Act::StorageNotch(0));
@@ -158,7 +158,7 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     assert_eq!(p.total, Some(((sum / (1 << 20) as f64).ceil() as u64) << 20));
     s.clear();
     st.draw(&mut s);
-    assert!(screen_has(&s, "(set by every minute ") && screen_has(&s, "unsaved"), "{}", frame_text(&s));
+    assert!(screen_has(&s, "(set by every minute ") && screen_has(&s, "unsaved"), "{}", s.frame_text());
     // Enter: the summary; Esc goes back to editing, q would discard it all
     assert!(st.on_keys(b"\r") && st.storage.confirm);
     s.clear();
@@ -166,7 +166,7 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     assert!(
         screen_has(&s, "apply to gpu-box:") && screen_has(&s, "disk limit: 256M ★auto → ") && screen_has(&s, "every minute: "),
         "summary\n{}",
-        frame_text(&s)
+        s.frame_text()
     );
     assert!(st.hits.has(Act::Key(b'y')));
     assert!(st.on_esc() && !st.storage.confirm && st.overlay == Overlay::Storage);
@@ -253,7 +253,7 @@ fn storage_page_opens_on_auto_and_the_limit_scales_the_rows() {
     let mut s = Screen::default();
     s.resize(100, 18);
     st.draw(&mut s);
-    let default = frame_text(&s);
+    let default = s.frame_text();
     assert!(screen_has(&s, "disk limit ‹ 256M ★auto ›") && screen_has(&s, "auto caps at 256M (512M recommended for "), "{default}");
     assert!(screen_has(&s, "7 days") && screen_has(&s, "a limit, not reserved") && screen_has(&s, "goes back"), "{default}");
     assert_eq!(st.storage.choice.unwrap().total, Total::Auto);
@@ -263,12 +263,12 @@ fn storage_page_opens_on_auto_and_the_limit_scales_the_rows() {
     assert!(st.act(Act::StorageNotch(10)));
     s.clear();
     st.draw(&mut s);
-    let eight = frame_text(&s);
+    let eight = s.frame_text();
     assert!(screen_has(&s, "1 year") && screen_has(&s, "50 years") && screen_has(&s, "every row at its ceiling"), "{eight}");
     assert!(st.on_keys(b"\r"));
     s.clear();
     st.draw(&mut s);
-    let review = frame_text(&s);
+    let review = s.frame_text();
     assert!(screen_has(&s, "goes back 7 days → 1 year;"), "{review}");
     // back, then a on the limit: ★auto again
     assert!(st.on_esc() && st.on_keys(b"a"));

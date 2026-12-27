@@ -164,6 +164,10 @@ pub(crate) fn in_home(p: &str) -> bool {
 
 /// Where the first path in a home directory starts in `word`.
 fn path_start(word: &str) -> Option<usize> {
+    path_start_with_home(word, home())
+}
+
+fn path_start_with_home(word: &str, home: Option<&str>) -> Option<usize> {
     let mut best: Option<usize> = None;
     let mut see = |i: usize| best = Some(best.map_or(i, |b| b.min(i)));
     for m in HOME_MARKS {
@@ -173,7 +177,7 @@ fn path_start(word: &str) -> Option<usize> {
             see(if drive { i - 1 } else { i });
         }
     }
-    if let Some(h) = home()
+    if let Some(h) = home
         && !h.is_empty()
     {
         let step = h.chars().next().map_or(1, char::len_utf8);
@@ -268,12 +272,12 @@ mod tests {
         }
         assert!(a.scrub(2, ":\\Users\\zq").starts_with("path "));
         assert!(in_home("/root/x") && in_home("/root") && !in_home("/rootfs") && !in_home("/usr/home"));
-        // TUI-001: a non-boundary $HOME prefix earlier in the string must not skip a later $HOME path
-        if let Some(h) = home() {
-            let sample = format!("prefix {h}2: {h}/secret-file");
-            let scrubbed = a.scrub(1, &sample);
-            assert!(!scrubbed.contains("secret-file"), "failed to scrub later $HOME path: {scrubbed}");
-        }
+        // TUI-001: a non-boundary custom $HOME prefix earlier in the string must not skip a later $HOME path
+        // (uses a non-HOME_MARKS prefix so the $HOME loop is exercised unconditionally on all OSes).
+        let sample = "prefix /srv/alice2: /srv/alice/secret-file";
+        assert_eq!(path_start_with_home(sample, Some("/srv/alice")), sample.find("/srv/alice/secret-file"));
+        assert_eq!(path_start_with_home("prefix /srv/alice2: ok", Some("/srv/alice")), None);
+        assert_eq!(path_start_with_home("prefix /srv/alice", Some("/srv/alice")), Some(7));
         // cgroups / units: verbatim at 0, stable "group N" at 1 and 2
         assert_eq!(a.cgroup(0, "docker:a1b2c3d4e5f6"), "docker:a1b2c3d4e5f6");
         assert_eq!(a.cgroup(1, "docker:a1b2c3d4e5f6"), "group 1");

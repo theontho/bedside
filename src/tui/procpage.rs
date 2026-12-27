@@ -732,8 +732,8 @@ mod tests {
     /// Linux's files, from a made-up /proc.
     #[test]
     fn reads_a_made_up_proc() {
-        let root = std::env::temp_dir().join(format!("bedside-procpage-{}", std::process::id()));
-        let p = root.join("42");
+        let dir = crate::store::TmpDir::new("procpage");
+        let p = dir.0.join("42");
         std::fs::create_dir_all(p.join("task/43")).unwrap();
         std::fs::create_dir_all(p.join("task/42")).unwrap();
         std::fs::create_dir_all(p.join("fd")).unwrap();
@@ -745,7 +745,7 @@ mod tests {
         for (fd, to) in [("10", "/var/log/x"), ("3", "socket:[99]")] {
             std::os::unix::fs::symlink(to, p.join("fd").join(fd)).unwrap();
         }
-        let r = root.to_str().unwrap();
+        let r = dir.0.to_str().unwrap();
         // SAFETY: geteuid cannot fail.
         let me = unsafe { libc::geteuid() };
         assert_eq!(linux::own_start_at(r, 42, me), Ok(777));
@@ -755,7 +755,6 @@ mod tests {
         assert_eq!(t, ["      42  sleeping       0:02.00  srv", "      43  sleeping       0:02.00  wor) ker"]);
         assert_eq!(linux::files_at(r, 42).unwrap(), ["   3  socket:[99]", "  10  /var/log/x"]);
         assert_eq!(linux::env_at(r, 42).unwrap(), ["A=1", "B=2"]);
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 

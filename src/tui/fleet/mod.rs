@@ -884,12 +884,12 @@ pub(crate) mod tests {
         let mut s = Screen::default();
         s.resize(120, 40);
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let all: String = (0..40).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let all = s.frame_text();
         assert!(all.contains("┘Ryzen 5 5600X 6-Core · RTX 3090└"), "{all}");
         assert!(all.contains("┘Ryzen 3 PRO 5350GE└"), "no GPU: the CPU alone: {all}");
         s.clear();
         draw(&mut f, &Ctx { privacy: 2, ..Ctx::DEFAULT }, &mut s, "", None, None, None);
-        let all: String = (0..40).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let all = s.frame_text();
         assert!(!all.contains("RTX") && !all.contains("Ryzen"), "{all}");
         // the label: GPUs without vendor words, the CPU's alone when tight
         let mut info = Info::default();
@@ -943,8 +943,7 @@ pub(crate) mod tests {
         let mut s = Screen::default();
         s.resize(100, 20);
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let text: Vec<String> = (0..20).map(|y| screen_line(&s, y)).collect();
-        let all = text.join("\n");
+        let all = s.frame_text();
         // 10m stays "10m" for the next 59 seconds (2m would turn into "121s"
         // after one second of a slow runner, #196)
         assert!(all.contains("collector copy · pulled 10m ago"), "{all}");
@@ -956,7 +955,7 @@ pub(crate) mod tests {
         f.period_on = true;
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let all: String = (0..20).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let all = s.frame_text();
         assert!(all.contains("nas (copy)"), "{all}");
         let e = f.hosts[0].energy.expect("energy from the copy");
         assert!(e.covered_s > 0.0 && (e.wh * 3600.0 / e.covered_s - 120.0).abs() < 0.01, "{e:?}");
@@ -1060,12 +1059,17 @@ pub(crate) mod tests {
         let h = &mut f.hosts[0];
         let names = ["cpu", "n.rx", "n.tx", "d.u", "g0.u", "fs.size", "n.rxtot"];
         h.dir.set_all(names.iter().map(|&n| (n, 1)));
+        h.dir.vals = vec![25, 100, 50, 10, 15, 1000, 500];
         h.info.set(b"host=x\nif.=ether\ngpu.=x\nboot=-1e300\n");
         let mut s = Screen::default();
         for (w, ht) in [(120, 40), (50, 20), (23, 9)] {
             s.resize(w, ht);
             s.clear();
+            s.clipped = 0;
             draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+            assert_eq!(s.clipped, 0, "clipped at {w}x{ht}");
+            let txt = s.frame_text();
+            assert!(txt.contains("¹x") && txt.contains("25%"), "expected host card at {w}x{ht}:\n{txt}");
         }
     }
 
@@ -1232,10 +1236,6 @@ pub(crate) mod tests {
         assert!(f.hosts[1].dup);
     }
 
-    pub(crate) fn screen_line(s: &Screen, y: usize) -> String {
-        s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect()
-    }
-
     #[test]
     fn fleet_scroll_math_every_host_reachable_cards_never_squeezed() {
         let sizes = [(40, 80), (80, 24), (120, 40), (200, 60), (50, 100), (60, 40), (100, 10), (30, 5)];
@@ -1312,8 +1312,8 @@ pub(crate) mod tests {
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert!(!f.table_on, "mobile Auto should stay in scrolling Cards mode");
         assert!(f.grid.scrolls());
-        let all: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
-        let foot = screen_line(&s, s.h - 1);
+        let all = s.frame_text();
+        let foot = s.row_text(s.h - 1);
         assert!(foot.contains("▼ 1 more"), "{foot}");
         assert!(all.matches("▲ cpu").count() == 3 && all.matches("gpu ▼").count() == 3, "{all}");
         assert!(all.contains("node-0") && all.contains("node-2") && !all.contains("node-3"), "{all}");
@@ -1322,8 +1322,8 @@ pub(crate) mod tests {
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert_eq!(f.scroll, 1);
-        let foot = screen_line(&s, s.h - 1);
-        let all: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let foot = s.row_text(s.h - 1);
+        let all = s.frame_text();
         assert!(foot.contains("▲ 1 more"), "{foot}");
         assert!(all.contains("node-3") && !all.contains("node-0"), "{all}");
     }
@@ -1350,7 +1350,7 @@ pub(crate) mod tests {
                     draw(&mut f, &Ctx::DEFAULT, &mut s, "", Some(&mut hits), None, None);
                     assert_eq!(s.clipped, 0);
                     let g = f.grid;
-                    let foot = screen_line(&s, s.h - 1);
+                    let foot = s.row_text(s.h - 1);
                     // no misleading UI: a count only when it scrolls somewhere
                     assert_eq!(g.above() > 0, foot.contains('▲'), "{foot}");
                     assert_eq!(g.below(n) > 0, foot.contains('▼'), "{foot}");
@@ -1387,7 +1387,7 @@ pub(crate) mod tests {
         s.resize(200, 60);
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(screen_line(&s, s.h - 1).contains("+4 not shown"));
+        assert!(s.row_text(s.h - 1).contains("+4 not shown"));
     }
 
     /// The fleet's cards and table: at privacy 1 and 2 no host name or
@@ -1413,7 +1413,7 @@ pub(crate) mod tests {
                 f.sub = Sub::Cards;
                 f.layout = layout;
                 draw(&mut f, &cx, &mut s, "", None, None, None);
-                frames.push((what, (0..s.h).map(|y| screen_line(&s, y) + "\n").collect::<String>()));
+                frames.push((what, s.frame_text()));
             }
             // the cards name each host's busiest program
             assert!(frames[0].1.contains("top "), "{}", frames[0].1);
@@ -1433,19 +1433,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// TUI-038, TUI-046, TUI-050: Fleet cards honor temp_scale (°F), fleet period grand total
-    /// propagates `watts_est`, and narrow copy_shown multi-boot cells suppress the group badge.
+    /// TUI-038: Fleet cards honor Fahrenheit `temp_scale` (65°C == 149°F).
     #[test]
-    fn fleet_card_temp_scale_period_total_est_and_copy_badge() {
-        // TUI-038: Fahrenheit temp_scale on Fleet cards (65°C == 149°F)
+    fn fleet_card_honors_fahrenheit_temp_scale() {
         let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1")]));
         fake_host(&mut f, 0, b'g');
-        let h0 = &mut f.hosts[0];
-        let idx = h0.dir.names.len();
-        h0.dir.names.push("t.cpu".into());
-        h0.dir.scales.push(1);
-        h0.dir.vals.push(65);
-        h0.dir.map.insert("t.cpu".into(), idx);
+        f.hosts[0].dir.set("t.cpu", 1, 65);
         let opts = crate::tui::btheme::Opts { temp_scale: crate::tui::btheme::TempScale::Fahrenheit, ..crate::tui::btheme::Opts::default() };
         let anon = crate::tui::anon::Anon::new();
         let cx = Ctx::new(&crate::tui::btheme::DEFAULT_THEME, &opts, 0, &anon);
@@ -1453,35 +1446,8 @@ pub(crate) mod tests {
         s.resize(80, 20);
         f.layout = table::Layout::Cards;
         draw(&mut f, &cx, &mut s, "", None, None, None);
-        let txt: String = (0..s.h).map(|y| screen_line(&s, y) + "\n").collect();
+        let txt = s.frame_text();
         assert!(txt.contains("149°F") && !txt.contains("65°C"), "Fleet card must honor Fahrenheit temp_scale:\n{txt}");
-
-        // TUI-046: fleet_period_total propagates watts_est when any host is estimated
-        let fl_est = Fleet::new(&hosts(&[("a", "127.0.0.1:1"), ("b", "127.0.0.1:2")]));
-        let rows = vec![
-            (0, period::PRow { kwh: Some(0.1), watts: Some(100.0), watts_est: true, gpu_only: false, cost: Some(0.02), cur: "$".into(), hours: Some(1.0) }),
-            (1, period::PRow { kwh: Some(0.1), watts: Some(100.0), watts_est: false, gpu_only: false, cost: Some(0.02), cur: "$".into(), hours: Some(1.0) }),
-        ];
-        let (tot, n_host, one_cur) = period::fleet_period_total(&fl_est, &rows);
-        assert_eq!(n_host, 2);
-        assert!(one_cur);
-        assert!(tot.watts_est, "fleet_period_total must propagate watts_est when any host is estimated");
-
-        // TUI-050: narrow copy_shown multi-boot cell must not fall through to render `[ws]` badge
-        let mut hs = hosts(&[("lin-ws", "127.0.0.1:1"), ("win-ws", "127.0.0.1:2")]);
-        hs[0].machine = "ws".into();
-        hs[1].machine = "ws".into();
-        let mut fc = Fleet::new(&hs);
-        fc.hosts[0].state = HostState::Down;
-        fc.hosts[0].copy = Some(Box::new(CopyView { pulled: 100, until: 100, period: 0 }));
-        assert!(fc.hosts[0].copy_shown());
-        let meta = group_meta(&fc, &[0, 1])[0];
-        let mut cs = Screen::default();
-        cs.resize(30, 2);
-        // cw = 13: "▸ ┌ lin-ws" takes 10 cols, leaving 3 cols (< 7 for " (copy)", >= 4 for " [ws]"? Try cw = 15: 5 cols left, fits " [ws]"!)
-        table::host_cell(&Ctx::DEFAULT, &mut cs, 0, 15, &fc.hosts[0], false, false, meta, true);
-        let row_txt = screen_line(&cs, 0);
-        assert!(!row_txt.contains("[ws]"), "narrow copy_shown row fell through to multi-boot badge: {row_txt:?}");
     }
 
     #[test]
@@ -1625,7 +1591,7 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(0), col: col0 }), None);
         assert_eq!(s.clipped, 0);
-        let all: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let all = s.frame_text();
         assert!(all.contains("┆ ") && all.contains("CPU 41%") && all.contains("GPU 18%"), "host 0 hover readout:\n{all}");
         // Verify crosshair intersection `┼` appears on the mirrored divider row at exact column x.
         let cx_x = card0.x + col0;
@@ -1640,7 +1606,7 @@ pub(crate) mod tests {
         let t_before = sys::now();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(1), col: col1 }), None);
         let t_after = sys::now();
-        let all1: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let all1 = s.frame_text();
         let age_ok = (t_before..=t_after).any(|t| {
             let age_ms = ((t - host1_last_t).max(0) as u64).saturating_mul(1000);
             all1.contains(&format!("-{}", crate::tui::live_span_str(age_ms)))
@@ -1653,7 +1619,7 @@ pub(crate) mod tests {
         let t_before = sys::now();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(1), col: col1_back }), None);
         let t_after = sys::now();
-        let all1_back: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let all1_back = s.frame_text();
         let back_age_ok = (t_before..=t_after).any(|t| {
             let age_ms = ((t - host1_last_t).max(0) as u64).saturating_add(20).saturating_mul(1000);
             all1_back.contains(&format!("-{}", crate::tui::live_span_str(age_ms)))
@@ -1670,7 +1636,7 @@ pub(crate) mod tests {
             s.clipped = 0;
             draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind, col: w - 1 }), None);
             assert_eq!(s.clipped, 0);
-            let txt: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+            let txt = s.frame_text();
             assert!(txt.contains("┆ ") && txt.contains(expect), "sparkline {kind:?} expected {expect}:\n{txt}");
         }
 
@@ -1679,7 +1645,7 @@ pub(crate) mod tests {
         let tty_cx = Ctx { o: &tty_o, ..Ctx::DEFAULT };
         s.clear();
         draw(&mut f, &tty_cx, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(0), col: col0 }), None);
-        let tty_txt: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let tty_txt = s.frame_text();
         let has_plus = (card0.y..card0.y + card0.h).any(|y| s.back[y * s.w + cx_x].ch == '+');
         assert!(tty_txt.contains("| ") && has_plus, "expected ASCII TTY crosshair/readout:\n{tty_txt}");
 
@@ -1726,7 +1692,7 @@ pub(crate) mod tests {
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(1), col: copy_z.w - 1 }), None);
         let t_after = sys::now();
         assert_eq!(s.clipped, 0);
-        let copy_txt: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let copy_txt = s.frame_text();
         let copy_age_ok = (t_before..=t_after).any(|t| {
             let age_ms = ((t - until).max(0) as u64).saturating_mul(1000);
             copy_txt.contains(&format!("-{}", crate::tui::live_span_str(age_ms)))
@@ -1738,7 +1704,7 @@ pub(crate) mod tests {
         let t_before = sys::now();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(1), col: copy_z.w - 2 }), None);
         let t_after = sys::now();
-        let copy_back: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let copy_back = s.frame_text();
         let copy_back_ok = (t_before..=t_after).any(|t| {
             let age_ms = ((t - until).max(0) as u64).saturating_add(120).saturating_mul(1000);
             copy_back.contains(&format!("-{}", crate::tui::live_span_str(age_ms)))
@@ -1762,7 +1728,7 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetTableCpu(0), col: tz0.w - 1 }), None);
         assert_eq!(s.clipped, 0);
-        let row0 = screen_line(&s, 0);
+        let row0 = s.row_text(0);
         assert!(row0.contains("┆ ") && row0.contains("gpu-box") && row0.contains("CPU 52%"), "table header hover:\n{row0}");
 
         // Privacy mode 1 masks hostname to "host 1" and never leaks "gpu-box".
@@ -1770,7 +1736,7 @@ pub(crate) mod tests {
         let priv_cx = Ctx { privacy: 1, anon: &anon, ..Ctx::DEFAULT };
         s.clear();
         draw(&mut f, &priv_cx, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetTableCpu(0), col: tz0.w - 1 }), None);
-        let priv_row0 = screen_line(&s, 0);
+        let priv_row0 = s.row_text(0);
         assert!(priv_row0.contains("host 1") && !priv_row0.contains("gpu-box") && priv_row0.contains("CPU 52%"), "privacy table hover:\n{priv_row0}");
     }
 
@@ -1792,7 +1758,7 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
-        let row0 = screen_line(&s, 0);
+        let row0 = s.row_text(0);
         assert!(row0.contains("┐live 2m36s┌"), "1s Linux card top border:\n{row0}");
         assert!(row0.contains("┐live 5m12s┌"), "2s macOS card top border:\n{row0}");
 
@@ -1802,7 +1768,7 @@ pub(crate) mod tests {
             let sym_cx = Ctx { o: &sym_o, ..Ctx::DEFAULT };
             s.clear();
             draw(&mut f, &sym_cx, &mut s, "", None, None, None);
-            let sym_row0 = screen_line(&s, 0);
+            let sym_row0 = s.row_text(0);
             assert!(sym_row0.contains("┐live 1m18s┌") && sym_row0.contains("┐live 2m36s┌"), "{sym:?}:\n{sym_row0}");
         }
 
@@ -1812,7 +1778,7 @@ pub(crate) mod tests {
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         // 78 * 2 * 1500ms = 234_000ms = 3m54s
-        assert!(screen_line(&s, 0).contains("┐live 3m54s┌"), "interval=1.5:\n{}", screen_line(&s, 0));
+        assert!(s.row_text(0).contains("┐live 3m54s┌"), "interval=1.5:\n{}", s.row_text(0));
 
         // Long 64-char runner hostname on an 80-col card truncates cleanly without pushing out `live <span...>`.
         f.hosts[0].info.set(b"host=iad20-gt1025-9be11136-700f-4ccc-b026-b10ca59adf63-4AE6CBB3954D\ninterval=1\n");
@@ -1821,7 +1787,7 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
-        let long_row0 = screen_line(&s, 0);
+        let long_row0 = s.row_text(0);
         assert!(long_row0.contains("┐live 2m36s┌") && long_row0.contains("iad20-gt1025-"), "long hostname:\n{long_row0}");
 
         // Resizing down to narrow mobile stacked cards (44x30 -> bw=44, in_w=42) updates span immediately.
@@ -1831,7 +1797,7 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
-        let narrow_all: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let narrow_all = s.frame_text();
         assert!(narrow_all.contains("┐live 1m24s┌"), "44w 1s card (84s):\n{narrow_all}");
         assert!(narrow_all.contains("┐live 2m48s┌"), "44w 2s card (168s):\n{narrow_all}");
 
@@ -1839,7 +1805,7 @@ pub(crate) mod tests {
         s.resize(160, 30);
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(screen_line(&s, 0).contains("┐live 2m36s┌"));
+        assert!(s.row_text(0).contains("┐live 2m36s┌"));
 
         // Single short card (CARD_MIN = 5, 80x5, in_w=78, in_h=3): no main graph, CPU sparkline has width 21 -> 42s.
         let mut f1 = Fleet::new(&hosts(&[("linux-box", "127.0.0.1:1")]));
@@ -1854,7 +1820,7 @@ pub(crate) mod tests {
         assert_eq!(s.clipped, 0);
         let sp = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetCpuSpark(0)).expect("short card sparkline");
         let want = format!("┐live {}┌", crate::tui::live_span_str((sp.w * 2) as u64 * 1000));
-        assert!(screen_line(&s, 0).contains(&want), "short card expected {want}:\n{}", screen_line(&s, 0));
+        assert!(s.row_text(0).contains(&want), "short card expected {want}:\n{}", s.row_text(0));
 
         // Short AND narrow card (30x5, in_w=28, in_h=3): no graph or sparkline -> plain "live" status, no bogus span.
         s.resize(30, 5);
@@ -1862,7 +1828,7 @@ pub(crate) mod tests {
         let mut gz2 = GraphZones::default();
         draw(&mut f1, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut gz2));
         assert!(gz2.items.is_empty());
-        assert!(screen_line(&s, 0).contains("┐live┌"), "{}", screen_line(&s, 0));
+        assert!(s.row_text(0).contains("┐live┌"), "{}", s.row_text(0));
     }
 
     #[test]
@@ -1871,6 +1837,8 @@ pub(crate) mod tests {
         let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1")]));
         f.layout = table::Layout::Cards;
         seed_hover_host(&mut f, 0, b'g', 1, now, 41.0, 18.0);
+        f.hosts[0].dir.set("p.pkg", 1, 57);
+        f.hosts[0].dir.set("g0.pw", 1, 73);
         f.hosts[0].info.set(b"host=gpu-box\ncpu=Ryzen 5 5600X\ngpu.g0=RTX 3090\ninterval=2\n");
         f.hosts[0].interval_s = 2;
 
@@ -1884,8 +1852,8 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(0), col: card0.w - 1 }), None);
         assert_eq!(s.clipped, 0);
-        let top = screen_line(&s, 0);
-        let bot = screen_line(&s, s.h - 2); // row s.h-1 is footer
+        let top = s.row_text(0);
+        let bot = s.row_text(s.h - 2); // row s.h-1 is footer
         assert!(top.contains("┐live 6m32s┌"), "live span preserved during hover:\n{top}");
         assert!(bot.contains("┆ ") && bot.contains("CPU 41%") && bot.contains("GPU 18%"), "hover readout:\n{bot}");
 
@@ -1896,7 +1864,7 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
-        let top34 = screen_line(&s, 0);
+        let top34 = s.row_text(0);
         assert!(top34.contains("┐¹gpu-box┌") && top34.contains("┐live 2m8s┌") && top34.contains("┐↯130W┌"), "34w full:\n{top34}");
 
         // At w=28 (in_w=26 -> 52 * 2s = 1m44s): `live 1m44s` won't fit alongside `¹gpu-box` + `↯130W`, degrades to `1m44s`.
@@ -1905,7 +1873,7 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
-        let top28 = screen_line(&s, 0);
+        let top28 = s.row_text(0);
         assert!(top28.contains("┐¹gpu-box┌") && top28.contains("┐1m44s┌") && !top28.contains("live "), "28w degraded:\n{top28}");
 
         // Ultra-tiny w=20: omits span cleanly rather than colliding with `¹gpu-box` or power.
@@ -1914,7 +1882,7 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
-        let top20 = screen_line(&s, 0);
+        let top20 = s.row_text(0);
         assert!(top20.contains("┐¹gpu-box┌") && !top20.contains("live") && !top20.contains("1m"), "20w omitted:\n{top20}");
 
         // 3. Paused / stale card places span on bottom-right beside models_label, and hover cleanly replaces bottom border.
@@ -1925,8 +1893,8 @@ pub(crate) mod tests {
         let mut pgz = GraphZones::default();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut pgz));
         assert_eq!(s.clipped, 0);
-        let p_top = screen_line(&s, 0);
-        let p_bot = screen_line(&s, s.h - 2);
+        let p_top = s.row_text(0);
+        let p_bot = s.row_text(s.h - 2);
         assert!(p_top.contains("┐paused┌"), "paused status on top:\n{p_top}");
         assert!(p_bot.contains("┘Ryzen 5 5600X · RTX 3090└") && p_bot.contains("┘5m12s└"), "paused bottom border:\n{p_bot}");
 
@@ -1935,7 +1903,7 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(0), col: pcard.w - 1 }), None);
         assert_eq!(s.clipped, 0);
-        let p_bot_hover = screen_line(&s, s.h - 2);
+        let p_bot_hover = s.row_text(s.h - 2);
         assert!(p_bot_hover.contains("┆ ") && p_bot_hover.contains("CPU 41%") && !p_bot_hover.contains("5m12s"), "hover replaces bottom span:\n{p_bot_hover}");
     }
 
@@ -1958,15 +1926,15 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut gz));
         assert_eq!(s.clipped, 0);
-        let bot = screen_line(&s, s.h - 2);
+        let bot = s.row_text(s.h - 2);
         assert!(bot.contains("┘Ryzen 3 PRO 5350GE└") && bot.contains("┘2h36m└"), "copy braille bottom:\n{bot}");
-        assert!(!screen_line(&s, 0).contains("live"), "offline card must not say live");
+        assert!(!s.row_text(0).contains("live"), "offline card must not say live");
 
         let blk_o = crate::tui::btheme::Opts { graph_symbol: graph::Symbol::Block, ..crate::tui::btheme::Opts::DEFAULT };
         let blk_cx = Ctx { o: &blk_o, ..Ctx::DEFAULT };
         s.clear();
         draw(&mut f, &blk_cx, &mut s, "", None, None, None);
-        let bot_blk = screen_line(&s, s.h - 2);
+        let bot_blk = s.row_text(s.h - 2);
         assert!(bot_blk.contains("┘1h18m└"), "copy block bottom:\n{bot_blk}");
 
         // 2. Partial collector copy with fewer buckets (80 buckets < 156 plotted slots -> 1h20m; 120 buckets -> 2h).
@@ -1976,7 +1944,7 @@ pub(crate) mod tests {
         }
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(screen_line(&s, s.h - 2).contains("┘1h20m└"), "80 buckets -> 1h20m:\n{}", screen_line(&s, s.h - 2));
+        assert!(s.row_text(s.h - 2).contains("┘1h20m└"), "80 buckets -> 1h20m:\n{}", s.row_text(s.h - 2));
 
         // Mobile narrow width (44x18): models_label and bottom-right span coexist without collision.
         s.resize(44, 18);
@@ -1984,7 +1952,7 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
-        let mob_bot = screen_line(&s, s.h - 2);
+        let mob_bot = s.row_text(s.h - 2);
         assert!(mob_bot.contains("┘1h20m└") && mob_bot.contains("Ryzen"), "mobile copy bottom:\n{mob_bot}");
 
         // 120 buckets at 80w -> 2h.
@@ -1995,7 +1963,7 @@ pub(crate) mod tests {
         s.resize(80, 16);
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(screen_line(&s, s.h - 2).contains("┘2h└"), "120 buckets -> 2h:\n{}", screen_line(&s, s.h - 2));
+        assert!(s.row_text(s.h - 2).contains("┘2h└"), "120 buckets -> 2h:\n{}", s.row_text(s.h - 2));
 
         // 3. Hovering collector-copy card replaces bottom-right span cleanly without border corruption, and unhovering restores it.
         let copy_z = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(0)).expect("copy graph");
@@ -2003,12 +1971,12 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(0), col: copy_z.w - 1 }), None);
         assert_eq!(s.clipped, 0);
-        let hover_bot = screen_line(&s, s.h - 2);
+        let hover_bot = s.row_text(s.h - 2);
         assert!(hover_bot.contains("┆ ") && hover_bot.contains("CPU 64%") && !hover_bot.contains("2h"), "hover replaces copy span:\n{hover_bot}");
 
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(screen_line(&s, s.h - 2).contains("┘2h└"), "unhover restores copy span");
+        assert!(s.row_text(s.h - 2).contains("┘2h└"), "unhover restores copy span");
     }
 
     #[test]
@@ -2020,11 +1988,7 @@ pub(crate) mod tests {
         f.hosts[0].info.set(b"host=healthy\nzfs.pool=ONLINE\nsmart.nvme0=ok\n");
         f.hosts[1].info.set(b"host=nas-zfs\nzfs.tank=DEGRADED\n");
         f.hosts[2].info.set(b"host=pi-uv\n");
-        let idx = f.hosts[2].dir.names.len();
-        f.hosts[2].dir.names.push("pi.uv".into());
-        f.hosts[2].dir.scales.push(1);
-        f.hosts[2].dir.vals.push(1);
-        f.hosts[2].dir.map.insert("pi.uv".into(), idx);
+        f.hosts[2].dir.set("pi.uv", 1, 1);
         f.hosts[3].info.set(b"host=disk-bad\nsmart.nvme0=warn(0x04)\n");
 
         assert_eq!(health_alert(&f.hosts[0]), None);
@@ -2038,7 +2002,7 @@ pub(crate) mod tests {
         s.resize(120, 24);
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let all: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let all = s.frame_text();
         assert!(all.contains("┐!ZFS┌") && all.contains("┐!UV┌") && all.contains("┐!SMART┌"), "missing card badges:\n{all}");
 
         // Table renders short alert tags in STATE and state sort bubbles alerting hosts ahead of healthy
@@ -2048,7 +2012,7 @@ pub(crate) mod tests {
         s.resize(100, 12);
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let tbl: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let tbl = s.frame_text();
         assert!(tbl.contains("!ZFS") && tbl.contains("!UV") && tbl.contains("!SMRT"), "missing table badges:\n{tbl}");
         let healthy_pos = tbl.find("healthy").unwrap();
         let zfs_pos = tbl.find("nas-zfs").unwrap();
@@ -2109,7 +2073,7 @@ pub(crate) mod tests {
         s.resize(120, 30);
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let strip = screen_line(&s, s.h - 2);
+        let strip = s.row_text(s.h - 2);
         assert!(strip.contains("offline (3):") && strip.contains("lin-big (minipc on)") && strip.contains("spare (disconnected)"), "{strip}");
 
         // `o` expands offline/disconnected/standby hosts inline; `o` again folds them back
@@ -2208,10 +2172,10 @@ pub(crate) mod tests {
         s.resize(120, 24);
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let strip = screen_line(&s, s.h - 2);
+        let strip = s.row_text(s.h - 2);
         assert!(strip.contains("offline (3):") && strip.contains("arch, fed (ubu on)") && strip.contains("win (disconnected)"), "3-boot strip:\n{strip}");
         // Live card shows multi-boot badge "ws · 4 OS" while siblings are folded.
-        let cards_off: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let cards_off = s.frame_text();
         assert!(cards_off.contains("ubu") && cards_off.contains("ws · 4 OS"), "folded card badge:\n{cards_off}");
 
         // With `o` ON, all 4 siblings are adjacent with `ws 1/4`..`ws 4/4` badges, and privacy masks raw machine name.
@@ -2222,12 +2186,12 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
-        let cards_on: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let cards_on = s.frame_text();
         assert!(cards_on.contains("ws 1/4") && cards_on.contains("ws 2/4") && cards_on.contains("ws 3/4") && cards_on.contains("ws 4/4"), "{cards_on}");
 
         s.clear();
         draw(&mut f, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "", None, None, None);
-        let cards_priv: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let cards_priv = s.frame_text();
         assert!(!cards_priv.contains("ws ") && !cards_priv.contains("ubu") && cards_priv.contains("multi-boot 1/4"), "{cards_priv}");
 
         let woke = |h: &FHost| h.state == HostState::Connecting || (h.state == HostState::Down && h.reconnect_at_ns != 0);
@@ -2388,15 +2352,12 @@ pub(crate) mod tests {
         let mut f = Fleet::new(&hosts(&[("clean-box", "127.0.0.1:1"), ("stale-mac", "127.0.0.1:2"), ("hot-box", "127.0.0.1:3")]));
         for i in 0..3 {
             seed_hover_host(&mut f, i, b'g', 1, sys::now(), 30.0, 10.0);
+            f.hosts[i].dir.set("p.pkg", 1, 57);
         }
         f.hosts[0].info.set(b"host=clean-box\nsmart.nvme0=ok\ninterval=1\n");
         f.hosts[1].info.set(b"host=stale-mac\nnote.helper=stale (update /Library/PrivilegedHelperTools/bedside)\ninterval=2\n");
         f.hosts[2].info.set(b"host=hot-box\ninterval=1\n");
-        let ti = f.hosts[2].dir.names.len();
-        f.hosts[2].dir.names.push("thermal".into());
-        f.hosts[2].dir.scales.push(1);
-        f.hosts[2].dir.vals.push(2);
-        f.hosts[2].dir.map.insert("thermal".into(), ti);
+        f.hosts[2].dir.set("thermal", 1, 2);
 
         assert_eq!(f.host_status_summary(0, 0), ("live".into(), true, false));
         assert_eq!(f.host_status_summary(1, 0), ("live (!HELPER)".into(), true, true));
@@ -2410,13 +2371,14 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
-        let wide: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let wide = s.frame_text();
         assert!(wide.contains("┐!HELPER┌") && wide.contains("┐!THRM┌") && wide.contains("┐↯57W┌"), "{wide}");
         assert!(!wide.lines().next().unwrap().contains('!'), "healthy top row stays clutter-free:\n{wide}");
 
         // Narrow card (w=24): power survives, health badge drops cleanly rather than crowding out power or clipping!
         let mut f1 = Fleet::new(&hosts(&[("stale-mac", "127.0.0.1:2")]));
         seed_hover_host(&mut f1, 0, b'g', 1, sys::now(), 30.0, 10.0);
+        f1.hosts[0].dir.set("p.pkg", 1, 57);
         f1.hosts[0].info.set(b"host=stale-mac\nnote.helper=stale\ninterval=1\n");
         f1.layout = table::Layout::Cards;
         s.resize(24, 12);
@@ -2424,7 +2386,7 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f1, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
-        let top24 = screen_line(&s, 0);
+        let top24 = s.row_text(0);
         assert!(top24.contains("↯57W"), "power must survive on narrow card:\n{top24}");
 
         // Table + privacy 1: shows !HLPR and !THRM without leaking hostnames.
@@ -2434,32 +2396,53 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
-        let tbl: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let tbl = s.frame_text();
         assert!(tbl.contains("!HLPR") && tbl.contains("!THRM") && !tbl.contains("stale-mac") && !tbl.contains("hot-box"), "{tbl}");
     }
 
+    /// Build a 3-host fleet with healthy (94% fs), full (96% fs), and I/O-busy (88% fs, 96% disk) hosts.
+    fn high_disk_fleet() -> Fleet {
+        let mut f = Fleet::new(&hosts(&[("healthy-nas", "127.0.0.1:1"), ("full-nas", "127.0.0.1:2"), ("busy-nas", "127.0.0.1:3")]));
+        for i in 0..3 {
+            seed_hover_host(&mut f, i, b'g', 1, sys::now(), 25.0, 5.0);
+            f.hosts[i].dir.set("p.pkg", 1, 57);
+        }
+        f.hosts[0].info.set(b"host=healthy-nas\nif.eno1=ether\ninterval=1\n");
+        f.hosts[0].dir.set("fs.root.size", 1, 1000);
+        f.hosts[0].dir.set("fs.root.used", 1, 940);
+        f.hosts[0].dir.set("d.nvme0n1.u", 1, 12);
+
+        f.hosts[1].info.set(b"host=full-nas\nif.eno1=ether\ninterval=1\n");
+        f.hosts[1].dir.set("fs.root.size", 1, 1000);
+        f.hosts[1].dir.set("fs.root.used", 1, 960);
+        f.hosts[1].dir.set("d.nvme0n1.u", 1, 5);
+
+        f.hosts[2].info.set(b"host=busy-nas\nif.eno1=ether\ninterval=1\n");
+        f.hosts[2].dir.set("fs.root.size", 1, 1000);
+        f.hosts[2].dir.set("fs.root.used", 1, 880);
+        f.hosts[2].dir.set("d.nvme0n1.u", 1, 96);
+        f
+    }
+
     #[test]
-    fn fleet_high_disk_warning_threshold_priority_cards_table_and_hosts_modal() {
+    fn fleet_high_disk_warning_threshold_and_priority_rules() {
         let make_dir = |fs: &[(&str, i64, i64)], thermal: i64, disk_busy: i64| {
-            let mut entries: Vec<(String, u32)> = vec![("cpu".into(), 1), ("thermal".into(), 1), ("d.nvme0n1.u".into(), 1)];
-            let mut vals: Vec<i64> = vec![20, thermal, disk_busy];
-            for &(lbl, used, size) in fs {
-                entries.push((format!("fs.{lbl}.size"), 1));
-                vals.push(size);
-                entries.push((format!("fs.{lbl}.used"), 1));
-                vals.push(used);
-            }
             let mut d = Dir::default();
-            d.set_all(entries.iter().map(|(n, sc)| (n.as_str(), *sc)));
-            d.vals = vals;
+            d.set("cpu", 1, 20);
+            d.set("thermal", 1, thermal);
+            d.set("d.nvme0n1.u", 1, disk_busy);
+            for &(lbl, used, size) in fs {
+                d.set(&format!("fs.{lbl}.size"), 1, size);
+                d.set(&format!("fs.{lbl}.used"), 1, used);
+            }
             d
         };
 
         let mut clean_info = Info::default();
         clean_info.set(b"host=nas\nsmart.nvme0=ok\nzfs.tank=ONLINE\n");
 
-        // 1. Threshold boundary: < 95% (94%, 94.9%) stays quiet even if disk I/O busy is 96%;
-        //    >= 95% (95%, 96%, 100%) triggers ("!DISK", "!DSK"); malformed/zero-size ignored.
+        // Threshold boundary: < 95% (94%, 94.9%) stays quiet even if disk I/O busy is 96%;
+        // >= 95% (95%, 96%, 100%) triggers ("!DISK", "!DSK"); malformed/zero-size ignored.
         let d94 = make_dir(&[("root", 940, 1000)], 0, 96);
         assert_eq!(max_fs_usage_pct(&d94), Some(94.0));
         assert_eq!(health_alert_of(&clean_info, &d94), None);
@@ -2478,7 +2461,7 @@ pub(crate) mod tests {
         assert_eq!(max_fs_usage_pct(&d_bad), None);
         assert_eq!(health_alert_of(&clean_info, &d_bad), None);
 
-        // 2. Priority ordering: !SMART > !THRM > !DISK > !HELPER.
+        // Priority ordering: !SMART > !THRM > !DISK > !HELPER.
         let d96 = make_dir(&[("root", 960, 1000)], 0, 10);
         let mut helper_info = Info::default();
         helper_info.set(b"host=nas\nnote.helper=stale\n");
@@ -2490,43 +2473,11 @@ pub(crate) mod tests {
         let mut smart_info = Info::default();
         smart_info.set(b"host=nas\nsmart.nvme0=warn(0x04)\nnote.helper=stale\n");
         assert_eq!(health_alert_of(&smart_info, &d96_thrm), Some(("!SMART", "!SMRT")), "!SMART beats !THRM and !DISK");
+    }
 
-        // 3. Fleet cards (wide & narrow), footer highlight, table, state sort, privacy, and H Hosts summary.
-        let mut f = Fleet::new(&hosts(&[("healthy-nas", "127.0.0.1:1"), ("full-nas", "127.0.0.1:2"), ("busy-nas", "127.0.0.1:3")]));
-        for i in 0..3 {
-            seed_hover_host(&mut f, i, b'g', 1, sys::now(), 25.0, 5.0);
-        }
-        let add_series = |h: &mut FHost, name: &str, val: i64| {
-            if let Some(&idx) = h.dir.map.get(name) {
-                h.dir.vals[idx] = val;
-            } else {
-                let idx = h.dir.names.len();
-                h.dir.names.push(name.into());
-                h.dir.scales.push(1);
-                h.dir.vals.push(val);
-                h.dir.map.insert(name.into(), idx);
-            }
-        };
-        f.hosts[0].info.set(b"host=healthy-nas\nif.eno1=ether\ninterval=1\n");
-        add_series(&mut f.hosts[0], "fs.root.size", 1000);
-        add_series(&mut f.hosts[0], "fs.root.used", 940);
-        add_series(&mut f.hosts[0], "d.nvme0n1.u", 12);
-
-        f.hosts[1].info.set(b"host=full-nas\nif.eno1=ether\ninterval=1\n");
-        add_series(&mut f.hosts[1], "fs.root.size", 1000);
-        add_series(&mut f.hosts[1], "fs.root.used", 960);
-        add_series(&mut f.hosts[1], "d.nvme0n1.u", 5);
-
-        f.hosts[2].info.set(b"host=busy-nas\nif.eno1=ether\ninterval=1\n");
-        add_series(&mut f.hosts[2], "fs.root.size", 1000);
-        add_series(&mut f.hosts[2], "fs.root.used", 880);
-        add_series(&mut f.hosts[2], "d.nvme0n1.u", 96);
-
-        // H Hosts modal summaries: healthy stays plain `live`, full-nas is `live (!DISK)` with live=true, warn=true;
-        // busy I/O alone does not trigger !DISK.
-        assert_eq!(f.host_status_summary(0, 0), ("live".into(), true, false));
-        assert_eq!(f.host_status_summary(1, 0), ("live (!DISK)".into(), true, true));
-        assert_eq!(f.host_status_summary(2, 0), ("live".into(), true, false));
+    #[test]
+    fn fleet_high_disk_warning_cards_narrow_degradation_and_offline_hiding() {
+        let mut f = high_disk_fleet();
 
         // Wide cards: full-nas shows ┐!DISK┌ + highlighted `fs 96%`; busy-nas highlights `disk 96%` without !DISK;
         // healthy-nas stays 100% clutter-free (no `!DISK`, no `fs 94%`).
@@ -2538,10 +2489,11 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f, &cx, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
-        let wide: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let wide = s.frame_text();
         assert!(wide.contains("┐!DISK┌"), "missing !DISK card badge:\n{wide}");
         assert!(wide.contains("fs 96%"), "missing high fs% footer highlight:\n{wide}");
         assert!(!wide.contains("fs 94%") && !wide.contains("fs 88%"), "healthy fs% must not clutter footer:\n{wide}");
+
         // Verify `fs 96%` and `disk 96%` cells are painted with pct_style (not PLAIN).
         let find_style = |needle: &str| -> Option<Style> {
             let nchars: Vec<char> = needle.chars().collect();
@@ -2560,23 +2512,25 @@ pub(crate) mod tests {
         assert_eq!(find_style("disk 12%"), Some(Style::PLAIN), "normal disk 12% stays plain");
 
         // Narrow cards: compact `!DSK` fallback at intermediate width and graceful drop on 24-col card preserving power,
-        // while the footer prioritizes `fs 96%` and `disk 96%` ahead of routine network stats so warnings remain visible!
+        // while the footer prioritizes `fs 96%` and `disk 96%` ahead of routine network stats so warnings remain visible.
         let mut f1 = Fleet::new(&hosts(&[("full-nas", "127.0.0.1:2")]));
         seed_hover_host(&mut f1, 0, b'g', 1, sys::now(), 25.0, 5.0);
         f1.hosts[0].info.set(b"host=full-nas\nif.eno1=ether\ninterval=1\n");
-        add_series(&mut f1.hosts[0], "fs.root.size", 1000);
-        add_series(&mut f1.hosts[0], "fs.root.used", 960);
-        add_series(&mut f1.hosts[0], "d.nvme0n1.u", 96);
-        add_series(&mut f1.hosts[0], "n.eno1.rx", 1_200_000);
-        add_series(&mut f1.hosts[0], "n.eno1.tx", 1_200_000);
+        f1.hosts[0].dir.set("p.pkg", 1, 57);
+        f1.hosts[0].dir.set("fs.root.size", 1, 1000);
+        f1.hosts[0].dir.set("fs.root.used", 1, 960);
+        f1.hosts[0].dir.set("d.nvme0n1.u", 1, 96);
+        f1.hosts[0].dir.set("n.eno1.rx", 1, 1_200_000);
+        f1.hosts[0].dir.set("n.eno1.tx", 1, 1_200_000);
         f1.layout = table::Layout::Cards;
+
         // Width where ┐!DISK┌ (7 cols) is 1 col too tight after ┐↯57W┌, so it degrades cleanly to ┐!DSK┌.
         s.resize(28, 10);
         s.clear();
         s.clipped = 0;
         draw(&mut f1, &cx, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
-        let top28 = screen_line(&s, 0);
+        let top28 = s.row_text(0);
         assert!(top28.contains("↯57W") && top28.contains("!DSK"), "narrow card degrades to !DSK:\n{top28}");
 
         s.resize(24, 10);
@@ -2584,8 +2538,8 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f1, &cx, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
-        let top24 = screen_line(&s, 0);
-        let card24: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let top24 = s.row_text(0);
+        let card24 = s.frame_text();
         assert!(top24.contains("↯57W") && !top24.contains("!D"), "narrow 24-col card preserves power and drops health badge:\n{top24}");
         assert!(card24.contains("fs 96% · disk 96%"), "narrow 24-col footer prioritizes disk warnings over network stats:\n{card24}");
 
@@ -2600,20 +2554,32 @@ pub(crate) mod tests {
         s.clipped = 0;
         draw(&mut f1, &cx, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
-        assert!(!screen_line(&s, 0).contains("!DISK"), "reconnecting card hides stale !DISK:\n{}", screen_line(&s, 0));
+        assert!(!s.row_text(0).contains("!DISK"), "reconnecting card hides stale !DISK:\n{}", s.row_text(0));
         f1.hosts[0].state = HostState::Disconnected;
         assert_eq!(health_alert(&f1.hosts[0]), None);
+    }
+
+    #[test]
+    fn fleet_high_disk_warning_table_sort_privacy_and_hosts_modal() {
+        let mut f = high_disk_fleet();
+
+        // H Hosts modal summaries: healthy stays plain `live`, full-nas is `live (!DISK)` with live=true, warn=true;
+        // busy I/O alone does not trigger !DISK.
+        assert_eq!(f.host_status_summary(0, 0), ("live".into(), true, false));
+        assert_eq!(f.host_status_summary(1, 0), ("live (!DISK)".into(), true, true));
+        assert_eq!(f.host_status_summary(2, 0), ("live".into(), true, false));
 
         // Fleet table + state sort + privacy 1: `!DSK` appears in warn style, sorts ahead of healthy, masks hostnames.
         f.layout = table::Layout::Table;
         f.sort = Some(table::Col::State);
         f.sort_rev = false;
+        let mut s = Screen::default();
         s.resize(100, 12);
         s.clear();
         s.clipped = 0;
-        draw(&mut f, &Ctx { privacy: 1, ..cx }, &mut s, "", None, None, None);
+        draw(&mut f, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "", None, None, None);
         assert_eq!(s.clipped, 0);
-        let tbl: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let tbl = s.frame_text();
         assert!(tbl.contains("!DSK") && !tbl.contains("full-nas") && !tbl.contains("healthy-nas"), "{tbl}");
         assert!(tbl.find("host 2").unwrap() < tbl.find("host 1").unwrap(), "!DSK host sorts ahead of healthy:\n{tbl}");
     }

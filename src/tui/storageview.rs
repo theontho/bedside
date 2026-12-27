@@ -717,7 +717,7 @@ mod tests {
     const DAY: i64 = 86400;
     const MB: u64 = 1 << 20;
 
-    pub(crate) fn input() -> Input {
+    fn input() -> Input {
         let mut u: [Usage; 4] = Default::default();
         let pd = [3.0 * MB as f64, 300.0 * 1024.0, 20.0 * 1024.0];
         for c in 0..3 {

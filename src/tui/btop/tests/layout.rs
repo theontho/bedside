@@ -524,13 +524,8 @@ fn privacy_2_shows_the_tailnet_traffic_as_vpn() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     // add a tailnet interface beside eno1
-    let mut names: Vec<String> = st.dir.names.clone();
-    names.push("n.tailscale0.rx".into());
-    names.push("n.tailscale0.tx".into());
-    st.dir.set_all(names.iter().map(|n| (n.as_str(), 1)));
-    for (i, v) in st.dir.vals.iter_mut().enumerate() {
-        *v = (10 + (i * 37) % 90) as i64;
-    }
+    st.dir.set("n.tailscale0.rx", 1, 42);
+    st.dir.set("n.tailscale0.tx", 1, 79);
     let cur = st.info.as_str().to_owned();
     st.info.set(format!("{cur}if.tailscale0=tailscale\n").as_bytes());
     let mut s = Screen::default();
@@ -673,7 +668,7 @@ fn a_dev_build_has_its_bar_on_top_and_clicks_still_land() {
     s.resize(120, 40);
     st.draw(&mut s);
     let release_hits: Vec<(usize, usize)> = st.hits.items.iter().map(|h| (h.x, h.y)).collect();
-    let top: String = s.back[..s.w].iter().map(|c| c.ch).collect();
+    let top = s.row_text(0);
     assert!(!top.contains("DEV"), "a release has no bar");
     let build_t = crate::sys::now() - (12 * 60 + 30);
     st.build = Build { version: "0.3.0", dev: true, label: "main", bar: "main - 5abd27b", time: Some(build_t) };
@@ -681,7 +676,7 @@ fn a_dev_build_has_its_bar_on_top_and_clicks_still_land() {
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    let top: String = s.back[..s.w].iter().map(|c| c.ch).collect();
+    let top = s.row_text(0);
     let want_dt = crate::sys::fmt_local(build_t);
     assert!(top.starts_with(&format!(" DEV  main - 5abd27b · {want_dt} (12m ago)")), "{top:?}");
     let amber = s.back[0].st.bg;
@@ -693,7 +688,7 @@ fn a_dev_build_has_its_bar_on_top_and_clicks_still_land() {
     // too short a window keeps every row for the view
     s.resize(120, 5);
     st.draw(&mut s);
-    let top: String = s.back[..s.w].iter().map(|c| c.ch).collect();
+    let top = s.row_text(0);
     assert!(!top.contains("DEV"));
 }
 
@@ -848,7 +843,7 @@ fn every_enabled_panel_is_drawn_scrolled_or_not() {
             if tiny {
                 // the ticker: unboxed lines with their %, no box titles
                 if h >= 3 {
-                    let ram = (0..w).map(|x| s.back[2 * w + x].ch).collect::<String>();
+                    let ram = s.row_text(2);
                     assert!(ram.starts_with("RAM") && ram.contains('%'), "{w}x{h} {ram:?}");
                 }
                 assert!(seen.is_empty(), "{w}x{h} {seen:?}");
@@ -881,7 +876,7 @@ fn a_page_taller_than_the_window_scrolls_by_keys_and_wheel() {
     assert!(!st.procs_on_screen);
     // the footer says how much is below, and draws a thumb in its dedicated
     // rightmost column without overwriting the box's right border or corners
-    let foot = (0..80).map(|x| s.back[23 * 80 + x].ch).collect::<String>();
+    let foot = s.row_text(23);
     assert!(foot.contains(&format!("▼ {} rows", st.vmax)) && foot.contains("panels"), "{foot}");
     assert_eq!(s.back[79].ch, '┃');
     assert_eq!(s.back[78].ch, '╮');
@@ -893,11 +888,13 @@ fn a_page_taller_than_the_window_scrolls_by_keys_and_wheel() {
     assert!(st.on_keys(b"\x1b[F"));
     assert_eq!(st.vscroll, st.vmax);
     st.draw(&mut s);
-    let foot = (0..80).map(|x| s.back[23 * 80 + x].ch).collect::<String>();
+    let foot = s.row_text(23);
     assert!(foot.contains(&format!("▲ {} rows", st.vmax)) && !foot.contains('▼'), "{foot}");
     assert!(st.on_keys(b"\x1b[H"));
     assert_eq!(st.vscroll, 0);
     st.draw(&mut s);
+    // sort tags scrolled out of view are not clickable
+    assert!(!st.hits.has(Act::Key(b'm')));
     // ↓ with the process list off screen moves the page; shift-↓ always does
     assert!(st.on_keys(b"\x1b[B"));
     assert_eq!(st.vscroll, 1);
@@ -921,6 +918,17 @@ fn a_page_taller_than_the_window_scrolls_by_keys_and_wheel() {
     assert!(st.on_keys(wheel.as_bytes()));
     assert_eq!(st.vscroll, top);
     assert!(st.pv.scroll > pscroll);
+    // at the top of the process list, ↑ hands off to the page scroll
+    st.pv.scroll = 0;
+    assert!(st.on_keys(b"\x1b[A"));
+    assert_eq!(st.vscroll, st.vmax - 1);
+    // phone portrait (60x40): 3-row touch dock leaves vpage == 37
+    s.resize(60, 40);
+    st.vscroll = 0;
+    st.draw(&mut s);
+    assert!(st.vmax > 0 && st.vpage == 37, "vmax={} vpage={}", st.vmax, st.vpage);
+    let dock_foot = s.row_text(38);
+    assert!(dock_foot.contains('▼') && !dock_foot.contains('▲'), "{dock_foot}");
     // a strip (80x20) and a short grid (100x12 strip, 150x24 grid) scroll too
     for (w, h) in [(80, 20), (100, 12)] {
         s.resize(w, h);

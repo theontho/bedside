@@ -752,6 +752,17 @@ mod tests {
         assert_eq!(mac_extras(&r, 0.0), "VRAM 2.0 GiB");
     }
 
+    fn render_proc_box(st: &mut State, cx: &btop::Ctx, w: usize, h: usize) -> String {
+        let mut s = Screen::default();
+        s.resize(w, h);
+        s.clear();
+        s.clipped = 0;
+        st.hits.clear();
+        proc_box(st, cx, &mut s, Rect { x: 0, y: 0, w, h }, false);
+        assert_eq!(s.clipped, 0, "clipped at {w}x{h} privacy={} grouped={}", cx.privacy, st.pv.grouped);
+        s.frame_text()
+    }
+
     #[test]
     fn detail_card_renders_gpu_and_vram_extras_on_tall_panel() {
         let cfg = crate::config::Config::default();
@@ -765,29 +776,19 @@ mod tests {
         st.pv.selected_pid = Some(100);
         st.pv.detail = true;
 
-        let render = |st: &mut State, w: usize, h: usize| -> String {
-            let mut s = Screen::default();
-            s.resize(w, h);
-            s.clear();
-            s.clipped = 0;
-            proc_box(st, &btop::Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w, h }, false);
-            assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
-            (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
-        };
-
         // Tall panel without ports (r.h = 18 => in_.r.h = 16, dh = 7): GPU % and VRAM render.
-        let out = render(&mut st, 80, 18);
+        let out = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 80, 18);
         assert!(out.contains("GPU 42.5% · VRAM 2.0 GiB"), "expected GPU+VRAM line in:\n{out}");
 
         // Tall panel with both listening ports and GPU+VRAM (r.h = 19 => in_.r.h = 17, dh = 8): both render.
         st.ports.data = Some(crate::proto::listening::parse(b"t=1\n\ntcp\t0.0.0.0\t8080\t100\tpython3\tmac\t-\n").unwrap());
-        let out_ports = render(&mut st, 80, 19);
+        let out_ports = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 80, 19);
         assert!(out_ports.contains("listens tcp :8080"), "expected ports line in:\n{out_ports}");
         assert!(out_ports.contains("GPU 42.5% · VRAM 2.0 GiB"), "expected GPU+VRAM line alongside ports in:\n{out_ports}");
 
         // VRAM-only (no GPU %): VRAM text still renders.
         st.pv.rows[0].gpu = None;
-        let out_vram = render(&mut st, 80, 19);
+        let out_vram = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 80, 19);
         assert!(out_vram.contains("VRAM 2.0 GiB"), "expected VRAM-only line in:\n{out_vram}");
     }
 
@@ -1311,34 +1312,23 @@ mod tests {
             300\tmac\t5.0\t52428800\t-\t-\t-\t-\t0.100\tsecret-app\t/home/u/secret-app\t1\tS\t1\t10.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n";
         st.pv.on_procs(payload);
 
-        let render = |st: &mut State, cx: &btop::Ctx, w: usize, h: usize| -> String {
-            let mut s = Screen::default();
-            s.resize(w, h);
-            s.clear();
-            s.clipped = 0;
-            st.hits.clear();
-            proc_box(st, cx, &mut s, Rect { x: 0, y: 0, w, h }, false);
-            assert_eq!(s.clipped, 0, "clipped at {w}x{h} privacy={} grouped={}", cx.privacy, st.pv.grouped);
-            (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
-        };
-
         // 1. Normal mode detail card shows Linux cgroup alongside GPU/VRAM.
         st.pv.selected_pid = Some(100);
         st.pv.detail = true;
-        let out_flat = render(&mut st, &btop::Ctx::DEFAULT, 90, 18);
+        let out_flat = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 90, 18);
         assert!(out_flat.contains("cgroup docker:a1b2c3d4e5f6"), "expected cgroup in detail card:\n{out_flat}");
         assert!(st.hits.has(Act::Key(b'G')), "expected clickable Grp header toggle");
 
         // Privacy mode anonymizes cgroup in normal detail card too.
         let anon = crate::tui::anon::Anon::new();
         let cx_priv1 = btop::Ctx::new(&btheme::DEFAULT_THEME, &btheme::Opts::DEFAULT, 1, &anon);
-        let out_flat_priv = render(&mut st, &cx_priv1, 90, 18);
+        let out_flat_priv = render_proc_box(&mut st, &cx_priv1, 90, 18);
         assert!(!out_flat_priv.contains("docker:a1b2c3d4e5f6"), "cgroup leaked at privacy=1:\n{out_flat_priv}");
         assert!(out_flat_priv.contains("cgroup group "), "expected anonymized cgroup:\n{out_flat_priv}");
 
         // 2. Group mode renders header tag, member counts, and allows Enter detail + x expansion.
         assert!(st.pv.on_key(b'G', &st.info));
-        let out_grp = render(&mut st, &btop::Ctx::DEFAULT, 90, 18);
+        let out_grp = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 90, 18);
         assert!(out_grp.contains("docker:a1b2c3d4e5f6 (2)"), "expected docker group with count:\n{out_grp}");
         assert!(out_grp.contains("postgresql.service (1)"), "expected systemd group with count:\n{out_grp}");
         assert!(out_grp.contains("secret-app (1)"), "expected program fallback group:\n{out_grp}");
@@ -1348,14 +1338,14 @@ mod tests {
         assert!(st.pv.on_key(b'\r', &st.info));
         assert_eq!(st.pv.selected_group, Some(GroupId { is_cgroup: true, key: "docker:a1b2c3d4e5f6".into() }));
         assert!(st.pv.detail);
-        let out_gd = render(&mut st, &btop::Ctx::DEFAULT, 90, 18);
+        let out_gd = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 90, 18);
         assert!(out_gd.contains("docker:a1b2c3d4e5f6 (2 procs)"), "expected group detail header:\n{out_gd}");
         assert!(out_gd.contains("pids: 100 python3") && out_gd.contains("101 worker"), "expected member pids:\n{out_gd}");
         assert!(out_gd.contains("GPU 50.0% · VRAM 3.0 GiB"), "expected summed GPU+VRAM in group detail:\n{out_gd}");
 
         // `x` expands group members inline underneath the group header.
         assert!(st.pv.on_key(b'x', &st.info));
-        let out_exp = render(&mut st, &btop::Ctx::DEFAULT, 90, 22);
+        let out_exp = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 90, 22);
         assert!(out_exp.contains("├─ 100 python3") && out_exp.contains("└─ 101 worker"), "expected expanded members:\n{out_exp}");
         assert!(st.hits.has(Act::ProcRow(100)), "expected clickable expanded member row");
 
@@ -1374,7 +1364,7 @@ mod tests {
         assert_eq!(st.pv.selected_group, Some(GroupId { is_cgroup: false, key: "secret-app".into() }));
 
         // Privacy mode (1 and 2) anonymizes cgroup labels, home-dir apps, and member names.
-        let out_gp1 = render(&mut st, &cx_priv1, 90, 20);
+        let out_gp1 = render_proc_box(&mut st, &cx_priv1, 90, 20);
         assert!(!out_gp1.contains("docker:a1b2c3d4e5f6"), "docker cgroup leaked at privacy=1:\n{out_gp1}");
         assert!(!out_gp1.contains("postgresql.service"), "systemd unit leaked at privacy=1:\n{out_gp1}");
         assert!(!out_gp1.contains("secret-app"), "home-dir app leaked at privacy=1:\n{out_gp1}");
@@ -1384,7 +1374,7 @@ mod tests {
         // Narrow/mobile terminal widths render cleanly with zero clipping and no duplicate grp tag.
         for (w, h) in [(40, 18), (44, 24), (56, 16)] {
             let cx_bare = btop::Ctx { bare: w < btop::BARE_BELOW, ..btop::Ctx::DEFAULT };
-            let out_mob = render(&mut st, &cx_bare, w, h);
+            let out_mob = render_proc_box(&mut st, &cx_bare, w, h);
             let hdr_line = out_mob.lines().next().unwrap_or("");
             assert!(!hdr_line.contains("┐grp┌"), "no duplicate grp badge on narrow {w}x{h}: {hdr_line}");
         }
@@ -1406,18 +1396,7 @@ mod tests {
         st.pv.on_procs(payload);
         assert!(st.pv.on_key(b'G', &st.info));
 
-        let render = |st: &mut State, w: usize, h: usize| -> String {
-            let mut s = Screen::default();
-            s.resize(w, h);
-            s.clear();
-            s.clipped = 0;
-            st.hits.clear();
-            proc_box(st, &btop::Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w, h }, false);
-            assert_eq!(s.clipped, 0);
-            (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
-        };
-
-        let out = render(&mut st, 90, 18);
+        let out = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 90, 18);
         assert!(out.contains("top 4/1200 procs"), "expected partial rollup badge in footer:\n{out}");
 
         // Select the second group (ungrouped program `worker`) and expand ONLY it:
@@ -1426,7 +1405,7 @@ mod tests {
         assert_eq!(st.pv.selected_group, Some(GroupId { is_cgroup: false, key: "worker".into() }));
         assert!(st.pv.on_key(b'x', &st.info));
         assert!(st.pv.on_key(b'\r', &st.info));
-        let out2 = render(&mut st, 90, 20);
+        let out2 = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 90, 20);
         assert!(out2.contains("app top-4"), "expected app group detail card, not cgroup:\n{out2}");
         assert!(out2.contains("├─ 20 worker") && out2.contains("└─ 21 worker"), "expected only app worker expanded:\n{out2}");
         assert!(!out2.contains("├─ 10 a"), "cgroup worker must remain collapsed:\n{out2}");
@@ -1442,7 +1421,7 @@ mod tests {
         st.pv.detail = false;
         st.pv.expanded_groups.clear();
         st.pv.expanded_groups.insert(id);
-        let _ = render(&mut st, 90, 20);
+        let _ = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 90, 20);
         assert_eq!(st.pv.view_len, 501, "header + all 500 members must fit in glines");
         assert_eq!(st.pv.max_scroll(), 501 - st.pv.visible, "all 501 lines must be reachable");
     }
@@ -1486,5 +1465,102 @@ mod tests {
         let line = inspect_line(&btop::Ctx::DEFAULT, &ins, Some(15.0));
         assert!(line.contains("Apple · 9 thr · 15 wakeups/s"), "unexpected inspect line: {line}");
         assert!(line.ends_with(" · ctxsw 4200"), "expected ctxsw in inspect line: {line}");
+    }
+
+    /// TUI-076: narrow history snapshot, history aggregate, and cgroups tables drop optional
+    /// columns cleanly instead of overflowing fixed column widths and clipping.
+    #[test]
+    fn history_and_cgroups_tables_do_not_clip_at_narrow_widths() {
+        let cfg = crate::config::Config::default();
+        let mut st = btop::tests::fake_state(&cfg, false);
+        st.info.set(b"host=narrow\nos=linux\ncores=4\ncaps=top-procs\ncg.docker=/system.slice/docker.service\n");
+        st.dir.set("cg.docker.cpu", 10, 420);
+        st.dir.set("cg.docker.mem", 1, 512);
+        st.tracks.sync(&st.dir.names);
+        st.mode = crate::tui::Mode::H1;
+        st.z.start = 1_700_000_000;
+        st.z.end = 1_700_003_600;
+        st.z.n = 10;
+        st.top_hist = vec![crate::proto::top_procs::TopSnapshot::new(
+            1_700_001_800,
+            vec![
+                crate::proto::top_procs::TopProc::new(4242, "alice", "very-long-worker-process")
+                    .with_cpu(88.5)
+                    .with_mem(256 * 1024 * 1024)
+                    .with_rd(4096)
+                    .with_wr(2048)
+                    .with_gpu(12.5),
+            ],
+        )];
+
+        // Aggregate history view across narrow widths (inner w = 16..38)
+        for w in [18usize, 22, 26, 30, 34, 40] {
+            let out = render_proc_box(&mut st, &btop::Ctx::DEFAULT, w, 8);
+            assert!(out.contains("Cpu%"), "aggregate history missing Cpu% at w={w}:\n{out}");
+        }
+
+        // Snapshot history view (hovered timestamp selects nearest snapshot) across narrow widths
+        st.graphs.items.push(crate::tui::input::GraphZone { x: 0, y: 0, w: 20, h: 4, kind: GraphKind::Cpu });
+        st.hover = Some(GraphHover { kind: GraphKind::Cpu, col: 10 });
+        for w in [18usize, 22, 26, 30, 34, 40] {
+            let out = render_proc_box(&mut st, &btop::Ctx::DEFAULT, w, 8);
+            assert!(out.contains("Cpu%"), "snapshot history missing Cpu% at w={w}:\n{out}");
+        }
+        st.hover = None;
+
+        // Cgroups / Units table across narrow widths
+        st.pv.units_mode = true;
+        for w in [18usize, 22, 26, 30, 34, 40] {
+            let out = render_proc_box(&mut st, &btop::Ctx::DEFAULT, w, 8);
+            assert!(out.contains("Cpu%"), "cgroups table missing Cpu% at w={w}:\n{out}");
+        }
+    }
+
+    /// TUI-079: cgroups sparkline scales across all 9 `BLOCKS` entries so peak values reach `'█'`.
+    #[test]
+    fn cgroups_sparkline_reaches_full_block_at_peak() {
+        let cfg = crate::config::Config::default();
+        let mut st = btop::tests::fake_state(&cfg, false);
+        st.dir.set("cg.docker.cpu", 10, 1000);
+        st.dir.set("cg.docker.mem", 1, 256);
+        st.tracks.sync(&st.dir.names);
+        let dir = &st.dir;
+        for _ in 0..8 {
+            st.tracks.push(&|n| dir.get(n));
+        }
+        st.pv.units_mode = true;
+        let out = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 60, 8);
+        let row = out.lines().find(|l| l.contains("docker")).expect("docker cgroup row");
+        assert!(row.contains('█'), "peak cgroup sparkline should reach full block '█':\n{row}");
+    }
+
+    /// TUI-082: wide CJK characters in process filter edit fit inside narrow box without vanishing.
+    #[test]
+    fn cjk_proc_filter_badge_fits_narrow_box() {
+        let cfg = crate::config::Config::default();
+        let mut st = btop::tests::fake_state(&cfg, false);
+        st.pv.filter_edit = true;
+        st.pv.filter = "日本語テスト".into();
+        let out = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 24, 12);
+        let top_row = out.lines().next().unwrap_or("");
+        assert!(top_row.contains("/…") && top_row.contains('_'), "CJK filter badge vanished:\n{top_row}");
+    }
+
+    /// TUI-084: opening proc detail pane clamps scroll using the shrunk table height on the same frame.
+    #[test]
+    fn opening_proc_detail_clamps_scroll_for_shrunk_table() {
+        let cfg = crate::config::Config::default();
+        let mut st = btop::tests::fake_state(&cfg, false);
+        let mut payload = String::from("sort=cpu\nkeys=cpu,mem\n\n");
+        for i in 1..=20 {
+            let _ = std::fmt::Write::write_fmt(&mut payload, format_args!("{i}\tu\t{:.1}\t1000\t0\t0\t-\t-\t1\tproc{i}\tproc{i}\n", 21.0 - i as f64));
+        }
+        st.pv.on_procs(payload.as_bytes());
+        st.pv.visible = 15; // stale previous-frame visible count before detail pane opens
+        st.pv.scroll = 0;
+        st.pv.selected_pid = Some(13); // row index 12 (off-screen once detail shrinks table)
+        st.pv.detail = true;
+        let _ = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 80, 17);
+        assert!(st.pv.scroll + st.pv.visible > 12, "selected row 12 off-screen: scroll={} visible={}", st.pv.scroll, st.pv.visible);
     }
 }

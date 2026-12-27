@@ -77,11 +77,8 @@ fn hostile_names_and_info_draw_without_panicking() {
     let cfg = Config::default();
     for boot in ["-1e300", "1e300", "-9223372036854775808", "nan"] {
         let mut st = btop::tests::fake_state(&cfg, false);
-        let mut names: Vec<String> = st.dir.names.clone();
-        names.extend(["n.rx", "n.tx", "d.u", "fs.size", "n.rxtot", "fs..size", "d..u"].map(String::from));
-        st.dir.set_all(names.iter().map(|n| (n.as_str(), 1)));
-        for v in st.dir.vals.iter_mut() {
-            *v = 50;
+        for name in ["n.rx", "n.tx", "d.u", "fs.size", "n.rxtot", "fs..size", "d..u"] {
+            st.dir.set(name, 1, 50);
         }
         st.tracks.sync(&st.dir.names);
         st.info.set(format!("host=x\nos=linux\ncpu=C\nboot={boot}\ngpu.=x\nif.=ether\nif.n=ether\n").as_bytes());
@@ -89,9 +86,36 @@ fn hostile_names_and_info_draw_without_panicking() {
         for (w, h) in [(160, 50), (80, 24), (40, 12)] {
             s.resize(w, h);
             s.clear();
+            s.clipped = 0;
             st.draw(&mut s);
+            assert_eq!(s.clipped, 0, "clipped for boot={boot} at {w}x{h}");
         }
     }
+
+    // A result frame near i64::MAX must saturate z.end instead of overflowing.
+    let mut st = btop::tests::fake_state(&cfg, false);
+    st.mode = Mode::H1;
+    let qr = proto::QueryResult {
+        start: i64::MAX - 10,
+        step: 60,
+        nb: 10,
+        tier: "1m".into(),
+        series: vec![proto::SeriesResult {
+            name: "cpu".into(),
+            scale: 10,
+            aggs: vec![proto::Agg { n: 60, sum: 300.0 * 60.0, min: 300, max: 300, secs: 60 }; 10],
+        }],
+    };
+    let mut frame = Vec::new();
+    proto::history_frame(&mut frame, &qr, None).unwrap();
+    st.on_result(&frame[5..]);
+    assert_eq!(st.z.end, i64::MAX);
+    let mut s = Screen::default();
+    s.resize(120, 32);
+    s.clear();
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0, "clipped on i64::MAX zoom result frame");
 }
 
 /// An AMD GPU's temperature: the SoC sensor `t.agpu` when the host has one,
@@ -117,7 +141,7 @@ fn amd_gpu_temperature_falls_back_to_its_own_sensor() {
         let mut s = Screen::default();
         s.resize(160, 50);
         st.draw(&mut s);
-        let all = (0..50).map(|y| screen_row(&s, y)).collect::<Vec<_>>().join("\n");
+        let all = s.frame_text();
         assert!(all.contains(want), "{agpu:?}: {all}");
     }
 }
@@ -141,14 +165,10 @@ fn disk_rates_use_the_real_device_at_privacy_2() {
     let mut s = Screen::default();
     s.resize(160, 50);
     st.draw(&mut s);
-    let all = frame_text(&s);
+    let all = s.frame_text();
     assert!(all.contains("disk1"), "{all}");
     assert!(!all.contains("nvme0n1"), "{all}");
     assert!(all.contains("▼4.0M ▲8.0M"), "{all}");
-}
-
-fn screen_row(s: &Screen, y: usize) -> String {
-    s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect()
 }
 
 fn draw_rows(st: &mut State, w: usize, h: usize) -> Vec<String> {
@@ -157,7 +177,7 @@ fn draw_rows(st: &mut State, w: usize, h: usize) -> Vec<String> {
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0, "clipped at {w}x{h} focus={:?}", st.focus_panel);
-    (0..h).map(|y| screen_row(&s, y)).collect()
+    s.lines()
 }
 
 fn draw_txt(st: &mut State, w: usize, h: usize) -> String {
@@ -213,10 +233,6 @@ fn a_status_message_too_long_for_its_buffer_is_cut_with_an_ellipsis() {
     st.set_status(format_args!("cannot connect to {long}"));
     assert!(st.status.len() <= STATUS_MAX && st.status.len() > STATUS_MAX - 6);
     assert!(st.status.ends_with("€\u{2026}"));
-}
-
-fn frame_text(s: &Screen) -> String {
-    (0..s.h).map(|y| screen_row(s, y) + "\n").collect()
 }
 
 /// Test helper: attach a synthetic daemon socket pair to `st` for the current

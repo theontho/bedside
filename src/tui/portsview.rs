@@ -340,10 +340,6 @@ mod tests {
     use super::super::fixtures;
     use super::*;
 
-    fn text(s: &Screen) -> String {
-        (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>().trim_end().to_string() + "\n").collect()
-    }
-
     fn view(t: &str) -> View {
         let mut v = View::default();
         v.on_ports(t.as_bytes());
@@ -355,7 +351,7 @@ mod tests {
         s.resize(w, h);
         v.draw(cx, &mut s, "mac", true);
         assert_eq!(s.clipped, 0, "{w}x{h}");
-        text(&s)
+        s.lines().iter().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n")
     }
 
     /// The Mac's answer (libproc through the helper): every row, sorted by

@@ -631,6 +631,21 @@ mod mode;
 pub use mode::*;
 
 #[cfg(test)]
+impl Screen {
+    pub(crate) fn row_text(&self, y: usize) -> String {
+        self.back[y * self.w..(y + 1) * self.w].iter().map(|c| c.ch).collect()
+    }
+
+    pub(crate) fn lines(&self) -> Vec<String> {
+        (0..self.h).map(|y| self.row_text(y)).collect()
+    }
+
+    pub(crate) fn frame_text(&self) -> String {
+        self.lines().join("\n")
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
