@@ -143,12 +143,18 @@ inherits = "release"
 lto = "thin"
 codegen-units = 16
 
-# Inherited by [profile.test]. Line-tables-only debuginfo keeps file:line
-# panic backtraces while cutting DWARF/PDB size, link I/O, and target/debug
-# disk usage (stabilized in Rust 1.71, below rust-version = 1.88).
+# Inherited by [profile.test]. Workspace crates build at opt-level = 0 to skip
+# LLVM optimization passes during dev/test compiles while keeping external
+# dependencies (Noise/crypto, hashing) optimized at opt-level = 2.
+# Line-tables-only debuginfo keeps file:line panic backtraces while cutting
+# DWARF/PDB size, link I/O, and target/debug disk usage (stabilized in
+# Rust 1.71, below rust-version = 1.88).
 [profile.dev]
-opt-level = 1
+opt-level = 0
 debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
 
 [lints]
 workspace = true
