@@ -220,19 +220,19 @@ jobs:
       - name: Daemon-only build (bedside-lite)
         # The headless collector (docs/FEATURES.md, INSTALL.md): the daemon
         # with its on-disk store and the TCP API (encrypted with tokens)
-        # (`storage,net`), no TUI or collector. Its own target directory, so it cannot replace the
-        # full binaries packaged above. Named bedside-lite-VERSION-TARGET:
-        # packaging/render.sh, pages.yml and the README ask for
-        # bedside-VERSION-TARGET, which never matches it.
+        # (`storage,net`), no TUI or collector. Shares target/ with the full
+        # build above (already archived into dist/ and pkgroot/) so compiled
+        # dependencies are reused across both builds. Named
+        # bedside-lite-VERSION-TARGET: packaging/render.sh, pages.yml and the
+        # README ask for bedside-VERSION-TARGET, which never matches it.
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ steps.version.outputs.version }}
-          CARGO_TARGET_DIR: target/lite
         run: |
           set -euo pipefail
           cargo build --locked --release --target "$TARGET" --no-default-features --features storage,net
-          rel=target/lite/$TARGET/release
+          rel=target/$TARGET/release
           exe=
           [[ "$TARGET" == *windows* ]] && exe=.exe
           run=()
