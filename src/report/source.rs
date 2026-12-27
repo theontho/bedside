@@ -1,5 +1,23 @@
 use super::*;
 
+/// Cap on interleaved `DIRECTORY`/`LIVE` frames buffered while awaiting a
+/// request response on a subscribed connection (`bedside tail`).
+const MAX_PENDING_FRAMES: usize = 64;
+
+/// Push a buffered `DIRECTORY` or `LIVE` frame onto `pending`, keeping the
+/// queue bounded (evicting the oldest `LIVE` frame first so `DIRECTORY`
+/// updates are never dropped).
+fn push_pending_frame(pending: &mut Vec<(u8, Vec<u8>)>, ty: u8, payload: &[u8]) {
+    if pending.len() >= MAX_PENDING_FRAMES {
+        if let Some(pos) = pending.iter().position(|(t, _)| *t == resp::LIVE) {
+            pending.remove(pos);
+        } else {
+            pending.remove(0);
+        }
+    }
+    pending.push((ty, payload.to_vec()));
+}
+
 /// Latest sample captured from the daemon's initial `L` frame on subscribe
 /// (`export --prom` seeds dense series from this instead of querying 120 s).
 pub(super) struct LiveSample {
@@ -28,6 +46,11 @@ pub struct Source<'a> {
     is_copy: bool,
     /// latest sample captured from the daemon's initial `L` frame (for `export --prom`)
     pub(super) live_sample: Option<LiveSample>,
+    /// live series directory when connected as a push subscriber (`bedside tail`)
+    pub(crate) live_dir: Option<proto::Directory>,
+    /// interleaved `DIRECTORY`/`LIVE` frames received while awaiting a request
+    /// response on a subscribed connection
+    pub(crate) pending_frames: Vec<(u8, Vec<u8>)>,
     /// reusable buffer for outgoing request frames
     req_buf: Vec<u8>,
 }
@@ -126,23 +149,14 @@ impl<'a> Source<'a> {
     /// names yet.
     #[cfg(windows)]
     pub(super) fn from_daemon(cfg: &'a Config, at: (&'a str, &'a str), cn: Conn) -> io::Result<Source<'a>> {
-        Self::from_daemon_inner(cfg, at, cn, false, false, false).map_err(io::Error::from)
+        Self::from_daemon_inner(cfg, at, cn, false, false).map_err(io::Error::from)
     }
 
     /// The daemon at `at`, over the new connection `cn`: its info, and (when
     /// `with_live` is set) its live directory pipelined in the same round trip.
     /// When `capture_live` is also set, captures the immediately-following `L`
-    /// frame for `export --prom`. When `keep_subscribed` is false, drops the
-    /// subscribed connection and opens a fresh unsubscribed one so long-lived
-    /// polling callers do not receive unused `LIVE` push frames every tick.
-    fn from_daemon_inner(
-        cfg: &'a Config,
-        at: (&'a str, &'a str),
-        mut cn: Conn,
-        with_live: bool,
-        keep_subscribed: bool,
-        capture_live: bool,
-    ) -> Result<Source<'a>, proto::ConnError> {
+    /// frame for `export --prom`.
+    fn from_daemon_inner(cfg: &'a Config, at: (&'a str, &'a str), mut cn: Conn, with_live: bool, capture_live: bool) -> Result<Source<'a>, proto::ConnError> {
         let mut req_buf = Vec::with_capacity(256);
         proto::empty_frame(&mut req_buf, proto::req::INFO);
         if with_live {
@@ -162,16 +176,10 @@ impl<'a> Source<'a> {
         } else {
             (Vec::new(), None)
         };
-        let (cn, subscribed) = if with_live && !keep_subscribed {
-            drop(cn);
-            (crate::auth::open(at.0, at.1, 5000)?, false)
-        } else {
-            (cn, with_live)
-        };
         let mut s = Source {
             cfg,
             conn: Some(cn),
-            subscribed,
+            subscribed: with_live,
             #[cfg(feature = "storage")]
             wal: None,
             info,
@@ -183,6 +191,50 @@ impl<'a> Source<'a> {
             #[cfg(feature = "collector")]
             is_copy: false,
             live_sample,
+            live_dir: None,
+            pending_frames: Vec::new(),
+            req_buf,
+        };
+        s.interval = remote_interval(s.num("interval"));
+        s.label = s.get("host").unwrap_or(at.0).to_string();
+        Ok(s)
+    }
+
+    /// Connect to a daemon on a single connection, pipelining `INFO` and
+    /// `SUBSCRIBE` so `bedside tail` receives `DIRECTORY` + live push frames
+    /// without opening a second TCP/Noise connection.
+    fn from_daemon_subscribed(cfg: &'a Config, at: (&'a str, &'a str), mut cn: Conn) -> Result<Source<'a>, proto::ConnError> {
+        let mut req_buf = Vec::with_capacity(256);
+        proto::empty_frame(&mut req_buf, proto::req::INFO);
+        proto::subscribe_frame(&mut req_buf);
+        cn.send(&req_buf)?;
+        let info = cn.await_any_with(&[resp::INFO], proto::ms(5000), |_, p| clean_info(&String::from_utf8_lossy(p)))?;
+        let dir =
+            cn.await_any_with(&[resp::DIRECTORY], proto::ms(5000), |_, p| proto::decode_directory(p).map_err(|_| proto::ConnError::corrupt("directory")))??;
+        let names = clean_names(dir.series.iter().map(|(n, _)| n.clone()).collect());
+        let mut pending_frames = Vec::new();
+        while let Some((ty, p)) = cn.poll_frame_ref()? {
+            if ty == resp::DIRECTORY || ty == resp::LIVE {
+                push_pending_frame(&mut pending_frames, ty, p);
+            }
+        }
+        let mut s = Source {
+            cfg,
+            conn: Some(cn),
+            subscribed: true,
+            #[cfg(feature = "storage")]
+            wal: None,
+            info,
+            names,
+            interval: 1,
+            label: String::new(),
+            root: cfg.data_dir.clone(),
+            tiers: cfg.tiers,
+            #[cfg(feature = "collector")]
+            is_copy: false,
+            live_sample: None,
+            live_dir: Some(dir),
+            pending_frames,
             req_buf,
         };
         s.interval = remote_interval(s.num("interval"));
@@ -277,91 +329,101 @@ impl<'a> Source<'a> {
         store::names_in(&self.root, &self.tiers, start, end, sys::now(), std::iter::empty())
     }
 
-    /// The daemon of [`Source::open_unsubscribed`], and only it: no fallback to
+    /// The daemon of [`Source::open_subscribed`], and only it: no fallback to
     /// files or a copy, and nothing said when it does not answer (`tail`
-    /// waiting for one). Reconnects without a live subscription so polling
-    /// callers do not receive unused `LIVE` push frames every tick.
-    pub fn reconnect(cfg: &'a Config, host: Option<&'a str>) -> Result<Source<'a>, proto::ConnError> {
+    /// waiting for one). Uses a single subscribed connection.
+    pub(crate) fn reconnect_subscribed(cfg: &'a Config, host: Option<&'a str>) -> Result<Source<'a>, proto::ConnError> {
         let (addr, token) = host_of(cfg, host);
         let cn = crate::auth::open(addr, token, 5000)?;
-        Self::from_daemon_inner(cfg, (addr, token), cn, true, false, false)
+        Self::from_daemon_subscribed(cfg, (addr, token), cn)
+    }
+
+    /// Like [`Source::open`], keeping the live `SUBSCRIBE` stream on the
+    /// single daemon connection (for `bedside tail`), or falling back to local
+    /// files / collector copy when no daemon answers.
+    pub(crate) fn open_subscribed(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
+        let (addr, token) = host_of(cfg, host);
+        match crate::auth::open(addr, token, 5000) {
+            Ok(cn) => Self::from_daemon_subscribed(cfg, (addr, token), cn).map_err(io::Error::from),
+            Err(e) => Self::open_offline(cfg, host, addr, e, true),
+        }
     }
 
     /// The history of `host` (None: this machine), with the series it has
     /// now as `names`. Suitable for short-lived one-shot commands: pipelines
     /// `INFO` + `SUBSCRIBE` over a single connection.
     pub fn open(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
-        Self::open_inner(cfg, host, true, true, false)
+        Self::open_inner(cfg, host, true, false)
     }
 
     /// Like [`Source::open`], and also captures the daemon's initial `L` frame
     /// in the same pipelined `INFO` + `SUBSCRIBE` round trip so `export --prom`
     /// seeds dense series with zero `QUERY` RPCs.
     pub(super) fn open_live_sample(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
-        Self::open_inner(cfg, host, true, true, true)
-    }
-
-    /// Like [`Source::open`], but closes the `SUBSCRIBE` stream once the
-    /// directory is read so long-lived polling callers (`bedside tail`) do not
-    /// have the daemon push unused `LIVE` frames every tick.
-    pub fn open_unsubscribed(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
-        Self::open_inner(cfg, host, true, false, false)
+        Self::open_inner(cfg, host, true, true)
     }
 
     /// [`Source::open`], leaving `names` to [`Source::list_live`] or
     /// [`Source::list_recorded`].
     pub(super) fn open_unlisted(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
-        Self::open_inner(cfg, host, false, false, false)
+        Self::open_inner(cfg, host, false, false)
     }
 
-    fn open_inner(cfg: &'a Config, host: Option<&'a str>, with_live: bool, keep_subscribed: bool, capture_live: bool) -> io::Result<Source<'a>> {
+    fn open_inner(cfg: &'a Config, host: Option<&'a str>, with_live: bool, capture_live: bool) -> io::Result<Source<'a>> {
         let (addr, token) = host_of(cfg, host);
         match crate::auth::open(addr, token, 5000) {
-            Ok(cn) => Self::from_daemon_inner(cfg, (addr, token), cn, with_live, keep_subscribed, capture_live).map_err(io::Error::from),
-            Err(e) => {
-                if let proto::ConnError::Auth(m) = &e {
-                    elog!("{addr}: auth failed: {}", proto::why(m));
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "AuthFailed"));
-                }
-                if let Some(h) = host {
-                    #[cfg(feature = "collector")]
-                    if let Some(s) = Self::open_copy(cfg, h, &e, with_live) {
-                        return Ok(s);
-                    }
-                    let _ = h;
-                    elog!("cannot connect to {addr}");
-                    return Err(e.into());
-                }
-                let mut info = format!("baseline_watts={}\npsu_efficiency={}\ncurrency={}\n", cfg.baseline_watts, cfg.psu_efficiency, cfg.currency);
-                if let Some(p) = cfg.price_per_kwh {
-                    let _ = writeln!(info, "price_per_kwh={p}");
-                }
-                #[cfg(feature = "storage")]
-                let wal = crate::db::Db::read_wal(&cfg.data_dir, cfg.tiers);
-                #[cfg(feature = "storage")]
-                let names = if with_live { local_names(&cfg.data_dir, wal.as_ref().map(|(_, r)| r)) } else { Vec::new() };
-                // no files to read
-                #[cfg(not(feature = "storage"))]
-                let names = Vec::new();
-                Ok(Source {
-                    cfg,
-                    conn: None,
-                    subscribed: false,
-                    #[cfg(feature = "storage")]
-                    wal,
-                    info,
-                    names,
-                    interval: cfg.interval,
-                    label: format!("{} (files, no daemon)", sys::hostname()),
-                    root: cfg.data_dir.clone(),
-                    tiers: store::held_tiers(&cfg.data_dir, &cfg.tiers, sys::now()),
-                    #[cfg(feature = "collector")]
-                    is_copy: false,
-                    live_sample: None,
-                    req_buf: Vec::new(),
-                })
-            }
+            Ok(cn) => Self::from_daemon_inner(cfg, (addr, token), cn, with_live, capture_live).map_err(io::Error::from),
+            Err(e) => Self::open_offline(cfg, host, addr, e, with_live),
         }
+    }
+
+    fn open_offline(cfg: &'a Config, host: Option<&'a str>, addr: &'a str, e: proto::ConnError, with_live: bool) -> io::Result<Source<'a>> {
+        if let proto::ConnError::Auth(m) = &e {
+            elog!("{addr}: auth failed: {}", proto::why(m));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "AuthFailed"));
+        }
+        if let Some(h) = host {
+            #[cfg(feature = "collector")]
+            if let Some(s) = Self::open_copy(cfg, h, &e, with_live) {
+                return Ok(s);
+            }
+            let _ = h;
+            elog!("cannot connect to {addr}");
+            return Err(e.into());
+        }
+        let mut info = format!("baseline_watts={}\npsu_efficiency={}\ncurrency={}\n", cfg.baseline_watts, cfg.psu_efficiency, cfg.currency);
+        if let Some(p) = cfg.price_per_kwh {
+            let _ = writeln!(info, "price_per_kwh={p}");
+        }
+        #[cfg(feature = "storage")]
+        let wal = crate::db::Db::read_wal(&cfg.data_dir, cfg.tiers);
+        #[cfg(feature = "storage")]
+        let names = if with_live { local_names(&cfg.data_dir, wal.as_ref().map(|(_, r)| r)) } else { Vec::new() };
+        // no files to read
+        #[cfg(not(feature = "storage"))]
+        let names = {
+            let _ = with_live;
+            Vec::new()
+        };
+        Ok(Source {
+            cfg,
+            conn: None,
+            subscribed: false,
+            #[cfg(feature = "storage")]
+            wal,
+            info,
+            names,
+            interval: cfg.interval,
+            label: format!("{} (files, no daemon)", sys::hostname()),
+            root: cfg.data_dir.clone(),
+            tiers: store::held_tiers(&cfg.data_dir, &cfg.tiers, sys::now()),
+            #[cfg(feature = "collector")]
+            is_copy: false,
+            live_sample: None,
+            live_dir: None,
+            pending_frames: Vec::new(),
+            req_buf: Vec::new(),
+        })
     }
 
     /// Host `h` did not answer: its copy in the collector's store, when
@@ -396,6 +458,8 @@ impl<'a> Source<'a> {
             root: c.dir,
             is_copy: true,
             live_sample: None,
+            live_dir: None,
+            pending_frames: Vec::new(),
             info,
             req_buf: Vec::new(),
         })
@@ -409,16 +473,64 @@ impl<'a> Source<'a> {
         self.get(key)?.parse().ok()
     }
 
-    /// Re-read the daemon's `INFO` lines over the live connection so dynamic
-    /// metadata (such as calibrated `power_est` / `power_est.gpu`) stays fresh
-    /// during long-running `tail` sessions.
-    pub fn refresh_info(&mut self) -> io::Result<()> {
+    /// Send an asynchronous `req::INFO` on the live connection so dynamic
+    /// metadata (such as calibrated `power_est` / `power_est.gpu` or new
+    /// `if.<iface>=` entries) stays fresh during long-running `tail` sessions.
+    pub(crate) fn send_info_req(&mut self) -> io::Result<()> {
         let Some(cn) = &mut self.conn else { return Ok(()) };
         self.req_buf.clear();
         proto::empty_frame(&mut self.req_buf, proto::req::INFO);
-        cn.send(&self.req_buf)?;
-        self.info = cn.await_any_with(&[resp::INFO], proto::ms(5000), |_, p| clean_info(&String::from_utf8_lossy(p)))?;
-        Ok(())
+        cn.send(&self.req_buf)
+    }
+
+    /// Apply a `resp::INFO` payload received asynchronously on a subscribed
+    /// connection.
+    pub(crate) fn apply_info(&mut self, payload: &[u8]) {
+        self.info = clean_info(&String::from_utf8_lossy(payload));
+        self.interval = remote_interval(self.num("interval"));
+    }
+
+    /// Apply an updated `resp::DIRECTORY` received on a subscribed connection.
+    pub(crate) fn apply_directory(&mut self, dir: proto::Directory) {
+        self.names = clean_names(dir.series.iter().map(|(n, _)| n.clone()).collect());
+        self.live_dir = Some(dir);
+    }
+
+    /// Wait for a response frame of type `want` on `self.conn`. When this
+    /// source is subscribed (`self.live_dir.is_some()`), any interleaved
+    /// `DIRECTORY` / `LIVE` frames are preserved in `self.pending_frames` so
+    /// backfill queries never drop live updates.
+    fn await_resp<T>(&mut self, want: u8, timeout: Option<std::time::Duration>, f: impl FnOnce(&[u8]) -> T) -> Result<T, proto::ConnError> {
+        let cn = self.conn.as_mut().expect("await_resp requires a daemon connection");
+        if self.live_dir.is_none() {
+            return cn.await_any_with(&[want], timeout, |_, p| f(p));
+        }
+        let deadline = timeout.and_then(|t| std::time::Instant::now().checked_add(t));
+        loop {
+            while let Some((ty, p)) = cn.poll_frame_ref()? {
+                if ty == want {
+                    return Ok(f(p));
+                }
+                if ty == resp::ERR {
+                    return Err(proto::ConnError::from_err_frame(p));
+                }
+                if ty == resp::DIRECTORY || ty == resp::LIVE {
+                    push_pending_frame(&mut self.pending_frames, ty, p);
+                }
+            }
+            let wait = match deadline {
+                Some(d) => match d.checked_duration_since(std::time::Instant::now()) {
+                    Some(rem) if !rem.is_zero() => Some(rem),
+                    _ => return Err(proto::ConnError::Timeout),
+                },
+                None => None,
+            };
+            match cn.fill(wait)? {
+                proto::Fill::Ready => {}
+                proto::Fill::Eof => return Err(cn.eof_error()),
+                proto::Fill::WouldBlock => return Err(proto::ConnError::Timeout),
+            }
+        }
     }
 
     pub fn params(&self) -> Params {
@@ -446,9 +558,7 @@ impl<'a> Source<'a> {
     /// reusing `out`'s allocations across time slices. Returns the encoded
     /// payload length in bytes.
     pub(super) fn recv_query_into(&mut self, names: &[&str], start: i64, end: i64, step: u32, out: &mut RFrame) -> io::Result<usize> {
-        let cn = self.conn.as_mut().expect("recv_query_into requires a daemon connection");
-        let wire_len =
-            cn.await_any_with(&[resp::COMPACT], proto::ms(60_000), |_, payload| proto::decode_history_into(payload, out).map(|()| payload.len()))??;
+        let wire_len = self.await_resp(resp::COMPACT, proto::ms(60_000), |payload| proto::decode_history_into(payload, out).map(|()| payload.len()))??;
         check_answer(out, names, start, end, step)?;
         Ok(wire_len)
     }
@@ -686,14 +796,14 @@ impl<'a> Source<'a> {
     /// `15m`, and the open hour / live ring), so `show -n N` on a fresh store
     /// does not query hours of empty buckets.
     pub(crate) fn history_floor(&mut self) -> io::Result<HistoryFloor> {
-        if let Some(cn) = &mut self.conn {
+        if self.conn.is_some() {
             if !proto::info::Info::parse(self.info.as_bytes()).serves_changes() {
                 return Ok(HistoryFloor::Unknown);
             }
             self.req_buf.clear();
             proto::changes::request_frame(&mut self.req_buf, &proto::changes::Cursor::NONE);
-            cn.send(&self.req_buf)?;
-            let ch = cn.await_any_with(&[resp::CHANGES], proto::ms(5000), |_, p| proto::changes::parse(p))?;
+            self.conn.as_mut().expect("conn").send(&self.req_buf)?;
+            let ch = self.await_resp(resp::CHANGES, proto::ms(5000), proto::changes::parse)?;
             return Ok(match ch {
                 Ok(c) => match c.history_oldest.into_iter().flatten().chain(c.history_from).min() {
                     Some(t) => HistoryFloor::At(t),
