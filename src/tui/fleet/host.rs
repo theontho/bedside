@@ -409,6 +409,12 @@ pub(super) struct Got {
     pub(super) info: bool,
 }
 
+/// Shrink `FHost::frame_buf` back down after draining an oversized frame
+/// (such as a `COMPACT` prefill or period reply) so 64–256 fleet hosts do not
+/// retain peak frame capacities indefinitely.
+const FRAME_BUF_SHRINK_CAP: usize = 16 * 1024;
+const FRAME_BUF_RETAIN_CAP: usize = 4 * 1024;
+
 pub(super) fn drain(h: &mut FHost) -> Got {
     let mut p = std::mem::take(&mut h.frame_buf);
     let mut got = Got::default();
@@ -462,6 +468,10 @@ pub(super) fn drain(h: &mut FHost) -> Got {
             }
             _ => {}
         }
+    }
+    p.clear();
+    if p.capacity() > FRAME_BUF_SHRINK_CAP {
+        p.shrink_to(FRAME_BUF_RETAIN_CAP);
     }
     h.frame_buf = p;
     got
