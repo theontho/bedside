@@ -87,13 +87,32 @@ impl<'a> Daemon<'a> {
                 }
                 continue;
             }
+            self.resume_out_paused();
+            let (total_out, tcp_out, local_out) = self.pending_totals();
             pfds.clear();
             pfds.extend(self.listeners.iter().map(|l| crate::sys::PollFd { fd: l.fd(), events: crate::sys::POLLIN, revents: 0 }));
-            pfds.extend(self.clients.iter().chain(&self.refusals).chain(&self.diagnostic).map(|c| crate::sys::PollFd {
+            pfds.extend(self.clients.iter().map(|c| crate::sys::PollFd {
+                // Skip polling clients paused on global budget with no pending
+                // output so peer POLLHUP/disconnect cannot spin poll() while
+                // events == 0; resume_out_paused() wakes them once headroom returns.
+                fd: if c.out_paused && c.pending() == 0 { -1 } else { c.stream.as_raw_fd() },
+                // over the per-client or global output cap: only write until
+                // output drains; after EOF there is nothing more to read, and
+                // while requests are held back nothing is
+                events: if c.output_blocked()
+                    || c.out_paused
+                    || c.eof
+                    || c.held_ns != 0
+                    || (c.pending() >= SMALL_OUT_RESERVE && conn::global_out_full(c, total_out, tcp_out, local_out))
+                {
+                    0
+                } else {
+                    crate::sys::POLLIN
+                } | if c.pending() > 0 { crate::sys::POLLOUT } else { 0 },
+                revents: 0,
+            }));
+            pfds.extend(self.refusals.iter().chain(&self.diagnostic).map(|c| crate::sys::PollFd {
                 fd: c.stream.as_raw_fd(),
-                // over the output cap: only write until the client catches up;
-                // after its EOF there is nothing more to read, and while its
-                // requests are held back nothing is
                 events: if c.output_blocked() || c.eof || c.held_ns != 0 { 0 } else { crate::sys::POLLIN }
                     | if c.pending() > 0 { crate::sys::POLLOUT } else { 0 },
                 revents: 0,
@@ -111,7 +130,7 @@ impl<'a> Daemon<'a> {
             }
             sweep_idle(&mut self.clients, now);
             if n <= 0 && held.is_none() {
-                self.clients.retain(|c| !c.dead);
+                self.retain_clients();
                 continue;
             }
             let nl = self.listeners.len();
@@ -222,6 +241,10 @@ impl<'a> Daemon<'a> {
                 }
             }
         }
+        if self.out_freed >= OUT_TRIM_MIN_BYTES {
+            self.out_freed = 0;
+            sys::release_heap();
+        }
         if !self.pending_listen.is_empty() && sys::mono_ns() - self.last_listen_try_ns >= LISTEN_RETRY_NS {
             self.last_listen_try_ns = sys::mono_ns();
             self.retry_listeners();
@@ -274,7 +297,7 @@ impl<'a> Daemon<'a> {
         }
         self.dir_buf = dir;
         self.live_buf = live;
-        self.clients.retain(|c| !c.dead);
+        self.retain_clients();
     }
 
     pub(super) fn tick_with_asleep(&mut self, t: i64, asleep: u64) -> io::Result<()> {

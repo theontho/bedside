@@ -43,6 +43,24 @@ use crate::sys::VERSION;
 /// Requests are not answered while more than this much output is unread;
 /// one answer (at most `proto::MAX_FRAME`) may go beyond it.
 const MAX_OUT: usize = 8 << 20;
+/// Global pending-output budget across all connected clients. Once exceeded,
+/// bulk responses wait until existing output drains so slow or stalled clients
+/// cannot multiply `MAX_OUT` across `MAX_CLIENTS`.
+const MAX_TOTAL_OUT: usize = 12 << 20;
+/// Portion of `MAX_TOTAL_OUT` TCP clients may hold before TCP bulk requests
+/// pause, preserving headroom for trusted local clients.
+const MAX_TCP_OUT: usize = 8 << 20;
+/// Pending-output headroom reserved for trusted local clients even when TCP
+/// clients have crossed `MAX_TOTAL_OUT` (for example with one max-size frame).
+const LOCAL_OUT_RESERVE: usize = 4 << 20;
+/// Per-client small-response reserve: while a client's own unread output is
+/// below this threshold, small control/live requests (`INFO`, `MARKS`,
+/// `SUBSCRIBE`, handshake) continue to answer even when the global budget is
+/// saturated.
+const SMALL_OUT_RESERVE: usize = 16 << 10;
+/// Cumulative freed client output capacity before asking the allocator to
+/// return empty pages to the OS.
+const OUT_TRIM_MIN_BYTES: usize = 1 << 20;
 /// Largest request frame (type + payload), as in docs/PROTOCOL.md.
 const MAX_REQ: usize = proto::MAX_REQUEST as usize;
 const TEXT_BUF_KEEP: usize = 16 * 1024;
@@ -225,6 +243,7 @@ pub struct Daemon<'a> {
     cache_sweep_ns: u64,
     #[cfg(feature = "storage")]
     cache_freed: usize,
+    out_freed: usize,
     host: String,
     _lock: File,
     last_info_ns: u64,
@@ -338,6 +357,7 @@ impl<'a> Daemon<'a> {
             cache_sweep_ns: 0,
             #[cfg(feature = "storage")]
             cache_freed: 0,
+            out_freed: 0,
             host: sys::hostname(),
             _lock: lock,
             last_info_ns: 0,

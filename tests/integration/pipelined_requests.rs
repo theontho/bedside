@@ -66,3 +66,63 @@ fn pipelined_listening_requests_do_not_hold_up_the_samples() {
     }
     flooder.join().unwrap();
 }
+
+#[test]
+fn stalled_clients_do_not_starve_healthy_info_and_resume_when_drained() {
+    let s = Scratch::new("outcap");
+    let _d = spawn_daemon_interval(&s.0, "0.1");
+    let sock = s.0.join("sock");
+
+    // Wait for at least one sample so queries return live series data.
+    let mut sub = connect(&sock);
+    sub.write_all(&frame(b's', b"")).unwrap();
+    loop {
+        let (ty, _) = read_frame(&mut sub).unwrap();
+        if ty == b'L' {
+            break;
+        }
+    }
+    drop(sub);
+
+    // Build a large QUERY frame (100_000 1s buckets of cpu -> ~400 KiB each;
+    // 25 pipelined per client across 12 stalled clients exceeds MAX_TOTAL_OUT).
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let mut q_payload = Vec::new();
+    q_payload.extend_from_slice(&(now - 100_000).to_le_bytes());
+    q_payload.extend_from_slice(&now.to_le_bytes());
+    q_payload.extend_from_slice(&1u32.to_le_bytes());
+    q_payload.extend_from_slice(&1u16.to_le_bytes());
+    q_payload.extend_from_slice(&3u16.to_le_bytes());
+    q_payload.extend_from_slice(b"cpu");
+    let q = frame(b'c', &q_payload);
+    let burst = q.repeat(25);
+
+    let mut stalled = Vec::new();
+    for _ in 0..12 {
+        let mut c = connect(&sock);
+        c.set_nonblocking(true).unwrap();
+        let _ = c.write_all(&burst);
+        stalled.push(c);
+    }
+
+    // Give the daemon a brief moment to fill up to MAX_TOTAL_OUT.
+    std::thread::sleep(Duration::from_millis(150));
+
+    // A healthy client asking INFO must still answer immediately (no starvation).
+    let t0 = Instant::now();
+    let mut healthy = connect(&sock);
+    healthy.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    healthy.write_all(&frame(b'i', b"")).unwrap();
+    let (ty, body) = read_frame(&mut healthy).unwrap();
+    assert_eq!(ty, b'I');
+    assert!(std::str::from_utf8(&body).unwrap().contains("proto="));
+    assert!(t0.elapsed() < Duration::from_secs(2), "INFO took {:?}", t0.elapsed());
+
+    // Send a QUERY on the healthy client, then close the stalled clients and
+    // verify the paused query resumes and returns a complete COMPACT frame.
+    healthy.write_all(&q).unwrap();
+    drop(stalled);
+    let (ty, body) = read_frame(&mut healthy).unwrap();
+    assert_eq!(ty, b'C');
+    assert!(!body.is_empty());
+}
