@@ -97,6 +97,9 @@ struct Source {
     fail_top_at: Arc<AtomicU64>,
     /// if true, inject extra `DIRECTORY` + `LIVE` frames before each `req::QUERY` reply
     interleave_live: Arc<AtomicBool>,
+    /// if true, shrink accepted socket SO_SNDBUF / SO_RCVBUF to 4096 B (simulates
+    /// macOS's 8 KiB AF_UNIX buffer to catch bidirectional send/recv deadlocks)
+    small_sock_buf: Arc<AtomicBool>,
 }
 
 impl Source {
@@ -127,6 +130,7 @@ impl Source {
             close_query_at: Arc::default(),
             fail_top_at: Arc::default(),
             interleave_live: Arc::default(),
+            small_sock_buf: Arc::default(),
         };
         s.listen();
         s
@@ -149,8 +153,8 @@ impl Source {
         );
         let (fault, machine, serve_extras, m1_ret_override, extra_series) =
             (self.fault.clone(), self.machine.clone(), self.serve_extras.clone(), self.m1_ret_override.clone(), self.extra_series.clone());
-        let (fail_query_at, close_query_at, fail_top_at, interleave_live) =
-            (self.fail_query_at.clone(), self.close_query_at.clone(), self.fail_top_at.clone(), self.interleave_live.clone());
+        let (fail_query_at, close_query_at, fail_top_at, interleave_live, small_sock_buf) =
+            (self.fail_query_at.clone(), self.close_query_at.clone(), self.fail_top_at.clone(), self.interleave_live.clone(), self.small_sock_buf.clone());
         std::thread::spawn(move || {
             while up.load(Ordering::SeqCst) {
                 match l.accept() {
@@ -168,6 +172,7 @@ impl Source {
                             close_query_at: close_query_at.load(Ordering::SeqCst),
                             fail_top_at: fail_top_at.load(Ordering::SeqCst),
                             interleave_live: interleave_live.load(Ordering::SeqCst),
+                            small_sock_buf: small_sock_buf.load(Ordering::SeqCst),
                         };
                         std::thread::spawn(move || serve(c, &root, &now, &queries, &top_queries, cfg));
                     }
@@ -218,6 +223,7 @@ struct ServeCfg {
     close_query_at: u64,
     fail_top_at: u64,
     interleave_live: bool,
+    small_sock_buf: bool,
 }
 
 fn write_directory(out: &mut Vec<u8>, extra_series: usize) {
@@ -237,6 +243,16 @@ fn write_directory(out: &mut Vec<u8>, extra_series: usize) {
 
 fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: &AtomicU64, top_queries: &AtomicU64, cfg: ServeCfg) {
     let _ = c.set_nonblocking(false);
+    if cfg.small_sock_buf {
+        use std::os::unix::io::AsRawFd;
+        let fd = c.as_raw_fd();
+        let sz: libc::c_int = 4096;
+        // SAFETY: `fd` is a valid open socket and `sz` is a valid c_int.
+        unsafe {
+            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw const sz).cast(), std::mem::size_of_val(&sz) as libc::socklen_t);
+            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, (&raw const sz).cast(), std::mem::size_of_val(&sz) as libc::socklen_t);
+        }
+    }
     let mut blackholed = false;
     let mut conn_queries = 0u64;
     let mut conn_top_queries = 0u64;
@@ -1394,12 +1410,14 @@ fn healthy_hosts_scheduled_ahead_of_previously_failing_hosts() {
     bad0.fault.store(BLACKHOLE_AFTER_LIVE, Ordering::SeqCst);
     bad1.fault.store(BLACKHOLE_AFTER_LIVE, Ordering::SeqCst);
 
+    // Use concurrency=1 so each host completes before the next is dialed,
+    // eliminating accept-poll timing races between parallel workers.
     let mut o = opts_for(
         &td.0,
         vec![target("bad0", &bad0, "", false), target("bad1", &bad1, "", false), target("good0", &good0, "", false), target("good1", &good1, "", false)],
-        2,
+        1,
     );
-    o.req_timeout = Some(Duration::from_millis(250));
+    o.req_timeout = Some(Duration::from_millis(120));
     let rounds = Rounds::default();
 
     // Round 1 (cold): bad0/bad1 fail once (fails == 1, still due in round 2).
@@ -1796,4 +1814,75 @@ fn top_procs_mid_pipeline_server_error_and_late_density_spike_keep_cursor_contig
     assert!(round(&o2, never)[0].is_ok());
     assert_eq!(State::load(&o2.dir.join("src2")).next_top, now);
     assert_eq!(count_ts(&o2.dir.join("src2").join(crate::top_procs::DIR)), 100);
+}
+
+/// When a warm 1m pull starts on a 15m-backed day (`task.c_from`) and real 1m
+/// history begins at the very next chunk (`task.c_to`), `find_1m_start` must
+/// probe `task.c_to` and pull that day instead of silently skipping 24 hours.
+#[test]
+fn warm_1m_jump_does_not_skip_first_1m_day_at_c_to() {
+    let td = TmpDir::new("coll-1m-cto");
+    // 3 full days: Day 0 is 15m-only, Days 1 & 2 are 1m-backed (m1 retention = 2d).
+    let now = T0 + 3 * 86400;
+    let src = Source::start(&td.0, now);
+    seed(&src.root, T0, now);
+    src.m1_ret_override.store(2 * 86400, Ordering::SeqCst);
+
+    let mut o = opts(&td.0, &src);
+    o.targets[0].m1_retention = 10 * 86400;
+    o.targets[0].m15_retention = 0;
+    o.catchup = 10 * 86400;
+    // Start warm at Day 0 (`T0`): Day 0 returns tier="15m", while `task.c_to`
+    // (`T0 + 86400`, Day 1) is the very first 1m-backed day.
+    State { next: [T0, 0], ..State::default() }.save(&o.dir.join("src")).unwrap();
+
+    assert!(round(&o, never)[0].is_ok());
+    let day1 = T0 + 86400;
+    let day2 = T0 + 2 * 86400;
+    let end = (now - 4).div_euclid(60) * 60;
+    assert_eq!(state(&o).next[0], end);
+    let chunks = store::list_chunks(&o.dir.join("src").join("1m"));
+    assert!(chunks.contains(&day1), "Day 1 (`task.c_to`) must not be skipped on warm 1m jump: chunks={chunks:?}");
+    assert!(chunks.contains(&day2), "Day 2 must be pulled: chunks={chunks:?}");
+    let names = ["cpu", "mem.total"];
+    assert_eq!(buckets(&copy_of(&o).query(&names, day1, end, 60, now)), buckets(&src.query(&names, day1, end, 60)));
+}
+
+/// Multi-batch pipelining over a constrained socket buffer (simulating macOS's
+/// 8 KiB `AF_UNIX` default buffer) must never deadlock between blocking writes
+/// and large daemon replies.
+#[test]
+fn small_socket_buffer_pipeline_does_not_deadlock() {
+    let td = TmpDir::new("coll-small-buf");
+    let now = T0 + 3 * 86400 + 600;
+    let extra = 400usize;
+    let src = Source::start(&td.0, now);
+    src.extra_series.store(extra as u64, Ordering::SeqCst);
+    src.small_sock_buf.store(true, Ordering::SeqCst);
+
+    let mut all_names: Vec<(String, u32)> = vec![("cpu".into(), 10), ("mem.total".into(), 1)];
+    for i in 0..extra {
+        all_names.push((format!("c.{i}"), 10));
+    }
+    let mut scratch = crate::codec::Scratch::new();
+    for day in 0..3 {
+        let cstart = T0 + day * 86400;
+        let cols: Vec<Vec<Bucket>> = (0..all_names.len())
+            .map(|k| (0..1440).map(|m| Bucket { n: 60, min: (k + m) as i32, avg: (k + m) as i32, max: (k + m) as i32 }).collect())
+            .collect();
+        let pulled: Vec<store::Pulled> =
+            all_names.iter().zip(&cols).map(|((name, scale), b)| store::Pulled { name: name.as_str(), scale: *scale, first: 0, b, secs: &[] }).collect();
+        store::merge_pulled(&mut scratch, &src.root, &copy::M1, cstart, &pulled).unwrap();
+    }
+    let m15_b: Vec<Bucket> = (0..(3 * 86400 / 900)).map(|_| Bucket { n: 900, min: 3, avg: 3, max: 3 }).collect();
+    let m15_p = [store::Pulled { name: "cpu", scale: 10, first: 0, b: &m15_b, secs: &[] }];
+    store::merge_pulled(&mut scratch, &src.root, &copy::M15, copy::M15.chunk_start(T0), &m15_p).unwrap();
+
+    let mut o = opts(&td.0, &src);
+    o.targets[0].m15_retention = 0;
+    o.req_timeout = Some(Duration::from_secs(5));
+    let r = round(&o, never);
+    assert!(r[0].is_ok(), "small socket buffer must not deadlock: {r:?}");
+    let check = ["cpu", "c.360", "c.363", "c.399"];
+    assert_eq!(buckets(&copy_of(&o).query(&check, T0, T0 + 3 * 86400, 60, now)), buckets(&src.query(&check, T0, T0 + 3 * 86400, 60)));
 }

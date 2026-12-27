@@ -627,6 +627,7 @@ impl Rounds {
 }
 
 mod disk;
+mod pipeline;
 mod pull;
 
 pub use disk::*;
