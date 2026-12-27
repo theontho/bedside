@@ -935,10 +935,10 @@ mod tests {
         let cg = ContainerCgroup::detect_at(&fs_root, &proc_root, &cg_root).unwrap();
         assert_eq!(cg.limits().cpuset_cpus, Some(256));
 
-        // Explicit truncation check when file exceeds cap
-        let f = File::open(cg_root.join("cpuset.cpus.effective")).unwrap();
-        assert!(pread_untruncated_utf8(&f, 256).is_none());
-        assert!(pread_untruncated_utf8(&f, sparse.len() + 1).is_some());
+        // Oversized cpuset file exceeding the 64 KiB cap is rejected rather than truncated
+        put(&cg_root, "cpuset.cpus.effective", &"0,".repeat(33_000));
+        let cg_over = ContainerCgroup::detect_at(&fs_root, &proc_root, &cg_root).unwrap();
+        assert_eq!(cg_over.limits().cpuset_cpus, None);
     }
 
     #[test]

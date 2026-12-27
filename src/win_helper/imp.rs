@@ -740,43 +740,13 @@ impl Client {
             self.pipe = None;
             return false;
         }
-        let mut head = [0u8; 2];
-        if pipe_read_exact(pipe, ev, None, &mut head, 2000).is_err() {
-            self.pipe = None;
-            return false;
-        }
-        let status = head[0];
-        let olen = head[1] as usize;
-        if olen > MAX_ORDER {
-            self.pipe = None;
-            return false;
-        }
-        let mut meta = [0u8; MAX_ORDER + 4];
-        if pipe_read_exact(pipe, ev, None, &mut meta[..olen + 4], 2000).is_err() {
-            self.pipe = None;
-            return false;
-        }
-        for &b in &meta[..olen] {
-            let Some(c) = u8_to_counter(b) else {
+        match decode_query_from(|buf| pipe_read_exact(pipe, ev, None, buf, 2000), order_out, data_out) {
+            Ok(ok) => ok,
+            Err(_) => {
                 self.pipe = None;
-                return false;
-            };
-            order_out.push(c);
-        }
-        let dlen = u32::from_le_bytes(meta[olen..olen + 4].try_into().unwrap()) as usize;
-        if dlen > MAX_RESP {
-            self.pipe = None;
-            return false;
-        }
-        if dlen > 0 {
-            data_out.resize(dlen, 0);
-            if pipe_read_exact(pipe, ev, None, data_out, 2000).is_err() {
-                data_out.clear();
-                self.pipe = None;
-                return false;
+                false
             }
         }
-        status == 0 && !order_out.is_empty() && !data_out.is_empty()
     }
 
     pub(crate) fn query_services(&mut self) -> Option<HashMap<u32, String>> {

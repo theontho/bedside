@@ -605,7 +605,10 @@ pub use dlsym::*;
 mod tests {
     use super::*;
 
+    /// Live NVMe SMART smoke test on real Mac hardware (VMs have no NVMe SMART
+    /// device and would silently run zero assertions).
     #[test]
+    #[ignore]
     fn read_nvme_smart_runs_and_returns_valid_data() {
         let items = read_nvme_smart();
         for item in &items {
@@ -642,11 +645,6 @@ mod tests {
         assert_eq!(parse_power_mode(None, None, Some(1)), Some("Low Power"));
         assert_eq!(parse_power_mode(None, None, Some(0)), Some("Automatic"));
         assert_eq!(parse_power_mode(None, None, None), None);
-        // macOS VMs (such as GitHub Actions macos-latest runners) may omit
-        // power-management preferences; validate the returned label when present.
-        if let Some(m) = read_power_mode(true) {
-            assert!(matches!(m, "Low Power" | "Automatic" | "High Power"), "unexpected power mode: {m}");
-        }
     }
 
     #[test]

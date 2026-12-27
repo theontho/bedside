@@ -396,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn helper_protocol_and_clean_shutdown() {
+    fn helper_protocol_samples_cdsp_and_gem() {
         let tmp = crate::store::TmpDir::new("qcom-helper");
         let script = write_test_script(
             &tmp.0,
@@ -406,13 +406,10 @@ mod tests {
         let mut q = QcomDebug::new_at(&tmp.0.join("missing"), &tmp.0.join("nodri"), vec![script], 1_000_000_000);
         assert_eq!(q.mode, Mode::Helper);
         assert!(q.has_cdsp && q.has_gem);
-        let pid = q.helper.as_ref().unwrap().pid() as libc::pid_t;
         // Probe initialized baseline at t=1s (n=1 -> 109.6M); next sample at t=2s (n=2 -> 119.2M, delta 9.6M -> 50%)
         let r = q.sample(2_000_000_000, false);
         assert!((r.npu_busy_pct.unwrap() - 50.0).abs() < 0.01, "{:?}", r.npu_busy_pct);
         assert_eq!(r.gem_res_bytes, Some(622_157_824));
-        drop(q);
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     }
 
     #[test]

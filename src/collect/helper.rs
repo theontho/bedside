@@ -82,11 +82,6 @@ impl LineHelper {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn pid(&self) -> u32 {
-        self.child.as_ref().map_or(0, Child::id)
-    }
-
     /// One line (trimmed), stored in `self.line` with zero per-call heap
     /// allocations, waiting at most `self.timeout_ms` for the read.
     pub fn read_line(&mut self) -> Option<&str> {
@@ -274,23 +269,6 @@ impl HelperRetry {
     fn plan_restart(&mut self, now_ns: u64) {
         self.restart_at_ns = Some(now_ns + self.backoff_ns - RETRY_NS);
     }
-
-    #[cfg(test)]
-    pub(crate) fn paths_len(&self) -> usize {
-        self.paths.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sig_is_some(&self, idx: usize) -> bool {
-        self.sigs.get(idx).is_some_and(Option::is_some)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clear_sig(&mut self, idx: usize) {
-        if let Some(s) = self.sigs.get_mut(idx) {
-            *s = None;
-        }
-    }
 }
 
 /// Write an executable fake helper script for tests. Another test thread that
@@ -322,11 +300,221 @@ pub(crate) fn write_test_script(dir: &Path, name: &str, body: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const S: u64 = 1_000_000_000;
 
     #[test]
     fn helper_paths_includes_usr_local_and_usr_bin() {
         let paths = helper_paths("bedside-vcio");
         assert!(paths.contains(&PathBuf::from("/usr/local/bin/bedside-vcio")), "{paths:?}");
         assert!(paths.contains(&PathBuf::from("/usr/bin/bedside-vcio")), "{paths:?}");
+    }
+
+    /// `LineHelper` reaps cleanly on `Drop`, does not block on a child ignoring
+    /// SIGTERM, and enforces its read timeout and `max_line` cap.
+    #[test]
+    fn line_helper_drop_reaps_ignores_stuck_sigterm_and_bounds_reads() {
+        let tmp = crate::store::TmpDir::new("helper-line");
+
+        // Clean request/response and Drop reaping.
+        let echo = write_test_script(&tmp.0, "echo-helper", "#!/bin/sh\nwhile read -r line; do\n  echo \"ok $line\"\ndone\n");
+        let mut h = LineHelper::spawn(&echo, 500, 256, "test-reap").unwrap();
+        let pid = h.child.as_ref().unwrap().id() as libc::pid_t;
+        assert_eq!(h.request(b"ping\n"), Some("ok ping"));
+        drop(h);
+        // SAFETY: signal 0 only probes whether the child PID still exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+
+        // Stuck child ignoring SIGTERM is killed without holding up the caller.
+        let stuck = write_test_script(&tmp.0, "stuck-helper", "#!/bin/sh\ntrap '' TERM\necho ready\nwhile :; do sleep 1; done\n");
+        let mut h = LineHelper::spawn(&stuck, 500, 256, "test-reap").unwrap();
+        assert_eq!(h.read_line(), Some("ready"));
+        let t0 = std::time::Instant::now();
+        h.stop();
+        assert!(t0.elapsed().as_millis() < 900, "{:?}", t0.elapsed());
+
+        // Timeout returns None when helper stays silent.
+        let silent = write_test_script(&tmp.0, "silent-helper", "#!/bin/sh\nsleep 5\n");
+        let mut h = LineHelper::spawn(&silent, 50, 256, "test-reap").unwrap();
+        assert_eq!(h.read_line(), None);
+        h.stop();
+
+        // Line exceeding max_line without newline returns None.
+        let long = write_test_script(&tmp.0, "long-helper", "#!/bin/sh\nprintf '0123456789abcdef0123456789abcdef'\nsleep 5\n");
+        let mut h = LineHelper::spawn(&long, 500, 16, "test-reap").unwrap();
+        assert_eq!(h.read_line(), None);
+        h.stop();
+    }
+
+    /// A missing or failing candidate is re-tried at most once per minute and
+    /// only when a candidate's stat signature changes (including ctime-only
+    /// changes like `setcap` or a newly appearing candidate path).
+    #[test]
+    fn helper_retry_picks_up_ctime_and_new_path_changes() {
+        let tmp = crate::store::TmpDir::new("helper-retry");
+        let present = tmp.0.join("helper-a");
+        let missing = tmp.0.join("helper-b");
+        std::fs::write(&present, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&present, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut ready = false;
+        let mut spawns = 0usize;
+        let mut r = HelperRetry::new();
+        let got = r.init(vec![missing.clone(), present.clone(), present.clone()], 0, |_| {
+            spawns += 1;
+            ready.then_some(spawns)
+        });
+        assert_eq!(got, None);
+        assert_eq!(r.paths.len(), 2, "duplicate candidate paths must be deduplicated");
+        assert_eq!(spawns, 1);
+
+        // Nothing changed: no spawn at any timestamp.
+        for t in [1, 30, 59, 60, 61, 120, 180] {
+            assert_eq!(
+                r.retry(t * S, false, "test", |_| {
+                    spawns += 1;
+                    Some(spawns)
+                }),
+                None
+            );
+        }
+        assert_eq!(spawns, 1);
+
+        // "setcap": only ctime changes, content and mode stay the same.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        ready = true;
+        std::fs::set_permissions(&present, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            r.retry(200 * S, false, "test", |_| {
+                spawns += 1;
+                ready.then_some(spawns)
+            }),
+            None,
+            "checked at 180 s, next look at 240 s"
+        );
+        assert_eq!(spawns, 1);
+        assert_eq!(
+            r.retry(240 * S, false, "test", |_| {
+                spawns += 1;
+                ready.then_some(spawns)
+            }),
+            Some(2)
+        );
+        assert_eq!(spawns, 2);
+        // While running, retry does nothing.
+        assert_eq!(
+            r.retry(400 * S, true, "test", |_| {
+                spawns += 1;
+                Some(spawns)
+            }),
+            None
+        );
+        assert_eq!(spawns, 2);
+
+        // A helper appearing later at a previously missing candidate path is picked up.
+        let mut r2 = HelperRetry::new();
+        assert_eq!(r2.init(vec![missing.clone()], 0, |_| Some(1usize)), None);
+        assert_eq!(r2.retry(60 * S, false, "test", |_| Some(1usize)), None);
+        std::fs::hard_link(&present, &missing).unwrap();
+        assert_eq!(r2.retry(120 * S, false, "test", |_| Some(1usize)), Some(1));
+    }
+
+    /// A helper that dies restarts with doubling backoff (1m -> 2m -> 4m),
+    /// doubles further if a restart fails, and resets to `RETRY_NS` after
+    /// running for `STABLE_NS`.
+    #[test]
+    fn helper_retry_restarts_with_doubling_backoff_and_stable_reset() {
+        let tmp = crate::store::TmpDir::new("helper-backoff");
+        let bin = tmp.0.join("bin");
+        let other = tmp.0.join("other");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::write(&other, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut spawns = 0usize;
+        let mut r = HelperRetry::new();
+        assert_eq!(
+            r.init(vec![bin.clone(), bin, other], 0, |_| {
+                spawns += 1;
+                Some(spawns)
+            }),
+            Some(1)
+        );
+        assert_eq!(r.paths.len(), 2);
+
+        // Dies at 2 s -> due at 2 + 60 - 60 = 2 s, next minute check is 60 s.
+        r.on_died(2 * S, "test", "helper");
+        assert_eq!(r.retry(59 * S, false, "test", |_| Some(0usize)), None);
+        assert_eq!(
+            r.retry(60 * S, false, "test", |_| {
+                spawns += 1;
+                Some(spawns)
+            }),
+            Some(2)
+        );
+
+        // Dies again quickly at 62 s -> 2 min backoff (due at 122 s -> next check at 180 s).
+        r.on_died(62 * S, "test", "helper");
+        assert_eq!(r.retry(120 * S, false, "test", |_| Some(0usize)), None);
+        assert_eq!(r.retry(180 * S - 1, false, "test", |_| Some(0usize)), None);
+        assert_eq!(
+            r.retry(180 * S, false, "test", |_| {
+                spawns += 1;
+                Some(spawns)
+            }),
+            Some(3)
+        );
+
+        // Dies again at 182 s -> 4 min backoff (due at 182 + 240 - 60 = 362 s -> check at 420 s).
+        r.on_died(182 * S, "test", "helper");
+        for t in [240, 300, 360] {
+            assert_eq!(r.retry(t * S, false, "test", |_| Some(0usize)), None, "t={t}");
+        }
+        assert_eq!(
+            r.retry(420 * S, false, "test", |_| {
+                spawns += 1;
+                Some(spawns)
+            }),
+            Some(4)
+        );
+        assert_eq!(spawns, 4);
+
+        // After surviving >= STABLE_NS, dying resets backoff back to RETRY_NS (60 s).
+        let stable_die = 420 * S + STABLE_NS;
+        r.on_died(stable_die, "test", "helper");
+        assert_eq!(r.backoff_ns, RETRY_NS * 2);
+        assert_eq!(
+            r.retry(stable_die + RETRY_NS, false, "test", |_| {
+                spawns += 1;
+                Some(spawns)
+            }),
+            Some(5)
+        );
+    }
+
+    /// The collector's minute gate and retry's own share one timestamp, so a
+    /// rescan that comes >= 60 s after the previous one always checks the
+    /// candidate signatures regardless of timing jitter.
+    #[test]
+    fn helper_retry_checks_at_every_minute_rescan() {
+        let tmp = crate::store::TmpDir::new("helper-gate");
+        let file = tmp.0.join("fake-helper");
+        std::fs::write(&file, "").unwrap();
+        let mut r = HelperRetry::new();
+        let t0 = 5 * S + 37_000_000;
+        assert_eq!(r.init(vec![file], t0, |_| Some(())), None);
+        assert!(r.sigs[0].is_some());
+        let mut last = t0;
+        for (k, late_ns) in [100_000_000u64, 10_000_000, 0, 1, 250_000_000, 0].into_iter().enumerate() {
+            r.sigs[0] = None;
+            assert_eq!(r.retry(last + RETRY_NS - 1, false, "test", |_| Some(())), None);
+            assert!(r.sigs[0].is_none(), "rescan {k}: checked before the minute was up");
+            let now = last + RETRY_NS + late_ns;
+            assert_eq!(r.retry(now, false, "test", |_| Some(())), None);
+            assert!(r.sigs[0].is_some(), "rescan {k} at +{late_ns} ns did not check");
+            last = now;
+        }
     }
 }

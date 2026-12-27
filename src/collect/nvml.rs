@@ -937,6 +937,6 @@ mod tests {
         assert_eq!(clean_nvml_name("GeForce GTX 1080 Ti"), "GTX 1080 Ti");
         let long = format!("NVIDIA {}", "é".repeat(40));
         let cleaned = clean_nvml_name(&long);
-        assert!(cleaned.len() <= 63 && cleaned.is_char_boundary(cleaned.len()));
+        assert_eq!(cleaned, "é".repeat(31));
     }
 }

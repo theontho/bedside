@@ -444,15 +444,6 @@ pub fn core_summary(busy: impl IntoIterator<Item = f64>) -> Option<(f64, i64)> {
 
 // ---------------------------------------------------------------- diskstats / net
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-pub struct Disk<'a> {
-    pub name: &'a str,
-    pub rd_sectors: u64,
-    pub wr_sectors: u64,
-    pub io_ms: u64,
-}
-
 /// Extract the device name (column 2) and remaining bytes of a `/proc/diskstats` line.
 pub fn diskstat_name(line: &str) -> Option<(&str, &[u8])> {
     let mut b = line.as_bytes();
@@ -501,23 +492,6 @@ pub fn parse_diskstat_rest(mut rest: &[u8]) -> Option<DiskCounters> {
     Some(DiskCounters { rd_ios: c[0], rd_sectors: c[2], rd_ms: c[3], wr_ios: c[4], wr_sectors: c[6], wr_ms: c[7], io_ms: c[9] })
 }
 
-#[cfg(test)]
-pub fn diskstats(text: &str) -> impl Iterator<Item = Disk<'_>> {
-    text.split('\n').filter_map(|line| {
-        let (name, rest) = diskstat_name(line)?;
-        let DiskCounters { rd_sectors, wr_sectors, io_ms, .. } = parse_diskstat_rest(rest)?;
-        Some(Disk { name, rd_sectors, wr_sectors, io_ms })
-    })
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-pub struct Net<'a> {
-    pub name: &'a str,
-    pub rx: u64,
-    pub tx: u64,
-}
-
 /// Extract the interface name and bytes after `:` of a `/proc/net/dev` line.
 pub fn netdev_name(line: &str) -> Option<(&str, &[u8])> {
     let colon = line.find(':')?;
@@ -549,15 +523,6 @@ pub fn parse_netdev_rest(mut rest: &[u8]) -> Option<NetCounters> {
         }
     }
     Some(NetCounters { rx: c[0], tx: c[8], detail: [c[1], c[9], c[2], c[10], c[3], c[11]] })
-}
-
-#[cfg(test)]
-pub fn netdev(text: &str) -> impl Iterator<Item = Net<'_>> {
-    text.split('\n').filter_map(|line| {
-        let (name, rest) = netdev_name(line)?;
-        let NetCounters { rx, tx, .. } = parse_netdev_rest(rest)?;
-        Some(Net { name, rx, tx })
-    })
 }
 
 /// TCP counters from /proc/net/snmp.
@@ -643,6 +608,10 @@ procs_blocked 1
         assert_eq!(stall_ms_per_s(a.0, b.0, 0.0), None);
         // jitter: 1.2 s of stall reported over a 1 s tick is capped
         assert_eq!(stall_ms_per_s(Some(0), Some(1_200_000), 1.0), Some(1000.0));
+        // Malformed / partial / empty inputs
+        assert_eq!(parse_pressure_totals("some avg10=bad total=99\nfull total=12\n"), (Some(99), Some(12)));
+        assert_eq!(parse_pressure_totals("garbage\n"), (None, None));
+        assert_eq!(parse_pressure_totals(""), (None, None));
     }
 
     #[test]
@@ -700,7 +669,16 @@ procs_blocked 1
         // a disk re-plugged under the same name starts over
         assert_eq!(a.io_since(&b, 5.0), None);
         assert_eq!(b.io_since(&a, 0.0), None);
+        // Short or empty diskstats lines are rejected
+        assert_eq!(diskstat_name("   8       0 sda 1 2 3").and_then(|(_, r)| parse_diskstat_rest(r)), None);
+        assert_eq!(diskstat_name(""), None);
+        let (dname, drest) = diskstat_name(" 259       0 nvme0n1 1000 10 2048 300 500 20 4096 600 0 700 900 0 0 0 0").unwrap();
+        let dc = parse_diskstat_rest(drest).unwrap();
+        assert_eq!((dname, dc.rd_sectors, dc.wr_sectors, dc.io_ms), ("nvme0n1", 2048, 4096, 700));
 
+        // Header lines in /proc/net/dev have no ':' and are skipped
+        assert_eq!(netdev_name("Inter-|   Receive |  Transmit"), None);
+        assert_eq!(netdev_name(" face |bytes    packets"), None);
         let (name, rest) = netdev_name("  eth0: 1000 10 1 2 0 0 0 5 2000 20 3 4 0 0 0 0").unwrap();
         let n = parse_netdev_rest(rest).unwrap();
         assert_eq!((name, n.rx, n.tx, n.detail), ("eth0", 1000, 2000, [10, 20, 1, 3, 2, 4]));
@@ -794,9 +772,10 @@ size                            4    2147483648
         assert_eq!(a.misses, 10);
         assert_eq!(parse_mm_stat("4096 1024 2048 0 2048 0 0 0 0\n").unwrap()[0], 4096);
         assert_eq!(parse_mm_stat("only two"), None);
-        let l = parse_load("2.50 1.00 0.50 2/300 1234\n").unwrap();
+        let (l, thr) = parse_load_threads("2.50 1.00 0.50 2/300 1234\n").unwrap();
         assert!((l[0] - 2.5).abs() < 1e-9);
         assert!((l[2] - 0.5).abs() < 1e-9);
+        assert_eq!(thr, Some(300));
         assert_eq!(parse_load_threads("1.25 0.75 0.50 2/987 43210\n"), Some(([1.25, 0.75, 0.50], Some(987))));
         assert_eq!(parse_load_threads("0.10 0.20 0.30"), Some(([0.10, 0.20, 0.30], None)));
         assert_eq!(parse_btime("cpu 1 2 3\nbtime 1700000000\nprocesses 5\n"), Some(1700000000));
@@ -808,33 +787,6 @@ size                            4    2147483648
     }
 
     #[test]
-    fn diskstats_and_netdev() {
-        let text = " 259       0 nvme0n1 1000 10 2048 300 500 20 4096 600 0 700 900 0 0 0 0
-   8       0 sda 1 2 3
-   8      16 sdb 10 0 80 5 20 0 160 9 0 15 14 0 0 0 0
-";
-        let mut d = diskstats(text);
-        let a = d.next().unwrap();
-        assert_eq!(a.name, "nvme0n1");
-        assert_eq!(a.rd_sectors, 2048);
-        assert_eq!(a.wr_sectors, 4096);
-        assert_eq!(a.io_ms, 700);
-        assert_eq!(d.next().unwrap().name, "sdb");
-        assert!(d.next().is_none());
-        let text = "Inter-|   Receive                                                |  Transmit
- face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
-    lo:  100 1 0 0 0 0 0 0  100 1 0 0 0 0 0 0
-  eth0: 5000 10 0 0 0 0 0 0 7000 12 0 0 0 0 0 0
-";
-        let mut n = netdev(text);
-        assert_eq!(n.next().unwrap().name, "lo");
-        let e = n.next().unwrap();
-        assert_eq!(e.name, "eth0");
-        assert_eq!(e.rx, 5000);
-        assert_eq!(e.tx, 7000);
-    }
-
-    #[test]
     fn cgroup_files() {
         assert_eq!(parse_cpu_stat("usage_usec 1500\nuser_usec 1000\nsystem_usec 500\nnr_periods 0\n").usage_us, 1500);
         assert_eq!(cgroup_v2_path("0::/user.slice/x.scope\n"), Some("/user.slice/x.scope"));
@@ -842,6 +794,8 @@ size                            4    2147483648
 
     #[test]
     fn sig_and_gpu_metrics() {
+        assert_eq!(sig(0.0, 2), 0.0);
+        assert_eq!(sig(f64::NAN, 2), 0.0);
         assert_eq!(sig(1234.0, 2), 1200.0);
         assert_eq!(sig(7.2, 2), 7.0);
         assert_eq!(sig(-1.0, 2), 0.0);
@@ -890,12 +844,16 @@ size                            4    2147483648
         assert_eq!(qcom_adreno_name(b"qcom,adreno\0"), "Qualcomm Adreno");
         assert_eq!(dt_model(b"Raspberry Pi 4 Model B Rev 1.2\0").as_deref(), Some("Raspberry Pi 4 Model B Rev 1.2"));
         assert_eq!(dt_model(b"\0"), None);
-        let a = parse_v3d_stats("queue\ttimestamp\tjobs\truntime\nbin\t1000\t0\t0\nrender\t1000\t3\t500\n").unwrap();
-        assert_eq!(a, (1000, vec![0, 500]));
-        let b = parse_v3d_stats("queue\ttimestamp\tjobs\truntime\nbin\t2000\t1\t100\nrender\t2000\t9\t750\n").unwrap();
-        assert_eq!(v3d_busy(&a, &b), Some(25.0));
-        assert_eq!(v3d_busy(&b, &b), None);
-        assert_eq!(parse_v3d_stats("queue\ttimestamp\tjobs\truntime\n"), None);
+        let mut run_a = Vec::new();
+        let ts_a = parse_v3d_stats_into("queue\ttimestamp\tjobs\truntime\nbin\t1000\t0\t0\nrender\t1000\t3\t500\n", &mut run_a).unwrap();
+        assert_eq!((ts_a, &run_a[..]), (1000, &[0, 500][..]));
+        let mut run_b = vec![99, 88, 77]; // reused buffer must clear stale tail
+        let ts_b = parse_v3d_stats_into("queue\ttimestamp\tjobs\truntime\nbin\t2000\t1\t100\nrender\t2000\t9\t750\n", &mut run_b).unwrap();
+        assert_eq!((ts_b, &run_b[..]), (2000, &[100, 750][..]));
+        assert_eq!(v3d_busy_slices(ts_a, &run_a, ts_b, &run_b), Some(25.0));
+        assert_eq!(v3d_busy_slices(ts_b, &run_b, ts_b, &run_b), None);
+        assert_eq!(parse_v3d_stats_into("queue\ttimestamp\tjobs\truntime\n", &mut run_b), None);
+        assert!(run_b.is_empty());
     }
 
     #[test]
@@ -966,18 +924,17 @@ size                            4    2147483648
         assert_eq!(classify_amd_energy_label("Ecore015\n"), Some(RaplDomain::Core));
         assert_eq!(classify_amd_energy_label("other"), None);
 
+        let mut rapl = Vec::new();
+        assert!(parse_rapl_helper_v2_into("v2 pkg:1000:5000 core:400:5000 dram:-:2000 psys:9000:0", &mut rapl));
         assert_eq!(
-            parse_rapl_helper_v2("v2 pkg:1000:5000 core:400:5000 dram:-:2000 psys:9000:0"),
-            Some(vec![
-                (RaplDomain::Pkg, Some(1000), 5000),
-                (RaplDomain::Core, Some(400), 5000),
-                (RaplDomain::Dram, None, 2000),
-                (RaplDomain::Psys, Some(9000), 0),
-            ])
+            rapl,
+            vec![(RaplDomain::Pkg, Some(1000), 5000), (RaplDomain::Core, Some(400), 5000), (RaplDomain::Dram, None, 2000), (RaplDomain::Psys, Some(9000), 0),]
         );
-        assert_eq!(parse_rapl_helper_v2("v2 -"), Some(Vec::new()));
-        assert_eq!(parse_rapl_helper_v2("2000000 500000 10000000 10000000"), None);
-        assert_eq!(parse_rapl_helper_v2("v2 bad:1:2"), None);
+        // Reusing the buffer clears previous entries
+        assert!(parse_rapl_helper_v2_into("v2 -", &mut rapl));
+        assert!(rapl.is_empty());
+        assert!(!parse_rapl_helper_v2_into("2000000 500000 10000000 10000000", &mut rapl));
+        assert!(!parse_rapl_helper_v2_into("v2 bad:1:2", &mut rapl));
 
         // Dual-socket summation with independent counter wrap on socket 0,
         // both core and dram children on each socket, plus psys.
@@ -1194,18 +1151,7 @@ size                            4    2147483648
     }
 
     #[test]
-    fn pressure_totals_diskstat_and_netdev_fast_paths_match_full_parsers() {
-        for (text, want) in [
-            (PSI_CPU_T0, (Some(81236548), Some(0))),
-            (PSI_IO_T1, (Some(9480000), Some(7390000))),
-            ("some avg10=0.00 avg60=0.00 avg300=0.00 total=5\n", (Some(5), None)),
-            ("some avg10=bad total=99\nfull total=12\n", (Some(99), Some(12))),
-            ("garbage\n", (None, None)),
-            ("", (None, None)),
-        ] {
-            assert_eq!(parse_pressure_totals(text), want, "{text:?}");
-        }
-
+    fn stat_skips_large_intr_and_parses_tabbed_vmstat_arcstats() {
         // Large /proc/stat with a multi-kilobyte intr line skipped cleanly
         let big_intr = format!("intr {}\n", "0 ".repeat(2000));
         let stat_txt = format!("cpu  10 20 30 40 50 60 70 80\ncpu0 1 2 3 4 5 6 7 8\n{big_intr}processes 777\nprocs_running 4\nprocs_blocked 2\n");
@@ -1221,21 +1167,10 @@ size                            4    2147483648
         assert_eq!((vm.pswpin, vm.pswpout, vm.pgmajfault), (11, 22, 33));
         let arc = parse_arcstats("size 4 999\n  hits\t4\t50\nmisses 4 5\nother 4 1\n");
         assert_eq!((arc.size, arc.hits, arc.misses), (999, 50, 5));
+    }
 
-        // Buffer reuse for V3D stats and RAPL helper v2 replies
-        let mut run = Vec::new();
-        assert_eq!(parse_v3d_stats_into("q\tts\tj\tr\nbin\t100\t0\t10\nrender\t100\t1\t20\ncsd\t100\t0\t30\n", &mut run), Some(100));
-        assert_eq!(run, [10, 20, 30]);
-        assert_eq!(parse_v3d_stats_into("q\tts\tj\tr\nbin\t200\t0\t60\n", &mut run), Some(200));
-        assert_eq!(run, [60]); // no stale tail from previous 3-queue parse
-
-        let mut rapl = Vec::new();
-        assert!(parse_rapl_helper_v2_into("v2 pkg:10:100 dram:20:200", &mut rapl));
-        assert_eq!(rapl.len(), 2);
-        assert!(!parse_rapl_helper_v2_into("legacy 1 2 3 4", &mut rapl));
-        assert!(parse_rapl_helper_v2_into("v2 -", &mut rapl));
-        assert!(rapl.is_empty());
-
+    #[test]
+    fn quantize_mhz_and_wifi_rate() {
         // Clock (10 MHz) and high-rate Wi-Fi (1 Mbps) quantization for chunk compression
         assert_eq!(quantize_mhz(3154.0), 3150.0);
         assert_eq!(quantize_mhz(3156.0), 3160.0);

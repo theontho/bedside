@@ -190,11 +190,6 @@ pub(super) fn with_pread_untruncated_utf8<T>(f: &File, max_bytes: usize, f_parse
     f_parse(std::str::from_utf8(bytes).ok()?)
 }
 
-#[cfg(test)]
-pub(super) fn pread_untruncated_utf8(f: &File, max_bytes: usize) -> Option<String> {
-    with_pread_untruncated_utf8(f, max_bytes, |s| Some(s.to_string()))
-}
-
 pub(super) struct AncestorFiles {
     pub(super) dir: PathBuf,
     pub(super) f_mem_max: Option<File>,

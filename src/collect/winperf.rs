@@ -668,12 +668,6 @@ pub(crate) mod native {
             }
         }
 
-        #[cfg(test)]
-        fn new<const N: usize>(specs: [Spec; N]) -> Option<Self> {
-            let mut denied = false;
-            Self::new_with_denied(specs, &mut denied)
-        }
-
         fn new_with_denied<const N: usize>(specs: [Spec; N], denied: &mut bool) -> Option<Self> {
             let mut handle = 0;
             // SAFETY: local machine, valid out-pointer.
@@ -763,7 +757,8 @@ pub(crate) mod native {
 
     #[cfg(test)]
     fn measure<const N: usize>(specs: [Spec; N], n: u64) {
-        let Some(mut q) = Query::new(specs) else { return };
+        let mut denied = false;
+        let Some(mut q) = Query::new_with_denied(specs, &mut denied) else { return };
         let mut r = Readings::default();
         let (mut reg, mut s) = (Registry::new(), Sample::new());
         q.sample(&mut r, false);
@@ -780,36 +775,11 @@ pub(crate) mod native {
         );
     }
 
-    #[cfg(test)]
-    fn perflib_access_denied() -> bool {
-        let mut handle = 0;
-        // SAFETY: local machine, valid out-pointer.
-        if unsafe { PerfOpenQueryHandle(std::ptr::null(), &mut handle) } != 0 {
-            return true;
-        }
-        let mut id = Identifier {
-            set: PROCESSOR,
-            size: size_of::<Identifier>() as u32,
-            counter: 17,
-            instance: u32::MAX,
-            name: [u16::from(b'*'), 0, 0, 0],
-            ..Default::default()
-        };
-        // SAFETY: live handle and complete wildcard identifier.
-        let rc = unsafe { PerfAddCounters(handle, &mut id, size_of::<Identifier>() as u32) };
-        // SAFETY: handle opened above.
-        unsafe { PerfCloseQueryHandle(handle) };
-        const ERROR_ACCESS_DENIED: u32 = 5;
-        rc == ERROR_ACCESS_DENIED
-    }
-
+    /// Live PerfLib V2 smoke test (requires interactive logon or Performance
+    /// Monitor Users membership).
     #[test]
+    #[ignore]
     fn absent_counter_set() {
-        // Non-interactive SSH logons without INTERACTIVE or Performance Monitor
-        // Users receive ERROR_ACCESS_DENIED from PerfAddCounters.
-        if perflib_access_denied() {
-            return;
-        }
         // Processor Frequency (17) is available even on Windows versions
         // without Actual Frequency. A bogus set fails only its own identifier.
         let good = (PROCESSOR, 17, Frequency);

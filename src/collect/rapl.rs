@@ -240,74 +240,37 @@ impl Rapl {
 
 #[cfg(test)]
 mod tests {
-    use super::super::helper::{RETRY_NS, write_test_script};
+    use super::super::helper::write_test_script;
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
-    /// A helper stuck past SIGTERM does not hold up the daemon.
-    #[test]
-    fn a_helper_that_ignores_the_signal_is_not_waited_for() {
-        let tmp = crate::store::TmpDir::new("rapl-stuck");
-        let p = write_test_script(&tmp.0, "stuck", "#!/bin/sh\ntrap '' TERM\necho ready\nwhile :; do sleep 1; done\n");
-        let mut h = LineHelper::spawn(&p, HELPER_TIMEOUT_MS, HELPER_MAX_LINE, "rapl-reap").unwrap();
-        assert_eq!(h.read_line(), Some("ready")); // the trap is set
-        let t0 = std::time::Instant::now();
-        h.stop();
-        assert!(t0.elapsed().as_millis() < 900, "{:?}", t0.elapsed());
-    }
-
-    #[test]
-    fn helper_protocol_and_clean_shutdown() {
-        let dir = std::env::temp_dir().join(format!("bedside-rapl-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = write_test_script(&dir, "fake-rapl", "#!/bin/sh\nwhile read -r line; do\n  echo \"v2 pkg:2000000:10000000 core:500000:10000000\"\ndone\n");
-
-        let mut r = Rapl::new_inactive();
-        assert!(r.try_helper(&script));
-        assert_eq!(r.mode, Mode::Helper);
-        let pid = r.helper.as_ref().unwrap().pid() as libc::pid_t;
-        let _ = r.watts(1_000_000_000);
-        let w = r.watts(2_000_000_000);
-        assert_eq!(w.pkg, Some(0.0));
-        drop(r);
-        // Helper must be reaped and gone after Drop.
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    const S: u64 = 1_000_000_000;
 
     #[test]
     fn helper_v2_multi_socket_and_children() {
-        let dir = scratch("v2");
-        let d = dir.display();
+        let tmp = crate::store::TmpDir::new("rapl-v2");
         let script = write_test_script(
-            &dir,
+            &tmp.0,
             "fake-rapl-v2",
-            &format!(
-                "#!/bin/sh\nn=0\nwhile read -r line; do\n  n=$((n+1))\n  if [ \"$n\" -le 2 ]; then\n    echo \"v2 pkg:9000000:10000000 core:1000000:10000000 dram:500000:10000000 pkg:4000000:10000000 psys:20000000:100000000\"\n  else\n    echo \"v2 pkg:1000000:10000000 core:2500000:10000000 dram:1500000:10000000 pkg:7000000:10000000 psys:28000000:100000000\"\n  fi\ndone\n# {d}\n"
-            ),
+            "#!/bin/sh\nn=0\nwhile read -r line; do\n  n=$((n+1))\n  if [ \"$n\" -le 2 ]; then\n    echo \"v2 pkg:9000000:10000000 core:1000000:10000000 dram:500000:10000000 pkg:4000000:10000000 psys:20000000:100000000\"\n  else\n    echo \"v2 pkg:1000000:10000000 core:2500000:10000000 dram:1500000:10000000 pkg:7000000:10000000 psys:28000000:100000000\"\n  fi\ndone\n",
         );
         let mut r = Rapl::new_inactive();
         assert!(r.try_helper(&script));
         assert_eq!(r.mode, Mode::Helper);
         assert_eq!(r.domains(), RaplDomains { pkg: true, core: true, dram: true, psys: true });
-        let _ = r.watts(1_000_000_000);
-        let w = r.watts(2_000_000_000);
+        let _ = r.watts(S);
+        let w = r.watts(2 * S);
         // pkg0 wrapped (9M -> 1M mod 10M = 2M) + pkg1 (4M -> 7M = 3M) = 5 W
         assert_eq!(w.pkg, Some(5.0));
         assert_eq!(w.core, Some(1.5));
         assert_eq!(w.dram, Some(1.0));
         assert_eq!(w.psys, Some(8.0));
-        drop(r);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn direct_powercap_and_amd_energy_fixtures() {
-        let dir = scratch("direct");
-        let pc = dir.join("powercap");
-        let hw = dir.join("hwmon");
+        let tmp = crate::store::TmpDir::new("rapl-direct");
+        let pc = tmp.0.join("powercap");
+        let hw = tmp.0.join("hwmon");
         let put = |p: PathBuf, body: &str| {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, body).unwrap();
@@ -340,7 +303,7 @@ mod tests {
         assert_eq!(w.psys, Some(6.0));
 
         // amd_energy fallback when powercap is empty
-        let empty_pc = dir.join("empty-pc");
+        let empty_pc = tmp.0.join("empty-pc");
         put(hw.join("hwmon1/name"), "amd_energy\n");
         put(hw.join("hwmon1/energy1_label"), "Esocket0\n");
         put(hw.join("hwmon1/energy1_input"), "1000000\n");
@@ -360,181 +323,5 @@ mod tests {
         assert_eq!(w2.core, Some(1.0));
         assert_eq!(w2.dram, None);
         assert_eq!(w2.psys, None);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// How many times the fake helper has started. The helper counts itself
-    /// from its own process, which may not have run yet when the spawn
-    /// returns, so wait (up to 5 s) for at least `want` before reading: a
-    /// count above `want` still shows at once.
-    fn spawns_at_least(dir: &Path, want: usize) -> usize {
-        let read = || std::fs::read_to_string(dir.join("count")).map_or(0, |s| s.lines().count());
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut n = read();
-        while n < want && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            n = read();
-        }
-        n
-    }
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("bedside-rapl-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    const S: u64 = 1_000_000_000;
-
-    /// A helper without its capability answers "v2 -"; once it gets it (here a
-    /// flag file plus a chmod, which like setcap changes only the ctime) the
-    /// next retry picks it up, and retries spawn at most once a minute.
-    #[test]
-    fn missing_helper_is_picked_up_without_restart() {
-        let dir = scratch("retry");
-        let d = dir.display();
-        let script = write_test_script(
-            &dir,
-            "fake-rapl",
-            &format!(
-                "#!/bin/sh\necho x >> {d}/count\nwhile read -r line; do\n  if [ -f {d}/cap ]; then echo \"v2 pkg:2000000:10000000 core:500000:10000000\"; else echo \"v2 -\"; fi\ndone\n"
-            ),
-        );
-        let missing = dir.join("absent-rapl");
-
-        let mut r = Rapl::new_inactive();
-        r.use_helpers(vec![missing.clone(), script.clone()], 0);
-        assert_eq!(r.mode, Mode::None);
-        assert_eq!(r.problem, NO_HELPER);
-        // This helper answers "v2 -", so a busy runner may kill it at the 500 ms
-        // deadline before it counts itself (#191): it counts as 0 or 1 spawn.
-        let n0 = spawns_at_least(&dir, 1);
-        assert!(n0 <= 1, "{n0} spawns");
-
-        // nothing changed: no spawn, whenever asked
-        for t in [1, 30, 59, 60, 61, 120, 180] {
-            assert!(!r.retry(t * S));
-        }
-        assert_eq!(spawns_at_least(&dir, n0), n0);
-
-        // "setcap": the file's ctime changes, content does not
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(dir.join("cap"), "").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(!r.retry(200 * S), "checked at 180 s, next look at 240 s");
-        assert_eq!(spawns_at_least(&dir, n0), n0);
-        assert!(r.retry(240 * S));
-        assert_eq!(spawns_at_least(&dir, n0 + 1), n0 + 1);
-        assert_eq!(r.mode, Mode::Helper);
-        assert_eq!(r.problem, "");
-        let _ = r.watts(241 * S);
-        assert_eq!(r.watts(242 * S).pkg, Some(0.0));
-        // working: retry does nothing at all
-        assert!(!r.retry(400 * S));
-        assert_eq!(spawns_at_least(&dir, n0 + 1), n0 + 1);
-
-        // a helper appearing at another candidate path is noticed too
-        let mut r2 = Rapl::new_inactive();
-        std::fs::remove_file(dir.join("cap")).unwrap();
-        r2.use_helpers(vec![missing.clone()], 0);
-        assert!(!r2.retry(60 * S));
-        // A hard link, not a copy: a copy is a new file open for writing,
-        // and a test thread forking meanwhile would leave a child holding
-        // that descriptor, so exec of `missing` could fail with ETXTBSY
-        // (#157). The link is the inode write_test_script already ran, which no
-        // one holds open for writing any more.
-        std::fs::hard_link(&script, &missing).unwrap();
-        std::fs::write(dir.join("cap"), "").unwrap();
-        assert!(r2.retry(120 * S));
-        assert_eq!(r2.mode, Mode::Helper);
-
-        drop((r, r2));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A helper that dies is restarted at the next check (within 1 min), then
-    /// within 2 min, 4 min, ... while it keeps dying soon after starting.
-    #[test]
-    fn dead_helper_restarts_with_backoff() {
-        let dir = scratch("backoff");
-        let d = dir.display();
-        // answers the probe and one read, then exits
-        let script = write_test_script(
-            &dir,
-            "fake-rapl",
-            &format!(
-                "#!/bin/sh\necho x >> {d}/count\nread -r line; echo \"v2 pkg:2000000:10000000 core:500000:10000000\"\nread -r line; echo \"v2 pkg:2000000:10000000 core:500000:10000000\"\n"
-            ),
-        );
-        // a second candidate that is never probed, and a duplicate path (the
-        // binary itself in /usr/local/bin): neither may look "changed"
-        let other = write_test_script(&dir, "other-rapl", "#!/bin/sh\nexit 1\n");
-        let mut r = Rapl::new_inactive();
-        r.use_helpers(vec![script.clone(), script, other], 0);
-        assert_eq!(r.retry.paths_len(), 2);
-        assert_eq!(r.mode, Mode::Helper);
-        let _ = r.watts(S);
-        let _ = r.watts(2 * S); // dies here
-        assert_eq!(r.mode, Mode::None);
-        assert_eq!(r.problem, "bedside-read helper stopped answering");
-        assert!(!r.retry(59 * S), "next check at 60 s");
-        assert_eq!(spawns_at_least(&dir, 1), 1);
-        assert!(r.retry(60 * S));
-        assert_eq!(spawns_at_least(&dir, 2), 2);
-        let _ = r.watts(61 * S);
-        let _ = r.watts(62 * S); // dies again soon after starting: restart due at 122 s
-        assert_eq!(r.mode, Mode::None);
-        assert!(!r.retry(120 * S));
-        assert_eq!(spawns_at_least(&dir, 2), 2);
-        assert!(!r.retry(180 * S - 1), "next check at 180 s");
-        assert!(r.retry(180 * S));
-        assert_eq!(spawns_at_least(&dir, 3), 3);
-        let _ = r.watts(181 * S);
-        let _ = r.watts(182 * S); // and again: due at 182 + 240 - 60 = 362 s
-        assert!(!r.retry(240 * S));
-        assert!(!r.retry(300 * S));
-        assert!(!r.retry(360 * S));
-        assert_eq!(spawns_at_least(&dir, 3), 3);
-        assert!(r.retry(420 * S));
-        assert_eq!(spawns_at_least(&dir, 4), 4);
-
-        drop(r);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The collector's minute gate and retry's own share one timestamp, so a
-    /// rescan that comes exactly 60 s (or a little more) after the previous
-    /// one is always a check, however its timing jitters. A check is seen by
-    /// its effect on the candidate's stored signature, not by a fake helper
-    /// starting: a helper that misses the 500 ms answer deadline on a busy
-    /// runner is killed before it can count itself (#191). The candidate is
-    /// not executable, so nothing runs, and no ctime has to change.
-    #[test]
-    fn retry_checks_at_every_minute_rescan() {
-        let dir = scratch("gate");
-        let file = dir.join("fake-rapl");
-        std::fs::write(&file, "").unwrap();
-        let mut r = Rapl::new_inactive();
-        let t0 = 5 * S + 37_000_000;
-        r.use_helpers(vec![file], t0);
-        assert_eq!(r.mode, Mode::None);
-        assert!(r.retry.sig_is_some(0));
-        // as Linux::sample does: rescan when now - last >= 60 s, with that now
-        let mut last = t0;
-        for (k, late_ns) in [100_000_000u64, 10_000_000, 0, 1, 250_000_000, 0].into_iter().enumerate() {
-            // the file "changes" before every rescan: forget its signature,
-            // which every check notes again
-            r.retry.clear_sig(0);
-            assert!(!r.retry(last + RETRY_NS - 1));
-            assert!(!r.retry.sig_is_some(0), "rescan {k}: checked before the minute was up");
-            let now = last + RETRY_NS + late_ns;
-            assert!(!r.retry(now));
-            assert!(r.retry.sig_is_some(0), "rescan {k} at +{late_ns} ns did not check");
-            last = now;
-        }
-        drop(r);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

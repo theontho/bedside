@@ -465,16 +465,6 @@ pub fn apply_powermetrics_line(p: &mut PowerInfo, raw: &str) -> bool {
     false
 }
 
-/// Parse a complete `/usr/bin/powermetrics` text sample into [`PowerInfo`].
-#[cfg(test)]
-pub fn parse_powermetrics_sample(text: &str) -> PowerInfo {
-    let mut p = PowerInfo::default();
-    for line in text.lines() {
-        apply_powermetrics_line(&mut p, line);
-    }
-    p
-}
-
 pub fn format_power(out: &mut String, p: &PowerInfo) {
     if let Some(v) = p.cpu_w {
         let _ = writeln!(out, "cpu_w={v:.3}");
@@ -666,6 +656,8 @@ pub use client::{Client, PowerPoller, WifiPoller, inspect_pid, pid_env_all, pid_
 pub use server::run;
 #[cfg(all(target_os = "macos", test))]
 pub use server::serve;
+#[cfg(all(target_os = "macos", test))]
+pub(crate) use tests::{FakeHelper, FakeReply};
 
 #[cfg(not(target_os = "macos"))]
 pub fn run(_sock_path: Option<&str>, _allow_uid: Option<u32>, _allow_gid: Option<u32>, _env: bool) -> std::io::Result<()> {
@@ -816,7 +808,10 @@ ANE Power: 1250 mW
 DRAM Power: 512 mW
 Combined Power (CPU + GPU + ANE): 1466 mW
 ";
-        let p = parse_powermetrics_sample(sample);
+        let mut p = PowerInfo::default();
+        for line in sample.lines() {
+            apply_powermetrics_line(&mut p, line);
+        }
         assert_eq!(p.cpu_w, Some(0.174));
         assert_eq!(p.gpu_w, Some(0.042));
         assert_eq!(p.ane_w, Some(1.25));
@@ -1086,29 +1081,145 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         assert!(check_root_owned(&link).is_err());
     }
 
+    /// Reusable mock Unix-socket server for macOS helper poller tests.
+    /// Automatically answers `V` with `ok {HELPER_VERSION}\n\n` and dispatches
+    /// every other command line to `handler(conn_idx, cmd)`.
+    #[cfg(target_os = "macos")]
+    pub(crate) enum FakeReply {
+        Send(String),
+        SendAndClose(String),
+        Close,
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) struct FakeHelper {
+        sock: String,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+        _dir: Option<crate::store::TmpDir>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl FakeHelper {
+        pub(crate) fn new(tag: &str, handler: impl FnMut(usize, &str) -> FakeReply + Send + 'static) -> Self {
+            let dir = crate::store::TmpDir::new(tag);
+            let sock = dir.0.join("h.sock");
+            let mut h = Self::at_path(&sock, handler);
+            h._dir = Some(dir);
+            h
+        }
+
+        pub(crate) fn at_path(sock: &std::path::Path, mut handler: impl FnMut(usize, &str) -> FakeReply + Send + 'static) -> Self {
+            use std::io::{BufRead as _, BufReader, Write as _};
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let l = std::os::unix::net::UnixListener::bind(sock).unwrap();
+            let _ = l.set_nonblocking(true);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = stop.clone();
+            let thread = std::thread::spawn(move || {
+                let mut conn_idx = 0usize;
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let Ok((mut c, _)) = l.accept() else {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    };
+                    let idx = conn_idx;
+                    conn_idx += 1;
+                    let _ = c.set_nonblocking(false);
+                    let _ = c.set_read_timeout(Some(std::time::Duration::from_millis(50)));
+                    let Ok(rc) = c.try_clone() else { continue };
+                    let mut r = BufReader::new(rc);
+                    let mut line = String::new();
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        line.clear();
+                        match r.read_line(&mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                let cmd = line.trim();
+                                if cmd == "V" {
+                                    if c.write_all(format!("ok {HELPER_VERSION}\n\n").as_bytes()).is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                match handler(idx, cmd) {
+                                    FakeReply::Send(body) => {
+                                        if c.write_all(body.as_bytes()).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    FakeReply::SendAndClose(body) => {
+                                        let _ = c.write_all(body.as_bytes());
+                                        break;
+                                    }
+                                    FakeReply::Close => break,
+                                }
+                            }
+                            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            });
+            FakeHelper { sock: sock.to_string_lossy().into_owned(), stop, thread: Some(thread), _dir: None }
+        }
+
+        pub(crate) fn hung(tag: &str) -> Self {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let dir = crate::store::TmpDir::new(tag);
+            let sock = dir.0.join("s");
+            let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            let _ = l.set_nonblocking(true);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = stop.clone();
+            let thread = std::thread::spawn(move || {
+                let mut held = Vec::new();
+                while !stop_bg.load(Ordering::Relaxed) {
+                    if let Ok((c, _)) = l.accept() {
+                        held.push(c);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                drop(held);
+            });
+            FakeHelper { sock: sock.to_string_lossy().into_owned(), stop, thread: Some(thread), _dir: Some(dir) }
+        }
+
+        pub(crate) fn sock(&self) -> String {
+            self.sock.clone()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for FakeHelper {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(h) = self.thread.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
     /// A helper slow to answer `W` (it runs `wdutil`) never holds up the
     /// sampling thread: the poller asks on its own thread and `latest`
     /// returns at once.
     #[cfg(target_os = "macos")]
     #[test]
     fn wifi_poller_never_waits_for_the_helper() {
-        use std::io::Read as _;
-        let dir = crate::store::TmpDir::new("hlpw");
-        let sock = dir.0.join("h.sock");
-        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        // accepts, answers the version check, reads the request and
-        // answers after 1.5 s
-        let h = std::thread::spawn(move || {
-            let (mut c, _) = l.accept().unwrap();
-            let mut b = [0u8; 16];
-            let _ = c.read(&mut b);
-            let _ = std::io::Write::write_all(&mut c, format!("ok {HELPER_VERSION}\n\n").as_bytes());
-            let _ = c.read(&mut b);
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            let _ = std::io::Write::write_all(&mut c, b"rssi=-60\nnoise=-90\ntx_rate=866.0\n\n");
-            std::thread::sleep(std::time::Duration::from_millis(500));
+        let helper = FakeHelper::new("hlpw", |_, cmd| match cmd {
+            "W" => {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                FakeReply::Send("rssi=-60\nnoise=-90\ntx_rate=866.0\n\n".into())
+            }
+            "C" => FakeReply::Send(format!("{HELPER_CAPS}\n\n")),
+            "T" => FakeReply::Send("estab=1\nretrans=0\nactive=0\npassive=0\n\n".into()),
+            _ => FakeReply::Close,
         });
-        let mut p = WifiPoller::new(sock.to_string_lossy().into_owned());
+        let mut p = WifiPoller::new(helper.sock());
         let t0 = std::time::Instant::now();
         assert_eq!(p.latest(), None);
         assert_eq!(p.latest(), None);
@@ -1120,27 +1231,20 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         }
         assert_eq!(p.latest().and_then(|w| w.rssi), Some(-60));
         assert!(p.is_active());
-        drop(p);
-        let _ = h.join();
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn power_poller_reads_r_and_handles_err_unknown() {
-        use std::io::{Read as _, Write as _};
-        let dir = crate::store::TmpDir::new("hlpp");
-        let sock = dir.0.join("h.sock");
-        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        let h = std::thread::spawn(move || {
-            let (mut c, _) = l.accept().unwrap();
-            let mut b = [0u8; 16];
-            let _ = c.read(&mut b);
-            let _ = c.write_all(format!("ok {HELPER_VERSION}\n\n").as_bytes());
-            let _ = c.read(&mut b);
-            let _ = c.write_all(b"cpu_w=0.320\ngpu_w=0.100\nane_w=1.450\n\n");
-            std::thread::sleep(std::time::Duration::from_millis(500));
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Case 1: Helper supporting `R` populates PowerInfo.
+        let helper = FakeHelper::new("hlpp", |_, cmd| match cmd {
+            "R" => FakeReply::Send("cpu_w=0.320\ngpu_w=0.100\nane_w=1.450\n\n".into()),
+            _ => FakeReply::Close,
         });
-        let mut p = PowerPoller::new(sock.to_string_lossy().into_owned());
+        let mut p = PowerPoller::new(helper.sock());
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while p.latest().is_none() && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1152,75 +1256,49 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         assert_eq!(got.dram_w, None);
         assert!(p.is_active());
         drop(p);
-        let _ = h.join();
+        drop(helper);
+
+        // Case 2: Older helper answering `err unknown` to `R` leaves latest() None
+        // and parks instead of spin-polling `R`.
+        let r_calls = Arc::new(AtomicUsize::new(0));
+        let r_srv = r_calls.clone();
+        let old = FakeHelper::new("hlpp-old", move |_, cmd| match cmd {
+            "R" => {
+                r_srv.fetch_add(1, Ordering::Relaxed);
+                FakeReply::Send("err unknown\n\n".into())
+            }
+            _ => FakeReply::Close,
+        });
+        let mut p2 = PowerPoller::new(old.sock());
+        let _ = p2.latest();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !p2.is_active() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(p2.is_active());
+        assert_eq!(p2.latest(), None);
+        assert_eq!(r_calls.load(Ordering::Relaxed), 1);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(r_calls.load(Ordering::Relaxed), 1, "must back off after err unknown");
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn wifi_poller_rechecks_caps_after_internal_reconnect_and_tags_cca_by_channel() {
-        use std::io::{BufRead as _, BufReader, Write as _};
-        let dir = crate::store::TmpDir::new("hlpc");
-        let sock = dir.0.join("h.sock");
-        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-
-        let h = std::thread::spawn(move || {
-            // Connection 1: stale helper (does not know `C`), then closes after `T`
+        let helper = FakeHelper::new("hlpc", |conn, cmd| match (conn, cmd) {
+            // Connection 0: stale helper (does not know `C`), then closes after `T`
             // so the next `W` forces an internal reconnect inside `Client::call`.
-            let (mut c1, _) = l.accept().unwrap();
-            let mut r1 = BufReader::new(c1.try_clone().unwrap());
-            let mut line = String::new();
-            for _ in 0..4 {
-                line.clear();
-                if r1.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                match line.trim() {
-                    "V" => {
-                        let _ = c1.write_all(format!("ok {HELPER_VERSION}\n\n").as_bytes());
-                    }
-                    "W" => {
-                        let _ = c1.write_all(b"rssi=-61\nnoise=-90\ncca=5\n\n");
-                    }
-                    "C" => {
-                        let _ = c1.write_all(b"err unknown\n\n");
-                    }
-                    "T" => {
-                        let _ = c1.write_all(b"estab=1\nretrans=0\nactive=1\npassive=0\n\n");
-                        break;
-                    }
-                    _ => break,
-                }
-            }
-            drop(r1);
-            drop(c1);
-
-            // Connection 2: upgraded helper answering `C` with full capabilities.
-            let (mut c2, _) = l.accept().unwrap();
-            let mut r2 = BufReader::new(c2.try_clone().unwrap());
-            loop {
-                line.clear();
-                if r2.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                match line.trim() {
-                    "V" => {
-                        let _ = c2.write_all(format!("ok {HELPER_VERSION}\n\n").as_bytes());
-                    }
-                    "W" => {
-                        let _ = c2.write_all(b"rssi=-55\nnoise=-90\ncca=5\n\n");
-                    }
-                    "C" => {
-                        let _ = c2.write_all(format!("{HELPER_CAPS}\n\n").as_bytes());
-                    }
-                    "T" => {
-                        let _ = c2.write_all(b"estab=2\nretrans=0\nactive=2\npassive=0\n\n");
-                    }
-                    _ => break,
-                }
-            }
+            (0, "W") => FakeReply::Send("rssi=-61\nnoise=-90\ncca=5\n\n".into()),
+            (0, "C") => FakeReply::Send("err unknown\n\n".into()),
+            (0, "T") => FakeReply::SendAndClose("estab=1\nretrans=0\nactive=1\npassive=0\n\n".into()),
+            // Connection 1+: upgraded helper answering `C` with full capabilities.
+            (_, "W") => FakeReply::Send("rssi=-55\nnoise=-90\ncca=5\n\n".into()),
+            (_, "C") => FakeReply::Send(format!("{HELPER_CAPS}\n\n")),
+            (_, "T") => FakeReply::Send("estab=2\nretrans=0\nactive=2\npassive=0\n\n".into()),
+            _ => FakeReply::Close,
         });
 
-        let mut p = WifiPoller::new(sock.to_string_lossy().into_owned());
+        let mut p = WifiPoller::new(helper.sock());
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !p.is_stale() && std::time::Instant::now() < until {
             let _ = p.latest();
@@ -1235,7 +1313,7 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         assert_eq!(p.latest_cca(153), None);
         assert_eq!(p.latest_cca(0), None);
         // Changing channel clears the cached channel-36 CCA and unparks the poller,
-        // which also drives the immediate internal reconnect to connection 2!
+        // which also drives the immediate internal reconnect to connection 1!
         p.set_cca_channel(153);
         assert_eq!(p.latest_cca(36), None);
 
@@ -1246,52 +1324,27 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         assert!(p.is_active());
         assert!(!p.is_stale(), "stale flag must clear after internal reconnect to upgraded helper");
         assert_eq!(p.latest().and_then(|w| w.rssi), Some(-55));
-
-        drop(p);
-        let _ = h.join();
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn wifi_poller_skips_w_until_needed() {
-        use std::io::{BufRead as _, BufReader, Write as _};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let dir = crate::store::TmpDir::new("hlpw0");
-        let sock = dir.0.join("h.sock");
-        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         let w_calls = Arc::new(AtomicUsize::new(0));
         let w_srv = w_calls.clone();
 
-        let h = std::thread::spawn(move || {
-            let (mut c, _) = l.accept().unwrap();
-            let mut r = BufReader::new(c.try_clone().unwrap());
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if r.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                match line.trim() {
-                    "V" => {
-                        let _ = c.write_all(format!("ok {HELPER_VERSION}\n\n").as_bytes());
-                    }
-                    "C" => {
-                        let _ = c.write_all(format!("{HELPER_CAPS}\n\n").as_bytes());
-                    }
-                    "T" => {
-                        let _ = c.write_all(b"estab=4\nretrans=0\nactive=2\npassive=1\n\n");
-                    }
-                    "W" => {
-                        w_srv.fetch_add(1, Ordering::Relaxed);
-                        let _ = c.write_all(b"rssi=-58\nnoise=-90\ncca=9\n\n");
-                    }
-                    _ => break,
-                }
+        let helper = FakeHelper::new("hlpw0", move |_, cmd| match cmd {
+            "C" => FakeReply::Send(format!("{HELPER_CAPS}\n\n")),
+            "T" => FakeReply::Send("estab=4\nretrans=0\nactive=2\npassive=1\n\n".into()),
+            "W" => {
+                w_srv.fetch_add(1, Ordering::Relaxed);
+                FakeReply::Send("rssi=-58\nnoise=-90\ncca=9\n\n".into())
             }
+            _ => FakeReply::Close,
         });
 
-        let mut p = WifiPoller::new(sock.to_string_lossy().into_owned());
+        let mut p = WifiPoller::new(helper.sock());
         p.set_need_wifi(false);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while p.latest_tcp().is_none() && std::time::Instant::now() < until {
@@ -1311,33 +1364,13 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         }
         assert!(w_calls.load(Ordering::Relaxed) >= 1);
         assert_eq!(p.latest().and_then(|w| w.rssi), Some(-58));
-
-        drop(p);
-        let _ = h.join();
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn wifi_poller_hung_helper_sets_probed_without_blocking() {
-        let dir = crate::store::TmpDir::new("hlph");
-        let sock = dir.0.join("s");
-        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_bg = stop.clone();
-        // Accept connections and never answer the version handshake.
-        let h = std::thread::spawn(move || {
-            let _ = l.set_nonblocking(true);
-            let mut held = Vec::new();
-            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Ok((c, _)) = l.accept() {
-                    held.push(c);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            drop(held);
-        });
-
-        let mut p = WifiPoller::new(sock.to_string_lossy().into_owned());
+        let helper = FakeHelper::hung("hlph");
+        let mut p = WifiPoller::new(helper.sock());
         p.set_need_wifi(false);
         assert!(!p.has_probed());
         let _ = p.latest();
@@ -1356,16 +1389,11 @@ Combined Power (CPU + GPU + ANE): 1466 mW
             assert!(!p.is_stale());
         }
         assert!(t0.elapsed() < std::time::Duration::from_millis(50), "{:?}", t0.elapsed());
-
-        drop(p);
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = h.join();
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn wifi_poller_detects_helper_starting_after_first_probe() {
-        use std::io::{BufRead as _, BufReader, Write as _};
         let dir = crate::store::TmpDir::new("hlpl");
         let sock = dir.0.join("s");
 
@@ -1380,29 +1408,10 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         assert!(!p.is_active());
 
         // Helper binds its socket right after the daemon's initial probe.
-        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        let h = std::thread::spawn(move || {
-            let (mut c, _) = l.accept().unwrap();
-            let mut r = BufReader::new(c.try_clone().unwrap());
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if r.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                match line.trim() {
-                    "V" => {
-                        let _ = c.write_all(format!("ok {HELPER_VERSION}\n\n").as_bytes());
-                    }
-                    "C" => {
-                        let _ = c.write_all(format!("{HELPER_CAPS}\n\n").as_bytes());
-                    }
-                    "T" => {
-                        let _ = c.write_all(b"estab=1\nretrans=0\nactive=0\npassive=0\n\n");
-                    }
-                    _ => break,
-                }
-            }
+        let _helper = FakeHelper::at_path(&sock, |_, cmd| match cmd {
+            "C" => FakeReply::Send(format!("{HELPER_CAPS}\n\n")),
+            "T" => FakeReply::Send("estab=1\nretrans=0\nactive=0\npassive=0\n\n".into()),
+            _ => FakeReply::Close,
         });
 
         let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
@@ -1411,8 +1420,6 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         }
         assert!(p.is_active(), "poller should pick up late-starting helper via startup retry");
         assert!(!p.is_stale());
-
         drop(p);
-        let _ = h.join();
     }
 }

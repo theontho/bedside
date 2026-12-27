@@ -910,7 +910,7 @@ mod tests {
         assert_eq!(clean_npu_name("   "), "NPU");
         let long = "é".repeat(40);
         let cleaned = clean_adapter_name(&long);
-        assert!(cleaned.len() <= 63 && cleaned.is_char_boundary(cleaned.len()));
+        assert_eq!(cleaned, "é".repeat(31));
         assert_eq!(Luid { low_part: 0x0000_1234, high_part: 1 }.as_u64(), 0x0000_0001_0000_1234);
 
         // WDDM engine classification: standard DXGK types + direction-explicit named nodes;

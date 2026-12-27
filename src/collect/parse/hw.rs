@@ -51,12 +51,6 @@ pub fn parse_mm_stat(text: &str) -> Option<[u64; 3]> {
     Some(out)
 }
 
-/// 1, 5 and 15-minute load averages from /proc/loadavg.
-#[cfg(test)]
-pub fn parse_load(text: &str) -> Option<[f64; 3]> {
-    parse_load_threads(text).map(|(l, _)| l)
-}
-
 /// 1, 5 and 15-minute load averages plus total kernel scheduling entities
 /// (threads) from `/proc/loadavg` field 4 (`running/total`).
 pub fn parse_load_threads(text: &str) -> Option<([f64; 3], Option<u64>)> {
@@ -330,28 +324,12 @@ pub fn parse_v3d_stats_into(text: &str, run: &mut Vec<u64>) -> Option<u64> {
     ts
 }
 
-/// Broadcom V3D `gpu_stats` (Raspberry Pi 4/5): "queue timestamp jobs
-/// runtime" rows, nanoseconds. Returns (timestamp, runtime per queue).
-#[cfg(test)]
-pub fn parse_v3d_stats(text: &str) -> Option<(u64, Vec<u64>)> {
-    let mut run = Vec::new();
-    let ts = parse_v3d_stats_into(text, &mut run)?;
-    Some((ts, run))
-}
-
 /// GPU busy % between two `gpu_stats` readings: the busiest queue's share
 /// of the elapsed time (queues run concurrently, so they are not summed).
 pub fn v3d_busy_slices(prev_ts: u64, prev_run: &[u64], cur_ts: u64, cur_run: &[u64]) -> Option<f64> {
     let dt = cur_ts.checked_sub(prev_ts).filter(|&d| d > 0)? as f64;
     let max = cur_run.iter().zip(prev_run).map(|(c, p)| c.saturating_sub(*p)).max()? as f64;
     Some((max / dt * 100.0).clamp(0.0, 100.0))
-}
-
-/// GPU busy % between two `gpu_stats` readings: the busiest queue's share
-/// of the elapsed time (queues run concurrently, so they are not summed).
-#[cfg(test)]
-pub fn v3d_busy(prev: &(u64, Vec<u64>), cur: &(u64, Vec<u64>)) -> Option<f64> {
-    v3d_busy_slices(prev.0, &prev.1, cur.0, &cur.1)
 }
 
 // ---------------------------------------------------------------- Linux RAPL / amd_energy
@@ -568,13 +546,6 @@ pub fn parse_rapl_helper_v2_into(line: &str, out: &mut Vec<(RaplDomain, Option<u
         out.push((domain, val, max));
     }
     true
-}
-
-/// Parse a `bedside-read` RAPL v2 response line: `v2 pkg:123:456 dram:78:90 ...`.
-#[cfg(test)]
-pub fn parse_rapl_helper_v2(line: &str) -> Option<Vec<(RaplDomain, Option<u64>, u64)>> {
-    let mut out = Vec::new();
-    parse_rapl_helper_v2_into(line, &mut out).then_some(out)
 }
 
 /// Compute per-domain watts from per-counter energy readings (microjoules),

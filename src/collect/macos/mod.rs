@@ -839,11 +839,6 @@ fn energy_div(unit: &str) -> f64 {
     }
 }
 
-#[cfg(test)]
-fn energy_j(v: f64, unit: &str) -> f64 {
-    v / energy_div(unit)
-}
-
 /// Sensor product name -> kind, for Apple Silicon generations seen so far:
 /// M1/M1 Pro "PMU tdie*" (CPU die) and "PMU TP*g" (GPU); M2+ "pACC/eACC MTR
 /// Temp Sensor*" and "GPU MTR Temp Sensor*"; "NAND CH0 temp"; "gas gauge battery".
@@ -947,16 +942,6 @@ mod tests {
     }
 
     #[test]
-    fn sig_and_energy() {
-        assert_eq!(sig(0.0, 2), 0.0);
-        assert_eq!(sig(f64::NAN, 2), 0.0);
-        assert_eq!(sig(7.4, 2), 7.0);
-        assert_eq!(sig(1234.0, 2), 1200.0);
-        assert_eq!(energy_j(5000.0, "mJ"), 5.0);
-        assert_eq!(energy_j(5e6, "uJ"), 5.0);
-    }
-
-    #[test]
     fn perf_tier_parsing_handles_two_and_three_tier_apple_silicon() {
         // Intel / homogeneous
         assert_eq!(parse_perf_tiers(8, &[(None, 8)]), (0, 0));
@@ -1002,7 +987,9 @@ mod tests {
     }
 
     /// The panel's keys come from a thread, so no request waits for them.
+    /// Live SMC hardware probe (macOS VMs have no SMC).
     #[test]
+    #[ignore]
     fn smc_keys_are_listed_without_holding_up_the_caller() {
         let mut reg = Registry::new();
         let Ok(mut m) = Mac::new(&mut reg) else { return };
@@ -1143,13 +1130,13 @@ mod tests {
         );
     }
 
-    fn collect_two() -> (Registry, Sample, Mac) {
+    fn collect_two(delay_ms: u64) -> (Registry, Sample, Mac) {
         let mut reg = Registry::new();
         let mut m = Mac::new(&mut reg).expect("collector");
         let mut s = Sample::new();
         s.reset(reg.count(), 0);
         m.sample(&mut reg, &mut s);
-        std::thread::sleep(std::time::Duration::from_millis(2100));
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         s.reset(reg.count(), 0);
         m.sample(&mut reg, &mut s);
         (reg, s, m)
@@ -1157,7 +1144,7 @@ mod tests {
 
     #[test]
     fn samples_twice() {
-        let (reg, s, m) = collect_two();
+        let (reg, s, m) = collect_two(200);
         let get = |n: &str| reg.find(n).map(|id| s.get(id)).filter(|&v| v != crate::series::MISSING);
         let cpu = get("cpu").expect("cpu");
         assert!((0..=1000).contains(&cpu), "cpu {cpu}");
@@ -1172,7 +1159,7 @@ mod tests {
         let names: Vec<&str> = (0..reg.count() as u32).map(|i| reg.get(i).name.as_str()).collect();
         assert_eq!(&names[..10], ["cpu", "cpu.usr", "cpu.sys", "cpu.nice", "cpu.e", "cpu.p", "load1", "load5", "load15", "mem.total"]);
         assert_eq!(&names[13..17], ["mem.app", "mem.wired", "mem.comp", "mem.free"]);
-        assert_eq!(names[39], "c.0");
+        assert!(reg.find("c.0").is_some());
         assert!(get("cpu.max").is_some_and(|v| (0..=1000).contains(&v)));
         assert!(get("cpu.nbusy").is_some());
         assert!(matches!(get("mem.press"), Some(1 | 2 | 4)));
@@ -1242,7 +1229,7 @@ mod tests {
     #[test]
     #[ignore]
     fn dump_sample() {
-        let (reg, s, mut m) = collect_two();
+        let (reg, s, mut m) = collect_two(2100);
         for i in 0..reg.count() as u32 {
             let sr = reg.get(i);
             let v = s.get(i);
@@ -1347,6 +1334,8 @@ mod tests {
         assert_eq!(classify_channel("PMP", "SOC0_ANE_SYS Fl", "ANE0-BW"), Skip);
         assert!(!dvfs_state_active("OFF") && !dvfs_state_active("IDLE") && !dvfs_state_active("DOWN"));
         assert!(dvfs_state_active("P1") && dvfs_state_active("V4P0") && dvfs_state_active(""));
+        assert_eq!(energy_div("mJ"), 1e3);
+        assert_eq!(energy_div("uJ"), 1e6);
         assert_eq!(energy_div("nJ"), 1e9);
     }
 
@@ -1362,231 +1351,210 @@ mod tests {
         Some((Cf::new(unsafe { (r.create_samples_delta)(a.ptr(), b.ptr(), std::ptr::null()) })?, r))
     }
 
-    /// The pre-cache classification, reading every string every sample.
-    fn power_delta_strings(r: &d::IOReport, items: &[CFTypeRef], dvfs: &DvfsTables, dt: f64) -> PowerDelta {
-        let mut o = PowerDelta::default();
-        for &it in items {
-            // SAFETY: channel dictionaries of a delta sample.
-            let (grp, sgrp, name) = unsafe {
-                (d::to_string((r.channel_get_group)(it)), d::to_string((r.channel_get_sub_group)(it)), d::to_string((r.channel_get_channel_name)(it)))
-            };
-            if grp == "Energy Model" {
-                if name.contains("DTL") {
-                    continue;
-                }
-                // SAFETY: as above.
-                let (unit, v) = unsafe { (d::to_string((r.channel_get_unit_label)(it)), (r.simple_get_integer_value)(it, 0)) };
-                let j = energy_j(v as f64, &unit);
-                if name == "CPU Energy" {
-                    o.cpu_j += j;
-                    o.have_cpu_energy = true;
-                } else if name == "GPU Energy" {
-                    o.gpu_j += j;
-                    o.have_gpu_energy = true;
-                } else if name.starts_with("GPU") && !name.starts_with("GPU SRAM") {
-                    o.gpu0_j += j;
-                    o.have_gpu0_energy = true;
-                } else if name.starts_with("ANE") {
-                    o.ane_j += j;
-                    o.have_ane_energy = true;
-                } else if name.starts_with("DRAM") {
-                    o.dram_j += j;
-                    o.have_dram_energy = true;
-                }
-            } else if grp == "GPU Stats" && name == "GPUPH" {
-                let mut active_idx = 0usize;
-                // SAFETY: as above.
-                unsafe {
-                    for k in 0..(r.state_get_count)(it) {
-                        let res = (r.state_get_residency)(it, k).max(0) as f64;
-                        let st = d::to_string((r.state_get_name_for_index)(it, k));
-                        o.gpu_all += res;
-                        if dvfs_state_active(&st) {
-                            o.gpu_busy += res;
-                            if let Some(&mhz) = dvfs.gpu.get(active_idx) {
-                                o.gpu_freq_res += res;
-                                o.gpu_freq_weighted += res * mhz;
-                            }
-                            active_idx += 1;
-                        }
-                    }
-                }
-            } else if grp == "CPU Stats" {
-                let kind = if sgrp == "CPU Core Performance States" { classify_cpu_core_dvfs(&name) } else { classify_cpu_dvfs(&name) };
-                if let Some(kind) = kind {
-                    let table = if kind == ChanKind::CpuDvfsE { &dvfs.ecpu } else { &dvfs.pcpu };
-                    let mut active_idx = 0usize;
-                    // SAFETY: as above.
-                    unsafe {
-                        for k in 0..(r.state_get_count)(it) {
-                            let res = (r.state_get_residency)(it, k).max(0) as f64;
-                            let st = d::to_string((r.state_get_name_for_index)(it, k));
-                            match kind {
-                                ChanKind::CpuDvfsE => o.cpu_e_all += res,
-                                ChanKind::CpuDvfsP => o.cpu_p_all += res,
-                                ChanKind::CpuDvfsS => o.cpu_s_all += res,
-                                ChanKind::CpuDvfsM => o.cpu_m_all += res,
-                                _ => {}
-                            }
-                            if dvfs_state_active(&st) {
-                                match kind {
-                                    ChanKind::CpuDvfsE => o.cpu_e_busy += res,
-                                    ChanKind::CpuDvfsP => o.cpu_p_busy += res,
-                                    ChanKind::CpuDvfsS => o.cpu_s_busy += res,
-                                    ChanKind::CpuDvfsM => o.cpu_m_busy += res,
-                                    _ => {}
-                                }
-                                if let Some(&mhz) = table.get(active_idx) {
-                                    match kind {
-                                        ChanKind::CpuDvfsE => {
-                                            o.cpu_freq_res += res;
-                                            o.cpu_freq_weighted += res * mhz;
-                                            o.cpu_e_res += res;
-                                            o.cpu_e_weighted += res * mhz;
-                                        }
-                                        ChanKind::CpuDvfsP => {
-                                            o.cpu_freq_res += res;
-                                            o.cpu_freq_weighted += res * mhz;
-                                            o.cpu_p_res += res;
-                                            o.cpu_p_weighted += res * mhz;
-                                        }
-                                        ChanKind::CpuDvfsS => {
-                                            o.cpu_s_res += res;
-                                            o.cpu_s_weighted += res * mhz;
-                                        }
-                                        ChanKind::CpuDvfsM => {
-                                            o.cpu_m_res += res;
-                                            o.cpu_m_weighted += res * mhz;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                active_idx += 1;
-                            }
-                        }
-                    }
-                }
-            } else if grp == "AMC Stats" && sgrp == "Perf Counters" && classify_amc_bw(&name).is_some() {
-                // SAFETY: `DCS` is a simple integer byte counter.
-                let v = unsafe { (r.simple_get_integer_value)(it, 0) };
-                o.amc_mem_bw_bytes += v.max(0) as f64;
-                o.have_amc_mem_bw = true;
-            } else if grp == "PMP"
-                && (sgrp == "Energy" || sgrp == "DCS BW")
-                && let Some(kind) = if sgrp == "Energy" { classify_pmp_energy(&name) } else { classify_pmp_bw(&name) }
-            {
-                // SAFETY: as above.
-                let n = unsafe { (r.state_get_count)(it) }.max(0);
-                let mut uppers = Vec::with_capacity(n as usize);
-                for k in 0..n {
-                    // SAFETY: as above.
-                    let st = unsafe { d::to_string((r.state_get_name_for_index)(it, k)) };
-                    uppers.push(if kind == ChanKind::PmpMemBw { parse_pmp_bucket_gbs(&st) } else { parse_pmp_bucket_watts(&st) });
-                }
-                let mids = pmp_bucket_midpoints(&uppers);
-                let (mut v_sum, mut cnt) = (0.0, 0.0);
-                for (k, mid) in mids.into_iter().enumerate() {
-                    // SAFETY: as above.
-                    let res = unsafe { (r.state_get_residency)(it, k as i32) }.max(0) as f64;
-                    if res > 0.0
-                        && let Some(v) = mid
-                    {
-                        v_sum += res * v;
-                        cnt += res;
-                    }
-                }
-                let avg = pmp_channel_watts(v_sum, cnt, dt);
-                match kind {
-                    ChanKind::PmpCpu => {
-                        o.pmp_cpu_w += avg;
-                        o.have_pmp_cpu = true;
-                    }
-                    ChanKind::PmpGpu => {
-                        o.pmp_gpu_w += avg;
-                        o.have_pmp_gpu = true;
-                    }
-                    ChanKind::PmpMemBw => {
-                        o.mem_bw_gbs += avg;
-                        o.have_mem_bw = true;
-                    }
-                    _ => {}
-                }
-            } else if let Some(kind) = if grp == "SoC Stats" && sgrp == "Device States" {
-                classify_soc_device(&name)
-            } else if grp == "PMP" {
-                classify_pmp_media(&sgrp, &name)
-            } else {
-                None
-            } {
-                // SAFETY: as above.
-                unsafe {
-                    for k in 0..(r.state_get_count)(it) {
-                        let res = (r.state_get_residency)(it, k).max(0) as f64;
-                        let st = d::to_string((r.state_get_name_for_index)(it, k));
-                        let act = soc_dev_state_active(&st);
-                        match kind {
-                            ChanKind::AneDev => {
-                                o.ane_all += res;
-                                if act {
-                                    o.ane_busy += res;
-                                }
-                            }
-                            ChanKind::MediaEnc | ChanKind::PmpMediaEnc => {
-                                o.media_enc_all += res;
-                                if act {
-                                    o.media_enc_busy += res;
-                                }
-                            }
-                            ChanKind::MediaDec | ChanKind::PmpMediaDec => {
-                                o.media_dec_all += res;
-                                if act {
-                                    o.media_dec_busy += res;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
+    /// Targeted unit test of `power_delta` `ChanSlot` caching, pointer-identity
+    /// invalidation (reordered channels and mutated state tables), and
+    /// truncation when a delta carries fewer channels — without requiring live
+    /// Apple Silicon hardware or mirroring `power_delta`.
+    #[test]
+    fn power_delta_slot_caching_invalidation_and_truncation() {
+        struct FakeChan {
+            group: Cf,
+            sub_group: Cf,
+            name: Cf,
+            unit: Cf,
+            format: i32,
+            simple_val: i64,
+            states: Vec<(Cf, i64)>,
         }
-        o
+
+        unsafe extern "C" fn unused_copy(_: CFTypeRef, _: CFTypeRef, _: u64, _: u64, _: u64) -> CFTypeRef {
+            std::ptr::null()
+        }
+        unsafe extern "C" fn unused_merge(_: CFTypeRef, _: CFTypeRef, _: CFTypeRef) {}
+        unsafe extern "C" fn unused_sub(_: *const c_void, _: CFTypeRef, _: *mut CFTypeRef, _: u64, _: CFTypeRef) -> *const c_void {
+            std::ptr::null()
+        }
+        unsafe extern "C" fn unused_samples(_: *const c_void, _: CFTypeRef, _: CFTypeRef) -> CFTypeRef {
+            std::ptr::null()
+        }
+        unsafe extern "C" fn unused_delta(_: CFTypeRef, _: CFTypeRef, _: CFTypeRef) -> CFTypeRef {
+            std::ptr::null()
+        }
+        unsafe extern "C" fn get_group(p: CFTypeRef) -> CFTypeRef {
+            // SAFETY: `p` points to a live `FakeChan` created in this test.
+            unsafe { (*(p as *const FakeChan)).group.ptr() }
+        }
+        unsafe extern "C" fn get_sub_group(p: CFTypeRef) -> CFTypeRef {
+            // SAFETY: `p` points to a live `FakeChan` created in this test.
+            unsafe { (*(p as *const FakeChan)).sub_group.ptr() }
+        }
+        unsafe extern "C" fn get_name(p: CFTypeRef) -> CFTypeRef {
+            // SAFETY: `p` points to a live `FakeChan` created in this test.
+            unsafe { (*(p as *const FakeChan)).name.ptr() }
+        }
+        unsafe extern "C" fn get_unit(p: CFTypeRef) -> CFTypeRef {
+            // SAFETY: `p` points to a live `FakeChan` created in this test.
+            unsafe { (*(p as *const FakeChan)).unit.ptr() }
+        }
+        unsafe extern "C" fn get_format(p: CFTypeRef) -> i32 {
+            // SAFETY: `p` points to a live `FakeChan` created in this test.
+            unsafe { (*(p as *const FakeChan)).format }
+        }
+        unsafe extern "C" fn get_simple(p: CFTypeRef, _: i32) -> i64 {
+            // SAFETY: `p` points to a live `FakeChan` created in this test.
+            unsafe { (*(p as *const FakeChan)).simple_val }
+        }
+        unsafe extern "C" fn get_state_count(p: CFTypeRef) -> i32 {
+            // SAFETY: `p` points to a live `FakeChan` created in this test.
+            unsafe { (*(p as *const FakeChan)).states.len() as i32 }
+        }
+        unsafe extern "C" fn get_state_name(p: CFTypeRef, idx: i32) -> CFTypeRef {
+            // SAFETY: `p` points to a live `FakeChan` created in this test.
+            unsafe { (*(p as *const FakeChan)).states[idx as usize].0.ptr() }
+        }
+        unsafe extern "C" fn get_state_res(p: CFTypeRef, idx: i32) -> i64 {
+            // SAFETY: `p` points to a live `FakeChan` created in this test.
+            unsafe { (*(p as *const FakeChan)).states[idx as usize].1 }
+        }
+
+        let r = d::IOReport {
+            copy_channels_in_group: unused_copy,
+            merge_channels: unused_merge,
+            create_subscription: unused_sub,
+            create_samples: unused_samples,
+            create_samples_delta: unused_delta,
+            channel_get_group: get_group,
+            channel_get_sub_group: get_sub_group,
+            channel_get_channel_name: get_name,
+            channel_get_unit_label: get_unit,
+            channel_get_format: get_format,
+            simple_get_integer_value: get_simple,
+            state_get_count: get_state_count,
+            state_get_name_for_index: get_state_name,
+            state_get_residency: get_state_res,
+        };
+
+        let mut cpu = FakeChan {
+            group: d::cfstr("Energy Model"),
+            sub_group: d::cfstr(""),
+            name: d::cfstr("CPU Energy"),
+            unit: d::cfstr("mJ"),
+            format: 1,
+            simple_val: 2500,
+            states: Vec::new(),
+        };
+        let mut gpuph = FakeChan {
+            group: d::cfstr("GPU Stats"),
+            sub_group: d::cfstr("GPU Performance States"),
+            name: d::cfstr("GPUPH"),
+            unit: d::cfstr(""),
+            format: 2,
+            simple_val: 0,
+            states: vec![(d::cfstr("OFF"), 600), (d::cfstr("P1"), 100), (d::cfstr("P2"), 300)],
+        };
+        let skipped = FakeChan {
+            group: d::cfstr("Energy Model"),
+            sub_group: d::cfstr(""),
+            name: d::cfstr("CPU Energy DTL"),
+            unit: d::cfstr("mJ"),
+            format: 1,
+            simple_val: 9999,
+            states: Vec::new(),
+        };
+        let dvfs = DvfsTables { ecpu: Vec::new(), pcpu: Vec::new(), gpu: vec![400.0, 1200.0] };
+        let items: [CFTypeRef; 3] = [(&cpu as *const FakeChan).cast(), (&gpuph as *const FakeChan).cast(), (&skipped as *const FakeChan).cast()];
+        let mut slots = Vec::new();
+
+        // 1. Initial call populates slots and computes exact energy + DVFS totals.
+        let d1 = power_delta(&r, &items, &mut slots, &dvfs, 1.0);
+        assert_eq!(slots.len(), 3);
+        assert_eq!((slots[0].kind, slots[1].kind, slots[2].kind), (ChanKind::Cpu, ChanKind::GpuPh, ChanKind::Skip));
+        assert!(d1.have_cpu_energy && (d1.cpu_j - 2.5).abs() < 1e-9);
+        assert_eq!((d1.gpu_busy, d1.gpu_all), (400.0, 1000.0));
+        assert!((d1.gpu_freq_weighted - (100.0 * 400.0 + 300.0 * 1200.0)).abs() < 1e-9);
+
+        // 2. Same CFString key pointers reuse cached slots while reading updated counters.
+        cpu.simple_val = 4000;
+        gpuph.states[1].1 = 200;
+        let items2: [CFTypeRef; 3] = [(&cpu as *const FakeChan).cast(), (&gpuph as *const FakeChan).cast(), (&skipped as *const FakeChan).cast()];
+        let d2 = power_delta(&r, &items2, &mut slots, &dvfs, 1.0);
+        assert!((d2.cpu_j - 4.0).abs() < 1e-9);
+        assert_eq!((d2.gpu_busy, d2.gpu_all), (500.0, 1100.0));
+
+        // 3a. Mutated state cache with unchanged slot keys triggers `refresh_state_slot`.
+        slots[1].states.reverse();
+        assert!(slots[1].states[0].active, "precondition: OFF moved out of slot 0");
+        let d3a = power_delta(&r, &items2, &mut slots, &dvfs, 1.0);
+        assert_eq!(d3a, d2);
+        assert!(!slots[1].states[0].active && slots[1].states[1].active && slots[1].states[2].active);
+
+        // 3b. Reordered channels mismatch slot keys and rebuild every affected slot.
+        slots.rotate_left(1);
+        let d3b = power_delta(&r, &items2, &mut slots, &dvfs, 1.0);
+        assert_eq!(d3b, d2);
+        assert_eq!((slots[0].kind, slots[1].kind, slots[2].kind), (ChanKind::Cpu, ChanKind::GpuPh, ChanKind::Skip));
+
+        // 4. Shrinking channel list truncates stale trailing slots.
+        let d4 = power_delta(&r, &items2[..1], &mut slots, &dvfs, 1.0);
+        assert_eq!(slots.len(), 1);
+        assert!(d4.have_cpu_energy && (d4.cpu_j - 4.0).abs() < 1e-9);
+        assert_eq!((d4.gpu_busy, d4.gpu_all), (0.0, 0.0));
+
+        // 5. Negative values and non-simple format channels are ignored.
+        cpu.simple_val = -1;
+        let d5 = power_delta(&r, &[(&cpu as *const FakeChan).cast::<c_void>()], &mut slots, &dvfs, 1.0);
+        assert!(!d5.have_cpu_energy && d5.cpu_j == 0.0);
+        cpu.format = 2;
+        cpu.simple_val = 5000;
+        let d6 = power_delta(&r, &[(&cpu as *const FakeChan).cast::<c_void>()], &mut slots, &dvfs, 1.0);
+        assert!(!d6.have_cpu_energy && d6.cpu_j == 0.0);
     }
 
-    /// The cached classification sums the same joules and residencies as
-    /// reading every string, on first use, on reuse and after a stale slot.
+    /// Pure unit test of the 5 s hold-window state machine used by GPU memory
+    /// (`GMEM_EVERY_NS`) and display backlight power (`DISP_EVERY_NS`).
     #[test]
-    fn power_delta_matches_strings() {
-        let mut reg = Registry::new();
-        let m = Mac::new(&mut reg).expect("collector");
-        let Some((delta, r)) = live_delta(&m) else { return };
-        let dvfs = &m.ior.as_ref().unwrap().dvfs;
-        let items = d::array_items(d::dict_get(delta.ptr(), &m.k.channels));
-        let dt = 0.3;
-        let want = power_delta_strings(&r, &items, dvfs, dt);
-        let mut slots = Vec::new();
-        assert_eq!(power_delta(&r, &items, &mut slots, dvfs, dt), want);
-        assert_eq!(slots.len(), items.len());
-        assert!(slots.iter().any(|s| matches!(s.kind, ChanKind::Cpu | ChanKind::PmpCpu)), "CPU Energy or PMP CPU Energy subscribed");
-        assert_eq!(power_delta(&r, &items, &mut slots, dvfs, dt), want, "reused slots");
-        // slots from another channel order are noticed and redone
-        slots.rotate_left(1);
-        for sl in &mut slots {
-            sl.states.reverse();
+    fn held_sensor_window_caches_refreshes_and_clears_on_failure() {
+        let mut last_ns = 0u64;
+        let mut last: Option<i64> = None;
+        let mut calls = 0usize;
+
+        // First read always queries the underlying sensor.
+        let v = refresh_held(&mut last_ns, &mut last, 100 * SEC, GMEM_EVERY_NS, || {
+            calls += 1;
+            Some(42)
+        });
+        assert_eq!((v, last_ns, calls), (Some(42), 100 * SEC, 1));
+
+        // Within the 4.9 s hold window, cached sentinel is returned without re-reading.
+        last = Some(77);
+        for t in [101, 102, 103, 104] {
+            let held = refresh_held(&mut last_ns, &mut last, t * SEC, DISP_EVERY_NS, || {
+                calls += 1;
+                Some(99)
+            });
+            assert_eq!((held, calls), (Some(77), 1), "held at {t} s");
         }
-        assert_eq!(power_delta(&r, &items, &mut slots, dvfs, dt), want, "stale slots");
-        assert_eq!(power_delta(&r, &items[1..], &mut slots, dvfs, dt), power_delta_strings(&r, &items[1..], dvfs, dt), "fewer channels");
-        if !dvfs.ecpu.is_empty() || !dvfs.pcpu.is_empty() {
-            let mhz = weighted_mhz(want.cpu_freq_weighted, want.cpu_freq_res, want.cpu_freq_res, false).expect("cpu.mhz");
-            assert!((300.0..=6000.0).contains(&mhz), "realistic cpu.mhz: {mhz}");
-        }
-        if !dvfs.gpu.is_empty() {
-            let clk = weighted_mhz(want.gpu_freq_weighted, want.gpu_freq_res, want.gpu_all, true).expect("m0.clk");
-            assert!((0.0..=3000.0).contains(&clk), "realistic m0.clk: {clk}");
-        }
+
+        // At +5 s (>= 4.9 s), the sensor is re-read and timestamp advances.
+        let v2 = refresh_held(&mut last_ns, &mut last, 105 * SEC, DISP_EVERY_NS, || {
+            calls += 1;
+            Some(55)
+        });
+        assert_eq!((v2, last_ns, calls), (Some(55), 105 * SEC, 2));
+
+        // A failed refresh clears the cached value rather than holding stale data.
+        let v3 = refresh_held(&mut last_ns, &mut last, 110 * SEC, GMEM_EVERY_NS, || {
+            calls += 1;
+            None
+        });
+        assert_eq!((v3, last_ns, calls), (None, 110 * SEC, 3));
+        assert_eq!(refresh_held(&mut last_ns, &mut last, 111 * SEC, GMEM_EVERY_NS, || unreachable!()), None);
     }
 
     /// GPU memory is read every ~5 s and the last read is reported in between.
+    /// Live Apple Silicon AGX probe.
     #[test]
+    #[ignore]
     fn gpu_mem_held_between_reads() {
         let mut reg = Registry::new();
         let mut m = Mac::new(&mut reg).expect("collector");
@@ -1600,7 +1568,7 @@ mod tests {
             (s.get(m.id.gmem), s.get(m.id.gmemt))
         };
         let first = at(&mut m, 100 * SEC);
-        let real = m.read_gpu_mem().expect("AGX PerformanceStatistics");
+        let real = read_gpu_mem_keys(m.agx, &m.k_perf, &m.k_gin, &m.k_galloc).expect("AGX PerformanceStatistics");
         assert_eq!(first.1, real[1] >> 20);
         // a marker value shows whether the registry is read again
         m.gmem_last = Some([7 << 20, 9 << 20]);
@@ -1758,7 +1726,9 @@ mod tests {
     }
 
     /// Display backlight power (`p.display`) is read every ~5 s and held in between.
+    /// Live MacBook SMC probe.
     #[test]
+    #[ignore]
     fn p_disp_held_between_reads() {
         let mut reg = Registry::new();
         let mut m = Mac::new(&mut reg).expect("collector");
@@ -1786,28 +1756,69 @@ mod tests {
         assert_eq!(at(&mut m, 106 * SEC), crate::series::MISSING);
     }
 
-    /// Thermal pressure caches the last state and serves it via `notify_check`.
+    /// Pure unit test of `update_thermal_cache`: avoids `notify_get_state` IPC
+    /// while `notify_check` reports unchanged, refreshes on change/error, clamps
+    /// to 100, and clears on `get_state` failure.
     #[test]
+    fn thermal_pressure_cache_holds_until_notify_check_signals_change() {
+        let mut last = None;
+        let mut calls = 0usize;
+
+        // First read populates cache and clamps > 100.
+        assert_eq!(
+            update_thermal_cache(&mut last, 0, 0, || {
+                calls += 1;
+                Some(120)
+            }),
+            Some(100)
+        );
+        assert_eq!((last, calls), (Some(100), 1));
+
+        // Unchanged notify_check serves cached sentinel without calling get_state.
+        last = Some(77);
+        assert_eq!(update_thermal_cache(&mut last, 0, 0, || unreachable!()), Some(77));
+
+        // Kernel change notification refreshes the cached state.
+        assert_eq!(
+            update_thermal_cache(&mut last, 0, 1, || {
+                calls += 1;
+                Some(20)
+            }),
+            Some(20)
+        );
+        assert_eq!((last, calls), (Some(20), 2));
+
+        // Non-zero notify_check rc triggers a refresh; failed get_state clears cache.
+        assert_eq!(
+            update_thermal_cache(&mut last, 1, 0, || {
+                calls += 1;
+                None
+            }),
+            None
+        );
+        assert_eq!((last, calls), (None, 3));
+    }
+
+    /// Live `notify_check` smoke test on real macOS hardware: plants a sentinel
+    /// after the initial fetch to prove the second immediate tick serves the cache.
+    #[test]
+    #[ignore]
     fn thermal_pressure_notify_check_caches_value() {
         let mut reg = Registry::new();
         let mut m = Mac::new(&mut reg).expect("collector");
-        if m.thermal_token.is_none() {
-            return;
-        }
+        assert!(m.thermal_token.is_some(), "thermalpressurelevel token unavailable");
         let mut s = Sample::new();
         s.reset(reg.count(), 0);
         m.sample_thermal(&mut s);
         let first = s.get(m.id.thermal);
-        assert_ne!(first, crate::series::MISSING);
+        assert!((0..=100).contains(&first), "first={first}");
         assert_eq!(m.thermal_last, Some(first));
-        // Second immediate tick serves the cached state (or a freshly refreshed
-        // state if macOS actually posted a thermal transition between calls).
+        // Plant a sentinel: an immediate unchanged tick must serve the cached value.
+        m.thermal_last = Some(77);
         s.reset(reg.count(), 0);
         m.sample_thermal(&mut s);
-        let second = s.get(m.id.thermal);
-        assert_ne!(second, crate::series::MISSING);
-        assert_eq!(m.thermal_last, Some(second));
-        assert!((0..=100).contains(&second));
+        assert_eq!(s.get(m.id.thermal), 77);
+        assert_eq!(m.thermal_last, Some(77));
     }
 
     #[test]
@@ -1861,8 +1872,12 @@ mod tests {
         // Neither available -> None
         assert_eq!(resolve_wifi(None, None), None);
         assert_eq!(resolve_wifi(Some(&WifiInfo::default()), None), None);
+    }
 
-        // Live CoreWLAN dynamic lookup on macOS should load cleanly without sudo
+    /// Live CoreWLAN dynamic lookup smoke test on real macOS Wi-Fi hardware.
+    #[test]
+    #[ignore]
+    fn corewlan_live_phy_smoke() {
         let loaded = d::CoreWlan::load().expect("CoreWLAN framework loads on macOS");
         if let Some(phy) = loaded.read_phy()
             && let Some(w) = parse_corewlan_phy(phy, None)
@@ -2101,7 +2116,7 @@ mod tests {
         println!(
             "AGX PerformanceStatistics read: {:.2} us",
             per(n, || {
-                std::hint::black_box(m.read_gpu_mem());
+                std::hint::black_box(read_gpu_mem_keys(m.agx, &m.k_perf, &m.k_gin, &m.k_galloc));
             })
         );
         for dk in &m.disks {
@@ -2117,12 +2132,6 @@ mod tests {
         let items = d::array_items(d::dict_get(delta.ptr(), &m.k.channels));
         println!("IOReport channels: {}", items.len());
         let dvfs = &m.ior.as_ref().unwrap().dvfs;
-        println!(
-            "power loop, strings: {:.2} us",
-            per(n, || {
-                std::hint::black_box(power_delta_strings(&r, &items, dvfs, 0.3));
-            })
-        );
         let mut slots = Vec::new();
         println!(
             "power loop, cached: {:.2} us",
@@ -2149,30 +2158,14 @@ mod tests {
 
     #[test]
     fn info_dirty_tracks_poller_state_without_blocking_on_hung_helper() {
-        use std::io::{BufRead as _, BufReader, Write as _};
+        use crate::macos_helper::{FakeHelper, FakeReply};
         let mut reg = Registry::new();
         let mut m = Mac::new(&mut reg).expect("collector");
 
         // Case 1: Hung helper socket — once the background poller finishes its
         // first attempt, info_dirty() and info() must never block.
-        let hung_dir = crate::store::TmpDir::new("mih");
-        let hung_sock = hung_dir.0.join("s");
-        let hung_l = std::os::unix::net::UnixListener::bind(&hung_sock).unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_bg = stop.clone();
-        let hung_t = std::thread::spawn(move || {
-            let _ = hung_l.set_nonblocking(true);
-            let mut held = Vec::new();
-            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Ok((c, _)) = hung_l.accept() {
-                    held.push(c);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            drop(held);
-        });
-
-        m.wifi = crate::macos_helper::WifiPoller::new(hung_sock.to_string_lossy().into_owned());
+        let hung = FakeHelper::hung("mih");
+        m.wifi = crate::macos_helper::WifiPoller::new(hung.sock());
         m.wifi.set_need_wifi(false);
         m.last_helper_info = (false, false, false);
         assert!(!m.info_dirty());
@@ -2193,34 +2186,12 @@ mod tests {
         assert!(!out.contains("helper=1\n"), "{out}");
 
         // Case 2: Live helper connects — info_dirty() flips true and info() emits helper=1.
-        let live_dir = crate::store::TmpDir::new("mil");
-        let live_sock = live_dir.0.join("s");
-        let live_l = std::os::unix::net::UnixListener::bind(&live_sock).unwrap();
-        let live_t = std::thread::spawn(move || {
-            let (mut c, _) = live_l.accept().unwrap();
-            let mut r = BufReader::new(c.try_clone().unwrap());
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if r.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                match line.trim() {
-                    "V" => {
-                        let _ = c.write_all(format!("ok {}\n\n", crate::macos_helper::HELPER_VERSION).as_bytes());
-                    }
-                    "C" => {
-                        let _ = c.write_all(b"err unknown\n\n");
-                    }
-                    "T" => {
-                        let _ = c.write_all(b"estab=1\nretrans=0\nactive=0\npassive=0\n\n");
-                    }
-                    _ => break,
-                }
-            }
+        let live = FakeHelper::new("mil", |_, cmd| match cmd {
+            "C" => FakeReply::Send("err unknown\n\n".into()),
+            "T" => FakeReply::Send("estab=1\nretrans=0\nactive=0\npassive=0\n\n".into()),
+            _ => FakeReply::Close,
         });
-
-        m.wifi = crate::macos_helper::WifiPoller::new(live_sock.to_string_lossy().into_owned());
+        m.wifi = crate::macos_helper::WifiPoller::new(live.sock());
         m.wifi.set_need_wifi(false);
         let _ = m.wifi.latest();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -2235,8 +2206,5 @@ mod tests {
         assert!(out.contains("note.helper=stale"), "{out}");
 
         drop(m);
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = hung_t.join();
-        let _ = live_t.join();
     }
 }

@@ -607,11 +607,8 @@ impl Mac {
             sys = true;
         }
         if let Some(inf) = self.smc_disp {
-            if self.p_disp_ns == 0 || now_ns.saturating_sub(self.p_disp_ns) >= DISP_EVERY_NS {
-                self.p_disp_ns = now_ns;
-                self.p_disp_last = sm.read_float(self.smc_disp_key, inf).filter(|&w| w >= 0.0);
-            }
-            if let Some(w) = self.p_disp_last {
+            let key = self.smc_disp_key;
+            if let Some(w) = refresh_held(&mut self.p_disp_ns, &mut self.p_disp_last, now_ns, DISP_EVERY_NS, || sm.read_float(key, inf).filter(|&w| w >= 0.0)) {
                 s.set_f(self.id.p_disp, 10, w as f64);
             }
         }
@@ -626,16 +623,11 @@ impl Mac {
         let mut changed: c_int = 0;
         // SAFETY: tok came from notify_register_check; changed is a valid out-pointer.
         let check_rc = unsafe { d::notify_check(tok, &mut changed) };
-        if self.thermal_last.is_none() || check_rc != 0 || changed != 0 {
+        if let Some(v) = update_thermal_cache(&mut self.thermal_last, check_rc, changed, || {
             let mut st = 0u64;
             // SAFETY: tok came from notify_register_check; st is a valid out-pointer.
-            if unsafe { d::notify_get_state(tok, &mut st) } == 0 {
-                self.thermal_last = Some(st.min(100) as i64);
-            } else {
-                self.thermal_last = None;
-            }
-        }
-        if let Some(v) = self.thermal_last {
+            (unsafe { d::notify_get_state(tok, &mut st) } == 0).then_some(st)
+        }) {
             s.set(self.id.thermal, v);
         }
     }
@@ -645,21 +637,14 @@ impl Mac {
         if self.agx == 0 {
             return;
         }
-        if self.gmem_ns == 0 || now_ns.saturating_sub(self.gmem_ns) >= GMEM_EVERY_NS {
-            self.gmem_ns = now_ns;
-            self.gmem_last = self.read_gpu_mem();
-        }
-        if let Some([used, alloc]) = self.gmem_last {
+        let agx = self.agx;
+        let (k_perf, k_gin, k_galloc) = (&self.k_perf, &self.k_gin, &self.k_galloc);
+        if let Some([used, alloc]) =
+            refresh_held(&mut self.gmem_ns, &mut self.gmem_last, now_ns, GMEM_EVERY_NS, || read_gpu_mem_keys(agx, k_perf, k_gin, k_galloc))
+        {
             s.set(self.id.gmem, used >> 20);
             s.set(self.id.gmemt, alloc >> 20);
         }
-    }
-
-    /// GPU memory in use and allocated (bytes), from one registry copy.
-    pub(super) fn read_gpu_mem(&self) -> Option<[i64; 2]> {
-        let ps = d::io_property(self.agx, &self.k_perf)?;
-        let (used, alloc) = (d::dict_i64(ps.ptr(), &self.k_gin)?, d::dict_i64(ps.ptr(), &self.k_galloc)?);
-        (used >= 0 && alloc > 0).then_some([used, alloc])
     }
 
     /// Discover generic `IOAccelerator` GPUs on Intel Macs and eGPUs (called
@@ -876,4 +861,32 @@ impl Mac {
             }
         }
     }
+}
+
+/// Refresh a cached sensor reading every `every_ns` (or on first read when
+/// `last_ns == 0`), holding the previous value in between and clearing to
+/// `None` when a refresh fails.
+pub(super) fn refresh_held<T: Copy>(last_ns: &mut u64, last: &mut Option<T>, now_ns: u64, every_ns: u64, read: impl FnOnce() -> Option<T>) -> Option<T> {
+    if *last_ns == 0 || now_ns.saturating_sub(*last_ns) >= every_ns {
+        *last_ns = now_ns;
+        *last = read();
+    }
+    *last
+}
+
+/// Update cached thermal pressure using the `notify_check` result; only
+/// queries `get_state` on first sample, when `notify_check` fails, or when
+/// the kernel signals a change.
+pub(super) fn update_thermal_cache(last: &mut Option<i64>, check_rc: c_int, changed: c_int, get_state: impl FnOnce() -> Option<u64>) -> Option<i64> {
+    if last.is_none() || check_rc != 0 || changed != 0 {
+        *last = get_state().map(|st| st.min(100) as i64);
+    }
+    *last
+}
+
+/// GPU memory in use and allocated (bytes), from one registry copy.
+pub(super) fn read_gpu_mem_keys(agx: io_object_t, k_perf: &Cf, k_gin: &Cf, k_galloc: &Cf) -> Option<[i64; 2]> {
+    let ps = d::io_property(agx, k_perf)?;
+    let (used, alloc) = (d::dict_i64(ps.ptr(), k_gin)?, d::dict_i64(ps.ptr(), k_galloc)?);
+    (used >= 0 && alloc > 0).then_some([used, alloc])
 }

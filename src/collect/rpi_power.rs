@@ -547,7 +547,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn vcio_helper_protocol_retry_and_clean_shutdown() {
+    fn vcio_helper_protocol_parses_v1() {
         let tmp = crate::store::TmpDir::new("vcio-helper");
         let script = crate::collect::helper::write_test_script(&tmp.0, "fake-vcio", "#!/bin/sh\nwhile read -r line; do\n  echo \"v1 850 41200\"\ndone\n");
 

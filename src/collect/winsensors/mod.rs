@@ -40,8 +40,6 @@ pub(crate) const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = 52;
 /// `STORAGE_BUS_TYPE` constants (`winioctl.h`).
 pub(crate) const BUS_TYPE_ATA: u32 = 3;
 pub(crate) const BUS_TYPE_SATA: u32 = 11;
-#[cfg(test)]
-pub(crate) const BUS_TYPE_NVME: u32 = 17;
 /// ATA SMART register constants (`ntdddisk.h`).
 pub(crate) const SMART_CMD: u8 = 0xB0;
 pub(crate) const SMART_CYL_LOW: u8 = 0x4F;
@@ -593,15 +591,6 @@ pub(crate) fn parse_storage_temperature_descriptor_into(bytes: &[u8], out: &mut 
     !out.sensors.is_empty()
 }
 
-/// Parse a raw `STORAGE_TEMPERATURE_DATA_DESCRIPTOR` buffer returned by
-/// `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceTemperatureProperty`).
-/// Bounds `InfoCount` against `bytes.len()` and filters out invalid sensors.
-#[cfg(test)]
-pub(crate) fn parse_storage_temperature_descriptor(bytes: &[u8]) -> Option<DriveTemps> {
-    let mut out = DriveTemps::default();
-    parse_storage_temperature_descriptor_into(bytes, &mut out).then_some(out)
-}
-
 // ---------------------------------------------------------------- Wi-Fi (wlanapi.dll)
 
 mod acpi;
@@ -660,6 +649,13 @@ impl AccountNames {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BUS_TYPE_NVME: u32 = 17;
+
+    fn parse_storage_temperature_descriptor(bytes: &[u8]) -> Option<DriveTemps> {
+        let mut out = DriveTemps::default();
+        parse_storage_temperature_descriptor_into(bytes, &mut out).then_some(out)
+    }
 
     fn make_temp_descriptor(crit: i16, warn: i16, info_count: u16, entries: &[(u16, i16, i16)]) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -1589,35 +1585,23 @@ mod tests {
         // Synthetic DSDT with bare, rooted, dual, multi, and parent-prefixed
         // ThermalZone AML NameStrings carrying _STR UTF-16LE buffers.
         let make_tz = |name_bytes: &[u8], desc: &str| -> Vec<u8> {
-            let mut body = Vec::new();
-            body.extend_from_slice(name_bytes);
-            body.extend_from_slice(b"_STR");
-            body.push(0x11); // BufferOp
-            body.push(0x00); // placeholder
+            let mut body = b"_STR\x11\x00".to_vec(); // _STR + BufferOp + placeholder
             for ch in desc.encode_utf16().chain(Some(0)) {
                 body.extend_from_slice(&ch.to_le_bytes());
             }
-            let mut tz = vec![0x5B, 0x85];
-            if 1 + body.len() < 64 {
-                tz.push((1 + body.len()) as u8);
-            } else {
-                let pkg_len = 2 + body.len();
-                tz.push(0x40 | (pkg_len & 0x0F) as u8);
-                tz.push((pkg_len >> 4) as u8);
-            }
-            tz.extend_from_slice(&body);
-            tz
+            thermal_zone(name_bytes, &body)
         };
-        let mut aml = vec![0u8; 36]; // ACPI SDT header
-        aml.extend_from_slice(&make_tz(b"TZ0_", "CPU Cluster 0 Thermal Zone"));
-        aml.extend_from_slice(&make_tz(b"TZ6_", "GPU Thermal Zone"));
-        aml.extend_from_slice(&make_tz(b"TZ11", "NSP Thermal Zone"));
-        // Rooted DualNamePath: \_TZ.TZ00
-        aml.extend_from_slice(&make_tz(b"\\\x2E_TZ_TZ00", "Rooted GPU Thermal Zone"));
-        // Rooted MultiNamePath: \_SB.PCI0.TZ02
-        aml.extend_from_slice(&make_tz(b"\\\x2F\x03_SB_PCI0TZ02", "Chassis Skin Thermal Zone"));
-        // Parent-prefixed NameSeg: ^^TZ03
-        aml.extend_from_slice(&make_tz(b"^^TZ03", "Memory Thermal Zone"));
+        let aml = ssdt(&[
+            make_tz(b"TZ0_", "CPU Cluster 0 Thermal Zone"),
+            make_tz(b"TZ6_", "GPU Thermal Zone"),
+            make_tz(b"TZ11", "NSP Thermal Zone"),
+            // Rooted DualNamePath: \_TZ.TZ00
+            make_tz(b"\\\x2E_TZ_TZ00", "Rooted GPU Thermal Zone"),
+            // Rooted MultiNamePath: \_SB.PCI0.TZ02
+            make_tz(b"\\\x2F\x03_SB_PCI0TZ02", "Chassis Skin Thermal Zone"),
+            // Parent-prefixed NameSeg: ^^TZ03
+            make_tz(b"^^TZ03", "Memory Thermal Zone"),
+        ]);
         let mut map = std::collections::BTreeMap::new();
         parse_acpi_thermal_zone_strs(&aml, &mut map);
         assert_eq!(map.get("TZ0").map(String::as_str), Some("CPU Cluster 0 Thermal Zone"));

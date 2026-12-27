@@ -219,16 +219,32 @@ mod tests {
         assert_eq!(chip_group("qmx_1_2_thermal"), "soc");
         assert_eq!(chip_group("aoss_0_thermal"), "soc");
         assert_eq!(chip_group("ddr_0_thermal"), "memory");
+        assert_eq!(chip_group("spd5118"), "memory");
         assert_eq!(chip_group("qcom_battmgr_bat"), "battery");
+        assert_eq!(chip_group("BAT0"), "battery");
         assert_eq!(chip_group("ath12k_hwmon"), "board");
         assert_eq!(chip_group("pmh0101_a_tz"), "board");
-        assert!(is_qcom_npu_thermal("nsphvx_0_thermal") && is_qcom_npu_thermal("nsphmx_3_thermal") && is_qcom_npu_thermal("cdsp_0_thermal"));
+        assert!(
+            is_qcom_npu_thermal("nsphvx_0_thermal")
+                && is_qcom_npu_thermal("nsphmx_3_thermal")
+                && is_qcom_npu_thermal("cdsp_0_thermal")
+                && is_qcom_npu_thermal("nsp-thermal")
+        );
         assert!(!is_qcom_npu_thermal("nsp_foo"));
-        assert!(is_qcom_cpu_thermal("cpu_2_5_1_thermal") && is_qcom_cpu_thermal("cpu-0-1-thermal") && is_qcom_cpu_thermal("cpuss_0_thermal"));
+        assert!(
+            is_qcom_cpu_thermal("cpu_2_5_1_thermal")
+                && is_qcom_cpu_thermal("cpu-0-1-thermal")
+                && is_qcom_cpu_thermal("cpuss_0_thermal")
+                && is_qcom_cpu_thermal("cpuss0_thermal")
+                && is_qcom_cpu_thermal("cpu0_0_thermal")
+        );
         assert!(!is_qcom_cpu_thermal("cpu_thermal") && !is_qcom_cpu_thermal("cpullc0_thermal"));
         assert_eq!(parse_qcom_cpu_core_sensor("cpu_2_5_1_thermal"), Some((2, 5)));
         assert_eq!(parse_qcom_cpu_core_sensor("cpu-1-3-thermal"), Some((1, 3)));
         assert_eq!(parse_qcom_cpu_core_sensor("cpuss0_thermal"), None);
+        assert_eq!(parse_qcom_cpu_core_sensor_idx("cpu-1-3-2-thermal"), Some((1, 3, Some(2))));
+        assert_eq!(parse_qcom_cpu_core_sensor_idx("cpu_0_5_thermal"), Some((0, 5, None)));
+        assert_eq!(parse_qcom_cpu_core_sensor_idx("cpu-0-1-2-3-thermal"), None);
         assert!(is_qcom_gpu_thermal("gpu_0_0_thermal") && is_qcom_gpu_thermal("gpuss_1_thermal") && is_qcom_gpu_thermal("gpu_thermal"));
         assert!(!is_qcom_gpu_thermal("gpu_foo"));
         assert!(!plausible(Kind::Temp, 0.0) && plausible(Kind::Temp, 45.0) && !plausible(Kind::Temp, -273.0));
@@ -319,28 +335,38 @@ mod tests {
         put("hwmon3/temp1_input", "38000\n");
         put("hwmon4/name", "qcom_tsens\n");
         put("hwmon4/temp1_input", "40000\n");
-        put("hwmon5/name", "wsa884x\n");
-        put("hwmon5/temp1_input", "88000\n");
-        put("hwmon5/in0_input", "5000\n");
-        put("hwmon5/curr1_input", "500\n");
-        put("hwmon5/power1_input", "2500000\n");
-        put("hwmon5/fan1_input", "1200\n");
-        put("hwmon6/name", "wsa8845\n");
-        put("hwmon6/temp1_input", "89000\n");
+        put("hwmon5/name", "ath12k_hwmon\n");
+        put("hwmon5/temp1_input", "36000\n");
+        put("hwmon6/name", "wsa884x\n");
+        put("hwmon6/temp1_input", "88000\n");
+        put("hwmon6/in0_input", "5000\n");
+        put("hwmon6/curr1_input", "500\n");
+        put("hwmon6/power1_input", "2500000\n");
+        put("hwmon6/fan1_input", "1200\n");
+        put("hwmon7/name", "wsa8845\n");
+        put("hwmon7/temp1_input", "89000\n");
 
         let r = root.0.to_string_lossy().into_owned();
+        let sources = temp_sources(&r);
+        assert!(sources.temps.iter().any(|(_, p)| p.ends_with("hwmon0/temp1_input")));
+        assert!(sources.temps.iter().any(|(_, p)| p.ends_with("hwmon1/temp1_input")));
+        assert!(sources.temps.iter().any(|(_, p)| p.ends_with("hwmon3/temp1_input")));
+        assert!(!sources.temps.iter().any(|(_, p)| p.contains("hwmon6") || p.contains("hwmon7")));
+
         let mut hw = Hwmon { root: r, ..Default::default() };
         hw.scan();
         hw.refresh_all(10_000_000_000);
         let labels: Vec<&str> = hw.items.iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(labels.len(), 5, "{labels:?}");
+        assert_eq!(labels.len(), 6, "{labels:?}");
         assert!(labels.iter().any(|l| l.starts_with("coretemp")));
         assert!(labels.iter().any(|l| l.starts_with("k10temp")));
         assert!(labels.iter().any(|l| l.starts_with("amdgpu")));
         assert!(labels.iter().any(|l| l.starts_with("nvme")));
         assert!(labels.iter().any(|l| l.starts_with("qcom_tsens")));
+        assert!(labels.contains(&"Wi-Fi"));
         assert!(!labels.iter().any(|l| l.contains("wsa884") || *l == "Speaker Amp"), "{labels:?}");
-        assert_eq!(hw.board_max(), None);
+        // Only ath12k_hwmon (36 C) contributes to board_max, never wsa884x (88 C) or wsa8845 (89 C).
+        assert_eq!(hw.board_max(), Some(36.0));
     }
 
     #[test]

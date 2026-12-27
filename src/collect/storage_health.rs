@@ -693,32 +693,29 @@ unused devices: <none>
         assert_eq!(sh.smart_temp("nvme0"), Some(41));
         assert_eq!(sh.smart_temp("disk1"), None);
 
-        // Verify direct update_smart + write_sample path used by Windows async SMART poller
-        let mut s2 = Sample::new();
-        sh.update_smart(
-            &mut reg,
-            vec![(
-                SmartHealth {
-                    dev: "disk1".into(),
-                    healthy: true,
-                    critical_warning: 0,
-                    temp_c: Some(36),
-                    wear_pct: Some(5),
-                    avail_spare: None,
-                    power_on_hours: Some(200),
-                    media_errors: Some(0),
-                },
-                false,
-            )],
-            false,
-        );
-        sh.write_sample(&mut s2);
-        assert_eq!(reg.find("d.disk1.health").map(|id| s2.get(id)), Some(0));
-        assert_eq!(reg.find("d.disk1.wear").map(|id| s2.get(id)), Some(5));
-        assert_eq!(reg.find("d.disk1.err").map(|id| s2.get(id)), Some(0));
-        assert_eq!(sh.smart_temp("disk1"), Some(36));
-        assert_eq!(sh.smart_temp("nvme0"), None);
-        // Restore nvme0 entry so assertions below remain unchanged
+        let mut info = String::new();
+        sh.info(&mut info);
+        assert!(info.contains("zfs.nas=ONLINE\n"), "{info}");
+        assert!(info.contains("md.md0=raid1 1/2 degraded\n"), "{info}");
+        assert!(info.contains("smart.nvme0=warn(0x04)\n"), "{info}");
+
+        let mut sens = String::new();
+        sh.write_sensors(&mut sens);
+        assert!(sens.contains("drives\tZFS nas\t\tONLINE"), "{sens}");
+        assert!(sens.contains("drives\tmd md0\t\traid1 1/2 degraded"), "{sens}");
+        assert!(sens.contains("drives\tnvme0 health\t\twarn(0x04)"), "{sens}");
+        assert!(sens.contains("drives\tnvme0 temp\tC\t41.00"), "{sens}");
+        assert!(sens.contains("drives\tnvme0 wear\t%\t12\t100"), "{sens}");
+        assert!(sens.contains("drives\tnvme0 spare\t%\t95\t100"), "{sens}");
+        assert!(sens.contains("drives\tnvme0 power-on\th\t500"), "{sens}");
+        assert!(sens.contains("drives\tnvme0 media errors\t\t2"), "{sens}");
+    }
+
+    #[test]
+    fn storage_health_update_smart_replaces_drives_and_writes_sample() {
+        let mut reg = Registry::new();
+        let mut s = Sample::new();
+        let mut sh = StorageHealth::default();
         sh.update_smart(
             &mut reg,
             vec![(
@@ -736,23 +733,32 @@ unused devices: <none>
             )],
             false,
         );
+        assert_eq!(sh.smart_temp("nvme0"), Some(41));
 
-        let mut info = String::new();
-        sh.info(&mut info);
-        assert!(info.contains("zfs.nas=ONLINE\n"), "{info}");
-        assert!(info.contains("md.md0=raid1 1/2 degraded\n"), "{info}");
-        assert!(info.contains("smart.nvme0=warn(0x04)\n"), "{info}");
-
-        let mut sens = String::new();
-        sh.write_sensors(&mut sens);
-        assert!(sens.contains("drives\tZFS nas\t\tONLINE"), "{sens}");
-        assert!(sens.contains("drives\tmd md0\t\traid1 1/2 degraded"), "{sens}");
-        assert!(sens.contains("drives\tnvme0 health\t\twarn(0x04)"), "{sens}");
-        assert!(sens.contains("drives\tnvme0 temp\tC\t41.00"), "{sens}");
-        assert!(sens.contains("drives\tnvme0 wear\t%\t12\t100"), "{sens}");
-        assert!(sens.contains("drives\tnvme0 spare\t%\t95\t100"), "{sens}");
-        assert!(sens.contains("drives\tnvme0 power-on\th\t500"), "{sens}");
-        assert!(sens.contains("drives\tnvme0 media errors\t\t2"), "{sens}");
+        // Direct update_smart + write_sample path used by Windows async SMART poller
+        sh.update_smart(
+            &mut reg,
+            vec![(
+                SmartHealth {
+                    dev: "disk1".into(),
+                    healthy: true,
+                    critical_warning: 0,
+                    temp_c: Some(36),
+                    wear_pct: Some(5),
+                    avail_spare: None,
+                    power_on_hours: Some(200),
+                    media_errors: Some(0),
+                },
+                false,
+            )],
+            false,
+        );
+        sh.write_sample(&mut s);
+        assert_eq!(reg.find("d.disk1.health").map(|id| s.get(id)), Some(0));
+        assert_eq!(reg.find("d.disk1.wear").map(|id| s.get(id)), Some(5));
+        assert_eq!(reg.find("d.disk1.err").map(|id| s.get(id)), Some(0));
+        assert_eq!(sh.smart_temp("disk1"), Some(36));
+        assert_eq!(sh.smart_temp("nvme0"), None);
     }
 
     #[test]

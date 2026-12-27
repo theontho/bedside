@@ -111,35 +111,49 @@ pub fn encode_query(out: &mut Vec<u8>, order: &[Counter], data: &[u8]) {
     out.extend_from_slice(data);
 }
 
-/// Decode the header prefix (`[status, order_len]`) and body of a query reply.
+/// Decode an `R` or `Z` wire reply using `read_exact` (shared by `Client::query`
+/// over the Windows named pipe and by unit tests over a byte slice).
 /// Returns `Ok(true)` when data was populated, `Ok(false)` when unavailable
-/// (`status != 0`), or `Err` on malformed framing.
-#[cfg(test)]
-pub fn decode_query_slice(bytes: &[u8], order_out: &mut Vec<Counter>, data_out: &mut Vec<u8>) -> io::Result<bool> {
+/// (`status != 0` or empty), or `Err` on I/O error or malformed framing.
+#[cfg(any(windows, test))]
+pub(crate) fn decode_query_from(
+    mut read_exact: impl FnMut(&mut [u8]) -> io::Result<()>,
+    order_out: &mut Vec<Counter>,
+    data_out: &mut Vec<u8>,
+) -> io::Result<bool> {
     order_out.clear();
     data_out.clear();
-    if bytes.len() < 6 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "short win-helper reply"));
-    }
-    let status = bytes[0];
-    let olen = bytes[1] as usize;
-    if olen > MAX_ORDER || bytes.len() < 2 + olen + 4 {
+    let mut head = [0u8; 2];
+    read_exact(&mut head)?;
+    let status = head[0];
+    let olen = head[1] as usize;
+    if olen > MAX_ORDER {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad win-helper order"));
     }
-    for &b in &bytes[2..2 + olen] {
+    let mut meta = [0u8; MAX_ORDER + 4];
+    read_exact(&mut meta[..olen + 4])?;
+    for &b in &meta[..olen] {
         let Some(c) = u8_to_counter(b) else {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown win-helper counter"));
         };
         order_out.push(c);
     }
-    let dlen = u32::from_le_bytes(bytes[2 + olen..6 + olen].try_into().unwrap()) as usize;
-    if dlen > MAX_RESP || bytes.len() < 6 + olen + dlen {
+    let dlen = u32::from_le_bytes(meta[olen..olen + 4].try_into().unwrap()) as usize;
+    if dlen > MAX_RESP {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad win-helper payload length"));
     }
-    if status != 0 || olen == 0 || dlen == 0 {
+    if dlen > 0 {
+        data_out.resize(dlen, 0);
+        if let Err(e) = read_exact(data_out) {
+            data_out.clear();
+            return Err(e);
+        }
+    }
+    if status != 0 || order_out.is_empty() || data_out.is_empty() {
+        order_out.clear();
+        data_out.clear();
         return Ok(false);
     }
-    data_out.extend_from_slice(&bytes[6 + olen..6 + olen + dlen]);
     Ok(true)
 }
 
@@ -372,24 +386,30 @@ mod tests {
         assert!(!decode_version([1, HELPER_VERSION]));
         assert!(!decode_version([0, HELPER_VERSION + 1]));
 
+        let decode = |mut bytes: &[u8], order_out: &mut Vec<Counter>, data_out: &mut Vec<u8>| {
+            decode_query_from(|dst| io::Read::read_exact(&mut bytes, dst), order_out, data_out)
+        };
         let mut buf = Vec::new();
         let order = [Counter::Frequency, Counter::Base, Counter::Energy, Counter::Time, Counter::PowerMeter, Counter::PassiveLimit, Counter::ThrottleReason];
         let payload = [0xAAu8; 64];
         encode_query(&mut buf, &order, &payload);
         let (mut got_order, mut got_data) = (Vec::new(), Vec::new());
-        assert!(decode_query_slice(&buf, &mut got_order, &mut got_data).unwrap());
+        assert!(decode(&buf, &mut got_order, &mut got_data).unwrap());
         assert_eq!(got_order, order);
         assert_eq!(got_data, payload);
 
         // Unavailable query
         encode_query(&mut buf, &[], &[]);
-        assert!(!decode_query_slice(&buf, &mut got_order, &mut got_data).unwrap());
+        assert!(!decode(&buf, &mut got_order, &mut got_data).unwrap());
         assert!(got_order.is_empty() && got_data.is_empty());
 
         // Truncated or malformed frames rejected
-        assert!(decode_query_slice(&[0, 1, 0], &mut got_order, &mut got_data).is_err());
-        assert!(decode_query_slice(&[0, 99, 0, 0, 0, 0], &mut got_order, &mut got_data).is_err());
-        assert!(decode_query_slice(&[0, 1, 99, 0, 0, 0, 0], &mut got_order, &mut got_data).is_err());
+        assert!(decode(&[0, 1, 0], &mut got_order, &mut got_data).is_err());
+        assert!(decode(&[0, 99, 0, 0, 0, 0], &mut got_order, &mut got_data).is_err());
+        assert!(decode(&[0, 1, 99, 0, 0, 0, 0], &mut got_order, &mut got_data).is_err());
+        // Truncated payload rejected and leaves data_out empty
+        assert!(decode(&[0, 1, 0, 8, 0, 0, 0, 1, 2], &mut got_order, &mut got_data).is_err());
+        assert!(got_data.is_empty());
 
         // Service PID map codec round-trip
         let mut svcs = std::collections::HashMap::new();

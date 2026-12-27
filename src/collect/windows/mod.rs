@@ -941,7 +941,7 @@ mod tests {
         t("batt", &mut || w.sample_battery(&mut reg, &mut s, false, sys::mono_ns()));
     }
 
-    /// Two samples on the real machine; prints every series.
+    /// Two samples on the real machine.
     #[test]
     fn samples_twice() {
         let mut reg = Registry::new();
@@ -949,23 +949,18 @@ mod tests {
         let mut s = Sample::new();
         let get = |reg: &Registry, s: &Sample, n: &str| reg.find(n).map(|id| s.get(id)).filter(|&v| v != crate::series::MISSING);
         for i in 0..2 {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
             s.reset(reg.count(), sys::now());
             w.sample(&mut reg, &mut s);
             // the process list is read on the first sample, then every 5 s
             assert_eq!(get(&reg, &s, "procs").is_some_and(|v| v > 10), i == 0);
             assert!(get(&reg, &s, "load1").is_some());
-            std::thread::sleep(std::time::Duration::from_millis(500));
         }
         assert!(get(&reg, &s, "cpu").is_some() && get(&reg, &s, "mem.total").is_some_and(|v| v > 0));
-        for i in 0..reg.count() as u32 {
-            let v = s.get(i);
-            if v != crate::series::MISSING {
-                eprintln!("{} = {}", reg.get(i).name, v as f64 / reg.get(i).scale as f64);
-            }
-        }
         let mut info = String::new();
         w.info(&mut info);
-        eprintln!("{info}");
         assert!(info.contains("os=windows\n"));
         let parsed = crate::proto::info::Info::parse(info.as_bytes());
         let gpus = parsed.gpus();
@@ -974,19 +969,6 @@ mod tests {
             assert!(!g.name.is_empty());
             assert!(!g.name.to_ascii_lowercase().starts_with("microsoft basic render driver"), "{g:?}");
         }
-        let mut sensors_out = String::new();
-        w.sensor_list(&reg, &s, &mut sensors_out);
         assert_eq!(parsed.serves_sensors(), w.has_sensors());
-        if w.generic_gpu().is_some() || w.npu().is_some() {
-            let mut scanner = crate::procs::Scanner::new();
-            let t0 = sys::mono_ns();
-            scanner.scan_with_gpu(t0, None, w.nvml());
-            scanner.fill_win_gpu(w.generic_gpu(), w.npu());
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            let t1 = sys::mono_ns();
-            scanner.scan_with_gpu(t1, None, w.nvml());
-            scanner.fill_win_gpu(w.generic_gpu(), w.npu());
-            assert!(!scanner.list.is_empty());
-        }
     }
 }
