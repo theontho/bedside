@@ -782,6 +782,26 @@ impl Client {
         if let Err(e) = self.conn.send_req(&b, self.timeout) {
             return Err(SubscribeError::lost(e));
         }
+        self.finish_subscribe()
+    }
+
+    /// Write one or more already-framed requests without waiting for their
+    /// answers (for internal pipelining in bedside itself).
+    #[doc(hidden)]
+    pub fn send_pipelined(&mut self, frames: &[u8]) -> Result<(), ConnError> {
+        self.conn.send_req(frames, self.timeout)
+    }
+
+    /// Wait for the next pipelined answer of type `want`.
+    #[doc(hidden)]
+    pub fn recv_pipelined(&mut self, want: u8) -> Result<Vec<u8>, ConnError> {
+        self.pend.await_answer(&mut self.conn, &[want], self.timeout, None, false).map(|(_, p)| p)
+    }
+
+    /// Complete a subscribe whose `s` frame was already written via
+    /// [`Client::send_pipelined`].
+    #[doc(hidden)]
+    pub fn finish_subscribe(mut self) -> Result<Subscription, SubscribeError> {
         // late answers of requests that timed out are skipped on the way
         let p = match self.pend.await_answer(&mut self.conn, &[], self.timeout, None, true) {
             Ok((_, p)) => p,
@@ -1830,5 +1850,54 @@ mod tests {
         s.pend.events_lost = 4;
         let ev = s.next_event(Some(Duration::from_millis(50))).unwrap();
         assert!(matches!(ev.kind, EventKind::Resync { dropped: 4 }));
+    }
+
+    #[test]
+    fn pipelined_info_subscribe_and_wait_answer_ready_handle_interleaved_live() {
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        // Pipeline INFO + SUBSCRIBE in one write.
+        let mut init = Vec::new();
+        proto::empty_frame(&mut init, req::INFO);
+        proto::Subscribe::default().frame(&mut init);
+        c.send_pipelined(&init).unwrap();
+        assert_eq!(d.request().unwrap().0, req::INFO);
+        assert_eq!(d.request().unwrap().0, req::SUBSCRIBE);
+
+        d.info("host=pipe\nproto=4\n").unwrap();
+        d.directory(&[("cpu", 10)]).unwrap();
+        d.sample(1000, &[Some(42.0)]).unwrap();
+
+        let info = c.recv_pipelined(resp::INFO).unwrap();
+        assert!(std::str::from_utf8(&info).unwrap().contains("host=pipe"));
+        let mut sub = c.finish_subscribe().unwrap();
+        assert_eq!(sub.latest_or_wait(Some(Duration::from_secs(1))).unwrap().time(), 1000);
+
+        // Send two pipelined INFO requests on the subscription; interleave live
+        // samples and a directory update before the answers.
+        let mut reqs = Vec::new();
+        proto::empty_frame(&mut reqs, req::INFO);
+        proto::empty_frame(&mut reqs, req::INFO);
+        sub.with_timeout(Some(Duration::from_secs(1))).send_pipelined(&reqs).unwrap();
+        assert_eq!(d.request().unwrap().0, req::INFO);
+        assert_eq!(d.request().unwrap().0, req::INFO);
+
+        // Interleaved live/directory frames must be held, not mistaken for answers.
+        d.directory(&[("cpu", 10)]).unwrap();
+        d.sample(2000, &[Some(50.0)]).unwrap();
+        assert!(!sub.with_timeout(Some(Duration::from_secs(1))).wait_answer_ready(Duration::from_millis(30)).unwrap());
+        // Never marks anything stale when wait_answer_ready times out.
+        assert_eq!(sub.pend.stale, 0);
+
+        d.info("host=ans1\n").unwrap();
+        d.sample(3000, &[Some(60.0)]).unwrap();
+        d.info("host=ans2\n").unwrap();
+
+        assert!(sub.with_timeout(Some(Duration::from_secs(1))).wait_answer_ready(Duration::from_millis(500)).unwrap());
+        let a1 = sub.with_timeout(Some(Duration::from_secs(1))).recv_pipelined(resp::INFO).unwrap();
+        let a2 = sub.with_timeout(Some(Duration::from_secs(1))).recv_pipelined(resp::INFO).unwrap();
+        assert_eq!(std::str::from_utf8(&a1).unwrap(), "host=ans1\n");
+        assert_eq!(std::str::from_utf8(&a2).unwrap(), "host=ans2\n");
+        // Held live sample arrived intact.
+        assert_eq!(sub.latest().unwrap().unwrap().time(), 3000);
     }
 }

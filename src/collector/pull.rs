@@ -1,3 +1,4 @@
+use super::pipeline::{StepErr, apply_marks_reply, pull_tier_pipelined, pull_top_procs_history};
 use super::*;
 
 pub(super) fn host_dir(opts: &Opts, t: &Target) -> PathBuf {
@@ -107,7 +108,7 @@ pub(super) struct PullErr {
 
 /// Pull one host: everything that ended since its last pull, at most the
 /// catch-up of each tier. What a tier got before an error stays, and the
-/// other tier is pulled all the same.
+/// other tier is pulled all the same unless the connection itself failed.
 pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, String> {
     pull_host_inner(opts, t, stop).map_err(|e| e.msg)
 }
@@ -119,92 +120,15 @@ pub(super) fn pull_host_inner(opts: &Opts, t: &Target, stop: fn() -> bool) -> Re
     pull_connected(opts, t, &dir, &mut st, c, stop).map_err(|msg| PullErr { msg, connected: true })
 }
 
-fn pull_marks_history(sub: &mut bedside_client::Subscription, dir: &Path, host_now: i64, keep_ret: i64, p: &mut Pulled, errs: &mut Vec<String>) {
-    let floor = host_now.saturating_sub(keep_ret.max(86400));
-    let mut f = Vec::with_capacity(21);
-    crate::proto::marks::request_frame(&mut f, floor, host_now.saturating_add(60));
-    match sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).request(&f, crate::proto::resp::MARKS) {
-        Ok(raw) => {
-            p.requests += 1;
-            p.bytes = p.bytes.saturating_add(raw.len() as u64);
-            match crate::proto::marks::parse(&raw) {
-                Ok(got) => {
-                    if let Err(e) = crate::marks::merge_to_dir(dir, &got.marks, floor) {
-                        errs.push(format!("marks: {e}"));
-                    }
-                }
-                Err(e) => errs.push(format!("marks: {e}")),
-            }
-        }
-        Err(e) => errs.push(format!("marks: {e}")),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pull_top_procs_history(
-    sub: &mut bedside_client::Subscription,
-    dir: &Path,
-    st: &mut State,
-    host_now: i64,
-    interval: i64,
-    top_ret: i64,
-    catchup: i64,
-    stop: fn() -> bool,
-    p: &mut Pulled,
-    errs: &mut Vec<String>,
-) {
-    let floor = host_now.saturating_sub(top_ret);
-    let mut from = if st.next_top > 0 && st.next_top <= host_now.saturating_add(MAX_SKEW + 2 * interval) {
-        st.next_top.max(floor)
-    } else {
-        // Start an uninitialized cursor at the retention floor so full
-        // history is backfilled across rounds, bounded per round by catchup.
-        floor
-    };
-    let limit = from.saturating_add(catchup).min(host_now);
-    let top_dir = dir.join(crate::top_procs::DIR);
-    // Pull in 4 h windows: at the minimum supported `[top_procs] every = "10s"`,
-    // 4 h is at most 1,440 snapshots, safely below MAX_SNAPSHOTS (2,048) with
-    // zero downsampling loss.
-    const TOP_SPAN: i64 = 4 * 3600;
-    while from < limit && !stop() {
-        let to = from.saturating_add(TOP_SPAN).min(limit);
-        let mut f = Vec::with_capacity(21);
-        crate::proto::top_procs::request_frame(&mut f, from, to);
-        match sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).request(&f, crate::proto::resp::TOP_PROCS) {
-            Ok(raw) => {
-                p.requests += 1;
-                p.bytes = p.bytes.saturating_add(raw.len() as u64);
-                match crate::proto::top_procs::parse(&raw) {
-                    Ok(got) => match crate::top_procs::merge_snapshots(&top_dir, &got.snapshots) {
-                        Ok(()) => {
-                            from = to;
-                            st.next_top = to;
-                        }
-                        Err(e) => {
-                            errs.push(format!("top_procs: {e}"));
-                            break;
-                        }
-                    },
-                    Err(e) => {
-                        errs.push(format!("top_procs: {e}"));
-                        break;
-                    }
-                }
-            }
-            Err(e) => {
-                errs.push(format!("top_procs: {e}"));
-                break;
-            }
-        }
-    }
-}
-
 pub(super) fn pull_connected(opts: &Opts, t: &Target, dir: &Path, st: &mut State, mut c: Client, stop: fn() -> bool) -> Result<Pulled, String> {
-    c.set_timeout(Some(REQ_TIMEOUT));
-    let mut b = Vec::with_capacity(8);
-    crate::proto::empty_frame(&mut b, crate::proto::req::INFO);
-    let info_raw = c.request(&b, crate::proto::resp::INFO).map_err(|e| crate::proto::conn_why(&e))?;
+    let timeout = opts.req_timeout();
+    c.set_timeout(Some(timeout));
+    // Pipeline INFO + SUBSCRIBE into one write (11 bytes) to save 1 WAN RTT.
+    let mut init_frames = Vec::with_capacity(14);
+    crate::proto::empty_frame(&mut init_frames, crate::proto::req::INFO);
+    bedside_proto::Subscribe::default().frame(&mut init_frames);
+    c.send_pipelined(&init_frames).map_err(|e| crate::proto::conn_why(&e))?;
+    let info_raw = c.recv_pipelined(crate::proto::resp::INFO).map_err(|e| crate::proto::conn_why(&e))?;
     // A local or stdio peer reports live slot diagnostics (including PIDs).
     // Never cache them or rewrite the copy just because the caller changed.
     let info_raw: Vec<u8> = info_raw
@@ -233,7 +157,7 @@ pub(super) fn pull_connected(opts: &Opts, t: &Target, dir: &Path, st: &mut State
         st.machine = machine.to_string();
     }
     let interval = copy::kv(&info, "interval").and_then(|v| v.parse::<f64>().ok()).filter(|v| !v.is_nan()).map_or(1, |v| v.clamp(1.0, 3600.0) as i64);
-    let mut sub = c.subscribe().map_err(|e| crate::proto::conn_why(&ConnError::from(e)))?;
+    let mut sub = c.finish_subscribe().map_err(|e| crate::proto::conn_why(&ConnError::from(e)))?;
     // the host's clock, not ours: a bucket is complete when its time has
     // passed there
     let default_wait = Duration::from_secs((2 * interval as u64 + 5).min(FIRST_SAMPLE_SECS));
@@ -254,64 +178,170 @@ pub(super) fn pull_connected(opts: &Opts, t: &Target, dir: &Path, st: &mut State
     }
     st.host = reported;
     let mut p = Pulled { series: names.len(), ..Pulled::default() };
+    let host_info = crate::proto::info::Info::parse(info.as_bytes());
+    let keep_ret = t.m1_retention.max(t.m15_retention);
+    let top_ret = t.m1_retention.min(30 * 86400);
+
+    // Pipeline up to three tiny initial metadata requests (~87 bytes total) in
+    // one RTT: shared cold-start history probe (86400s), marks, and cold
+    // top_procs probe.
+    let done_m1 = (host_now - 2 * interval - 2).div_euclid(60) * 60;
+    let floor_m1 = host_now.saturating_sub(t.m1_retention).div_euclid(60) * 60;
+    let done_m15 = (host_now - 2 * interval - 2).div_euclid(900) * 900;
+    let floor_m15 = host_now.saturating_sub(t.m15_retention).div_euclid(900) * 900;
+    let want_probe_m1 = t.m1_retention > 0 && st.next[0] == 0 && floor_m1 < done_m1;
+    let want_probe_m15 = t.m15_retention > 0 && st.next[1] == 0 && floor_m15 < done_m15;
+    let mut want_probe = want_probe_m1 || want_probe_m15;
+    let want_marks = host_info.serves_marks() && keep_ret > 0;
+    let marks_floor = host_now.saturating_sub(keep_ret.max(86400));
+    let top_floor = host_now.saturating_sub(top_ret);
+    let top_cold = !(st.next_top > 0 && st.next_top <= host_now.saturating_add(MAX_SKEW + 2 * interval));
+    let want_top_probe = host_info.serves_top_procs() && top_ret > 0 && top_cold && top_floor < host_now;
+
+    let mut pre_frames = Vec::with_capacity(96);
+    if want_probe {
+        let p_floor = match (want_probe_m1, want_probe_m15) {
+            (true, true) => floor_m1.min(floor_m15),
+            (true, false) => floor_m1,
+            (false, true) => floor_m15,
+            (false, false) => unreachable!(),
+        };
+        let p_to = match (want_probe_m1, want_probe_m15) {
+            (true, true) => done_m1.max(done_m15),
+            (true, false) => done_m1,
+            (false, true) => done_m15,
+            (false, false) => unreachable!(),
+        };
+        let p_start = p_floor.div_euclid(86400) * 86400;
+        if crate::proto::check_query(p_start, p_to, 86400, &PROBE).is_ok() {
+            crate::proto::query_frame(&mut pre_frames, p_start, p_to, 86400, &PROBE);
+        } else {
+            want_probe = false;
+        }
+    }
+    if want_marks {
+        crate::proto::marks::request_frame(&mut pre_frames, marks_floor, host_now.saturating_add(60));
+    }
+    if want_top_probe {
+        crate::proto::top_procs::request_frame(&mut pre_frames, top_floor, host_now);
+    }
+
+    let mut fatal = false;
+    let mut shared_probe: Option<Result<bedside_client::RFrame, String>> = None;
+    let mut marks_reply: Option<Result<Vec<u8>, String>> = None;
+    let mut top_probe_reply: Option<Result<Vec<u8>, String>> = None;
+
+    if !pre_frames.is_empty() && !stop() {
+        if let Err(e) = sub.with_timeout(Some(timeout)).within(REQ_LIMIT).send_pipelined(&pre_frames) {
+            let se = StepErr::from_conn(e);
+            fatal = se.is_fatal();
+            errs.push(se.msg());
+        } else {
+            if want_probe {
+                match sub.with_timeout(Some(timeout)).within(REQ_LIMIT).recv_pipelined(crate::proto::resp::COMPACT) {
+                    Ok(raw) => match crate::proto::decode_history(&raw) {
+                        Ok(f) => {
+                            p.requests += 1;
+                            shared_probe = Some(Ok(f));
+                        }
+                        Err(_) => {
+                            fatal = true;
+                            errs.push("Corrupt (history answer)".into());
+                        }
+                    },
+                    Err(e) => {
+                        let se = StepErr::from_conn(e);
+                        if se.is_fatal() {
+                            fatal = true;
+                            let label = if want_probe_m1 { "1m history" } else { "15m history" };
+                            errs.push(format!("{label}: {}", se.msg()));
+                        } else {
+                            shared_probe = Some(Err(se.msg()));
+                        }
+                    }
+                }
+            }
+            if !fatal && want_marks {
+                match sub.with_timeout(Some(timeout)).within(REQ_LIMIT).recv_pipelined(crate::proto::resp::MARKS) {
+                    Ok(raw) => marks_reply = Some(Ok(raw)),
+                    Err(e) => {
+                        let se = StepErr::from_conn(e);
+                        if se.is_fatal() {
+                            fatal = true;
+                            errs.push(format!("marks: {}", se.msg()));
+                        } else {
+                            marks_reply = Some(Err(se.msg()));
+                        }
+                    }
+                }
+            }
+            if !fatal && want_top_probe {
+                match sub.with_timeout(Some(timeout)).within(REQ_LIMIT).recv_pipelined(crate::proto::resp::TOP_PROCS) {
+                    Ok(raw) => top_probe_reply = Some(Ok(raw)),
+                    Err(e) => {
+                        let se = StepErr::from_conn(e);
+                        if se.is_fatal() {
+                            fatal = true;
+                            errs.push(format!("top_procs: {}", se.msg()));
+                        } else {
+                            top_probe_reply = Some(Err(se.msg()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut scratch = crate::codec::Scratch::new();
-    let mut pull_tier = |k: usize, tier: &Tier, ret: i64, catchup: i64| -> Result<(), String> {
-        let iv = tier.interval as i64;
-        // complete buckets only: the host's last samples of a bucket may
-        // come up to an interval or two after it ends
-        let done_to = (host_now - 2 * interval - 2).div_euclid(iv) * iv;
-        let floor = host_now.saturating_sub(ret).div_euclid(iv) * iv;
-        let mut from = st.next[k].max(floor).div_euclid(iv) * iv;
-        if st.next[k] == 0 {
-            from = probe(&mut sub, floor, done_to, &mut p)?.unwrap_or(done_to);
-            st.next[k] = from;
-        } else if from > done_to.saturating_add(MAX_SKEW + 2 * interval) {
-            // saved while the host's clock was ahead, or a damaged state
-            // file: nothing would be pulled until that time. What was
-            // really pulled is not known, and pulling it twice is harmless
-            from = done_to.saturating_sub(catchup).max(floor).div_euclid(iv) * iv;
-            elog!(
-                "collector: {}: its {} history was marked as pulled up to {}, which is ahead of its clock; pulling again from {}",
-                t.name,
-                tier.name,
-                sys::fmt_local(st.next[k]),
-                sys::fmt_local(from)
-            );
-            st.next[k] = from;
-        }
-        let limit = from.saturating_add(catchup);
-        while from < done_to && from < limit && !stop() {
-            let cstart = tier.chunk_start(from);
-            let to = (cstart + tier.chunk_secs as i64).min(done_to).min(limit.div_euclid(iv) * iv).max(from + iv);
-            let before = p.bytes;
-            pull_span(&mut sub, dir, tier, &names, from, to, opts.pause_ms, &mut scratch, &mut p)?;
-            from = to;
-            st.next[k] = to;
-            st.bytes = st.bytes.saturating_add(p.bytes - before);
-            st.save(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        p.behind |= from < done_to;
-        Ok(())
-    };
-    // each tier by itself: one the host cannot answer does not hold up the
-    // other
+    // Each tier by itself: a server refusal on one does not hold up the other,
+    // while any transport/framing failure aborts the connection immediately.
     for (k, (tier, ret, catchup)) in
         [(copy::M1, t.m1_retention, opts.catchup), (copy::M15, t.m15_retention, opts.catchup.saturating_mul(15))].into_iter().enumerate()
     {
+        if fatal || stop() {
+            break;
+        }
         if ret > 0
-            && let Err(e) = pull_tier(k, &tier, ret, catchup)
+            && let Err(e) = pull_tier_pipelined(
+                &mut sub,
+                opts,
+                t,
+                dir,
+                st,
+                k,
+                &tier,
+                ret,
+                catchup,
+                host_now,
+                interval,
+                &names,
+                shared_probe.as_ref(),
+                &mut scratch,
+                stop,
+                &mut p,
+            )
         {
-            errs.push(format!("{} history: {e}", tier.name));
+            fatal = e.is_fatal();
+            errs.push(format!("{} history: {}", tier.name, e.msg()));
         }
     }
-    let host_info = crate::proto::info::Info::parse(info.as_bytes());
-    let keep_ret = t.m1_retention.max(t.m15_retention);
-    if host_info.serves_marks() && keep_ret > 0 && !stop() {
-        pull_marks_history(&mut sub, dir, host_now, keep_ret, &mut p, &mut errs);
+    if let Some(mr) = marks_reply {
+        match mr {
+            Ok(raw) => {
+                if let Err(e) = apply_marks_reply(&raw, dir, marks_floor, &mut p) {
+                    errs.push(format!("marks: {}", e.msg()));
+                }
+            }
+            Err(msg) => errs.push(format!("marks: {msg}")),
+        }
     }
-    let top_ret = t.m1_retention.min(30 * 86400);
-    if host_info.serves_top_procs() && top_ret > 0 && !stop() {
-        pull_top_procs_history(&mut sub, dir, st, host_now, interval, top_ret, opts.catchup, stop, &mut p, &mut errs);
+    if !fatal
+        && host_info.serves_top_procs()
+        && top_ret > 0
+        && !stop()
+        && let Err(e) = pull_top_procs_history(&mut sub, timeout, dir, st, host_now, interval, top_ret, opts.catchup, top_probe_reply, stop, &mut p)
+    {
+        errs.push(format!("top_procs: {}", e.msg()));
     }
     st.save(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if errs.is_empty() { Ok(p) } else { Err(errs.join("; ")) }
@@ -328,73 +358,4 @@ pub(super) fn check_clock(host: i64, ours: i64, max: i64) -> Result<(), String> 
     // whole minutes: the same text from round to round
     let by = crate::textfmt::span(off / 60 * 60);
     Err(format!("its clock is {by} {} this machine's: not pulled until they agree", if host > ours { "ahead of" } else { "behind" }))
-}
-
-/// Where the host's history starts in `[floor, to)` (aligned to the
-/// 1-minute boundaries), from a day-by-day look at a few series: None
-/// when it has none there.
-pub(super) fn probe(sub: &mut bedside_client::Subscription, floor: i64, to: i64, p: &mut Pulled) -> Result<Option<i64>, String> {
-    if to <= floor {
-        return Ok(None);
-    }
-    let start = floor.div_euclid(86400) * 86400;
-    let f = sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).history(start, to, 86400, &PROBE).map_err(|e| crate::proto::conn_why(&e))?;
-    p.requests += 1;
-    let first = (0..f.nb as usize).find(|&i| f.series.iter().any(|s| s.buckets.get(i).is_some_and(|b| b.n > 0)));
-    Ok(first.map(|i| (start + i as i64 * 86400).max(floor).div_euclid(900) * 900))
-}
-
-/// Pull `[from, to)` (within one chunk of `tier`) of every series, in as
-/// many requests as the answer size needs, into the copy.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn pull_span(
-    sub: &mut bedside_client::Subscription,
-    dir: &Path,
-    tier: &Tier,
-    names: &[String],
-    from: i64,
-    to: i64,
-    pause_ms: u32,
-    scratch: &mut crate::codec::Scratch,
-    p: &mut Pulled,
-) -> Result<(), String> {
-    let iv = tier.interval as i64;
-    let nb = ((to - from) / iv).max(1) as u64;
-    let cstart = tier.chunk_start(from);
-    let first = ((from - cstart) / iv) as usize;
-    let per = (MAX_ANSWER / (16 * nb + 64)).max(1) as usize;
-    for batch in names.chunks(per) {
-        let f = sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).history(from, to, tier.interval, batch).map_err(|e| crate::proto::conn_why(&e))?;
-        p.requests += 1;
-        p.bytes += 24 + f.series.iter().map(|s| 6 + s.name.len() as u64 + 16 * s.buckets.len() as u64).sum::<u64>();
-        // any other answer would leave a hole for good: the cursor stays
-        if f.step != tier.interval || f.start != from || f.nb as u64 != nb || !matches!(f.tier.as_str(), "raw" | "1m" | "15m") {
-            return Err(format!(
-                "asked for {nb} buckets of {} s from {from}, got {} of {} s from {} (tier {:?})",
-                tier.interval, f.nb, f.step, f.start, f.tier
-            ));
-        }
-        // a 1-minute pull answered from the host's 15-minute tier (older
-        // than its own 1-minute retention) would put a quarter hour into
-        // one minute: the 15-minute pull has it
-        if tier.interval >= 900 || f.tier != "15m" {
-            let pulled: Vec<store::Pulled> = f
-                .series
-                .iter()
-                .map(|s| store::Pulled {
-                    name: s.name.as_str(),
-                    scale: s.scale,
-                    first,
-                    b: &s.buckets[..s.buckets.len().min(nb as usize)],
-                    secs: &s.secs[..s.secs.len().min(nb as usize)],
-                })
-                .collect();
-            p.buckets += pulled.iter().map(|x| x.b.iter().filter(|b| b.n > 0).count() as u64).sum::<u64>();
-            store::merge_pulled(scratch, dir, tier, cstart, &pulled).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        if pause_ms > 0 {
-            std::thread::sleep(Duration::from_millis(pause_ms as u64));
-        }
-    }
-    Ok(())
 }

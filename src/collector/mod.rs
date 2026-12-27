@@ -99,6 +99,9 @@ pub struct Opts {
     /// Optional first-sample timeout override for unit tests.
     #[cfg(test)]
     pub(super) first_sample_timeout: Option<Duration>,
+    /// Optional per-request timeout override for unit tests.
+    #[cfg(test)]
+    pub(super) req_timeout: Option<Duration>,
 }
 
 impl Opts {
@@ -117,7 +120,17 @@ impl Opts {
             max_skew: MAX_SKEW,
             #[cfg(test)]
             first_sample_timeout: None,
+            #[cfg(test)]
+            req_timeout: None,
         }
+    }
+
+    pub(super) fn req_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(t) = self.req_timeout {
+            return t;
+        }
+        REQ_TIMEOUT
     }
 }
 
@@ -208,6 +221,7 @@ pub fn start(cfg: &Config) {
 
 /// Rounds until `stop` says so.
 pub fn run(opts: &Opts, stop: fn() -> bool) {
+    sys::tune_collector_heap();
     let rounds = Rounds::default();
     let mut first = true;
     let (mut over, mut doubted) = (false, false);
@@ -248,6 +262,9 @@ pub fn run(opts: &Opts, stop: fn() -> bool) {
             );
         }
         over = e.over > 0;
+        // Return freed worker-thread arenas (history frames, chunk merge
+        // buffers, decode scratch) to the OS between rounds.
+        sys::release_heap();
         while !stop() && sys::mono_ns().saturating_sub(t0) < opts.every as u64 * 1_000_000_000 {
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -337,9 +354,47 @@ impl Rounds {
         work
     }
 
+    fn target_unhealthy(&self, opts: &Opts, t: &Target) -> bool {
+        let lock = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = lock.get(&t.name) {
+            return h.fails > 0 || !h.err.is_empty();
+        }
+        drop(lock);
+        !State::load(&host_dir(opts, t)).err.is_empty()
+    }
+
+    /// True when every non-disconnected target in `item` failed on its last
+    /// attempt, so previously-healthy hosts are pulled ahead of hosts likely
+    /// to stall or time out.
+    fn work_unhealthy(&self, opts: &Opts, item: &WorkItem) -> bool {
+        match item {
+            &WorkItem::Single(i) => {
+                let t = &opts.targets[i];
+                !t.disconnected && self.target_unhealthy(opts, t)
+            }
+            WorkItem::MultiBoot { members, .. } => {
+                let mut any_eligible = false;
+                for &i in members {
+                    let t = &opts.targets[i];
+                    if !t.disconnected {
+                        any_eligible = true;
+                        if !self.target_unhealthy(opts, t) {
+                            return false;
+                        }
+                    }
+                }
+                any_eligible
+            }
+        }
+    }
+
     /// One round: every target that is due, at most `concurrency` at once.
     pub fn round(&self, opts: &Opts, stop: fn() -> bool) -> Vec<Result<Pulled, String>> {
-        let work = Self::work_items(&opts.targets);
+        let mut work = Self::work_items(&opts.targets);
+        // Schedule previously-healthy hosts ahead of hosts that failed/timed
+        // out in an earlier round (or prior run) while preserving config order
+        // within each group.
+        work.sort_by_key(|w| self.work_unhealthy(opts, w));
         let next = AtomicUsize::new(0);
         let results: Mutex<Vec<Option<Result<Pulled, String>>>> = Mutex::new(vec![None; opts.targets.len()]);
         let workers = opts.concurrency.min(work.len()).max(1);
@@ -572,6 +627,7 @@ impl Rounds {
 }
 
 mod disk;
+mod pipeline;
 mod pull;
 
 pub use disk::*;
