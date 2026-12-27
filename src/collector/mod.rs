@@ -96,6 +96,9 @@ pub struct Opts {
     pub m15_retention: i64,
     /// how far a host's clock may be off (seconds)
     pub max_skew: i64,
+    /// Optional first-sample timeout override for unit tests.
+    #[cfg(test)]
+    pub(super) first_sample_timeout: Option<Duration>,
 }
 
 impl Opts {
@@ -112,6 +115,8 @@ impl Opts {
             m1_retention: c.m1_retention,
             m15_retention: c.m15_retention,
             max_skew: MAX_SKEW,
+            #[cfg(test)]
+            first_sample_timeout: None,
         }
     }
 }

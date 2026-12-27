@@ -84,9 +84,24 @@ pub(crate) struct Pending {
     /// a hello was sent and the daemon's challenge is still to come (a
     /// connection of [`Client::over_command`]): it comes before any answer
     pub(crate) hello: bool,
+    /// Optional per-instance byte cap for unit tests (avoids multi-MiB test allocations).
+    #[cfg(test)]
+    max_held_bytes: Option<usize>,
 }
 
 impl Pending {
+    #[cfg(test)]
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        Self { max_held_bytes: Some(max_bytes), ..Self::default() }
+    }
+
+    fn max_held_bytes(&self) -> usize {
+        #[cfg(test)]
+        if let Some(n) = self.max_held_bytes {
+            return n;
+        }
+        MAX_HELD_BYTES
+    }
     /// Keep a live frame for later. Past [`MAX_HELD`] samples or event
     /// frames, [`MAX_EVENTS`] events or [`MAX_HELD_BYTES`] in all the
     /// oldest go (events are counted as lost), and so does a directory with
@@ -104,9 +119,10 @@ impl Pending {
         self.held.push_back((ty, p));
         let last = self.held.len() - 1;
         self.drop_superseded(last);
+        let max_bytes = self.max_held_bytes();
         loop {
-            let live = self.held_live > MAX_HELD || self.held_bytes > MAX_HELD_BYTES;
-            let events = self.held_events > MAX_HELD || self.held_event_count > MAX_EVENTS || self.held_bytes > MAX_HELD_BYTES;
+            let live = self.held_live > MAX_HELD || self.held_bytes > max_bytes;
+            let events = self.held_events > MAX_HELD || self.held_event_count > MAX_EVENTS || self.held_bytes > max_bytes;
             if !live && !events {
                 break;
             }

@@ -1245,8 +1245,11 @@ mod tests {
         // and when it had closed them before the hello was written
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "exec >&- <&-; sleep 5"]);
-        let child = transport::ChildStream::spawn(cmd).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        let mut s = transport::Stream::Child(transport::ChildStream::spawn(cmd).unwrap());
+        // Wait for EOF (child closed its stdout) rather than a blind sleep.
+        let mut b = [0u8; 1];
+        assert_eq!(std::io::Read::read(&mut s, &mut b).unwrap(), 0);
+        let transport::Stream::Child(child) = s else { unreachable!() };
         let mut c = Client::over_child(child).unwrap();
         let e = c.info().err().unwrap();
         assert!(matches!(&e, ConnError::Closed) || matches!(&e, ConnError::Io(io) if reset(io)), "{e:?}");
@@ -1518,9 +1521,11 @@ mod tests {
     /// needs does not stay.
     #[test]
     fn held_frames_are_bounded_in_bytes() {
+        assert_eq!(MAX_HELD_BYTES, 32 << 20);
+        let limit = 64 << 10;
         let sum = |p: &Pending| p.held.iter().map(|f| f.1.len()).sum::<usize>();
-        let big = proto::MAX_FRAME as usize / 2;
-        let mut p = Pending::default();
+        let big = limit / 4;
+        let mut p = Pending::with_max_bytes(limit);
         for k in 0..20u8 {
             p.hold(resp::DIRECTORY, vec![k; big]);
             p.hold(resp::EVENTS, b"t=1\nev=x\n".to_vec());
@@ -1531,7 +1536,7 @@ mod tests {
         for k in 0..20u8 {
             p.hold(resp::LIVE, vec![k; big]);
             p.hold(resp::DIRECTORY, vec![k; big]);
-            assert!(sum(&p) <= MAX_HELD_BYTES && p.held_bytes == sum(&p), "{}", sum(&p));
+            assert!(sum(&p) <= limit && p.held_bytes == sum(&p), "{}", sum(&p));
         }
         // the oldest went, the newest are there in order
         assert_eq!(p.events_lost, 20);
@@ -1564,18 +1569,25 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut d = t.join().unwrap();
         // an info answer that trickles in
+        let flush = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flush2 = flush.clone();
         let t = std::thread::spawn(move || {
             let mut out = Vec::new();
             proto::frame(&mut out, resp::INFO, &b"host=slow\n".repeat(8));
-            for b in out {
+            for (i, &b) in out.iter().enumerate() {
+                if flush2.load(std::sync::atomic::Ordering::Relaxed) {
+                    d.raw(&out[i..]).unwrap();
+                    return d;
+                }
                 d.raw(&[b]).unwrap();
                 std::thread::sleep(Duration::from_millis(10));
             }
             d
         });
         let long = Some(Duration::from_secs(20));
-        assert!(matches!(s.with_timeout(long).within(Duration::from_millis(100)).info(), Err(ConnError::Timeout)));
+        assert!(matches!(s.with_timeout(long).within(Duration::from_millis(80)).info(), Err(ConnError::Timeout)));
         assert!(!t.is_finished(), "before the answer was complete");
+        flush.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut d = t.join().unwrap();
         // and the connection goes on: that answer is skipped
         d.info("host=next\n").unwrap();
@@ -1728,7 +1740,7 @@ mod tests {
             }
         });
         let t0 = std::time::Instant::now();
-        let r = s.info_timeout_for_test(Duration::from_millis(200));
+        let r = s.info_timeout_for_test(Duration::from_millis(100));
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         t.join().unwrap();
         assert!(matches!(r, Err(ConnError::Timeout)), "{r:?}");
@@ -1737,11 +1749,10 @@ mod tests {
         // writer starts once the request has been sent and goes on until
         // well past the timeout by its own clock, not for a number of
         // chunks, so a slow machine cannot end the answer before the
-        // timeout; the gaps it leaves (10 ms asleep) are a hundredth of the
-        // timeout, so only a writer stalled a whole second could look like
-        // a stall (#152: 20 ms gaps against 150 ms failed once on a busy
-        // runner).
-        let timeout = Duration::from_secs(1);
+        // timeout; the gaps it leaves (5 ms asleep) are a fiftieth of the
+        // timeout, so only a writer stalled 250 ms could look like a stall
+        // (#152: 20 ms gaps against 150 ms failed once on a busy runner).
+        let timeout = Duration::from_millis(250);
         let (mut s, mut d) = subscribed();
         let t = std::thread::spawn(move || {
             assert_eq!(d.request().unwrap().0, req::SUBSCRIBE);
@@ -1753,7 +1764,7 @@ mod tests {
             while rest.len() > 1 && t0.elapsed() < timeout * 3 / 2 {
                 d.raw(&rest[..1]).unwrap();
                 rest = &rest[1..];
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(5));
             }
             d.raw(rest).unwrap();
         });

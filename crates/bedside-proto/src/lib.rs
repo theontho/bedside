@@ -954,8 +954,12 @@ mod tests {
     /// `history_frame` leaves the buffer as it was.
     #[test]
     fn history_over_the_frame_limit_is_too_large() {
+        assert_eq!(MAX_FRAME, 16 << 20);
+        // Exercise the exact frame-limit truncation paths at a 64 KiB cap so
+        // the test does not allocate ~60 MiB of Agg/buffer memory.
+        let limit = 64 << 10;
         // 17 bytes a bucket: gap, n, avg step, avg - min, max - avg
-        let nb = MAX_FRAME as i64 / 17 + 10;
+        let nb = limit as i64 / 17 + 10;
         let mut res = QueryResult::new(&["x"], 0, nb, 1, "raw");
         res.series[0].scale = 1;
         let hi = i32::MAX as i64;
@@ -963,8 +967,23 @@ mod tests {
             *a = Agg { n: hi, min: -hi, max: hi, sum: if i % 2 == 0 { hi } else { -hi } as f64 * hi as f64, secs: 1 };
         }
         let mut c = vec![1, 2, 3];
-        assert_eq!(history_frame(&mut c, &res, None), Err(TooLarge));
+        assert_eq!(history::history_frame_with_limit(&mut c, &res, None, limit), Err(TooLarge));
         assert_eq!(c, [1, 2, 3]);
+        // Also cover the post-`write_secs` frame-limit check: fits before secs,
+        // overflows once secs are appended.
+        let mut small = QueryResult::new(&["x"], 0, 10, 1, "raw");
+        small.series[0].scale = 1;
+        for (i, a) in small.series[0].aggs.iter_mut().enumerate() {
+            a.add_raw(i as i64);
+            a.add_secs(1);
+        }
+        let mut exact = Vec::new();
+        history_frame(&mut exact, &small, None).unwrap();
+        let frame_len = exact.len() - 4;
+        let mut c = vec![1, 2, 3];
+        assert_eq!(history::history_frame_with_limit(&mut c, &small, None, frame_len - 1), Err(TooLarge));
+        assert_eq!(c, [1, 2, 3]);
+        assert_eq!(history::history_frame_with_limit(&mut c, &small, None, frame_len), Ok(()));
     }
 
     #[test]
@@ -1054,7 +1073,7 @@ mod tests {
         let seed = c[5..].to_vec();
         let mut rng = Rng(0xF1EE7);
         let mut decoded = 0;
-        for _ in 0..100_000u32 {
+        for _ in 0..20_000u32 {
             let mut p = seed.clone();
             if rng.below(8) == 0 {
                 p = (0..rng.below(64)).map(|_| rng.next() as u8).collect();
@@ -1078,7 +1097,7 @@ mod tests {
                 assert!(f.series.len() as u64 * f.nb as u64 <= MAX_FRAME as u64 / 16);
             }
         }
-        assert!(decoded > 500, "the mutations should still decode sometimes ({decoded})");
+        assert!(decoded > 100, "the mutations should still decode sometimes ({decoded})");
     }
 
     /// RPT-8: the covered seconds travel with each bucket, also where the

@@ -975,12 +975,16 @@ mod tests {
         use crate::store::TmpDir;
         let data = TmpDir::new("fsckfix");
         let hour = (sys::now() / 3600 - 30) * 3600;
+        // Second half of `hour` (30 min = 2 full 15m rollups + 30 full 1m rollups)
+        // plus one sample at `hour + 3600` to seal the raw hour and its rollups.
+        let start = hour + 1800;
+        let stop = hour + 3600;
         let mut reg = Registry::new();
         let mut db = Db::new(&data.0, store::Tiers::default()).unwrap();
         db.quiet = true;
-        db.recover(&mut reg, hour).unwrap();
+        db.recover(&mut reg, start).unwrap();
         reg.add("cpu", 10);
-        for t in hour..hour + 3 * 3600 + 1 {
+        for t in start..=stop {
             db.append(&mut reg, t, &[t % 1000]).unwrap();
         }
         db.close();
@@ -988,7 +992,7 @@ mod tests {
         cfg.tiers.raw.interval = 2;
         assert_eq!(fsck(&cfg, false).unwrap(), 0, "sampled at 1 s, configured at 2");
         let totals = |t: store::Tier| {
-            let mut q = store::QueryResult::new(&["cpu"], hour, hour + 3 * 3600, 900, t.name);
+            let mut q = store::QueryResult::new(&["cpu"], start, stop, 900, t.name);
             store::query_files(&data.0, &t, &mut q);
             q.series[0].aggs.iter().map(|a| (a.n, a.min, a.max, a.avg().map(f64::round))).collect::<Vec<_>>()
         };

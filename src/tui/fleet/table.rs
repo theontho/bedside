@@ -1330,7 +1330,7 @@ mod tests {
         let mut f = fleet(1);
         live(&mut f, 0, "box", 5.0, 30.0, Some(50.0));
         let (a, mut srv) = crate::sys::LocalStream::pair().unwrap();
-        srv.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
+        srv.set_read_timeout(Some(std::time::Duration::from_millis(30))).unwrap();
         let h = &mut f.hosts[0];
         h.info.set(b"host=box\n");
         h.conn = Some(Conn::new(proto::Stream::Local(a)));
