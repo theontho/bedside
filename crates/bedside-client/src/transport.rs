@@ -10,7 +10,7 @@
 //! own user (or to Administrators or SYSTEM) before it sends anything.
 use crate::addr::Addr;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -348,15 +348,17 @@ impl ChildStream {
 }
 
 /// Connect to `addr`: the local socket or pipe, or TCP (needs the `remote`
-/// feature; each resolved address gets 3 s to connect). Resolving the
-/// host's name has no time limit here: [`connect_timeout`] has one.
+/// feature; TCP connect gets at most 3 s total across resolved addresses,
+/// racing address families per RFC 8305). Resolving the host's name has no
+/// time limit here: [`connect_timeout`] has one.
 pub fn connect(addr: &Addr) -> io::Result<Stream> {
     connect_timeout(addr, None)
 }
 
 /// [`connect`], with `timeout` (None: none) bounding the lookup of a TCP
-/// host's name and each address's connect (at most 3 s each, as
-/// [`connect`]). A resolver that does not answer in time is a `TimedOut`
+/// host's name and the TCP connect together (the connect itself gets at
+/// most 3 s total across resolved addresses, racing address families per
+/// RFC 8305). A resolver that does not answer in time is a `TimedOut`
 /// error; its lookup goes on in a thread of its own until the system gives
 /// up. The local socket or pipe is not affected.
 pub fn connect_timeout(addr: &Addr, timeout: Option<Duration>) -> io::Result<Stream> {
@@ -366,47 +368,8 @@ pub fn connect_timeout(addr: &Addr, timeout: Option<Duration>) -> io::Result<Str
             if !cfg!(feature = "remote") {
                 return Err(io::Error::new(io::ErrorKind::Unsupported, crate::NO_NET));
             }
-            let per = timeout.map_or(TCP_CONNECT, |t| t.min(TCP_CONNECT)).max(Duration::from_millis(1));
-            let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
-            for sa in resolve(host, *port, timeout)? {
-                match TcpStream::connect_timeout(&sa, per) {
-                    Ok(s) => {
-                        let _ = s.set_nodelay(true);
-                        return Ok(Stream::Tcp(s));
-                    }
-                    Err(e) => last = e,
-                }
-            }
-            Err(last)
+            crate::happy_eyeballs::connect_tcp(host, *port, timeout).map(Stream::Tcp)
         }
-    }
-}
-
-/// How long one resolved address gets to accept a TCP connection.
-const TCP_CONNECT: Duration = Duration::from_secs(3);
-
-/// The addresses of `host`, waiting at most `timeout` for the resolver (an
-/// IP address needs none).
-fn resolve(host: &str, port: u16, timeout: Option<Duration>) -> io::Result<Vec<std::net::SocketAddr>> {
-    resolve_with(host, port, timeout, |h, p| (h, p).to_socket_addrs().map(Iterator::collect))
-}
-
-fn resolve_with<F>(host: &str, port: u16, timeout: Option<Duration>, lookup: F) -> io::Result<Vec<std::net::SocketAddr>>
-where
-    F: FnOnce(&str, u16) -> io::Result<Vec<std::net::SocketAddr>> + Send + 'static,
-{
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return Ok(vec![(ip, port).into()]);
-    }
-    let Some(t) = timeout else { return lookup(host, port) };
-    let (tx, rx) = std::sync::mpsc::channel();
-    let h = host.to_string();
-    std::thread::Builder::new().name("bedside resolve".into()).stack_size(256 << 10).spawn(move || {
-        let _ = tx.send(lookup(&h, port));
-    })?;
-    match rx.recv_timeout(t) {
-        Ok(r) => r,
-        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, format!("lookup of {host} took over {t:?}"))),
     }
 }
 
@@ -810,27 +773,6 @@ mod tests {
         assert_eq!(default_path_with("/home/u", state_only), PathBuf::from("/st/bedside/sock"));
         assert_eq!(default_path_with("/home/u", empty), PathBuf::from("/home/u/.local/state/bedside/sock"));
         assert_eq!(default_path_with("/home/u", none), PathBuf::from("/home/u/.local/state/bedside/sock"));
-    }
-
-    #[test]
-    fn resolve_with_and_without_a_deadline() {
-        let ip = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
-        // Literal IPs bypass the lookup closure completely.
-        let a = resolve_with("127.0.0.1", 9, Some(Duration::ZERO), |_, _| panic!("IP must not invoke lookup")).unwrap();
-        assert_eq!(a, [ip]);
-        assert_eq!(resolve("::1", 9, None).unwrap().len(), 1);
-        // A stalled lookup hits the deadline deterministically without DNS races.
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let err = resolve_with("slow.example", 9, Some(Duration::from_millis(30)), move |_, _| {
-            let _ = release_rx.recv();
-            Ok(vec![ip])
-        })
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        let _ = release_tx.send(());
-        // A prompt lookup within the deadline returns its addresses.
-        assert_eq!(resolve_with("fast.example", 9, Some(Duration::from_secs(1)), move |_, _| Ok(vec![ip])).unwrap(), [ip]);
-        assert!(!resolve("localhost", 9, Some(Duration::from_secs(10))).unwrap().is_empty());
     }
 
     /// The remote script runs in sh: the PATH it sets and the command.

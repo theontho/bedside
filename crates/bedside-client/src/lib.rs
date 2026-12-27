@@ -297,6 +297,7 @@ pub mod addr;
 pub mod auth;
 pub mod conn;
 pub mod error;
+mod happy_eyeballs;
 mod pending;
 mod requests;
 #[cfg(feature = "remote")]
