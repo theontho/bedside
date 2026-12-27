@@ -485,40 +485,111 @@ impl<'c> State<'c> {
     /// meanwhile show their numbers at once; their graph points are held so
     /// the history stays in time order.
     pub(super) fn start_prefill(&mut self, since: Option<i64>) {
-        self.prefill = Some(Prefill { since, info: false, dir: false, sent: false, end: 0, at_ns: sys::mono_ns() });
+        self.prefill = Some(Prefill { since, info: false, dir: false, remaining: 0, primary_done: false, failed: false, end: 0, at_ns: sys::mono_ns() });
     }
 
-    /// Send the history query once info and directory are in.
+    /// Number of history buckets needed to fill the widest primary graph on
+    /// screen (2 braille dots per column, clamped to `[60, HIST]`). Falls back
+    /// to `HIST` when the screen has not been sized yet.
+    pub(super) fn prefill_primary_buckets(&self) -> usize {
+        if self.scr_w == 0 { HIST } else { (self.scr_w * 2).clamp(60, HIST) }
+    }
+
+    /// Number of history buckets needed to fill per-core/cgroup sparklines.
+    /// `core_entry` caps core sparklines at `<= 10` cells (20 dots) when core
+    /// temps are shown (`t.c.*` is 5 cells = 10 dots), `<= 16` cells (32 dots)
+    /// without temps, and `<= 22` cells (44 dots) in solo CPU mode.
+    pub(super) fn prefill_spark_buckets(&self, spark: &[&str]) -> usize {
+        if self.scr_w == 0 {
+            return self.prefill_primary_buckets();
+        }
+        let solo_cpu = self.focus_panel == Some(btop::BOX_CPU);
+        let has_core_temps = spark.iter().any(|n| n.starts_with("t.c."));
+        let nc = spark.iter().filter(|n| n.starts_with("c.")).count();
+        let want = if has_core_temps {
+            if solo_cpu { 32 } else { 20 }
+        } else if nc <= 3 {
+            64
+        } else if solo_cpu {
+            44
+        } else {
+            32
+        };
+        want.min(self.prefill_primary_buckets())
+    }
+
+    /// Send the history query (or pipelined primary + sparkline queries) once
+    /// info and directory are in.
     fn prefill_step(&mut self) {
         let Some(pf) = self.prefill.as_ref() else { return };
-        if pf.sent || !pf.info || !pf.dir || self.dir.names.is_empty() {
+        if pf.remaining > 0 || !pf.info || !pf.dir || self.dir.names.is_empty() {
             return;
         }
         let since = pf.since;
         let now = sys::now();
         let iv = self.interval_s as i64;
-        let mut start = now - HIST as i64 * iv;
+        if let Some(s0) = since
+            && now - s0 < iv
+        {
+            return self.end_prefill();
+        }
+        let (primary, spark) = self.live_prefill_series();
+        if primary.is_empty() && spark.is_empty() {
+            return self.end_prefill();
+        }
+        let primary_n = self.prefill_primary_buckets() as i64;
+        let spark_n = self.prefill_spark_buckets(&spark) as i64;
+        let mut primary_start = now - primary_n * iv;
+        let mut spark_start = now - spark_n * iv;
         if let Some(s0) = since {
-            if now - s0 < iv {
-                return self.end_prefill();
-            }
-            start = start.max(s0);
+            primary_start = primary_start.max(s0);
+            spark_start = spark_start.max(s0);
         }
         let mut b = Vec::new();
-        proto::query_frame(&mut b, start, now, iv as u32, &self.graph_names());
+        let remaining: u8 = if spark.is_empty() || spark_start <= primary_start {
+            let mut all = primary;
+            all.extend_from_slice(&spark);
+            proto::query_frame(&mut b, primary_start, now, iv as u32, &all);
+            1
+        } else if primary.is_empty() {
+            proto::query_frame(&mut b, spark_start, now, iv as u32, &spark);
+            1
+        } else {
+            // Pipeline primary (visible graph width) + sparklines (compact width)
+            // in one write so there is zero extra RTT.
+            proto::query_frame(&mut b, primary_start, now, iv as u32, &primary);
+            proto::query_frame(&mut b, spark_start, now, iv as u32, &spark);
+            2
+        };
         if self.conn.as_mut().is_none_or(|c| c.send(&b).is_err()) {
-            return self.fail_prefill();
+            return self.fail_prefill_now();
         }
         if let Some(pf) = self.prefill.as_mut() {
-            pf.sent = true;
+            pf.remaining = remaining;
             pf.end = now;
         }
     }
 
-    /// Apply a decoded history prefill reply to the live rings. Returns
+    /// Fill any still-`MISSING` live values in `self.dir` from the latest
+    /// populated bucket of each series in `f`.
+    fn fill_missing_dir_from_history(&mut self, f: &proto::RFrame) {
+        let nb = f.nb as usize;
+        for sr in &f.series {
+            let Some(&di) = self.dir.map.get(&sr.name) else { continue };
+            if self.dir.vals[di] != MISSING {
+                continue;
+            }
+            if let Some(v) = (0..nb).rev().find_map(|k| sr.avg(k)) {
+                self.dir.vals[di] = (v * self.dir.scales[di] as f64).round() as i64;
+                self.have_data = true;
+            }
+        }
+    }
+
+    /// Apply a decoded primary history prefill reply to the live rings. Returns
     /// `None` on decode failure, `Some(true)` when a full backfill replaced
     /// the rings with historical buckets, and `Some(false)` otherwise.
-    fn apply_prefill_frame(&mut self, full: bool, end: i64, payload: &[u8]) -> Option<bool> {
+    fn apply_prefill_primary(&mut self, full: bool, payload: &[u8]) -> Option<bool> {
         let Ok(f) = proto::decode_history(payload) else {
             return None;
         };
@@ -529,7 +600,6 @@ impl<'c> State<'c> {
             } else if self.h_cpu.len() > 0 {
                 // Keep any live samples already collected rather than
                 // overwriting them with an all-empty history answer.
-                self.hist_upto = Some(end);
                 return Some(false);
             }
         }
@@ -537,100 +607,177 @@ impl<'c> State<'c> {
             let look = f.at(i);
             let d = self.derive(&look);
             self.push_derived(d);
-            self.tracks.push(&look);
         }
-        for di in 0..self.dir.names.len() {
-            if self.dir.vals[di] != MISSING {
-                continue;
-            }
-            let Some(sr) = f.find(&self.dir.names[di]) else { continue };
-            if let Some(v) = (0..f.nb as usize).rev().find_map(|k| sr.avg(k)) {
-                self.dir.vals[di] = (v * self.dir.scales[di] as f64).round() as i64;
-                self.have_data = true;
-            }
-        }
-        self.hist_upto = Some(end);
+        self.tracks.push_result(&f, false);
+        self.fill_missing_dir_from_history(&f);
         Some(full && has_any)
+    }
+
+    /// Apply a decoded sparkline history prefill reply to matching `tracks`.
+    fn apply_prefill_spark(&mut self, clear_tracks: bool, payload: &[u8]) -> Option<()> {
+        let Ok(f) = proto::decode_history(payload) else {
+            return None;
+        };
+        self.tracks.push_result(&f, clear_tracks);
+        self.fill_missing_dir_from_history(&f);
+        Some(())
     }
 
     /// Apply a late full prefill reply that arrived after `timeout_prefill()`,
     /// preserving any newer live samples already plotted since the timeout.
-    fn apply_late_prefill(&mut self, lp: LatePrefill, payload: &[u8]) {
-        if !lp.full || self.hist_upto.is_some() {
-            return;
+    fn apply_late_prefill(&mut self, mut lp: LatePrefill, payload: &[u8]) {
+        lp.remaining = lp.remaining.saturating_sub(1);
+        if !lp.primary_done {
+            lp.primary_done = true;
+            if lp.full && self.hist_upto.is_none() {
+                let k = lp.live_since.min(self.h_cpu.len());
+                let saved = (k > 0).then(|| {
+                    (
+                        self.h_cpu.tail(k),
+                        std::array::from_fn::<_, MAX_GPUS, _>(|i| self.h_gpu[i].tail(k)),
+                        self.h_watts.tail(k),
+                        self.h_ram.tail(k),
+                        self.h_rx.tail(k),
+                        self.h_tx.tail(k),
+                        self.tracks.hist.iter().map(|h| h.tail(k)).collect::<Vec<_>>(),
+                    )
+                });
+                match self.apply_prefill_primary(true, payload) {
+                    Some(true) => {
+                        if let Some((cpu, gpu, watts, ram, rx, tx, tracks)) = saved {
+                            for v in cpu {
+                                self.h_cpu.push_f32(v);
+                            }
+                            for (h, vals) in self.h_gpu.iter_mut().zip(gpu) {
+                                for v in vals {
+                                    h.push_f32(v);
+                                }
+                            }
+                            for v in watts {
+                                self.h_watts.push_f32(v);
+                            }
+                            for v in ram {
+                                self.h_ram.push_f32(v);
+                            }
+                            for v in rx {
+                                self.h_rx.push_f32(v);
+                            }
+                            for v in tx {
+                                self.h_tx.push_f32(v);
+                            }
+                            for (h, vals) in self.tracks.hist.iter_mut().zip(tracks) {
+                                for v in vals {
+                                    h.push_f32(v);
+                                }
+                            }
+                        }
+                    }
+                    Some(false) => {}
+                    None => lp.failed = true,
+                }
+            }
+        } else if lp.full && !lp.failed && self.hist_upto.is_none() {
+            if let Ok(f) = proto::decode_history(payload) {
+                let nb = f.nb as usize;
+                for sr in &f.series {
+                    let Some(ti) = self.tracks.find(&sr.name) else { continue };
+                    let h = &mut self.tracks.hist[ti];
+                    let k = lp.live_since.min(h.len());
+                    let saved = (k > 0).then(|| h.tail(k));
+                    h.clear();
+                    for i in 0..nb {
+                        h.push(sr.avg(i));
+                    }
+                    if let Some(vals) = saved {
+                        for v in vals {
+                            h.push_f32(v);
+                        }
+                    }
+                }
+                self.fill_missing_dir_from_history(&f);
+            } else {
+                lp.failed = true;
+            }
         }
-        let k = lp.live_since.min(self.h_cpu.len());
-        let saved = (k > 0).then(|| {
-            (
-                self.h_cpu.tail(k),
-                std::array::from_fn::<_, MAX_GPUS, _>(|i| self.h_gpu[i].tail(k)),
-                self.h_watts.tail(k),
-                self.h_ram.tail(k),
-                self.h_rx.tail(k),
-                self.h_tx.tail(k),
-                self.tracks.hist.iter().map(|h| h.tail(k)).collect::<Vec<_>>(),
-            )
-        });
-        if self.apply_prefill_frame(true, lp.end, payload) == Some(true)
-            && let Some((cpu, gpu, watts, ram, rx, tx, tracks)) = saved
-        {
-            for v in cpu {
-                self.h_cpu.push_f32(v);
-            }
-            for (h, vals) in self.h_gpu.iter_mut().zip(gpu) {
-                for v in vals {
-                    h.push_f32(v);
-                }
-            }
-            for v in watts {
-                self.h_watts.push_f32(v);
-            }
-            for v in ram {
-                self.h_ram.push_f32(v);
-            }
-            for v in rx {
-                self.h_rx.push_f32(v);
-            }
-            for v in tx {
-                self.h_tx.push_f32(v);
-            }
-            for (h, vals) in self.tracks.hist.iter_mut().zip(tracks) {
-                for v in vals {
-                    h.push_f32(v);
-                }
-            }
+        if lp.remaining > 0 {
+            self.late_prefill = Some(lp);
+        } else if lp.full && !lp.failed && self.hist_upto.is_none() {
             self.hist_upto = Some(sys::now());
         }
     }
 
-    /// The history query's answer.
+    /// One history query answer arrived during active prefill.
     fn prefill_answer(&mut self, payload: &[u8]) {
-        let (full, end) = self.prefill.as_ref().map_or_else(|| (false, sys::now()), |pf| (pf.since.is_none(), pf.end));
-        if self.apply_prefill_frame(full, end, payload).is_some() {
-            self.end_prefill();
+        let Some((full, primary_done, end)) = self.prefill.as_ref().map(|pf| (pf.since.is_none(), pf.primary_done, pf.end)) else {
+            return;
+        };
+        let ok = if !primary_done {
+            self.apply_prefill_primary(full, payload).is_some()
         } else {
-            self.fail_prefill();
+            // Secondary sparkline reply covers only the newest spark horizon:
+            // clear matched spark tracks so time aligns cleanly on both full
+            // backfills and long cached-host gaps.
+            self.apply_prefill_spark(true, payload).is_some()
+        };
+        let done = if let Some(pf) = self.prefill.as_mut() {
+            pf.primary_done = true;
+            pf.remaining = pf.remaining.saturating_sub(1);
+            if !ok {
+                pf.failed = true;
+            }
+            (pf.remaining == 0, pf.failed)
+        } else {
+            (true, !ok)
+        };
+        if !ok {
+            self.hist_upto = None;
+            self.hist_fresh = 0;
+        }
+        if done.0 {
+            if !done.1 {
+                self.hist_upto = Some(end);
+            }
+            self.end_prefill();
         }
     }
 
-    /// Prefill failed (send error, daemon `ERR`, or timeout): mark the live
-    /// rings incomplete so an unfilled gap or missing backfill is repaired on
-    /// the next visit rather than masked by subsequent live ticks.
-    fn fail_prefill(&mut self) {
+    /// A daemon `ERR` arrived for one in-flight prefill query. Keep consuming
+    /// any remaining pipelined reply so it never leaks into zoom state.
+    fn prefill_err(&mut self) {
+        self.hist_upto = None;
+        self.hist_fresh = 0;
+        let done = if let Some(pf) = self.prefill.as_mut() {
+            pf.primary_done = true;
+            pf.failed = true;
+            pf.remaining = pf.remaining.saturating_sub(1);
+            pf.remaining == 0
+        } else {
+            true
+        };
+        if done {
+            self.end_prefill();
+        }
+    }
+
+    /// Abort prefill immediately (send error or timeout): mark the live rings
+    /// incomplete so an unfilled gap or missing backfill is repaired on the
+    /// next visit rather than masked by subsequent live ticks.
+    fn fail_prefill_now(&mut self) {
         self.hist_upto = None;
         self.hist_fresh = 0;
         self.end_prefill();
     }
 
     /// Timed out waiting for the history fill-in: let live ticks plot at once,
-    /// and remember an in-flight query so its late answer does not clobber zoom.
+    /// and remember in-flight queries so their late answers do not clobber zoom.
     pub(super) fn timeout_prefill(&mut self) {
         if let Some(pf) = self.prefill.as_ref()
-            && pf.sent
+            && pf.remaining > 0
         {
-            self.late_prefill = Some(LatePrefill { full: pf.since.is_none(), end: pf.end, live_since: 0 });
+            self.late_prefill =
+                Some(LatePrefill { full: pf.since.is_none(), remaining: pf.remaining, primary_done: pf.primary_done, failed: pf.failed, live_since: 0 });
         }
-        self.fail_prefill();
+        self.fail_prefill_now();
     }
 
     /// Done (or given up): the held live sample follows the history.
@@ -667,7 +814,7 @@ impl<'c> State<'c> {
                         self.prefill_step();
                     }
                 }
-                resp::COMPACT if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.prefill_answer(&p),
+                resp::COMPACT if self.prefill.as_ref().is_some_and(|pf| pf.remaining > 0) => self.prefill_answer(&p),
                 resp::COMPACT if self.late_prefill.is_some() => {
                     if let Some(lp) = self.late_prefill.take() {
                         self.apply_late_prefill(lp, &p);
@@ -678,9 +825,16 @@ impl<'c> State<'c> {
                 // `t` that the daemon could not answer (no socket table)
                 resp::ERR if self.ports.pending && (p == b"Sys" || p == b"UnknownRequest") => self.ports.on_error(&p),
                 // the history query failed: go on without it
-                resp::ERR if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.fail_prefill(),
+                resp::ERR if self.prefill.as_ref().is_some_and(|pf| pf.remaining > 0) => self.prefill_err(),
                 resp::ERR if self.late_prefill.is_some() => {
-                    self.late_prefill = None;
+                    if let Some(mut lp) = self.late_prefill.take() {
+                        lp.primary_done = true;
+                        lp.failed = true;
+                        lp.remaining = lp.remaining.saturating_sub(1);
+                        if lp.remaining > 0 {
+                            self.late_prefill = Some(lp);
+                        }
+                    }
                 }
                 resp::ERR if self.z_out > 0 => self.zoom_answered(),
                 proto::resp::PROCS => self.pv.on_procs(&p),
@@ -798,8 +952,12 @@ pub(super) struct Prefill {
     info: bool,
     /// the host's directory has arrived on this connection
     dir: bool,
-    /// the query is sent; the next `R`/`C` is its answer
-    sent: bool,
+    /// in-flight prefill queries remaining (0 before sent, 1 or 2 after sent)
+    remaining: u8,
+    /// true once the first (primary) prefill reply has been processed
+    primary_done: bool,
+    /// true if any prefill reply returned `ERR` or failed to decode
+    failed: bool,
     /// wall-clock end passed to the history query
     end: i64,
     pub(super) at_ns: u64,
@@ -808,7 +966,10 @@ pub(super) struct Prefill {
 #[derive(Clone, Copy)]
 pub(super) struct LatePrefill {
     full: bool,
-    end: i64,
+    /// in-flight timed-out prefill replies still expected on the wire
+    remaining: u8,
+    primary_done: bool,
+    failed: bool,
     /// Post-query live samples plotted since `timeout_prefill()`.
     live_since: usize,
 }
@@ -860,12 +1021,178 @@ mod tests {
         assert_eq!(st.dir.get("cpu"), Some(50.0));
 
         // Jump +5 s -> inserts gap NaNs before plotting the new point, and tracks late_prefill.live_since.
-        st.late_prefill = Some(LatePrefill { full: true, end: 1000, live_since: 1 });
+        st.late_prefill = Some(LatePrefill { full: true, remaining: 1, primary_done: false, failed: false, live_since: 1 });
         let p2 = live_payload(1006, 750);
         st.on_live(&p2);
         let lp = st.late_prefill.unwrap();
         assert!(lp.live_since > 2, "expected gap + point counted in live_since, got {}", lp.live_since);
         assert!(st.h_cpu.len() > 2);
         assert_eq!(st.h_cpu.at(st.h_cpu.len(), st.h_cpu.len() - 1), Some(75.0));
+    }
+
+    type DecodedQuery = (i64, i64, u32, Vec<String>);
+
+    fn recv_next_query(peer: &mut Conn) -> Option<DecodedQuery> {
+        let mut p = Vec::new();
+        loop {
+            if let Ok(Some(ty)) = peer.poll_frame_into(&mut p) {
+                if ty == proto::req::QUERY {
+                    let q = proto::decode_query(&p).ok()?;
+                    let names = q.names.into_iter().map(|n| String::from_utf8_lossy(n).into_owned()).collect();
+                    return Some((q.start, q.stop, q.step, names));
+                }
+                continue;
+            }
+            match peer.fill(proto::ms(50)) {
+                Ok(Fill::Ready) => continue,
+                _ => return None,
+            }
+        }
+    }
+
+    fn send_compact(st: &mut State, peer: &mut Conn, q: &DecodedQuery, val: i64) {
+        let refs: Vec<&str> = q.3.iter().map(String::as_str).collect();
+        let mut res = proto::QueryResult::new(&refs, q.0, q.1, q.2, "raw");
+        for sr in &mut res.series {
+            sr.scale = 10;
+            for agg in &mut sr.aggs {
+                agg.add_raw(val);
+            }
+        }
+        let mut w = Vec::new();
+        proto::history_frame(&mut w, &res, None).unwrap();
+        peer.send(&w).unwrap();
+        assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+        st.drain_frames();
+    }
+
+    fn send_multi_greeting(st: &mut State, peer: &mut Conn, t_s: i64, live_val: i32) {
+        let mut names = vec!["cpu".to_string(), "mem.used".into(), "mem.total".into(), "d.nvme0n1.u".into(), "cg.svc.cpu".into(), "cg.svc.mem".into()];
+        for i in 0..8 {
+            names.push(format!("c.{i}"));
+            names.push(format!("t.c.{i}"));
+        }
+        let mut w = Vec::new();
+        let at = proto::begin(&mut w, resp::INFO);
+        w.extend_from_slice(b"host=srv\nos=linux\ninterval=1\n");
+        proto::end(&mut w, at);
+        let at = proto::begin(&mut w, resp::DIRECTORY);
+        w.extend_from_slice(&1u32.to_le_bytes());
+        w.extend_from_slice(&(names.len() as u16).to_le_bytes());
+        for n in &names {
+            proto::str16(&mut w, n);
+            w.extend_from_slice(&10u32.to_le_bytes());
+        }
+        proto::end(&mut w, at);
+        proto::live_frame(&mut w, t_s * 1000, std::iter::repeat_n(live_val, names.len()));
+        peer.send(&w).unwrap();
+        assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+        st.drain_frames();
+    }
+
+    #[test]
+    fn split_live_prefill_uses_visible_and_sparkline_horizons_and_handles_timeout_and_err() {
+        let cfg = Config::default();
+        let mut st = State::new(&cfg);
+        st.hosts.push(Host { name: "srv".into(), addr: String::new(), ..Default::default() });
+        st.scr_w = 120;
+        let now = sys::now();
+
+        // 1. Fresh connect sends two pipelined queries: primary (240s) + spark (20s).
+        let (client, server) = LocalStream::pair().unwrap();
+        let mut peer = Conn::new(proto::Stream::Local(server));
+        st.connected(Conn::new(proto::Stream::Local(client)), false);
+        st.start_prefill(None);
+        send_multi_greeting(&mut st, &mut peer, now, 550);
+
+        let q1 = recv_next_query(&mut peer).expect("primary query");
+        let q2 = recv_next_query(&mut peer).expect("sparkline query");
+        assert!(recv_next_query(&mut peer).is_none(), "only 2 queries expected");
+
+        assert_eq!(q1.1 - q1.0, 240);
+        assert!(q1.3.iter().any(|n| n == "cpu") && q1.3.iter().any(|n| n == "d.nvme0n1.u"));
+        assert!(!q1.3.iter().any(|n| n == "p.ane"), "absent FIXED omitted");
+        assert!(!q1.3.iter().any(|n| n == "c.0") && !q1.3.iter().any(|n| n == "t.c.0"));
+        assert!(!q1.3.iter().any(|n| n == "cg.svc.cpu"));
+
+        assert_eq!(q2.1 - q2.0, 20);
+        assert!(q2.3.iter().any(|n| n == "c.0") && q2.3.iter().any(|n| n == "t.c.7"));
+        assert!(!q2.3.iter().any(|n| n == "cpu"));
+
+        // Q1 reply populates primary rings; prefill waits for Q2 before setting hist_upto.
+        send_compact(&mut st, &mut peer, &q1, 200);
+        assert!(st.prefill.is_some());
+        assert!(st.hist_upto.is_none());
+        assert_eq!(st.h_cpu.len(), 240);
+
+        // Q2 reply finishes prefill, populates spark tracks, and applies held pend_live.
+        send_compact(&mut st, &mut peer, &q2, 300);
+        assert!(st.prefill.is_none());
+        assert!(st.hist_upto.is_some());
+        assert_eq!(st.h_cpu.len(), 241);
+        assert_eq!(st.h_cpu.at(241, 240), Some(55.0));
+        let c0 = &st.tracks.hist[st.tracks.find("c.0").unwrap()];
+        assert_eq!(c0.len(), 21);
+        assert_eq!(c0.at(21, 0), Some(30.0));
+        assert_eq!(c0.at(21, 20), Some(55.0));
+
+        // 2. Short cached-host gap (< 20s) collapses into a single combined query.
+        let (client, server) = LocalStream::pair().unwrap();
+        let mut peer = Conn::new(proto::Stream::Local(server));
+        st.connected(Conn::new(proto::Stream::Local(client)), false);
+        st.start_prefill(Some(now - 8));
+        send_multi_greeting(&mut st, &mut peer, now, 600);
+        let q_gap = recv_next_query(&mut peer).expect("single combined gap query");
+        assert!(recv_next_query(&mut peer).is_none(), "short gap should use 1 query");
+        assert!(q_gap.3.iter().any(|n| n == "cpu") && q_gap.3.iter().any(|n| n == "c.0"));
+        send_compact(&mut st, &mut peer, &q_gap, 400);
+        assert!(st.prefill.is_none() && st.hist_upto.is_some());
+
+        // 3. ERR on Q1 keeps consuming Q2 so Q2 never leaks into zoom.
+        let (client, server) = LocalStream::pair().unwrap();
+        let mut peer = Conn::new(proto::Stream::Local(server));
+        st.connected(Conn::new(proto::Stream::Local(client)), false);
+        st.start_prefill(None);
+        send_multi_greeting(&mut st, &mut peer, now, 500);
+        let _q1 = recv_next_query(&mut peer).unwrap();
+        let q2 = recv_next_query(&mut peer).unwrap();
+        let mut err_f = Vec::new();
+        let at = proto::begin(&mut err_f, resp::ERR);
+        err_f.extend_from_slice(b"Busy");
+        proto::end(&mut err_f, at);
+        peer.send(&err_f).unwrap();
+        assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+        st.drain_frames();
+        assert!(st.prefill.is_some(), "must still wait for pipelined Q2");
+        send_compact(&mut st, &mut peer, &q2, 300);
+        assert!(st.prefill.is_none());
+        assert!(st.hist_upto.is_none(), "Q1 ERR leaves backfill incomplete");
+        assert_eq!(st.z.n, 0, "Q2 must not leak into zoom");
+
+        // 4. Timeout while both Q1 and Q2 are in flight: both late replies rescue
+        // live history without clobbering a subsequent zoom query.
+        let (client, server) = LocalStream::pair().unwrap();
+        let mut peer = Conn::new(proto::Stream::Local(server));
+        st.connected(Conn::new(proto::Stream::Local(client)), false);
+        st.start_prefill(None);
+        send_multi_greeting(&mut st, &mut peer, now, 220);
+        let q1 = recv_next_query(&mut peer).unwrap();
+        let q2 = recv_next_query(&mut peer).unwrap();
+        st.timeout_prefill();
+        assert!(st.late_prefill.is_some());
+        st.mode = Mode::H1;
+        st.refresh_zoom(100);
+        let qz = recv_next_query(&mut peer).expect("zoom query");
+        send_compact(&mut st, &mut peer, &q1, 150);
+        assert_eq!(st.z.n, 0);
+        assert!(st.late_prefill.is_some(), "still expecting late Q2");
+        send_compact(&mut st, &mut peer, &q2, 250);
+        assert_eq!(st.z.n, 0);
+        assert!(st.late_prefill.is_none());
+        assert!(st.hist_upto.is_some());
+        let c0 = &st.tracks.hist[st.tracks.find("c.0").unwrap()];
+        assert_eq!(c0.at(c0.len(), 0), Some(25.0));
+        send_compact(&mut st, &mut peer, &qz, 700);
+        assert!(st.z.n > 0);
     }
 }

@@ -89,6 +89,8 @@ impl App<'_> {
         if (w, h) != (self.scr.w, self.scr.h) && resize.is_none_or(|(_, at, _)| sys::mono_ns() >= at) {
             *resize = None;
             self.scr.resize(w, h);
+            self.st.scr_w = w;
+            self.st.scr_h = h;
             self.st.hover = None;
             dirty = true;
             if self.st.mode != Mode::Live {
@@ -183,6 +185,10 @@ impl App<'_> {
         wake_w.set_nonblocking(true)?;
         term::install_signals(wake_w.as_raw_fd());
         self.st.wake = wake_w.try_clone().ok();
+        let (w, h) = t.size();
+        self.scr.resize(w, h);
+        self.st.scr_w = w;
+        self.st.scr_h = h;
         self.st.connect_host();
         let mut next_local_ns = 0;
         let mut had_local = false;
@@ -502,6 +508,8 @@ impl App<'_> {
     fn dump(&mut self, spec: &str, ansi: bool, keys: Option<&[u8]>, scroll: usize) -> io::Result<()> {
         let (w, h) = dump_size(spec).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad --dump size '{spec}' (want WxH)")))?;
         self.scr.resize(w, h);
+        self.st.scr_w = w;
+        self.st.scr_h = h;
         let st = &mut self.st;
         if st.view == View::Fleet {
             // one live frame from every host, at most 3 s, then the period

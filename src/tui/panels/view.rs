@@ -180,6 +180,9 @@ impl PanelState {
             } else if self.visible > 0 && next >= self.scroll + self.visible {
                 self.scroll = next + 1 - self.visible;
             }
+            if self.page_rows() > self.top_rows() && self.partial_total_procs().is_some() {
+                self.p_req_ns = 0;
+            }
             return;
         }
         let max = self.max_scroll() as isize;
@@ -190,6 +193,13 @@ impl PanelState {
     pub(super) fn total(&self) -> usize {
         if self.grouped || self.custom_view_len {
             return self.view_len;
+        }
+        if let Some(m) = self.hdr.matches
+            && !self.scope_mine
+            && !self.hide_kernel
+            && !self.tree
+        {
+            return m.max(self.view_pids.len());
         }
         if self.narrowed() || self.tree {
             return self.view_pids.len();
@@ -235,6 +245,12 @@ impl PanelState {
         if Pattern::new(&self.filter).is_bad() {
             return sf!(64, "not a regular expression: {}", cut(&self.filter, 36));
         }
+        if self.find_names && self.hdr.matches == Some(0) {
+            let tot = self.hdr.procs.saturating_sub(self.hdr.unreadable);
+            if tot > 0 {
+                return sf!(64, "no match in the names of {tot} processes");
+            }
+        }
         match self.partial_total_procs() {
             _ if !self.narrowed() => sf!(64, "no readable processes"),
             Some(tot) if self.find_names => sf!(64, "no match in the names of {tot} processes"),
@@ -262,6 +278,9 @@ impl PanelState {
     /// the rows received: a filter, the tree, the reversed order and the
     /// groups then work on the top rows only, and the box says so.
     pub(super) fn partial_total_procs(&self) -> Option<usize> {
+        if let Some(m) = self.hdr.matches {
+            return (m > self.top_rows()).then_some(m);
+        }
         let readable = self.hdr.procs.saturating_sub(self.hdr.unreadable);
         (!self.rows.is_empty() && readable > self.top_rows()).then_some(readable)
     }

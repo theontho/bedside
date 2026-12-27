@@ -232,9 +232,25 @@ impl Tracks {
             self.dir_idx.push(Some(di));
         }
     }
+    #[cfg(test)]
     pub(super) fn push(&mut self, look: Look) {
         for (n, h) in self.names.iter().zip(self.hist.iter_mut()) {
             h.push(look(n));
+        }
+    }
+    /// Push every bucket of `f` into matching tracks (O(1) lookup per series).
+    /// When `clear_seen` is true, each matched track is cleared first.
+    pub(super) fn push_result(&mut self, f: &proto::RFrame, clear_seen: bool) {
+        let nb = f.nb as usize;
+        for sr in &f.series {
+            let Some(ti) = self.find(&sr.name) else { continue };
+            let h = &mut self.hist[ti];
+            if clear_seen {
+                h.clear();
+            }
+            for i in 0..nb {
+                h.push(sr.avg(i));
+            }
         }
     }
     /// Samples that never came: `n` gaps.
@@ -735,6 +751,13 @@ impl<'c> State<'c> {
         self.info.get2("if.", ifname).unwrap_or("")
     }
 
+    /// Whether `name` is a compact sparkline series (per-core CPU/temp or
+    /// cgroup CPU) rather than a full-width primary braille graph.
+    pub(super) fn is_sparkline_series(name: &str) -> bool {
+        let b = name.as_bytes();
+        (name.starts_with("c.") && b.len() > 2 && b[2].is_ascii_digit()) || name.starts_with("t.c.") || (name.starts_with("cg.") && name.ends_with(".cpu"))
+    }
+
     /// Series needed for graphs (history queries).
     pub(super) fn graph_names(&self) -> Vec<&str> {
         const FIXED: [&str; 23] = [
@@ -742,7 +765,7 @@ impl<'c> State<'c> {
             "p.npu", "npu.u", "p.dram", "p.display", "p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v", "batt.w",
         ];
         const MAX: usize = 512;
-        let mut v: Vec<&str> = FIXED.to_vec();
+        let mut v: Vec<&str> = if self.dir.names.is_empty() { FIXED.to_vec() } else { FIXED.into_iter().filter(|n| self.dir.has(n)).collect() };
         for name in &self.dir.names {
             if v.len() >= MAX {
                 break;
@@ -753,7 +776,7 @@ impl<'c> State<'c> {
                 && b[1].is_ascii_digit()
                 && (name.ends_with(".u") || name.ends_with(".pw"));
             let is_net = name.starts_with("n.") && (name.ends_with(".rx") || name.ends_with(".tx"));
-            if is_gpu || is_net {
+            if (is_gpu || is_net) && !v.contains(&name.as_str()) {
                 v.push(name);
             }
         }
@@ -761,11 +784,33 @@ impl<'c> State<'c> {
             if v.len() >= MAX {
                 break;
             }
+            if !self.pv.units_mode && name.starts_with("cg.") {
+                continue;
+            }
             if !v.contains(&name.as_str()) {
                 v.push(name);
             }
         }
         v
+    }
+
+    /// Split [`Self::graph_names`] for live prefill into `(primary, spark)`:
+    /// primary full-width graphs and compact per-core/cgroup sparklines.
+    /// Non-CPU cgroup series (`cg.*.mem`, `.r`, `.w`) have no live graph.
+    pub(super) fn live_prefill_series(&self) -> (Vec<&str>, Vec<&str>) {
+        let mut primary = Vec::new();
+        let mut spark = Vec::new();
+        for name in self.graph_names() {
+            if name.starts_with("cg.") && !name.ends_with(".cpu") {
+                continue;
+            }
+            if Self::is_sparkline_series(name) {
+                spark.push(name);
+            } else {
+                primary.push(name);
+            }
+        }
+        (primary, spark)
     }
 
     /// Derived values from a lookup (current values or one history bucket).
@@ -888,6 +933,51 @@ fn graph_names_have_no_duplicates() {
     let names = st.graph_names();
     let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
     assert_eq!(names.len(), unique.len(), "duplicate graph_names: {names:?}");
+}
+
+#[test]
+fn graph_names_filters_absent_fixed_and_cgroups_and_splits_sparklines() {
+    let cfg = crate::config::Config::default();
+    let mut st = State::new(&cfg);
+    st.dir.set_all(
+        [
+            ("cpu", 10),
+            ("mem.used", 1),
+            ("mem.total", 1),
+            ("p.pkg", 10),
+            ("n.eth0.rx", 1),
+            ("d.nvme0n1.u", 1),
+            ("c.0", 1),
+            ("c.1", 1),
+            ("t.c.0", 1),
+            ("t.c.1", 1),
+            ("cg.app.cpu", 1),
+            ("cg.app.mem", 1),
+        ]
+        .into_iter(),
+    );
+    st.tracks.sync(&st.dir.names);
+
+    let names = st.graph_names();
+    // Present FIXED and discovered series are kept; absent FIXED names are omitted.
+    assert!(names.contains(&"cpu") && names.contains(&"p.pkg") && names.contains(&"n.eth0.rx") && names.contains(&"d.nvme0n1.u"));
+    assert!(!names.contains(&"p.ane") && !names.contains(&"p.module") && !names.contains(&"batt.w") && !names.contains(&"npu.u"));
+    // Cgroups are omitted unless units_mode is active.
+    assert!(!names.contains(&"cg.app.cpu") && !names.contains(&"cg.app.mem"));
+
+    let (primary, spark) = st.live_prefill_series();
+    assert!(primary.contains(&"cpu") && primary.contains(&"p.pkg") && primary.contains(&"d.nvme0n1.u"));
+    assert!(!primary.contains(&"c.0") && !primary.contains(&"t.c.0"));
+    assert_eq!(spark, vec!["c.0", "c.1", "t.c.0", "t.c.1"]);
+
+    // With units_mode enabled, graph_names includes all cg.*, while live prefill
+    // puts only cg.*.cpu (which has a sparkline) into spark and skips cg.*.mem.
+    st.pv.units_mode = true;
+    let names_u = st.graph_names();
+    assert!(names_u.contains(&"cg.app.cpu") && names_u.contains(&"cg.app.mem"));
+    let (primary_u, spark_u) = st.live_prefill_series();
+    assert!(!primary_u.contains(&"cg.app.cpu") && !primary_u.contains(&"cg.app.mem"));
+    assert!(spark_u.contains(&"cg.app.cpu") && !spark_u.contains(&"cg.app.mem"));
 }
 
 #[test]

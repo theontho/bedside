@@ -215,7 +215,7 @@ fn live_numbers_show_before_the_history_fill_in_answers() {
     let at = proto::begin(&mut w, resp::DIRECTORY);
     w.extend_from_slice(&1u32.to_le_bytes());
     w.extend_from_slice(&1u16.to_le_bytes());
-    proto::str16(&mut w, "cpu.busy");
+    proto::str16(&mut w, "cpu");
     w.extend_from_slice(&10u32.to_le_bytes());
     proto::end(&mut w, at);
     let t = sys::now();
@@ -227,7 +227,7 @@ fn live_numbers_show_before_the_history_fill_in_answers() {
     // the history query is out, unanswered: the numbers show regardless
     assert!(st.prefill.is_some());
     assert!(st.have_data);
-    assert_eq!(st.dir.get("cpu.busy"), Some(42.5));
+    assert_eq!(st.dir.get("cpu"), Some(42.5));
     assert_eq!(st.last_t, t, "the clock goes with the numbers");
     assert_eq!(st.live_n, 0, "no graph point before the history");
     // the history query fails: the held sample's graph point follows
@@ -241,7 +241,7 @@ fn live_numbers_show_before_the_history_fill_in_answers() {
     st.drain_frames();
     assert!(st.prefill.is_none());
     assert_eq!(st.live_n, 1);
-    assert_eq!((st.last_t, st.dir.get("cpu.busy")), (t, Some(42.5)));
+    assert_eq!((st.last_t, st.dir.get("cpu")), (t, Some(42.5)));
 }
 
 /// A daemon of protocol 3 (its `A` starts with the mode byte): the host

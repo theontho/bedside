@@ -364,6 +364,9 @@ impl<'c> State<'c> {
             if matches!(self.hover, Some(GraphHover { kind: GraphKind::ProcHist(_), .. })) {
                 self.hover = None;
             }
+            if k == b'U' && self.pv.units_mode && self.mode != Mode::Live {
+                self.z_dirty = true;
+            }
             return Some(true);
         }
         None
