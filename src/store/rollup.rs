@@ -57,6 +57,15 @@ pub struct RawSeries<'a> {
     pub vals: &'a [i64],
 }
 
+/// Compact `i32` raw series as input to rollups and raw-chunk encoding
+/// (`NONE32` = `MISSING`), letting `Db::seal_open` write sealed hours without
+/// materializing `N` simultaneous `Vec<i64>` columns.
+pub struct RawSeries32<'a> {
+    pub name: &'a str,
+    pub scale: u32,
+    pub vals: &'a [i32],
+}
+
 /// One series of a raw chunk, decoded (one value per slot).
 pub struct OwnedSeries {
     pub name: String,
@@ -286,6 +295,52 @@ pub fn rollup_into(scratch: &mut Scratch, root: &Path, tier: &Tier, raw_start: i
     merge_rollup(scratch, root, tier, cstart, &src)
 }
 
+/// A compact `i32` raw window on its way into the rollup chunk at `cstart`.
+pub(super) struct RawWindow32<'a> {
+    pub(super) s: &'a RawSeries32<'a>,
+    pub(super) cstart: i64,
+    pub(super) interval: u32,
+    pub(super) raw_start: i64,
+    pub(super) raw_interval: u32,
+}
+
+impl RollupSource for RawWindow32<'_> {
+    fn name(&self) -> &str {
+        self.s.name
+    }
+    fn scale(&self) -> u32 {
+        self.s.scale
+    }
+    fn has_data(&self) -> bool {
+        self.s.vals.iter().any(|&v| v != NONE32)
+    }
+    fn fill(&self, cols: &mut Cols, to: u32, _tier_iv: i64) {
+        bucketize(cols, self.cstart, self.interval, self.s.vals, self.raw_start, self.raw_interval, to, self.s.scale.max(1));
+    }
+}
+
+/// Like [`rollup_into`], reading compact `i32` open-hour columns directly
+/// without allocating `Vec<i64>` copies for every series.
+pub fn rollup_into_i32(scratch: &mut Scratch, root: &Path, tier: &Tier, raw_start: i64, raw_interval: u32, raw: &[RawSeries32]) -> io::Result<()> {
+    let cstart = tier.chunk_start(raw_start);
+    let src: Vec<RawWindow32> = raw.iter().map(|s| RawWindow32 { s, cstart, interval: tier.interval, raw_start, raw_interval }).collect();
+    merge_rollup(scratch, root, tier, cstart, &src)
+}
+
+/// Encode compact `i32` raw series into a raw chunk file, reusing a single
+/// `Vec<i64>` scratch column across all series.
+pub fn encode_raw_i32(scratch: &mut Scratch, start: i64, interval: u32, raw: &[RawSeries32]) -> io::Result<Vec<u8>> {
+    let slots = HOUR / interval;
+    let mut w = ChunkWriter::new(Kind::Raw, start, interval, slots);
+    let mut col = Vec::with_capacity(slots as usize);
+    for s in raw {
+        col.clear();
+        col.extend(s.vals.iter().map(|&x| if x == NONE32 { MISSING } else { x as i64 }));
+        w.add_series(scratch, s.name, s.scale, &[&col])?;
+    }
+    Ok(w.finish())
+}
+
 /// One series of buckets pulled from another host's daemon (the
 /// collector, src/collector) at a rollup tier's interval: bucket `i` is
 /// slot `first + i` of the chunk.
@@ -343,7 +398,16 @@ pub fn merge_pulled(scratch: &mut Scratch, root: &Path, tier: &Tier, cstart: i64
 /// Overwrite the buckets covered by the raw window with n/min/avg/max of the
 /// raw values (avg rounded half up: floor((2*sum + n) / 2n)).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn bucketize(cols: &mut Cols, cstart: i64, interval: u32, vals: &[i64], raw_start: i64, raw_interval: u32, to_scale: u32, from_scale: u32) {
+pub(super) fn bucketize<T: SlotVal>(
+    cols: &mut Cols,
+    cstart: i64,
+    interval: u32,
+    vals: &[T],
+    raw_start: i64,
+    raw_interval: u32,
+    to_scale: u32,
+    from_scale: u32,
+) {
     let slots = cols.slots as i64;
     let iv = interval as i64;
     let riv = raw_interval as i64;
@@ -354,11 +418,11 @@ pub(super) fn bucketize(cols: &mut Cols, cstart: i64, interval: u32, vals: &[i64
         let b_end_t = cstart + (b + 1) * iv;
         let (mut n, mut lo, mut hi, mut sum) = (0i64, i64::MAX, i64::MIN, 0i128);
         while i < vals.len() && raw_start + i as i64 * riv < b_end_t {
-            let v = vals[i];
+            let raw = vals[i];
             i += 1;
-            if v == MISSING {
+            let Some(v) = raw.decode() else {
                 continue;
-            }
+            };
             n += 1;
             lo = lo.min(v);
             hi = hi.max(v);

@@ -283,15 +283,28 @@ fn chunk_path_into(dir: &Path, start: i64, out: &mut PathBuf) {
 
 /// Read a chunk at `path` into a reusable buffer (failing if > 256 MiB).
 fn read_chunk_path_into(path: &Path, buf: &mut Vec<u8>) -> io::Result<()> {
+    read_chunk_path_stamped(path, buf).map(|_| ())
+}
+
+/// Read a chunk at `path` into a reusable buffer (failing if > 256 MiB),
+/// returning its file stamp from the open handle (`fstat`).
+fn read_chunk_path_stamped(path: &Path, buf: &mut Vec<u8>) -> io::Result<FileStamp> {
     use std::io::Read;
     const MAX: usize = 256 << 20;
     let mut f = std::fs::File::open(path)?;
+    let m = f.metadata()?;
+    let stamp = FileStamp::of(&m);
     buf.clear();
+    // +1 avoids read_to_end doubling the Vec on its final 0-byte EOF probe.
+    let want = (m.len() as usize).min(MAX).saturating_add(1);
+    if buf.capacity() < want {
+        buf.reserve(want - buf.len());
+    }
     let n = (&mut f).take(MAX as u64 + 1).read_to_end(buf)?;
     if n > MAX {
         return Err(io::Error::other("file too large"));
     }
-    Ok(())
+    Ok(stamp)
 }
 
 /// Read a chunk into a reusable buffer (failing if > 256 MiB).
@@ -307,10 +320,15 @@ pub fn preserve_corrupt(dir: &Path, start: i64) {
 }
 
 mod cache;
+mod fold;
 mod query;
 mod rollup;
 
 pub use cache::*;
+#[cfg(feature = "storage")]
+pub(crate) use fold::fold_raw_i32;
+use fold::*;
+pub(crate) use fold::{SlotWindow, slot_window};
 pub use query::*;
 pub use rollup::*;
 
@@ -370,6 +388,100 @@ pub fn names_in<'a>(root: &Path, tiers: &Tiers, start: i64, end: i64, now: i64, 
     more.for_each(|d| names.add_chunk(d));
     names.list.retain(|n| !crate::series::removed(n));
     names.list
+}
+
+/// Cached counterpart of [`names_in`] backed by `cache`'s per-chunk name
+/// catalog and tier chunk list. Returns the exact same names in the exact same
+/// order as [`names_in`], with zero disk I/O on warm hits.
+#[allow(clippy::too_many_arguments)]
+pub fn names_in_cached<'a>(
+    root: &Path,
+    tiers: &Tiers,
+    start: i64,
+    end: i64,
+    now: i64,
+    more: impl Iterator<Item = &'a [u8]>,
+    cache: &mut ChunkCache,
+    scratch: &mut QueryScratch,
+) -> Vec<String> {
+    cache.begin(root);
+    let now_ns = sys::mono_ns();
+    let span = end.saturating_sub(start);
+    let fits = |t: &Tier| span <= 64 * t.chunk_secs as i64 && start >= now.saturating_sub(t.retention);
+    let mut list: Vec<String> = Vec::new();
+    let mut seen_ids: Vec<bool> = Vec::new();
+    let mut seen_lists: std::collections::HashSet<usize, sys::FastBuildHasher> = Default::default();
+    // Hold strong `Arc<NameList>` clones for every pointer in `seen_lists` so
+    // `enforce_catalog_cap` cannot free and reuse an `Arc` address mid-loop (ABA).
+    let mut kept_lists: Vec<std::sync::Arc<cache::NameList>> = Vec::new();
+    let mut names_epoch = cache.names.epoch();
+    let mut seen_names: Option<std::collections::HashSet<String, sys::FastBuildHasher>> = None;
+    for tier in [tiers.raw, tiers.m1].into_iter().filter(fits).chain([tiers.m15]) {
+        let dir = tier_dir(root, tier.name);
+        let dir_id = cache.dir_id(&dir);
+        let chunks = cache.tier_chunks(&dir);
+        let chunk_secs = tier.chunk_secs as i64;
+        let first = chunks.partition_point(|&s| s.saturating_add(chunk_secs) <= start);
+        let mut found_in_tier = false;
+        for &s in &chunks[first..] {
+            if s >= end {
+                break;
+            }
+            let Some(nl) = cache.chunk_names(&dir, dir_id, s, now_ns, &mut scratch.path_buf, &mut scratch.file_buf) else { continue };
+            if cache.names.epoch() != names_epoch {
+                // `enforce_catalog_cap` reset `cache.names` mid-scan: fall back
+                // to string-based deduplication seeded from `list` so we never
+                // conflate old and new `sid`s.
+                names_epoch = cache.names.epoch();
+                seen_lists.clear();
+                kept_lists.clear();
+                seen_ids.clear();
+                seen_names.get_or_insert_with(|| list.iter().cloned().collect());
+            }
+            let ptr = std::sync::Arc::as_ptr(&nl) as usize;
+            if !seen_lists.insert(ptr) {
+                continue;
+            }
+            if seen_ids.len() < cache.names.len() {
+                seen_ids.resize(cache.names.len(), false);
+            }
+            for &sid in &nl.ordered {
+                let idx = sid as usize;
+                if !seen_ids[idx] {
+                    seen_ids[idx] = true;
+                    found_in_tier = true;
+                    let name = cache.names.name(sid);
+                    if !crate::series::removed(name) {
+                        if let Some(have) = seen_names.as_mut() {
+                            if !have.contains(name) {
+                                let owned = name.to_string();
+                                have.insert(owned.clone());
+                                list.push(owned);
+                            }
+                        } else {
+                            list.push(name.to_string());
+                        }
+                    }
+                }
+            }
+            kept_lists.push(nl);
+        }
+        if found_in_tier {
+            break;
+        }
+    }
+    for d in more {
+        let Ok(mut cr) = ChunkReader::open(d) else { continue };
+        let have = seen_names.get_or_insert_with(|| list.iter().cloned().collect());
+        while let Ok(Some(e)) = cr.next_entry() {
+            if !crate::series::removed(&e.name) && !have.contains(e.name.as_ref()) {
+                let owned = e.name.into_owned();
+                have.insert(owned.clone());
+                list.push(owned);
+            }
+        }
+    }
+    list
 }
 
 // ---------------------------------------------------------------- tests
@@ -909,18 +1021,17 @@ mod tests {
         let crc = codec::crc32(&data);
         data.u32le(crc);
         sys::write_atomic(&dir, &chunk_name(day), &data).unwrap();
-        let path = dir.join(chunk_name(day));
-        let c = CachedChunk::load(&path).unwrap();
-        assert_eq!((c.entries.len(), c.entries.capacity()), (1, 1));
-        let held = data.len() + std::mem::size_of::<CachedChunk>() + path.as_os_str().len() + std::mem::size_of::<CachedEntry>() + 1;
-        assert_eq!(c.bytes, held);
-        // the query reads it like any other, and the cache counts it so
+        // the query reads it like any other, and the cache only keeps and
+        // charges for the one parsed series (not the 4096 claimed)
         let raw = Tiers::default().raw;
         let mut cache = ChunkCache::new(CACHE_BYTES);
         let got = cached_query(&root.0, &raw, &["x"], day, day + 3600, 3600, &mut cache);
         assert_same(&got, &uncached_query(&root.0, &raw, &["x"], day, day + 3600, 3600), "claimed");
         assert_eq!(got.series[0].aggs[0].n, 3600);
-        assert_eq!(cache.bytes(), held + 3600 * 4);
+        let did = cache.find_dir_id(&dir).unwrap();
+        let c = &cache.chunks[&(did, day)];
+        assert_eq!(c.names.ordered.len(), 1);
+        assert_eq!(cache.bytes(), CHUNK_META_OVERHEAD + SERIES_OVERHEAD + 3600 * 4);
     }
 
     #[test]
@@ -978,11 +1089,14 @@ mod tests {
         ];
         rollup_into(&mut s, root, &tiers.m1, day, 1, &raws).unwrap();
 
-        let path = raw_dir.join(chunk_name(day));
-        let base_bytes = CachedChunk::load(&path).unwrap().bytes;
-
         let mut cache = ChunkCache::new(CACHE_BYTES);
-        // Query only the compact series first: cache grows by slots * 4
+        fn series_decoded<'a>(cache: &'a ChunkCache, dir: &Path, start: i64, name: &str) -> &'a Decoded {
+            let did = cache.find_dir_id(dir).unwrap();
+            let sid = cache.names.get(name).unwrap();
+            &cache.chunks[&(did, start)].series[&sid].vals.slice()[0].vals
+        }
+
+        // Query only the compact series first: cache grows by meta + entry overhead + slots * 4
         for round in 0..2 {
             let got = cached_query(root, &tiers.raw, &["compact"], day, day + 3600, 60, &mut cache);
             let want = uncached_query(root, &tiers.raw, &["compact"], day, day + 3600, 60);
@@ -991,10 +1105,10 @@ mod tests {
             assert_eq!(got.series[0].aggs[0].min, i32::MIN as i64 + 1);
             assert_eq!(got.series[0].aggs[0].max, i32::MAX as i64);
         }
-        assert_eq!(cache.bytes(), base_bytes + slots * 4);
-        assert!(matches!(cache.map[&path].entries[0].vals, Decoded::I32(_)));
+        assert_eq!(cache.bytes(), CHUNK_META_OVERHEAD + SERIES_OVERHEAD + slots * 4);
+        assert!(matches!(series_decoded(&cache, &raw_dir, day, "compact"), Decoded::I32(_)));
 
-        // Query the i32::MIN series: falls back to I64, cache grows by slots * 8
+        // Query the i32::MIN series: falls back to I64, cache grows by entry overhead + slots * 8
         for round in 0..2 {
             let got = cached_query(root, &tiers.raw, &["min32"], day, day + 3600, 1, &mut cache);
             let want = uncached_query(root, &tiers.raw, &["min32"], day, day + 3600, 1);
@@ -1003,10 +1117,10 @@ mod tests {
             assert_eq!(got.series[0].aggs[0].min, i32::MIN as i64);
             assert_eq!(got.series[0].aggs[0].max, i32::MIN as i64);
         }
-        assert_eq!(cache.bytes(), base_bytes + slots * 4 + slots * 8);
-        assert!(matches!(cache.map[&path].entries[1].vals, Decoded::I64(_)));
+        assert_eq!(cache.bytes(), CHUNK_META_OVERHEAD + 2 * SERIES_OVERHEAD + slots * 4 + slots * 8);
+        assert!(matches!(series_decoded(&cache, &raw_dir, day, "min32"), Decoded::I64(_)));
 
-        // Query the i32::MAX + 1 series: falls back to I64, cache grows by slots * 8
+        // Query the i32::MAX + 1 series: falls back to I64, cache grows by entry overhead + slots * 8
         for round in 0..2 {
             let got = cached_query(root, &tiers.raw, &["wide"], day, day + 3600, 7, &mut cache);
             let want = uncached_query(root, &tiers.raw, &["wide"], day, day + 3600, 7);
@@ -1014,8 +1128,8 @@ mod tests {
             assert_eq!(got.series[0].aggs[0].n, 2);
             assert_eq!(got.series[0].aggs[0].max, i32::MAX as i64 + 1);
         }
-        assert_eq!(cache.bytes(), base_bytes + slots * 4 + slots * 8 + slots * 8);
-        assert!(matches!(cache.map[&path].entries[2].vals, Decoded::I64(_)));
+        assert_eq!(cache.bytes(), CHUNK_META_OVERHEAD + 3 * SERIES_OVERHEAD + slots * 4 + slots * 8 + slots * 8);
+        assert!(matches!(series_decoded(&cache, &raw_dir, day, "wide"), Decoded::I64(_)));
 
         // Rollup tier: both I32 and I64 series match uncached across cached hits
         let mut rcache = ChunkCache::new(CACHE_BYTES);
@@ -1024,10 +1138,10 @@ mod tests {
             let want = uncached_query(root, &tiers.m1, &["compact", "min32", "wide"], day, day + 86400, 3600);
             assert_same(&got, &want, &format!("rollup round {round}"));
         }
-        let m1_path = tier_dir(root, "1m").join(chunk_name(day));
-        assert!(matches!(rcache.map[&m1_path].entries[0].vals, Decoded::I32(_)));
-        assert!(matches!(rcache.map[&m1_path].entries[1].vals, Decoded::I64(_)));
-        assert!(matches!(rcache.map[&m1_path].entries[2].vals, Decoded::I64(_)));
+        let m1_dir = tier_dir(root, "1m");
+        assert!(matches!(series_decoded(&rcache, &m1_dir, day, "compact"), Decoded::I32(_)));
+        assert!(matches!(series_decoded(&rcache, &m1_dir, day, "min32"), Decoded::I64(_)));
+        assert!(matches!(series_decoded(&rcache, &m1_dir, day, "wide"), Decoded::I64(_)));
     }
 
     #[test]
@@ -1040,38 +1154,50 @@ mod tests {
 
         // Populate two chunks (hour 0 and hour 1)
         let _ = cached_query(root, &raw, &["a"], day, day + 2 * 3600, 60, &mut cache);
-        let p0 = tier_dir(root, "raw").join(chunk_name(day));
-        let p1 = tier_dir(root, "raw").join(chunk_name(day + 3600));
-        assert_eq!(cache.map.len(), 2);
-        let b0 = cache.map[&p0].bytes;
-        let b1 = cache.map[&p1].bytes;
+        let raw_dir = tier_dir(root, "raw");
+        let did = cache.find_dir_id(&raw_dir).unwrap();
+        let k0 = (did, day);
+        let k1 = (did, day + 3600);
+        assert_eq!(cache.chunks.len(), 2);
+        let chunk_bytes = |cache: &ChunkCache, k: ChunkKey| -> usize {
+            let c = &cache.chunks[&k];
+            c.meta_bytes + c.series.values().map(|s| s.bytes).sum::<usize>()
+        };
+        let b0 = chunk_bytes(&cache, k0);
+        let b1 = chunk_bytes(&cache, k1);
         assert_eq!(cache.bytes(), b0 + b1);
 
-        // Anchor timestamps deterministically: p0 idle for 6 min, p1 idle for 2 min
+        // Anchor timestamps deterministically: k0 idle for 6 min, k1 idle for 2 min
         let now = 1_000_000_000_000u64;
-        cache.map.get_mut(&p0).unwrap().last_used_ns = now - 6 * 60 * 1_000_000_000;
-        cache.map.get_mut(&p1).unwrap().last_used_ns = now - 2 * 60 * 1_000_000_000;
+        for (k, age_min) in [(k0, 6u64), (k1, 2u64)] {
+            let ts = now - age_min * 60 * 1_000_000_000;
+            let c = cache.chunks.get_mut(&k).unwrap();
+            c.last_used_ns = ts;
+            for s in c.series.values_mut() {
+                s.last_used_ns = ts;
+            }
+        }
 
         let freed = cache.evict_idle(now, CACHE_IDLE_TTL_NS);
         assert_eq!(freed, b0);
         assert_eq!(cache.bytes(), b1);
-        assert!(!cache.map.contains_key(&p0));
-        assert!(cache.map.contains_key(&p1));
+        assert!(!cache.chunks.contains_key(&k0));
+        assert!(cache.chunks.contains_key(&k1));
 
         // A cache hit refreshes last_used_ns to current monotonic time
         let before_hit = sys::mono_ns();
         let _ = cached_query(root, &raw, &["a"], day + 3600, day + 2 * 3600, 60, &mut cache);
-        assert!(cache.map[&p1].last_used_ns >= before_hit);
+        assert!(cache.chunks[&k1].last_used_ns >= before_hit);
         assert_eq!(cache.evict_idle(sys::mono_ns(), CACHE_IDLE_TTL_NS), 0);
         assert_eq!(cache.bytes(), b1);
 
         // Advancing past TTL evicts the remaining chunk, resets bytes to 0, and shrinks map
-        let future = cache.map[&p1].last_used_ns + CACHE_IDLE_TTL_NS;
+        let future = cache.chunks[&k1].last_used_ns + CACHE_IDLE_TTL_NS;
         let freed2 = cache.evict_idle(future, CACHE_IDLE_TTL_NS);
         assert_eq!(freed2, b1);
         assert_eq!(cache.bytes(), 0);
-        assert!(cache.map.is_empty());
-        assert_eq!(cache.map.capacity(), 0);
+        assert!(cache.chunks.is_empty());
+        assert_eq!(cache.chunks.capacity(), 0);
 
         // Calling evict_idle on an already empty cache is a safe no-op
         assert_eq!(cache.evict_idle(future + CACHE_IDLE_TTL_NS, CACHE_IDLE_TTL_NS), 0);
@@ -1096,12 +1222,16 @@ mod tests {
         // Cap sized to hold 2 chunks, not 3
         let cap = one * 2 + one / 2;
         let mut cache = ChunkCache::new(cap);
-        let p = |h: i64| tier_dir(root, "raw").join(chunk_name(day + h * 3600));
+        let raw_dir = tier_dir(root, "raw");
+        let has_chunk = |cache: &ChunkCache, h: i64| -> bool {
+            let Some(did) = cache.find_dir_id(&raw_dir) else { return false };
+            cache.chunks.get(&(did, day + h * 3600)).is_some_and(|c| !c.series.is_empty())
+        };
 
         // Load hour 0, then hour 1
         let _ = cached_query(root, &raw, &["a"], day, day + 3600, 60, &mut cache);
         let _ = cached_query(root, &raw, &["a"], day + 3600, day + 2 * 3600, 60, &mut cache);
-        assert!(cache.map.contains_key(&p(0)) && cache.map.contains_key(&p(1)));
+        assert!(has_chunk(&cache, 0) && has_chunk(&cache, 1));
         assert!(cache.bytes() <= cap);
 
         // Touch hour 0 again so hour 1 becomes least recently used
@@ -1110,9 +1240,9 @@ mod tests {
         // Loading hour 2 must evict hour 1 (LRU), keeping hour 0 and hour 2
         let _ = cached_query(root, &raw, &["a"], day + 2 * 3600, day + 3 * 3600, 60, &mut cache);
         assert!(cache.bytes() <= cap, "{} > {cap}", cache.bytes());
-        assert!(cache.map.contains_key(&p(0)), "recently touched chunk 0 should stay");
-        assert!(!cache.map.contains_key(&p(1)), "least recently used chunk 1 should be evicted");
-        assert!(cache.map.contains_key(&p(2)), "newly read chunk 2 should be cached");
+        assert!(has_chunk(&cache, 0), "recently touched chunk 0 should stay");
+        assert!(!has_chunk(&cache, 1), "least recently used chunk 1 should be evicted");
+        assert!(has_chunk(&cache, 2), "newly read chunk 2 should be cached");
 
         // Smoke test platform heap release helper
         sys::release_heap();
@@ -1677,5 +1807,466 @@ mod tests {
 
         // Corrupt bytes return empty.
         assert!(hours_with_data(b"not a chunk").is_empty());
+    }
+
+    #[test]
+    fn per_series_cache_avoids_whole_file_cliff_negative_caches_absent_and_handles_wide_overflow() {
+        let root = TmpDir::new("qperseries");
+        let root = &root.0;
+        let tiers = Tiers::default();
+        let raw_dir = tier_dir(root, "raw");
+        sys::mkdirp(&raw_dir).unwrap();
+        let day: i64 = 1_796_515_200;
+        let mut s = Scratch::new();
+        let mut rng = codec::Rng(42);
+        // 4 raw chunks with 40 series each (~200 KiB total compressed on disk).
+        // Under a 100 KiB cap, whole-file caching could hold at most ~1 chunk
+        // and would thrash on every repeat query; per-series caching holds 1
+        // series across all 4 chunks in ~59 KiB (< 100 KiB) with 100% warm hits!
+        let series_names: Vec<String> = (0..40).map(|i| format!("s{i:02}")).collect();
+        let mut total_disk_bytes = 0usize;
+        let mut one_chunk_bytes = 0usize;
+        for h in 0..4i64 {
+            let start = day + h * 3600;
+            let mut w = ChunkWriter::new(Kind::Raw, start, 1, 3600);
+            for (si, nm) in series_names.iter().enumerate() {
+                let vals: Vec<i64> = (0..3600).map(|k| rng.range(0, 64) + (si as i64) * 100 + (k % 32)).collect();
+                w.add_series(&mut s, nm, 1, &[&vals]).unwrap();
+            }
+            let data = w.finish();
+            one_chunk_bytes = one_chunk_bytes.max(data.len());
+            total_disk_bytes += data.len();
+            sys::write_atomic(&raw_dir, &chunk_name(start), &data).unwrap();
+        }
+        bump_generation(root).unwrap();
+
+        let cap = 100_000usize;
+        assert!(total_disk_bytes > cap * 2, "disk bytes {total_disk_bytes} should greatly exceed cap {cap}");
+        let mut cache = ChunkCache::new(cap);
+
+        // Cold query for 1 series across all 4 chunks
+        let r0 = cached_query(root, &tiers.raw, &["s00"], day, day + 4 * 3600, 60, &mut cache);
+        let want0 = uncached_query(root, &tiers.raw, &["s00"], day, day + 4 * 3600, 60);
+        assert_same(&r0, &want0, "single series cold");
+        assert!(cache.bytes() <= cap, "{} > {cap}", cache.bytes());
+        assert_eq!((cache.hits, cache.misses), (0, 4));
+
+        // Warm repeat for the same series: 100% cache hit (0 misses!)
+        let r1 = cached_query(root, &tiers.raw, &["s00"], day, day + 4 * 3600, 60, &mut cache);
+        assert_same(&r1, &want0, "single series warm");
+        assert_eq!((cache.hits, cache.misses), (4, 4));
+
+        // Negative cache hit: querying an absent series across all 4 chunks
+        // knows it is absent from each chunk's NameList with 0 disk misses!
+        let absent = cached_query(root, &tiers.raw, &["does.not.exist"], day, day + 4 * 3600, 60, &mut cache);
+        assert_same(&absent, &uncached_query(root, &tiers.raw, &["does.not.exist"], day, day + 4 * 3600, 60), "absent");
+        assert_eq!((cache.hits, cache.misses), (8, 4));
+
+        // Wide single-chunk overflow: query ALL 40 series (576 KiB decoded >
+        // wcap, while 1 compressed chunk <= wcap/2) across consecutive time
+        // slices hitting the same chunk. Slice 2+ must hit `last_raw` with 0
+        // disk misses and exact parity!
+        let wcap = (one_chunk_bytes * 3).clamp(250_000, 450_000);
+        assert!(wcap < 40 * 3600 * 4, "wcap {wcap} must be smaller than all 40 decoded series");
+        let mut wcache = ChunkCache::new(wcap);
+        let all_refs: Vec<&str> = series_names.iter().map(String::as_str).collect();
+        let slice1 = cached_query(root, &tiers.raw, &all_refs, day, day + 1800, 1, &mut wcache);
+        assert_same(&slice1, &uncached_query(root, &tiers.raw, &all_refs, day, day + 1800, 1), "wide slice 1");
+        assert!(wcache.bytes() <= wcap);
+        assert!(wcache.last_raw.is_some(), "single wide chunk overflow installs last_raw");
+        assert_eq!((wcache.hits, wcache.misses), (0, 1));
+
+        let slice2 = cached_query(root, &tiers.raw, &all_refs, day + 1800, day + 3600, 1, &mut wcache);
+        assert_same(&slice2, &uncached_query(root, &tiers.raw, &all_refs, day + 1800, day + 3600, 1), "wide slice 2");
+        assert!(wcache.bytes() <= wcap);
+        assert_eq!((wcache.hits, wcache.misses), (1, 1), "slice 2 against same wide chunk hits last_raw with 0 misses");
+    }
+
+    #[test]
+    fn file_query_session_opens_each_chunk_once_across_subchunk_slices() {
+        let root = TmpDir::new("qsess1");
+        let root = &root.0;
+        let day = cache_data(root);
+        let tiers = Tiers::default();
+        // 6 raw hours + 1 corrupt file ("junk") at hour 6; slice into 600s
+        // sub-chunk windows (6 slices per hour = 42 slices total!).
+        let names = &["a", "b", "c", "bad", "zz"];
+        let mut sess = FileQuerySession::new(root, tiers.raw, names).without_hours(vec![day + 2 * 3600]);
+        let mut got = QueryResult::new(names, day, day, 10, "raw");
+        let mut want = QueryResult::new(names, day, day, 10, "raw");
+        for k in 0..42 {
+            let s0 = day + k * 600;
+            let s1 = s0 + 600;
+            got.reset(s0, s1);
+            want.reset(s0, s1);
+            sess.fill(&mut got);
+            // Reference: fresh one-shot session with the same without_hours and preserved scale
+            FileQuerySession::new(root, tiers.raw, names).without_hours(vec![day + 2 * 3600]).fill(&mut want);
+            assert_same(&got, &want, &format!("raw sub-chunk slice {k}"));
+        }
+        // Only 7 chunk files exist (6 valid + 1 junk); each must be opened ONCE across all 42 slices!
+        assert_eq!(sess.chunk_opens, 7, "expected 1 open per chunk across 42 slices");
+
+        // Also verify 1m rollup tier with 12 sub-chunk slices of 2 hours each.
+        let mut rsess = FileQuerySession::new(root, tiers.m1, &["a", "b", "c"]);
+        let mut rgot = QueryResult::new(&["a", "b", "c"], day, day, 60, "1m");
+        for k in 0..12 {
+            let s0 = day + k * 7200;
+            let s1 = s0 + 7200;
+            rgot.reset(s0, s1);
+            rsess.fill(&mut rgot);
+            let mut rwant = QueryResult::new(&["a", "b", "c"], s0, s1, 60, "1m");
+            query_files(root, &tiers.m1, &mut rwant);
+            assert_same(&rgot, &rwant, &format!("1m sub-chunk slice {k}"));
+        }
+        assert_eq!(rsess.chunk_opens, 1, "1m day chunk opened once across 12 slices");
+    }
+
+    #[test]
+    fn encode_raw_i32_and_rollup_into_i32_are_bit_identical_to_i64_paths() {
+        let root_i64 = TmpDir::new("seal-i64");
+        let root_i32 = TmpDir::new("seal-i32");
+        let tiers = Tiers::default();
+        let day: i64 = 1_796_515_200;
+        let mut rng = codec::Rng(99);
+
+        let mut v0_64 = vec![MISSING; 3600];
+        let mut v1_64 = vec![MISSING; 3600];
+        for i in 0..3600 {
+            if i % 7 != 0 {
+                v0_64[i] = rng.range(-50_000, 50_000);
+            }
+            if i % 5 != 0 {
+                v1_64[i] = rng.range(0, 1_000_000);
+            }
+        }
+        // Exercise exact i32 boundary values
+        v0_64[0] = i32::MIN as i64 + 1;
+        v0_64[1] = 0;
+        v0_64[2] = i32::MAX as i64;
+        v0_64[3] = MISSING;
+
+        let to_i32 = |vs: &[i64]| -> Vec<i32> { vs.iter().map(|&v| if v == MISSING { NONE32 } else { v as i32 }).collect() };
+        let v0_32 = to_i32(&v0_64);
+        let v1_32 = to_i32(&v1_64);
+
+        let mut s64 = Scratch::new();
+        let mut s32 = Scratch::new();
+        let h64 = Hour {
+            start: day,
+            interval: 1,
+            series: vec![OwnedSeries { name: "cpu".into(), scale: 10, vals: v0_64.clone() }, OwnedSeries { name: "mem".into(), scale: 1, vals: v1_64.clone() }],
+        };
+        let raw64 = h64.encode(&mut s64).unwrap();
+        let raw32_in = [RawSeries32 { name: "cpu", scale: 10, vals: &v0_32 }, RawSeries32 { name: "mem", scale: 1, vals: &v1_32 }];
+        let raw32 = encode_raw_i32(&mut s32, day, 1, &raw32_in).unwrap();
+        assert_eq!(raw32, raw64, "raw chunk bytes must be bit-identical");
+
+        let raws64 = [RawSeries { name: "cpu", scale: 10, vals: &v0_64 }, RawSeries { name: "mem", scale: 1, vals: &v1_64 }];
+        for t in tiers.rollups() {
+            rollup_into(&mut s64, &root_i64.0, &t, day, 1, &raws64).unwrap();
+            rollup_into_i32(&mut s32, &root_i32.0, &t, day, 1, &raw32_in).unwrap();
+            let cstart = t.chunk_start(day);
+            let b64 = read_chunk(&tier_dir(&root_i64.0, t.name), cstart).unwrap();
+            let b32 = read_chunk(&tier_dir(&root_i32.0, t.name), cstart).unwrap();
+            assert_eq!(b32, b64, "{} rollup chunk bytes must be bit-identical", t.name);
+        }
+
+        // Extreme alternating i32::MIN+1 / i32::MAX / NONE32 values must not
+        // overflow under overflow-checks and must remain bit-identical to i64.
+        let extreme_64: Vec<i64> = (0..3600)
+            .map(|i| match i % 3 {
+                0 => i32::MIN as i64 + 1,
+                1 => i32::MAX as i64,
+                _ => MISSING,
+            })
+            .collect();
+        let extreme_32 = to_i32(&extreme_64);
+        let all_min_64 = vec![i32::MIN as i64 + 1; 3600];
+        let all_min_32 = to_i32(&all_min_64);
+        let all_max_64 = vec![i32::MAX as i64; 3600];
+        let all_max_32 = to_i32(&all_max_64);
+        let h_ext = Hour {
+            start: day + 3600,
+            interval: 1,
+            series: vec![
+                OwnedSeries { name: "alt".into(), scale: 1, vals: extreme_64.clone() },
+                OwnedSeries { name: "lo".into(), scale: 10, vals: all_min_64.clone() },
+                OwnedSeries { name: "hi".into(), scale: 100, vals: all_max_64.clone() },
+            ],
+        };
+        let ext32_in = [
+            RawSeries32 { name: "alt", scale: 1, vals: &extreme_32 },
+            RawSeries32 { name: "lo", scale: 10, vals: &all_min_32 },
+            RawSeries32 { name: "hi", scale: 100, vals: &all_max_32 },
+        ];
+        assert_eq!(encode_raw_i32(&mut s32, day + 3600, 1, &ext32_in).unwrap(), h_ext.encode(&mut s64).unwrap());
+        let ext64_in = [
+            RawSeries { name: "alt", scale: 1, vals: &extreme_64 },
+            RawSeries { name: "lo", scale: 10, vals: &all_min_64 },
+            RawSeries { name: "hi", scale: 100, vals: &all_max_64 },
+        ];
+        for t in tiers.rollups() {
+            rollup_into(&mut s64, &root_i64.0, &t, day + 3600, 1, &ext64_in).unwrap();
+            rollup_into_i32(&mut s32, &root_i32.0, &t, day + 3600, 1, &ext32_in).unwrap();
+            let cstart = t.chunk_start(day + 3600);
+            assert_eq!(read_chunk(&tier_dir(&root_i32.0, t.name), cstart).unwrap(), read_chunk(&tier_dir(&root_i64.0, t.name), cstart).unwrap());
+        }
+    }
+
+    #[test]
+    fn negative_cache_invalidates_on_rewrite_with_and_without_generation() {
+        let root = TmpDir::new("qneg");
+        let root = &root.0;
+        let raw = Tiers::default().raw;
+        let dir = tier_dir(root, "raw");
+        sys::mkdirp(&dir).unwrap();
+        let day: i64 = 1_796_515_200;
+        let mut s = Scratch::new();
+
+        let write_chunk = |s: &mut Scratch, series: &[(&str, i64)]| {
+            let mut w = ChunkWriter::new(Kind::Raw, day, 1, 3600);
+            for &(nm, val) in series {
+                w.add_series(s, nm, 1, &[&vec![val; 3600]]).unwrap();
+            }
+            sys::write_atomic(&dir, &chunk_name(day), &w.finish()).unwrap();
+        };
+
+        // 1) Without `generation`: negative-cache "added", then rewrite chunk
+        //    to include "added" -> FileStamp catches rewrite and returns data.
+        write_chunk(&mut s, &[("cpu", 10)]);
+        let mut cache = ChunkCache::new(CACHE_BYTES);
+        let r0 = cached_query(root, &raw, &["added"], day, day + 3600, 3600, &mut cache);
+        assert_eq!(r0.series[0].aggs[0].n, 0);
+        let r1 = cached_query(root, &raw, &["added"], day, day + 3600, 3600, &mut cache);
+        assert_eq!(r1.series[0].aggs[0].n, 0);
+        assert_eq!((cache.hits, cache.misses), (1, 1), "negative cache hit");
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        write_chunk(&mut s, &[("cpu", 10), ("added", 77)]);
+        let r2 = cached_query(root, &raw, &["added"], day, day + 3600, 3600, &mut cache);
+        assert_eq!(r2.series[0].aggs[0].n, 3600);
+        assert_eq!(r2.series[0].aggs[0].max, 77);
+
+        // 2) With `generation` (e.g. fsck --repair external rewrite): negative-cache
+        //    "repaired", then rewrite + bump_generation -> negative cache & name
+        //    catalog both invalidate immediately.
+        bump_generation(root).unwrap();
+        let r3 = cached_query(root, &raw, &["repaired"], day, day + 3600, 3600, &mut cache);
+        assert_eq!(r3.series[0].aggs[0].n, 0);
+        let (h0, m0) = (cache.hits, cache.misses);
+        let r4 = cached_query(root, &raw, &["repaired"], day, day + 3600, 3600, &mut cache);
+        assert_eq!(r4.series[0].aggs[0].n, 0);
+        assert_eq!((cache.hits, cache.misses), (h0 + 1, m0));
+
+        write_chunk(&mut s, &[("cpu", 10), ("added", 77), ("repaired", 99)]);
+        bump_generation(root).unwrap();
+        let r5 = cached_query(root, &raw, &["repaired"], day, day + 3600, 3600, &mut cache);
+        assert_eq!(r5.series[0].aggs[0].n, 3600);
+        assert_eq!(r5.series[0].aggs[0].max, 99);
+        let mut scratch = QueryScratch::default();
+        let names = names_in_cached(root, &Tiers::default(), day, day + 3600, day + 3600, std::iter::empty(), &mut cache, &mut scratch);
+        assert_eq!(names, ["cpu", "added", "repaired"]);
+    }
+
+    #[test]
+    fn cache_enforces_strict_cap_under_1000_series_churn_and_sweeps_catalog_when_idle() {
+        let root = TmpDir::new("qchurn1000");
+        let root = &root.0;
+        let raw = Tiers::default().raw;
+        let dir = tier_dir(root, "raw");
+        sys::mkdirp(&dir).unwrap();
+        let day: i64 = 1_796_515_200;
+        let mut s = Scratch::new();
+        let names: Vec<String> = (0..1000).map(|i| format!("m{i:04}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        // Two 1,000-series raw chunks (~28.8 MiB decoded total > 16 MiB cap).
+        for h in 0..2i64 {
+            let start = day + h * 3600;
+            let mut w = ChunkWriter::new(Kind::Raw, start, 1, 3600);
+            for (i, nm) in names.iter().enumerate() {
+                let vals = vec![(i as i64) + h * 1000; 3600];
+                w.add_series(&mut s, nm, 1, &[&vals]).unwrap();
+            }
+            sys::write_atomic(&dir, &chunk_name(start), &w.finish()).unwrap();
+        }
+        bump_generation(root).unwrap();
+
+        // Tight 4 MiB cap forces heavy eviction + last_raw installation across slices.
+        let cap = 4 << 20;
+        let mut cache = ChunkCache::new(cap);
+        for slice in 0..4i64 {
+            let s0 = day + slice * 1800;
+            let s1 = s0 + 1800;
+            let got = cached_query(root, &raw, &refs, s0, s1, 60, &mut cache);
+            let want = uncached_query(root, &raw, &refs, s0, s1, 60);
+            assert_same(&got, &want, &format!("1000-series slice {slice}"));
+            assert!(cache.bytes() <= cap, "bytes {} > cap {cap}", cache.bytes());
+            cache.debug_assert_accounting();
+        }
+        assert!(!cache.name_catalog.is_empty());
+        assert!(cache.catalog_bytes() <= CATALOG_CAP);
+
+        // Full idle eviction clears chunks, last_raw, AND the name catalog/pool.
+        let future = sys::mono_ns() + CACHE_IDLE_TTL_NS + 1_000_000;
+        let freed = cache.evict_idle(future, CACHE_IDLE_TTL_NS);
+        assert!(freed > 0);
+        assert_eq!(cache.bytes(), 0);
+        assert!(cache.is_empty());
+        assert!(cache.name_catalog.is_empty());
+        assert_eq!(cache.names.len(), 0);
+        assert_eq!(cache.catalog_bytes(), 0);
+    }
+
+    #[test]
+    fn file_query_session_handles_missing_corrupt_empty_and_different_series_queries() {
+        let root = TmpDir::new("qsess-edge");
+        let root = &root.0;
+        let tiers = Tiers::default();
+        let dir = tier_dir(root, "raw");
+        sys::mkdirp(&dir).unwrap();
+        let day: i64 = 1_796_515_200;
+        let mut s = Scratch::new();
+
+        // Hour 0: valid chunk with "a" = 11, "b" = 22
+        let mut w0 = ChunkWriter::new(Kind::Raw, day, 1, 3600);
+        w0.add_series(&mut s, "a", 1, &[&vec![11i64; 3600]]).unwrap();
+        w0.add_series(&mut s, "b", 1, &[&vec![22i64; 3600]]).unwrap();
+        sys::write_atomic(&dir, &chunk_name(day), &w0.finish()).unwrap();
+        // Hour 1: corrupt chunk
+        sys::write_atomic(&dir, &chunk_name(day + 3600), b"not-a-chunk").unwrap();
+        // Hour 2: missing (gap)
+        // Hour 3: valid chunk with "a" = 33, "b" = 44
+        let mut w3 = ChunkWriter::new(Kind::Raw, day + 3 * 3600, 1, 3600);
+        w3.add_series(&mut s, "a", 1, &[&vec![33i64; 3600]]).unwrap();
+        w3.add_series(&mut s, "b", 1, &[&vec![44i64; 3600]]).unwrap();
+        sys::write_atomic(&dir, &chunk_name(day + 3 * 3600), &w3.finish()).unwrap();
+
+        // Empty query (nb == 0 and empty series) must be safe no-ops
+        let mut empty_sess = FileQuerySession::new(root, tiers.raw, &[]);
+        let mut empty_nb = QueryResult::new(&["a"], day, day, 60, "raw");
+        empty_sess.fill(&mut empty_nb);
+        assert_eq!(empty_nb.nb, 0);
+        let mut empty_series = QueryResult::new(&[], day, day + 3600, 60, "raw");
+        empty_sess.fill(&mut empty_series);
+        assert!(empty_series.series.is_empty());
+
+        // Straddling slice boundaries across valid -> corrupt -> missing -> valid
+        let mut sess = FileQuerySession::new(root, tiers.raw, &["a", "b"]);
+        let mut got = QueryResult::new(&["a", "b"], day, day, 300, "raw");
+        for (s0, s1) in [(day + 1200, day + 2400), (day + 2400, day + 4800), (day + 4800, day + 12000), (day + 12000, day + 14400)] {
+            got.reset(s0, s1);
+            sess.fill(&mut got);
+            let mut want = QueryResult::new(&["a", "b"], s0, s1, 300, "raw");
+            query_files(root, &tiers.raw, &mut want);
+            assert_same(&got, &want, &format!("straddle {s0}..{s1}"));
+        }
+        assert_eq!(sess.chunk_opens, 3, "only the 3 existing chunk files opened once each");
+
+        // Reusing a small session (name_idx = None) with a different 1-element
+        // series list on the same active chunk must NOT serve the wrong series.
+        let mut reuse_sess = FileQuerySession::new(root, tiers.raw, &[]);
+        let mut ra = QueryResult::new(&["a"], day, day + 600, 60, "raw");
+        reuse_sess.fill(&mut ra);
+        assert_eq!(ra.series[0].aggs[0].max, 11);
+        let mut rb = QueryResult::new(&["b"], day + 600, day + 1200, 60, "raw");
+        reuse_sess.fill(&mut rb);
+        assert_eq!(rb.series[0].aggs[0].max, 22);
+    }
+
+    #[test]
+    fn names_in_cached_survives_catalog_cap_reset_and_evict_idle_cleans_name_pool() {
+        let root = TmpDir::new("qcatcap");
+        let root = &root.0;
+        let tiers = Tiers::default();
+        let raw_dir = tier_dir(root, "raw");
+        sys::mkdirp(&raw_dir).unwrap();
+        let day: i64 = 1_796_515_200;
+        let mut s = Scratch::new();
+
+        // Write 8 hourly raw chunks, each introducing distinct series names so
+        // `enforce_catalog_cap` triggers repeatedly mid-`names_in_cached`.
+        for h in 0..8i64 {
+            let start = day + h * 3600;
+            let mut w = ChunkWriter::new(Kind::Raw, start, 1, 3600);
+            for k in 0..6 {
+                let name = format!("ephemeral.h{h}.s{k}");
+                w.add_series(&mut s, &name, 1, &[&vec![h * 10 + k; 3600]]).unwrap();
+            }
+            std::fs::write(raw_dir.join(chunk_name(start)), w.finish()).unwrap();
+        }
+        bump_generation(root).unwrap();
+
+        let now = day + 8 * 3600;
+        let want = names_in(root, &tiers, day, now, now, std::iter::empty());
+        assert_eq!(want.len(), 48);
+
+        // Tiny catalog cap forces repeated resets mid-loop: must not panic,
+        // must not lose names to Arc::as_ptr ABA reuse, and must bound NamePool
+        // even when chunks are cached.
+        let mut cache = ChunkCache::new(CACHE_BYTES);
+        cache.catalog_cap = 512;
+        let mut qscratch = QueryScratch::default();
+        let got = names_in_cached(root, &tiers, day, now, now, std::iter::empty(), &mut cache, &mut qscratch);
+        assert_eq!(got, want);
+
+        // Now populate `cache.chunks` with a data query, then churn `names_in_cached`
+        // again: `NamePool` must remain bounded even when `!chunks.is_empty()`.
+        let mut res = QueryResult::new(&["ephemeral.h0.s0"], day, day + 3600, 60, "raw");
+        let mut sess = FileQuerySession::with_scratch(root, tiers.raw, &["ephemeral.h0.s0"], qscratch);
+        sess.fill_cached(&mut res, &mut cache);
+        let mut qscratch = sess.into_scratch();
+        assert!(!cache.is_empty());
+        let got2 = names_in_cached(root, &tiers, day, now, now, std::iter::empty(), &mut cache, &mut qscratch);
+        assert_eq!(got2, want);
+        assert!(cache.catalog_bytes() <= 4096, "NamePool/catalog must stay bounded, got {}", cache.catalog_bytes());
+
+        // `evict_idle` must clean `NamePool` and `dirs` even when `name_catalog`
+        // is already empty (e.g., after a data-only query or catalog clear).
+        cache.name_catalog.clear();
+        let future = sys::mono_ns().saturating_add(CACHE_IDLE_TTL_NS * 4);
+        cache.evict_idle(future, CACHE_IDLE_TTL_NS);
+        assert!(cache.is_empty());
+        assert!(cache.names.is_empty(), "evict_idle must clear NamePool even when name_catalog is empty");
+    }
+
+    #[test]
+    fn active_chunk_cap_bounds_rss_and_preserves_exact_results() {
+        let root = TmpDir::new("qactivecap");
+        let root = &root.0;
+        let tiers = Tiers::default();
+        let raw_dir = tier_dir(root, "raw");
+        sys::mkdirp(&raw_dir).unwrap();
+        let day: i64 = 1_796_515_200;
+        let mut s = Scratch::new();
+
+        let mut w = ChunkWriter::new(Kind::Raw, day, 1, 3600);
+        for k in 0..8 {
+            let vals: Vec<i64> = (0..3600).map(|i| (k * 100 + (i % 50)) as i64).collect();
+            w.add_series(&mut s, &format!("s{k}"), 1, &[&vals]).unwrap();
+        }
+        std::fs::write(raw_dir.join(chunk_name(day)), w.finish()).unwrap();
+
+        let names: Vec<String> = (0..8).map(|k| format!("s{k}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+
+        // With a tiny active_cap (smaller than 8 * 3600 * 4 B = 115 KiB),
+        // FileQuerySession must refuse to retain ActiveChunk and fall back to
+        // streaming while producing bit-identical results across slices.
+        let mut capped = FileQuerySession::new(root, tiers.raw, &refs);
+        capped.active_cap = 16 * 1024;
+        let mut uncapped = FileQuerySession::new(root, tiers.raw, &refs);
+
+        for slice in 0..4 {
+            let t0 = day + slice * 600;
+            let t1 = t0 + 600;
+            let mut r_cap = QueryResult::new(&refs, t0, t1, 60, "raw");
+            let mut r_uncap = QueryResult::new(&refs, t0, t1, 60, "raw");
+            capped.fill(&mut r_cap);
+            uncapped.fill(&mut r_uncap);
+            assert_same(&r_cap, &r_uncap, &format!("slice {slice}"));
+        }
+        assert_eq!(uncapped.chunk_opens, 1, "uncapped session should reuse ActiveChunk");
+        assert_eq!(capped.chunk_opens, 4, "capped session must not retain oversized ActiveChunk");
     }
 }
