@@ -357,6 +357,7 @@ pub(super) fn follow<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
     #[cfg(unix)]
     use crate::store::TmpDir;

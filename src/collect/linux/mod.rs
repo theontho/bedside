@@ -1280,7 +1280,7 @@ mod tests {
             let p = if apu { "a1" } else { "a0" };
             let mut ids = [0u32; 10];
             for (k, n) in ["u", "vram", "vramt", "gtt", "gttt", "pw", "", "", "", "t"].iter().enumerate() {
-                if !n.is_empty() && !(apu && k == 5) {
+                if !n.is_empty() && (!apu || k != 5) {
                     ids[k] = reg.add(&format!("{p}.{n}"), if k == 5 { 10 } else { 1 });
                 }
             }
