@@ -830,6 +830,30 @@ mod tests {
         let mut missing = Inspect::default();
         inspect_linux_at(tmp.0.to_str().unwrap(), 4243, &mut missing);
         assert_eq!(missing, Inspect::default());
+
+        // `resolve_fd_total` uses `st_size` only on procfs when > counted.
+        assert_eq!(actions::resolve_fd_total(true, 50_003, INSPECT_MAX_FDS), 50_003);
+        assert_eq!(actions::resolve_fd_total(true, 0, INSPECT_MAX_FDS), INSPECT_MAX_FDS);
+        assert_eq!(actions::resolve_fd_total(true, 100, INSPECT_MAX_FDS), INSPECT_MAX_FDS);
+        assert_eq!(actions::resolve_fd_total(false, 200_000, INSPECT_MAX_FDS), INSPECT_MAX_FDS);
+
+        // On Linux, `proc_fd_total` ignores tmpfs/ext4 directory byte sizes and reads procfs `st_size`.
+        #[cfg(target_os = "linux")]
+        {
+            let tmp_dir = std::fs::File::open(&fddir).unwrap();
+            assert_eq!(actions::proc_fd_total(tmp_dir.as_raw_fd(), 4), 4);
+            let proc_fd = std::fs::File::open("/proc/self/fd").unwrap();
+            let got = actions::proc_fd_total(proc_fd.as_raw_fd(), 1);
+            let meta_sz = proc_fd.metadata().unwrap().len() as usize;
+            if meta_sz > 0 {
+                // Other parallel test threads may open/close FDs between the two fstat calls,
+                // so assert a non-trivial procfs count rather than exact equality.
+                assert!(got >= 3, "expected procfs st_size >= 3, got {got}");
+            } else {
+                assert_eq!(got, 1);
+            }
+            assert_eq!(actions::proc_fd_total(proc_fd.as_raw_fd(), usize::MAX - 1), usize::MAX - 1);
+        }
     }
 
     #[test]

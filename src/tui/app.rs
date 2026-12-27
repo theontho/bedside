@@ -45,6 +45,25 @@ impl App<'_> {
         *held = if *held == 0 { at.max(1) } else { at.max(1).min(*held) };
     }
 
+    /// Decide whether a redraw after handled input can be paced to `held_ns`
+    /// or must draw immediately (`true`). Single isolated scroll events after
+    /// at least `SCROLL_NS` always return `true` (0 ms added latency);
+    /// consecutive rapid scroll bursts within `SCROLL_NS` coalesce onto the
+    /// next tick.
+    fn pace_input_redraw(pace: input::InputPace, now: u64, last_draw_ns: u64, held_ns: &mut u64) -> bool {
+        match pace {
+            input::InputPace::Hover if now < last_draw_ns.saturating_add(HOVER_NS) => {
+                Self::hold_until(held_ns, last_draw_ns.saturating_add(HOVER_NS));
+                false
+            }
+            input::InputPace::Scroll if now < last_draw_ns.saturating_add(SCROLL_NS) => {
+                Self::hold_until(held_ns, last_draw_ns.saturating_add(SCROLL_NS));
+                false
+            }
+            _ => true,
+        }
+    }
+
     fn poll_theme_and_resize(
         &mut self,
         t: &term::Term,
@@ -213,6 +232,7 @@ impl App<'_> {
         let mut last_dev_bar: Option<String> = None;
         let mut stdout = io::stdout();
         let mut kb = [0u8; input::READ_MAX];
+        let mut in_buf: Vec<u8> = Vec::with_capacity(input::READ_MAX);
         let mut pfds: Vec<crate::sys::PollFd> = Vec::with_capacity(3 + fleet::MAX_HOSTS);
         let mut next_bg_query_ns = sys::mono_ns() + BG_QUERY_NS;
         let mut next_btop_poll_ns = sys::mono_ns() + BTOP_POLL_NS;
@@ -376,21 +396,44 @@ impl App<'_> {
                 break;
             }
             if rev(0) & crate::sys::POLLIN != 0 {
-                let n = term::read_fd(term::input_fd(), &mut kb);
+                let fd = term::input_fd();
+                let n = term::read_fd(fd, &mut kb);
                 if n < 0 && matches!(io::Error::last_os_error().kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
                     continue; // ^Z and back, a resize
                 }
                 if n <= 0 {
                     break;
                 }
-                let keys = &kb[..n as usize];
-                let hover = self.st.key_pend.is_empty() && input::only_moves(keys);
-                if self.st.on_keys(keys) {
-                    if hover && sys::mono_ns() < last_draw_ns + HOVER_NS {
-                        Self::hold_until(&mut held_ns, last_draw_ns + HOVER_NS);
-                    } else {
-                        dirty = true;
+                in_buf.clear();
+                in_buf.extend_from_slice(&kb[..n as usize]);
+                // Drain any further queued stdin bytes in one batch so rapid
+                // wheel/arrow bursts apply their net offset in a single frame
+                // and a trailing `q` / `Esc` / Ctrl-C acts immediately.
+                while in_buf.len() < INPUT_DRAIN_MAX {
+                    let mut more = [pfd(fd)];
+                    if crate::sys::poll(&mut more, 0) <= 0 || more[0].revents & crate::sys::POLLIN == 0 {
+                        break;
                     }
+                    let m = term::read_fd(fd, &mut kb);
+                    if m <= 0 {
+                        break;
+                    }
+                    in_buf.extend_from_slice(&kb[..m as usize]);
+                }
+                let pace = if self.st.key_pend.is_empty() && self.st.paste == Paste::None { input::pace_of(&in_buf) } else { input::InputPace::Immediate };
+                let mut changed = false;
+                for chunk in in_buf.chunks(input::READ_MAX) {
+                    changed |= self.st.on_keys(chunk);
+                    if self.st.quit {
+                        break;
+                    }
+                }
+                if in_buf.capacity() > input::READ_MAX * 4 {
+                    in_buf.clear();
+                    in_buf.shrink_to(input::READ_MAX);
+                }
+                if changed && !self.st.quit && Self::pace_input_redraw(pace, sys::mono_ns(), last_draw_ns, &mut held_ns) {
+                    dirty = true;
                 }
                 if std::mem::take(&mut self.st.want_connect) {
                     self.st.connect_host();
@@ -736,6 +779,14 @@ const RESIZE_MAX_NS: u64 = 200_000_000;
 /// A moving crosshair is drawn at most every 33 ms.
 const HOVER_NS: u64 = 33_000_000;
 
+/// Rapid scroll/navigation bursts are paced to at most 60 Hz (16 ms);
+/// single isolated keypresses draw immediately with zero added latency.
+const SCROLL_NS: u64 = 16_000_000;
+
+/// Upper bound on queued stdin bytes drained in one event-loop turn before
+/// rendering (keeps giant pastes bounded while coalescing scroll storms).
+const INPUT_DRAIN_MAX: usize = 64 * 1024;
+
 /// The fleet's samples that arrive within this time share a frame.
 const FLEET_NS: u64 = 150_000_000;
 
@@ -820,4 +871,34 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pace_input_redraw_keeps_isolated_scroll_and_actions_immediate() {
+        let last = 1_000_000_000u64;
+        let mut held = 0u64;
+
+        // First isolated scroll well after last draw: immediate (0 ms delay).
+        assert!(App::pace_input_redraw(input::InputPace::Scroll, last + SCROLL_NS, last, &mut held));
+        assert_eq!(held, 0);
+
+        // Consecutive rapid scroll within 16 ms: coalesced onto last + SCROLL_NS.
+        assert!(!App::pace_input_redraw(input::InputPace::Scroll, last + 2_000_000, last, &mut held));
+        assert_eq!(held, last + SCROLL_NS);
+
+        // Action key (q / Esc / Ctrl-C / Enter) 1 ms after draw: always immediate.
+        assert!(App::pace_input_redraw(input::InputPace::Immediate, last + 1_000_000, last, &mut held));
+
+        // Pure hover within 33 ms: paced to last + HOVER_NS (and does not push back an earlier scroll deadline).
+        let mut held_h = 0u64;
+        assert!(!App::pace_input_redraw(input::InputPace::Hover, last + 5_000_000, last, &mut held_h));
+        assert_eq!(held_h, last + HOVER_NS);
+        // Hover arriving while a 16 ms scroll is already scheduled keeps the sooner 16 ms deadline.
+        assert!(!App::pace_input_redraw(input::InputPace::Hover, last + 5_000_000, last, &mut held));
+        assert_eq!(held, last + SCROLL_NS);
+    }
 }

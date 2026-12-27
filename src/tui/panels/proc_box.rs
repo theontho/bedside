@@ -626,7 +626,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, 
     let mem_total_bytes = st.dir.get("mem.total").map(|m| m * 1048576.0).filter(|&b| b > 0.0);
     let st_local = st.is_local_host();
     let hover = st.hover;
-    st.pv.refresh_inspect(st_local);
+    st.pv.refresh_inspect(st_local, st.wake.as_ref());
     let pv = &mut st.pv;
     let info = &st.info;
     draw_proc_border_tags(pv, info, &mut st.hits, cx, s, r, col, has_cgroups);

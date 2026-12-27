@@ -143,6 +143,7 @@ impl<'a> Daemon<'a> {
             }
         }
         self.db.sync();
+        self.marks.sync();
         Ok(())
     }
 
@@ -218,6 +219,7 @@ impl<'a> Daemon<'a> {
 
     fn tick_housekeeping(&mut self) {
         self.marks.expire(self.db.kept_from());
+        self.marks.sync();
         #[cfg(feature = "storage")]
         if sys::mono_ns().saturating_sub(self.replan_ns) >= REPLAN_NS {
             self.replan();
