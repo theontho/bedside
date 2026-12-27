@@ -844,7 +844,7 @@ fn cols_of(src: &Source) -> Cols {
 }
 
 pub fn show_to(out: &mut dyn Write, cfg: &Config, host: Option<&str>, opts: Opts) -> io::Result<()> {
-    let mut src = Source::open(cfg, host)?;
+    let mut src = if opts.follow { Source::open_unsubscribed(cfg, host)? } else { Source::open(cfg, host)? };
     let now = report::parse_until_in(opts.until, &Zone::Local)?;
     let mut p = Printer::new(cols_of(&src), opts.style);
     let rows = latest(&mut src, &p.cols, opts.n, now)?;
@@ -1290,53 +1290,51 @@ mod tests {
             let samples = sample_times;
             let serve = std::thread::spawn(move || {
                 let mut queries: Vec<(i64, i64, u32)> = Vec::new();
-                // Source::open makes two connections (INFO+SUBSCRIBE, then reconnect)
-                for _ in 0..2 {
-                    let (mut c, _) = listener.accept().unwrap();
-                    loop {
-                        let mut head = [0u8; 5];
-                        if c.read_exact(&mut head).is_err() {
-                            break;
+                // Source::open pipelines INFO+SUBSCRIBE over a single connection
+                let (mut c, _) = listener.accept().unwrap();
+                loop {
+                    let mut head = [0u8; 5];
+                    if c.read_exact(&mut head).is_err() {
+                        break;
+                    }
+                    let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize - 1;
+                    let mut p = vec![0u8; len];
+                    c.read_exact(&mut p).unwrap();
+                    let mut b = Vec::new();
+                    match head[4] {
+                        proto::auth::req::HELLO => proto::auth::challenge_frame(&mut b, proto::auth::Mode::Off, None),
+                        proto::req::INFO => proto::frame(&mut b, proto::resp::INFO, b"host=mock\nproto=4\ninterval=1\ncaps=changes\n"),
+                        proto::req::SUBSCRIBE => proto::frame(&mut b, proto::resp::DIRECTORY, b"\x01\0\0\0\x01\0\x03\0cpu\x0a\0\0\0"),
+                        proto::req::CHANGES => {
+                            let mut ch = proto::changes::Changes::default();
+                            ch.t = now;
+                            ch.full = true;
+                            ch.history_from = Some(oldest);
+                            ch.history_oldest = [Some(oldest), Some(oldest), Some(oldest)];
+                            let mut txt = String::new();
+                            proto::changes::write(&mut txt, &ch);
+                            proto::frame(&mut b, proto::resp::CHANGES, txt.as_bytes());
                         }
-                        let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize - 1;
-                        let mut p = vec![0u8; len];
-                        c.read_exact(&mut p).unwrap();
-                        let mut b = Vec::new();
-                        match head[4] {
-                            proto::auth::req::HELLO => proto::auth::challenge_frame(&mut b, proto::auth::Mode::Off, None),
-                            proto::req::INFO => proto::frame(&mut b, proto::resp::INFO, b"host=mock\nproto=4\ninterval=1\ncaps=changes\n"),
-                            proto::req::SUBSCRIBE => proto::frame(&mut b, proto::resp::DIRECTORY, b"\x01\0\0\0\x01\0\x03\0cpu\x0a\0\0\0"),
-                            proto::req::CHANGES => {
-                                let mut ch = proto::changes::Changes::default();
-                                ch.t = now;
-                                ch.full = true;
-                                ch.history_from = Some(oldest);
-                                ch.history_oldest = [Some(oldest), Some(oldest), Some(oldest)];
-                                let mut txt = String::new();
-                                proto::changes::write(&mut txt, &ch);
-                                proto::frame(&mut b, proto::resp::CHANGES, txt.as_bytes());
-                            }
-                            proto::req::QUERY => {
-                                let q = proto::decode_query(&p).unwrap();
-                                queries.push((q.start, q.stop, q.step));
-                                let names: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
-                                let mut res = QueryResult::new(&names, q.start, q.stop, q.step.max(1), "raw");
-                                res.series[0].scale = 10;
-                                for &st in &samples {
-                                    if st >= q.start && st < q.stop {
-                                        let idx = ((st - q.start) / q.step.max(1) as i64) as usize;
-                                        if let Some(a) = res.series[0].aggs.get_mut(idx) {
-                                            a.add_raw(420);
-                                            a.add_secs(1);
-                                        }
+                        proto::req::QUERY => {
+                            let q = proto::decode_query(&p).unwrap();
+                            queries.push((q.start, q.stop, q.step));
+                            let names: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
+                            let mut res = QueryResult::new(&names, q.start, q.stop, q.step.max(1), "raw");
+                            res.series[0].scale = 10;
+                            for &st in &samples {
+                                if st >= q.start && st < q.stop {
+                                    let idx = ((st - q.start) / q.step.max(1) as i64) as usize;
+                                    if let Some(a) = res.series[0].aggs.get_mut(idx) {
+                                        a.add_raw(420);
+                                        a.add_secs(1);
                                     }
                                 }
-                                proto::history_frame(&mut b, &res, Some(&q.names)).unwrap();
                             }
-                            other => panic!("unexpected request {other}"),
+                            proto::history_frame(&mut b, &res, Some(&q.names)).unwrap();
                         }
-                        c.write_all(&b).unwrap();
+                        other => panic!("unexpected request {other}"),
                     }
+                    c.write_all(&b).unwrap();
                 }
                 queries
             });
@@ -1382,52 +1380,50 @@ mod tests {
             let oldest = now - 3600;
             let serve = std::thread::spawn(move || {
                 let mut queries: Vec<(i64, i64, u32)> = Vec::new();
-                for _ in 0..2 {
-                    let (mut c, _) = listener.accept().unwrap();
-                    loop {
-                        let mut head = [0u8; 5];
-                        if c.read_exact(&mut head).is_err() {
-                            break;
+                let (mut c, _) = listener.accept().unwrap();
+                loop {
+                    let mut head = [0u8; 5];
+                    if c.read_exact(&mut head).is_err() {
+                        break;
+                    }
+                    let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize - 1;
+                    let mut p = vec![0u8; len];
+                    c.read_exact(&mut p).unwrap();
+                    let mut b = Vec::new();
+                    match head[4] {
+                        proto::auth::req::HELLO => proto::auth::challenge_frame(&mut b, proto::auth::Mode::Off, None),
+                        proto::req::INFO => proto::frame(&mut b, proto::resp::INFO, b"host=mock\nproto=4\ninterval=1\ncaps=changes\n"),
+                        proto::req::SUBSCRIBE => proto::frame(&mut b, proto::resp::DIRECTORY, b"\x01\0\0\0\x01\0\x03\0cpu\x0a\0\0\0"),
+                        proto::req::CHANGES => {
+                            let mut ch = proto::changes::Changes::default();
+                            ch.t = now;
+                            ch.full = true;
+                            ch.history_from = Some(oldest);
+                            ch.history_oldest = [Some(oldest), Some(oldest), Some(oldest)];
+                            let mut txt = String::new();
+                            proto::changes::write(&mut txt, &ch);
+                            proto::frame(&mut b, proto::resp::CHANGES, txt.as_bytes());
                         }
-                        let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize - 1;
-                        let mut p = vec![0u8; len];
-                        c.read_exact(&mut p).unwrap();
-                        let mut b = Vec::new();
-                        match head[4] {
-                            proto::auth::req::HELLO => proto::auth::challenge_frame(&mut b, proto::auth::Mode::Off, None),
-                            proto::req::INFO => proto::frame(&mut b, proto::resp::INFO, b"host=mock\nproto=4\ninterval=1\ncaps=changes\n"),
-                            proto::req::SUBSCRIBE => proto::frame(&mut b, proto::resp::DIRECTORY, b"\x01\0\0\0\x01\0\x03\0cpu\x0a\0\0\0"),
-                            proto::req::CHANGES => {
-                                let mut ch = proto::changes::Changes::default();
-                                ch.t = now;
-                                ch.full = true;
-                                ch.history_from = Some(oldest);
-                                ch.history_oldest = [Some(oldest), Some(oldest), Some(oldest)];
-                                let mut txt = String::new();
-                                proto::changes::write(&mut txt, &ch);
-                                proto::frame(&mut b, proto::resp::CHANGES, txt.as_bytes());
-                            }
-                            proto::req::QUERY => {
-                                let q = proto::decode_query(&p).unwrap();
-                                queries.push((q.start, q.stop, q.step));
-                                let names: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
-                                let mut res = QueryResult::new(&names, q.start, q.stop, q.step.max(1), "raw");
-                                res.series[0].scale = 10;
-                                for &st in &samples {
-                                    if st >= q.start && st < q.stop {
-                                        let idx = ((st - q.start) / q.step.max(1) as i64) as usize;
-                                        if let Some(a) = res.series[0].aggs.get_mut(idx) {
-                                            a.add_raw(420);
-                                            a.add_secs(1);
-                                        }
+                        proto::req::QUERY => {
+                            let q = proto::decode_query(&p).unwrap();
+                            queries.push((q.start, q.stop, q.step));
+                            let names: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
+                            let mut res = QueryResult::new(&names, q.start, q.stop, q.step.max(1), "raw");
+                            res.series[0].scale = 10;
+                            for &st in &samples {
+                                if st >= q.start && st < q.stop {
+                                    let idx = ((st - q.start) / q.step.max(1) as i64) as usize;
+                                    if let Some(a) = res.series[0].aggs.get_mut(idx) {
+                                        a.add_raw(420);
+                                        a.add_secs(1);
                                     }
                                 }
-                                proto::history_frame(&mut b, &res, Some(&q.names)).unwrap();
                             }
-                            other => panic!("unexpected request {other}"),
+                            proto::history_frame(&mut b, &res, Some(&q.names)).unwrap();
                         }
-                        c.write_all(&b).unwrap();
+                        other => panic!("unexpected request {other}"),
                     }
+                    c.write_all(&b).unwrap();
                 }
                 queries
             });

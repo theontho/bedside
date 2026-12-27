@@ -25,528 +25,6 @@ fn bad_args(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
-pub struct Source<'a> {
-    cfg: &'a Config,
-    pub(crate) conn: Option<Conn>,
-    #[cfg(feature = "storage")]
-    wal: Option<(crate::db::Db, crate::series::Registry)>,
-    info: String,
-    pub names: Vec<String>,
-    pub interval: u32,
-    pub label: String,
-    /// where the files are read without a daemon: the data directory and
-    /// its tiers, or a host's copy in the collector's store
-    root: std::path::PathBuf,
-    tiers: store::Tiers,
-    /// the daemon's address and token ("" without one)
-    at: (&'a str, &'a str),
-    /// reusable buffer for outgoing request frames
-    req_buf: Vec<u8>,
-}
-
-/// A daemon's info text without control characters: its values reach the
-/// terminal (the host's name, the currency).
-fn clean_info(text: &str) -> String {
-    text.split('\n').map(|l| crate::procs::no_controls(l.to_string(), ' ')).collect::<Vec<_>>().join("\n")
-}
-
-/// Series names as a daemon sent them, without those that hold a control
-/// character (no bedside records one, and they reach the terminal).
-fn clean_names(mut names: Vec<String>) -> Vec<String> {
-    names.retain(|n| !n.contains(char::is_control));
-    names
-}
-
-/// The address and token for `--host` (a `[hosts]` name, else an address
-/// with none), or the local socket.
-fn host_of<'a>(cfg: &'a Config, host: Option<&'a str>) -> (&'a str, &'a str) {
-    match host {
-        Some(h) => cfg.hosts.iter().find(|x| x.name == h).map_or((h, ""), |x| (x.addr.as_str(), x.token.as_str())),
-        None => (cfg.socket.as_str(), ""),
-    }
-}
-
-impl<'a> Source<'a> {
-    /// The daemon at `at`, over the new connection `cn`: its info, and no
-    /// names yet.
-    fn from_daemon(cfg: &'a Config, at: (&'a str, &'a str), mut cn: Conn) -> io::Result<Source<'a>> {
-        let mut req_buf = Vec::with_capacity(256);
-        proto::empty_frame(&mut req_buf, proto::req::INFO);
-        cn.send(&req_buf)?;
-        let info = cn.await_any_with(&[resp::INFO], proto::ms(5000), |_, p| clean_info(&String::from_utf8_lossy(p)))?;
-        let mut s = Source {
-            cfg,
-            conn: Some(cn),
-            #[cfg(feature = "storage")]
-            wal: None,
-            info,
-            names: Vec::new(),
-            interval: 1,
-            label: String::new(),
-            root: cfg.data_dir.clone(),
-            tiers: cfg.tiers,
-            at,
-            req_buf,
-        };
-        s.interval = remote_interval(s.num("interval"));
-        s.label = s.get("host").unwrap_or(at.0).to_string();
-        Ok(s)
-    }
-
-    /// Make `names` the series the daemon has now, its directory (without
-    /// a daemon they are those of the newest files).
-    fn list_live(&mut self) -> io::Result<()> {
-        let Some(mut cn) = self.conn.take() else {
-            #[cfg(feature = "storage")]
-            if self.names.is_empty() {
-                self.names = local_names(&self.root, self.wal.as_ref().map(|(_, r)| r));
-            }
-            return Ok(());
-        };
-        self.req_buf.clear();
-        proto::empty_frame(&mut self.req_buf, proto::req::SUBSCRIBE);
-        cn.send(&self.req_buf)?;
-        let names = cn.await_any_with(&[resp::DIRECTORY], proto::ms(5000), |_, dir| {
-            let mut r = crate::codec::Reader::new(dir);
-            let corrupt = |_| io::Error::from(crate::codec::Corrupt);
-            r.u32le().map_err(corrupt)?;
-            let n = r.u16le().map_err(corrupt)?;
-            let mut names = Vec::with_capacity(n as usize);
-            for _ in 0..n {
-                names.push(proto::read_str16(&mut r).map_err(corrupt)?.to_string());
-                r.u32le().map_err(corrupt)?;
-            }
-            Ok::<_, io::Error>(names)
-        })??;
-        // reconnect without the live subscription
-        drop(cn);
-        self.conn = Some(crate::auth::open(self.at.0, self.at.1, 5000)?);
-        self.names = clean_names(names);
-        Ok(())
-    }
-
-    /// Make `names` the series recorded in `[start, end)`, those of devices
-    /// since removed included. Where nothing was recorded, and from a
-    /// daemon that cannot tell, they are those there are now.
-    fn list_recorded(&mut self, start: i64, end: i64) -> io::Result<()> {
-        let can_tell = proto::info::Info::parse(self.info.as_bytes()).serves_names();
-        let names = match &mut self.conn {
-            Some(cn) if can_tell => {
-                self.req_buf.clear();
-                proto::names_request_frame(&mut self.req_buf, start, end);
-                cn.send(&self.req_buf)?;
-                cn.await_any_with(&[resp::NAMES], proto::ms(60_000), |_, p| proto::decode_names(p).map_err(|_| io::Error::from(crate::codec::Corrupt)))??
-            }
-            Some(_) => Vec::new(),
-            None => self.recorded_in_files(start, end),
-        };
-        let names = clean_names(names);
-        if names.is_empty() {
-            return self.list_live();
-        }
-        self.names = names;
-        Ok(())
-    }
-
-    fn recorded_in_files(&mut self, start: i64, end: i64) -> Vec<String> {
-        #[cfg(feature = "storage")]
-        if let Some((db, reg)) = &mut self.wal {
-            return db.names_in(reg, start, end);
-        }
-        store::names_in(&self.root, &self.tiers, start, end, sys::now(), std::iter::empty())
-    }
-
-    /// The daemon of `open`, and only it: no fallback to files or a copy,
-    /// and nothing said when it does not answer (`tail` waiting for one).
-    pub fn reconnect(cfg: &'a Config, host: Option<&'a str>) -> Result<Source<'a>, proto::ConnError> {
-        let (addr, token) = host_of(cfg, host);
-        let cn = crate::auth::open(addr, token, 5000)?;
-        let mut s = Self::from_daemon(cfg, (addr, token), cn)?;
-        s.list_live()?;
-        Ok(s)
-    }
-
-    /// The history of `host` (None: this machine), with the series it has
-    /// now as `names`.
-    pub fn open(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
-        let mut s = Self::open_unlisted(cfg, host)?;
-        s.list_live()?;
-        Ok(s)
-    }
-
-    /// [`Source::open`], leaving `names` to [`Source::list_live`] or
-    /// [`Source::list_recorded`].
-    fn open_unlisted(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
-        let (addr, token) = host_of(cfg, host);
-        match crate::auth::open(addr, token, 5000) {
-            Ok(cn) => Self::from_daemon(cfg, (addr, token), cn),
-            Err(e) => {
-                if let proto::ConnError::Auth(m) = &e {
-                    elog!("{addr}: auth failed: {}", proto::why(m));
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "AuthFailed"));
-                }
-                if let Some(h) = host {
-                    #[cfg(feature = "collector")]
-                    if let Some(s) = Self::open_copy(cfg, h, &e) {
-                        return Ok(s);
-                    }
-                    let _ = h;
-                    elog!("cannot connect to {addr}");
-                    return Err(e.into());
-                }
-                let mut info = format!("baseline_watts={}\npsu_efficiency={}\ncurrency={}\n", cfg.baseline_watts, cfg.psu_efficiency, cfg.currency);
-                if let Some(p) = cfg.price_per_kwh {
-                    let _ = writeln!(info, "price_per_kwh={p}");
-                }
-                #[cfg(feature = "storage")]
-                let wal = crate::db::Db::read_wal(&cfg.data_dir, cfg.tiers);
-                Ok(Source {
-                    cfg,
-                    conn: None,
-                    #[cfg(feature = "storage")]
-                    wal,
-                    info,
-                    names: Vec::new(),
-                    interval: cfg.interval,
-                    label: format!("{} (files, no daemon)", sys::hostname()),
-                    root: cfg.data_dir.clone(),
-                    tiers: store::held_tiers(&cfg.data_dir, &cfg.tiers, sys::now()),
-                    at: ("", ""),
-                    req_buf: Vec::new(),
-                })
-            }
-        }
-    }
-
-    /// Host `h` did not answer: its copy in the collector's store, when
-    /// this machine runs a collector that has one (said on stderr, and in
-    /// the label every report prints).
-    #[cfg(feature = "collector")]
-    fn open_copy(cfg: &'a Config, h: &str, e: &proto::ConnError) -> Option<Source<'a>> {
-        if !cfg.collector.on() {
-            return None;
-        }
-        let c = crate::collector::copy::open(&cfg.collector_dir(), h)?;
-        let now = sys::now();
-        let label = format!("{h} ({})", c.label(now));
-        elog!("{h} does not answer ({}); reading the collector's copy (history until {})", proto::conn_why(e), sys::fmt_local(c.until()));
-        let mut info = clean_info(&c.info);
-        if !info.is_empty() && !info.ends_with('\n') {
-            info.push('\n');
-        }
-        Some(Source {
-            cfg,
-            conn: None,
-            #[cfg(feature = "storage")]
-            wal: None,
-            names: clean_names(c.names()),
-            interval: c.interval(),
-            label,
-            tiers: c.tiers(now),
-            root: c.dir,
-            info,
-            at: ("", ""),
-            req_buf: Vec::new(),
-        })
-    }
-
-    pub fn get(&self, key: &str) -> Option<&str> {
-        self.info.lines().find_map(|l| l.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
-    }
-
-    pub fn num(&self, key: &str) -> Option<f64> {
-        self.get(key)?.parse().ok()
-    }
-
-    /// Re-read the daemon's `INFO` lines over the live connection so dynamic
-    /// metadata (such as calibrated `power_est` / `power_est.gpu`) stays fresh
-    /// during long-running `tail` sessions.
-    pub fn refresh_info(&mut self) -> io::Result<()> {
-        let Some(cn) = &mut self.conn else { return Ok(()) };
-        self.req_buf.clear();
-        proto::empty_frame(&mut self.req_buf, proto::req::INFO);
-        cn.send(&self.req_buf)?;
-        self.info = cn.await_any_with(&[resp::INFO], proto::ms(5000), |_, p| clean_info(&String::from_utf8_lossy(p)))?;
-        Ok(())
-    }
-
-    pub fn params(&self) -> Params {
-        Params {
-            baseline_watts: self.num("baseline_watts").unwrap_or(30.0),
-            psu_efficiency: self.num("psu_efficiency").unwrap_or(0.9),
-            model: self.get("power_method") == Some("model"),
-            power_est: self.get("power_est").and_then(energy::PowerEst::parse_info),
-            power_est_gpu: self.get("power_est.gpu").and_then(energy::PowerEst::parse_gpu_info).unwrap_or(0.0),
-        }
-    }
-
-    /// Send a history query frame without waiting for the response (for
-    /// pipelined multi-slice queries).
-    fn send_query(&mut self, names: &[&str], start: i64, end: i64, step: u32) -> io::Result<()> {
-        let cn = self.conn.as_mut().expect("send_query requires a daemon connection");
-        self.req_buf.clear();
-        proto::query_frame(&mut self.req_buf, start, end, step, names);
-        cn.send(&self.req_buf)
-    }
-
-    /// Receive and validate the response to a previously sent history query,
-    /// reusing `out`'s allocations across time slices.
-    fn recv_query_into(&mut self, names: &[&str], start: i64, end: i64, step: u32, out: &mut RFrame) -> io::Result<()> {
-        let cn = self.conn.as_mut().expect("recv_query_into requires a daemon connection");
-        cn.await_any_with(&[resp::COMPACT], proto::ms(60_000), |_, payload| proto::decode_history_into(payload, out))??;
-        check_answer(out, names, start, end, step)
-    }
-
-    pub fn query(&mut self, names: &[&str], start: i64, end: i64, step: u32) -> io::Result<RFrame> {
-        if self.conn.is_some() {
-            self.send_query(names, start, end, step)?;
-            let mut f = RFrame::new(0, 1, 0, "", Vec::new());
-            self.recv_query_into(names, start, end, step, &mut f)?;
-            return Ok(f);
-        }
-        self.files_readable()?;
-        let tier = store::pick_tier(&self.tiers, start, step, sys::now());
-        self.query_local_tier(names, start, end, step, &tier)
-    }
-
-    fn query_local_tier(&self, names: &[&str], start: i64, end: i64, step: u32, tier: &store::Tier) -> io::Result<RFrame> {
-        // the daemon's limits: a huge --since must not allocate gigabytes
-        proto::check_query(start, end, step, names).map_err(io::Error::other)?;
-        let mut res = QueryResult::new(names, start, end, step, tier.name);
-        store::query_files(&self.root, tier, &mut res);
-        // the open hour, from the WAL cached when Source was opened
-        #[cfg(feature = "storage")]
-        if let Some((db, reg)) = &self.wal {
-            db.add_open_to_result(reg, &mut res);
-        }
-        Ok(RFrame::from_result(&res))
-    }
-
-    /// The zone days and times are shown in (`--tz`): for `host`, the
-    /// host's (its info's `tz`, else its offset; this machine's without a
-    /// daemon or from a daemon that does not say).
-    pub fn zone(&self) -> Zone {
-        match crate::tz::view() {
-            crate::tz::View::Zone(z) => z,
-            crate::tz::View::Host => Zone::of_host(self.get("tz"), self.get("tz_offset").and_then(|o| o.trim().parse().ok())).unwrap_or(Zone::Local),
-        }
-    }
-
-    /// Without a daemon the history is in the files, which a build without
-    /// storage cannot read: Err (reported) for any metrics query then.
-    fn files_readable(&self) -> io::Result<()> {
-        if cfg!(feature = "storage") {
-            return Ok(());
-        }
-        elog!("no daemon at {}, and {}", self.cfg.socket, NO_FILES);
-        Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"))
-    }
-
-    /// Seconds per stored slot of the tier that answers a query from
-    /// `start` in buckets of `step` (a daemon says which tier that is).
-    pub fn slot(&mut self, start: i64, step: u32) -> io::Result<u32> {
-        // the tier as of half a minute later, so that the retention passing
-        // `start` before the query is made cannot move it to a coarser one
-        let start = start.saturating_sub(30);
-        if self.conn.is_none() {
-            return Ok(store::pick_tier(&self.tiers, start, step, sys::now()).interval.max(1));
-        }
-        let f = self.query(&["cpu"], start, start.saturating_add(step.max(1) as i64), step)?;
-        Ok(match f.tier.as_str() {
-            "1m" => 60,
-            "15m" => 900,
-            _ => self.interval,
-        }
-        .max(1))
-    }
-
-    /// The bucket grid of a report from `start_raw` in buckets of about
-    /// `step` seconds: the start aligned down to a bucket, and the step
-    /// rounded up to whole slots of the tier that answers. A slot lands
-    /// whole in the bucket it starts in, so in finer (or uneven) buckets
-    /// its samples would stand for more time than the bucket has, and the
-    /// energy and the hours covered would come out short.
-    pub fn grid(&mut self, start_raw: i64, step: u32) -> io::Result<(i64, u32)> {
-        let mut step = step.max(1);
-        loop {
-            let start = start_raw - start_raw.rem_euclid(step as i64);
-            let up = whole_slots(step, self.slot(start, step)?, self.interval);
-            if up == step {
-                return Ok((start, step));
-            }
-            // (only ever up, and a coarser step never picks a finer tier)
-            step = up;
-        }
-    }
-
-    /// `--metrics LIST`: the series it names ([`expand_metrics`]). A name
-    /// that is not listed may have history (a device since removed, on a
-    /// daemon that lists only those of now); one with no data in the range either is an error, and a
-    /// glob that matches nothing is said on stderr.
-    fn metrics(&mut self, list: &str, start: i64, end: i64) -> io::Result<Vec<String>> {
-        for item in list.split(',').map(str::trim).filter(|n| crate::series::is_glob(n)) {
-            if !self.names.iter().any(|n| crate::series::glob_match(item.as_bytes(), n.as_bytes())) {
-                elog!("--metrics: no series of {} matches '{item}'", self.label);
-            }
-        }
-        let names = expand_metrics(list, &self.names);
-        if names.is_empty() {
-            return Err(bad_args(format!("--metrics '{list}' names no series")));
-        }
-        let has_literal = list.split(',').map(str::trim).any(|n| !n.is_empty() && !crate::series::is_glob(n));
-        let unknown: Vec<&str> = if has_literal {
-            let known: std::collections::HashSet<&str, sys::FastBuildHasher> = self.names.iter().map(String::as_str).collect();
-            names.iter().filter(|n| !known.contains(n.as_str())).map(String::as_str).collect()
-        } else {
-            Vec::new()
-        };
-        if !unknown.is_empty() && start < end {
-            let mut seen = vec![false; unknown.len()];
-            let (from, step) = self.grid(start, pick_step(self.interval, end - start, 1000))?;
-            query_time_sliced_ref(self, &unknown, from, end, step, |f| {
-                for (seen, s) in seen.iter_mut().zip(&f.series) {
-                    *seen |= s.buckets.iter().any(|b| b.n > 0);
-                }
-                Ok(())
-            })?;
-            let none: Vec<&str> = unknown.iter().zip(&seen).filter(|(_, s)| !**s).map(|(n, _)| *n).collect();
-            if !none.is_empty() {
-                return Err(bad_args(format!("--metrics: {} has no series '{}' in that time", self.label, none.join("', '"))));
-            }
-        }
-        Ok(names)
-    }
-
-    pub fn is_remote(&self) -> bool {
-        self.conn.is_some()
-    }
-
-    /// Round `t` down to the start of its local 1-hour raw chunk when reading
-    /// files directly, provided the earlier timestamp stays in the same tier.
-    pub(crate) fn align_local_raw_chunk_start(&self, t: i64, step: u32) -> i64 {
-        if self.conn.is_some() {
-            return t;
-        }
-        let now = sys::now();
-        let tier = store::pick_tier(&self.tiers, t, step, now);
-        if tier.chunk_secs > store::HOUR {
-            return t;
-        }
-        let aligned = t - t.rem_euclid(tier.chunk_secs as i64);
-        if store::pick_tier(&self.tiers, aligned, step, now).name == tier.name { aligned } else { t }
-    }
-
-    /// Earliest timestamp this source may hold across all tiers (`raw`, `1m`,
-    /// `15m`, and the open hour / live ring), so `show -n N` on a fresh store
-    /// does not query hours of empty buckets.
-    pub(crate) fn history_floor(&mut self) -> io::Result<HistoryFloor> {
-        if let Some(cn) = &mut self.conn {
-            if !proto::info::Info::parse(self.info.as_bytes()).serves_changes() {
-                return Ok(HistoryFloor::Unknown);
-            }
-            self.req_buf.clear();
-            proto::changes::request_frame(&mut self.req_buf, &proto::changes::Cursor::NONE);
-            cn.send(&self.req_buf)?;
-            let ch = cn.await_any_with(&[resp::CHANGES], proto::ms(5000), |_, p| proto::changes::parse(p))?;
-            return Ok(match ch {
-                Ok(c) => match c.history_oldest.into_iter().flatten().chain(c.history_from).min() {
-                    Some(t) => HistoryFloor::At(t),
-                    None => HistoryFloor::Empty,
-                },
-                Err(_) => HistoryFloor::Unknown,
-            });
-        }
-        #[cfg(feature = "storage")]
-        {
-            let oldest = match &mut self.wal {
-                Some((db, _)) => db.oldest_held(),
-                None => store::oldest_chunks(&self.root, &self.tiers),
-            };
-            Ok(match oldest.into_iter().flatten().min() {
-                Some(t) => HistoryFloor::At(t),
-                None => HistoryFloor::Empty,
-            })
-        }
-        #[cfg(not(feature = "storage"))]
-        Ok(HistoryFloor::Unknown)
-    }
-}
-
-/// The earliest timestamp a [`Source`] may hold across all tiers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HistoryFloor {
-    /// Stored samples begin no earlier than `t` (Unix seconds).
-    At(i64),
-    /// The source is known to have no stored samples at all.
-    Empty,
-    /// Earliest timestamp is unknown (e.g. an older daemon without `caps=changes`).
-    Unknown,
-}
-
-/// Series names from the WAL and the newest raw chunks (no daemon running).
-#[cfg(feature = "storage")]
-fn local_names(root: &std::path::Path, wal_reg: Option<&crate::series::Registry>) -> Vec<String> {
-    let dir = store::tier_dir(root, "raw");
-    let mut list: Vec<String> = Vec::new();
-    let mut seen: std::collections::HashSet<String, sys::FastBuildHasher> = std::collections::HashSet::default();
-    for &start in store::list_chunks(&dir).iter().rev().take(3) {
-        let Ok(data) = store::read_chunk(&dir, start) else { continue };
-        let Ok(mut cr) = store::ChunkReader::open(&data) else { continue };
-        while let Ok(Some(e)) = cr.next_entry() {
-            if !crate::series::removed(&e.name) && !seen.contains(e.name.as_ref()) {
-                let name = e.name.into_owned();
-                seen.insert(name.clone());
-                list.push(name);
-            }
-        }
-    }
-    // after those of whole hours: the WAL lacks a series without a value yet
-    for s in wal_reg.iter().flat_map(|r| &r.list) {
-        if !seen.contains(s.name.as_str()) {
-            seen.insert(s.name.clone());
-            list.push(s.name.clone());
-        }
-    }
-    list
-}
-
-/// Refuse a daemon's answer to another question than the one asked: the
-/// callers index its series and buckets by position, and compute times
-/// from its start and step.
-fn check_answer(f: &RFrame, names: &[&str], start: i64, end: i64, step: u32) -> io::Result<()> {
-    let step = step.max(1);
-    let nb = end.saturating_sub(start).max(0) as u64;
-    let same = f.start == start
-        && f.step == step
-        && f.nb as u64 == nb.div_ceil(step as u64)
-        && f.series.len() == names.len()
-        && f.series.iter().zip(names).all(|(s, n)| s.name == *n);
-    if same { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidData, "the daemon's answer is not for the query sent")) }
-}
-
-/// `step` rounded up to whole slots of `slot` seconds, themselves of
-/// samples `interval` seconds apart.
-fn whole_slots(step: u32, slot: u32, interval: u32) -> u32 {
-    let (slot, interval) = (slot.max(1) as u64, interval.max(1) as u64);
-    // a rollup of samples further apart than its slots
-    let unit = if interval > slot {
-        let (mut a, mut b) = (interval, slot);
-        while b > 0 {
-            (a, b) = (b, a % b);
-        }
-        interval / a * slot
-    } else {
-        slot
-    };
-    u32::try_from((step.max(1) as u64).div_ceil(unit) * unit).unwrap_or(step)
-}
-
-/// The daemon's sampling interval, clamped to 1 s .. 1 day: 0 divided by
-/// zero in `summary`, and a huge value is not an interval.
-fn remote_interval(v: Option<f64>) -> u32 {
-    v.filter(|v| !v.is_nan()).unwrap_or(1.0).clamp(1.0, 86400.0) as u32
-}
-
 pub fn pick_step(interval: u32, span: i64, cap: i64) -> u32 {
     let interval = interval.max(1);
     let per = span.saturating_add(cap - 1).div_euclid(cap);
@@ -819,6 +297,50 @@ pub(crate) fn query_slice_buckets(names: &[&str]) -> usize {
     frame_cap.min(slot_cap).min(MAX_SLICE_BUCKETS as u64).clamp(1, proto::MAX_BUCKETS) as usize
 }
 
+/// Byte budget for in-flight pipelined query requests over local IPC (Unix
+/// sockets / Windows named pipes): stays under macOS's 8 KiB `AF_UNIX` buffer.
+const LOCAL_PIPELINE_REQ_BYTES: usize = 4 * 1024;
+/// Byte budget for in-flight pipelined query requests over TCP. Stays below
+/// every OS's minimum TCP receive buffer (64 KiB Windows, 128 KiB Linux,
+/// 131 KiB macOS) and under one Noise record (`MAX_RECORD_PLAIN = 65519`),
+/// so blocking writes cannot deadlock even while the daemon pauses request
+/// intake at `MAX_OUT`.
+const TCP_PIPELINE_REQ_BYTES: usize = 48 * 1024;
+/// Upper bound on concurrent in-flight query slices over TCP.
+const MAX_PIPELINE_DEPTH: usize = 64;
+/// Conservative response byte budget when the connection is subscribed to live
+/// samples: keeps worst-case unread daemon output strictly below `MAX_OUT`
+/// (8 MiB, leaving 2 MiB headroom for interleaved `LIVE` frames) so an
+/// unmodified daemon's `subscriber_stalled` check cannot drop the link on a
+/// slow network.
+const SUBSCRIBED_OUT_BUDGET: usize = 6 * 1024 * 1024;
+/// Worst-case wire bytes per `(series * bucket)` slot for `COMPACT` history
+/// responses (`history_frame` documents up to 23 B/slot for far-apart values).
+const SUBSCRIBED_BYTES_PER_SLOT: usize = 24;
+
+fn subscribed_slice_wire_bound(names: &[&str], slice_nb: usize) -> usize {
+    let hdr = 28 + names.iter().map(|n| 12 + n.len()).sum::<usize>();
+    hdr.saturating_add(names.len().max(1).saturating_mul(slice_nb).saturating_mul(SUBSCRIBED_BYTES_PER_SLOT)).min(proto::MAX_FRAME as usize).max(1)
+}
+
+/// Bounded in-flight slice window for [`query_time_sliced_ref`].
+fn query_pipeline_depth(is_tcp: bool, encrypted: bool, names: &[&str], slice_nb: usize, subscribed: bool) -> usize {
+    // Exact wire size of one `req::QUERY` frame (4 len + 1 ty + 8 start +
+    // 8 stop + 4 step + 2 count + sum(2 + name.len())), plus Noise record
+    // framing (2 header + 16 Poly1305 tag) per write when encrypted.
+    let plain_req_bytes: usize = 27 + names.iter().map(|n| 2 + n.len()).sum::<usize>();
+    let wire_req_bytes = plain_req_bytes + if encrypted { 18 } else { 0 };
+    let req_budget = if is_tcp { TCP_PIPELINE_REQ_BYTES } else { LOCAL_PIPELINE_REQ_BYTES };
+    let max_depth = if is_tcp { MAX_PIPELINE_DEPTH } else { 2 };
+    let mut depth = (req_budget / wire_req_bytes.max(1)).clamp(1, max_depth);
+    if subscribed {
+        let worst_slice_resp = subscribed_slice_wire_bound(names, slice_nb);
+        let sub_cap = (SUBSCRIBED_OUT_BUDGET / worst_slice_resp).max(1);
+        depth = depth.min(sub_cap);
+    }
+    depth
+}
+
 /// Like [`query_time_sliced`], reusing a single [`RFrame`] across slices to
 /// avoid repeated multi-MiB bucket/secs allocations and page faults.
 pub(crate) fn query_time_sliced_ref(
@@ -849,27 +371,38 @@ pub(crate) fn query_time_sliced_ref(
             (s0, (s0 + cnt as i64 * step64).min(end))
         })
         .collect();
-    // Over a live daemon connection with multiple slices, keep one request
-    // pipelined ahead so the daemon decodes slice k+1 while the client decodes
-    // and formats slice k (one request frame is ~2 KiB, well under socket buffers).
-    if src.conn.is_some() {
+    // Over a live daemon connection, keep a bounded sliding window of requests
+    // in flight so WAN RTT is hidden while keeping queued request bytes under
+    // TCP socket buffers and subscribed response bytes strictly below daemon
+    // `MAX_OUT`.
+    if let Some(cn) = &src.conn {
+        let is_tcp = cn.stream().is_tcp();
+        let encrypted = cn.is_encrypted();
+        let subscribed = src.subscribed;
+        let mut depth = query_pipeline_depth(is_tcp, encrypted, names, slice_nb, subscribed).min(ranges.len());
         let mut frame = RFrame::new(0, 1, 0, "", Vec::new());
-        if ranges.len() > 1 {
-            src.send_query(names, ranges[0].0, ranges[0].1, step)?;
-            for k in 0..ranges.len() {
-                if let Some(&(n0, n1)) = ranges.get(k + 1) {
-                    src.send_query(names, n0, n1, step)?;
-                }
-                let (s0, s1) = ranges[k];
-                src.recv_query_into(names, s0, s1, step, &mut frame)?;
-                on_slice(&frame)?;
+
+        src.send_queries(names, &ranges[..depth], step)?;
+        let mut next_send = depth;
+
+        for (k, &(s0, s1)) in ranges.iter().enumerate() {
+            let wire_bytes = src.recv_query_into(names, s0, s1, step, &mut frame)?;
+            if subscribed && wire_bytes > 0 {
+                // Only tighten if an observed reply exceeds the static bound;
+                // never open depth past the worst-case subscribed cap after
+                // seeing sparse slices, or dense follow-up slices could push
+                // daemon `Client::out` past `MAX_OUT`.
+                let cap = (SUBSCRIBED_OUT_BUDGET / wire_bytes).max(1);
+                depth = depth.min(cap).min(ranges.len());
             }
-            return Ok(());
+            let want_send = (k + 1 + depth).min(ranges.len());
+            if next_send < want_send {
+                src.send_queries(names, &ranges[next_send..want_send], step)?;
+                next_send = want_send;
+            }
+            on_slice(&frame)?;
         }
-        let (s0, s1) = ranges[0];
-        src.send_query(names, s0, s1, step)?;
-        src.recv_query_into(names, s0, s1, step, &mut frame)?;
-        return on_slice(&frame);
+        return Ok(());
     }
     for (s0, s1) in ranges {
         let f = src.query(names, s0, s1, step)?;
@@ -879,12 +412,16 @@ pub(crate) fn query_time_sliced_ref(
 }
 
 mod export;
+mod source;
 mod summary;
 mod val_store;
 mod views;
 
 pub use export::*;
 pub(crate) use export::{push_2d, push_4d, push_i64, push_scaled};
+pub(crate) use source::HistoryFloor;
+pub use source::Source;
+use source::host_of;
 pub use summary::*;
 pub use views::*;
 
@@ -939,6 +476,7 @@ mod ports_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::source::{check_answer, clean_info, clean_names, remote_interval, whole_slots};
     use super::*;
     #[test]
     fn pick_step_rules() {
@@ -1497,7 +1035,7 @@ mod tests {
         // the requests of each connection
         let serve = std::thread::spawn(move || {
             let mut asked = Vec::new();
-            for info in ["host=new\nproto=4\ncaps=events,names\n", "host=old\nproto=4\n", "host=old\nproto=4\n"] {
+            for info in ["host=new\nproto=4\ncaps=events,names\n", "host=old\nproto=4\n"] {
                 let (mut c, _) = l.accept().unwrap();
                 let mut got = Vec::new();
                 loop {
@@ -1528,7 +1066,7 @@ mod tests {
             assert_eq!(src.names, want);
         }
         let _ = std::fs::remove_file(&sock);
-        assert_eq!(serve.join().unwrap(), ["air", "ais", "a"]);
+        assert_eq!(serve.join().unwrap(), ["air", "ais"]);
     }
 
     #[cfg(feature = "storage")]
@@ -1779,5 +1317,579 @@ mod tests {
         let mut src2 = Source::open_unlisted(&cfg, None).unwrap();
         src2.list_recorded(hour - 86400, hour - 80000).unwrap();
         assert_eq!(src2.names, src.names);
+    }
+
+    #[test]
+    fn query_pipeline_depth_bounds_request_and_subscribed_budgets() {
+        let one = ["cpu"];
+        assert_eq!(query_pipeline_depth(false, false, &one, 3600, false), 2);
+        assert_eq!(query_pipeline_depth(false, true, &one, 3600, true), 2);
+        assert_eq!(query_pipeline_depth(true, false, &one, 3600, false), MAX_PIPELINE_DEPTH);
+        assert_eq!(query_pipeline_depth(true, true, &one, 3600, false), MAX_PIPELINE_DEPTH);
+
+        // Wide 150-series encrypted query stays within TCP_PIPELINE_REQ_BYTES.
+        let wide150: Vec<String> = (0..150).map(|i| format!("series.{i:03}")).collect();
+        let wide150_refs: Vec<&str> = wide150.iter().map(String::as_str).collect();
+        let d150 = query_pipeline_depth(true, true, &wide150_refs, query_slice_buckets(&wide150_refs), false);
+        let req150 = 27 + wide150_refs.iter().map(|n| 2 + n.len()).sum::<usize>() + 18;
+        assert!((16..=MAX_PIPELINE_DEPTH).contains(&d150), "d150={d150}");
+        assert!(d150 * req150 <= TCP_PIPELINE_REQ_BYTES, "in-flight {} > {}", d150 * req150, TCP_PIPELINE_REQ_BYTES);
+
+        // Extreme request > TCP_PIPELINE_REQ_BYTES drops cleanly to depth 1.
+        let huge: Vec<String> = (0..5000).map(|i| format!("metric.long.{i:05}")).collect();
+        let huge_refs: Vec<&str> = huge.iter().map(String::as_str).collect();
+        assert_eq!(query_pipeline_depth(true, true, &huge_refs, 1, false), 1);
+
+        // Request in (24 KiB, 48 KiB] stays at depth 1 over TCP so total in-flight
+        // bytes never exceed TCP_PIPELINE_REQ_BYTES (48 KiB) or one Noise record.
+        let mid_tcp: Vec<String> = (0..1800).map(|i| format!("metric.long.{i:05}")).collect();
+        let mid_tcp_refs: Vec<&str> = mid_tcp.iter().map(String::as_str).collect();
+        let mid_req = 27 + mid_tcp_refs.iter().map(|n| 2 + n.len()).sum::<usize>() + 18;
+        assert!(mid_req > TCP_PIPELINE_REQ_BYTES / 2 && mid_req <= TCP_PIPELINE_REQ_BYTES, "mid_req={mid_req}");
+        assert_eq!(query_pipeline_depth(true, true, &mid_tcp_refs, 1, false), 1);
+
+        // Wide local IPC request (> 2 KiB) drops to depth 1 for 8 KiB macOS AF_UNIX.
+        let wide_local: Vec<String> = (0..200).map(|i| format!("series.local.{i:03}")).collect();
+        let wide_local_refs: Vec<&str> = wide_local.iter().map(String::as_str).collect();
+        assert_eq!(query_pipeline_depth(false, false, &wide_local_refs, 1, false), 1);
+
+        // Subscribed local & TCP queries cap depth to 1 when one worst-case slice
+        // exceeds half of SUBSCRIBED_OUT_BUDGET.
+        let show24: Vec<String> = (0..24).map(|i| format!("s{i}")).collect();
+        let show24_refs: Vec<&str> = show24.iter().map(String::as_str).collect();
+        let d_sub = query_pipeline_depth(true, true, &show24_refs, 3600, true);
+        assert!((2..=8).contains(&d_sub), "d_sub={d_sub}");
+        assert_eq!(query_pipeline_depth(false, false, &show24_refs, 16_000, true), 1);
+        assert_eq!(query_pipeline_depth(true, false, &show24_refs, 16_000, true), 1);
+    }
+
+    /// `Source::open` pipelines `INFO` + `SUBSCRIBE` over a single connection
+    /// (never reconnecting), skips interleaved `LIVE` frames, and `slot()`
+    /// avoids probe RPCs on live-only (`storage=memory`) daemons.
+    #[cfg(unix)]
+    #[test]
+    fn source_open_uses_single_connection_and_skips_live_frames() {
+        use std::io::Read;
+        let dir = crate::store::TmpDir::new("report-single-conn");
+        let sock = std::path::PathBuf::from(format!("/tmp/bs-sc-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let serve = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            loop {
+                let mut head = [0u8; 5];
+                if c.read_exact(&mut head).is_err() {
+                    break;
+                }
+                let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize - 1;
+                let mut p = vec![0u8; len];
+                c.read_exact(&mut p).unwrap();
+                seen.push(head[4]);
+                let mut b = Vec::new();
+                match head[4] {
+                    proto::auth::req::HELLO => proto::auth::challenge_frame(&mut b, proto::auth::Mode::Off, None),
+                    proto::req::INFO => proto::frame(&mut b, resp::INFO, b"host=live-only\nproto=4\ninterval=2\nstorage=memory\n"),
+                    proto::req::SUBSCRIBE => {
+                        proto::frame(&mut b, resp::DIRECTORY, b"\x01\0\0\0\x01\0\x03\0cpu\x0a\0\0\0");
+                        proto::live_frame(&mut b, 1_700_000_000_000, [123i32].into_iter());
+                    }
+                    proto::req::QUERY => {
+                        // Inject another LIVE frame immediately before the COMPACT answer.
+                        proto::live_frame(&mut b, 1_700_000_002_000, [456i32].into_iter());
+                        let q = proto::decode_query(&p).unwrap();
+                        let names: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
+                        let mut res = QueryResult::new(&names, q.start, q.stop, q.step.max(1), "raw");
+                        res.series[0].scale = 10;
+                        res.series[0].aggs[0].add_raw(350);
+                        res.series[0].aggs[0].add_secs(2);
+                        proto::history_frame(&mut b, &res, Some(&q.names)).unwrap();
+                    }
+                    other => panic!("unexpected req {other}"),
+                }
+                c.write_all(&b).unwrap();
+            }
+            seen
+        });
+
+        let cfg = Config { socket: sock.to_string_lossy().into_owned(), ..local_cfg(&dir.0) };
+        let mut src = Source::open(&cfg, None).unwrap();
+        assert_eq!(src.label, "live-only");
+        assert_eq!(src.interval, 2);
+        assert_eq!(src.names, ["cpu"]);
+        // Live-only (`storage=memory`) answers `slot()` without a probe RPC.
+        assert_eq!(src.slot(1_700_000_000, 2).unwrap(), 2);
+        let f = src.query(&["cpu"], 1_700_000_000, 1_700_000_002, 2).unwrap();
+        assert_eq!(f.series[0].buckets[0].avg, 350);
+        drop(src);
+        let _ = std::fs::remove_file(&sock);
+        assert_eq!(serve.join().unwrap(), [proto::auth::req::HELLO, proto::req::INFO, proto::req::SUBSCRIBE, proto::req::QUERY]);
+    }
+
+    /// Multi-slice `query_time_sliced_ref` pipelines >2 requests in flight over
+    /// TCP, preserves exact slice order and values across 60 slices, and works
+    /// on both unsubscribed and subscribed (interleaved `L` frames) connections.
+    #[cfg(feature = "net")]
+    #[test]
+    fn query_time_sliced_ref_pipelines_over_tcp_and_preserves_order() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let t0: i64 = 1_790_000_000 - (1_790_000_000 % 3600);
+        let n_slices: usize = 60;
+        let t1 = t0 + n_slices as i64 * 3600;
+        let names = ["cpu", "load1"];
+
+        for subscribe in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let serve = std::thread::spawn(move || {
+                let (mut c, _) = listener.accept().unwrap();
+                let _ = c.set_nodelay(true);
+                let mut pending = Vec::new();
+                let mut rbuf = vec![0u8; 65536];
+                let mut max_queued_queries = 0usize;
+                let mut answered = 0usize;
+                loop {
+                    let n = match c.read(&mut rbuf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    pending.extend_from_slice(&rbuf[..n]);
+                    // Wait briefly on the first query batch so pipelined frames
+                    // arrive together before we answer slice 0.
+                    if answered == 0 && pending.iter().filter(|&&b| b == proto::req::QUERY).count() >= 1 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        let _ = c.set_nonblocking(true);
+                        while let Ok(k) = c.read(&mut rbuf) {
+                            if k == 0 {
+                                break;
+                            }
+                            pending.extend_from_slice(&rbuf[..k]);
+                        }
+                        let _ = c.set_nonblocking(false);
+                    }
+                    // Count complete QUERY frames buffered right now.
+                    let mut scan = 0usize;
+                    let mut queued_q = 0usize;
+                    while let Ok(Some(sz)) = proto::frame_size(&pending[scan..], proto::MAX_REQUEST as usize) {
+                        if pending[scan + 4] == proto::req::QUERY {
+                            queued_q += 1;
+                        }
+                        scan += sz;
+                    }
+                    max_queued_queries = max_queued_queries.max(queued_q);
+
+                    let mut pos = 0usize;
+                    let mut out = Vec::new();
+                    while let Ok(Some(sz)) = proto::frame_size(&pending[pos..], proto::MAX_REQUEST as usize) {
+                        let ty = pending[pos + 4];
+                        let p = &pending[pos + 5..pos + sz];
+                        pos += sz;
+                        match ty {
+                            proto::auth::req::HELLO => proto::auth::challenge_frame(&mut out, proto::auth::Mode::Off, None),
+                            proto::req::INFO => proto::frame(&mut out, resp::INFO, b"host=pipe\nproto=4\ninterval=1\ncaps=names\n"),
+                            proto::req::SUBSCRIBE => {
+                                proto::frame(&mut out, resp::DIRECTORY, b"\x01\0\0\0\x02\0\x03\0cpu\x0a\0\0\0\x05\0load1\x64\0\0\0");
+                                proto::live_frame(&mut out, t0 * 1000, [10i32, 20i32].into_iter());
+                            }
+                            proto::req::QUERY => {
+                                if subscribe && answered.is_multiple_of(5) {
+                                    proto::live_frame(&mut out, (t0 + answered as i64) * 1000, [99i32, 88i32].into_iter());
+                                }
+                                let q = proto::decode_query(p).unwrap();
+                                let qnames: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
+                                let mut res = QueryResult::new(&qnames, q.start, q.stop, q.step.max(1), "raw");
+                                res.series[0].scale = 10;
+                                res.series[1].scale = 100;
+                                let slice_id = ((q.start - t0) / 3600) as i64;
+                                // Populate deterministic values at first and last bucket of each slice.
+                                let last_i = res.nb - 1;
+                                res.series[0].aggs[0].add_raw(slice_id * 10 + 1);
+                                res.series[0].aggs[0].add_secs(1);
+                                res.series[0].aggs[last_i].add_raw(slice_id * 10 + 9);
+                                res.series[0].aggs[last_i].add_secs(1);
+                                res.series[1].aggs[0].add_raw(slice_id * 100 + 7);
+                                res.series[1].aggs[0].add_secs(1);
+                                proto::history_frame(&mut out, &res, Some(&q.names)).unwrap();
+                                answered += 1;
+                            }
+                            other => panic!("unexpected req {other}"),
+                        }
+                    }
+                    if pos > 0 {
+                        pending.drain(..pos);
+                    }
+                    if !out.is_empty() && c.write_all(&out).is_err() {
+                        break;
+                    }
+                }
+                (answered, max_queued_queries)
+            });
+
+            let dir = crate::store::TmpDir::new("report-pipe-tcp");
+            let cfg = local_cfg(&dir.0);
+            let mut src = if subscribe { Source::open(&cfg, Some(&addr)).unwrap() } else { Source::open_unlisted(&cfg, Some(&addr)).unwrap() };
+            let mut got_slices = 0usize;
+            query_time_sliced_ref(&mut src, &names, t0, t1, 1, |f| {
+                let expect_start = t0 + got_slices as i64 * 3600;
+                assert_eq!((f.start, f.nb), (expect_start, 3600));
+                assert_eq!(f.series[0].buckets[0].avg, (got_slices as i32) * 10 + 1);
+                assert_eq!(f.series[0].buckets[3599].avg, (got_slices as i32) * 10 + 9);
+                assert_eq!(f.series[1].buckets[0].avg, (got_slices as i32) * 100 + 7);
+                got_slices += 1;
+                Ok(())
+            })
+            .unwrap();
+            drop(src);
+            let (answered, max_queued) = serve.join().unwrap();
+            assert_eq!((got_slices, answered), (n_slices, n_slices));
+            assert!(max_queued > 2, "expected pipeline depth > 2 (subscribe={subscribe}), saw max_queued={max_queued}");
+        }
+    }
+
+    /// Pipelined TCP queries fail cleanly without hanging on mid-stream TCP
+    /// drops, mid-stream daemon error frames, or early callback errors.
+    #[cfg(feature = "net")]
+    #[test]
+    fn query_time_sliced_ref_errors_cleanly_on_mid_stream_drop_and_server_err() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let t0: i64 = 1_790_000_000 - (1_790_000_000 % 3600);
+        let t1 = t0 + 20 * 3600;
+        let names = ["cpu"];
+
+        #[derive(Clone, Copy)]
+        enum Fault {
+            DropAfter3,
+            ErrAfter2,
+            None,
+        }
+
+        let run = |fault: Fault, client_stop_at: Option<usize>| -> io::Result<usize> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let serve = std::thread::spawn(move || {
+                let (mut c, _) = listener.accept().unwrap();
+                let mut qcount = 0usize;
+                loop {
+                    let mut head = [0u8; 5];
+                    if c.read_exact(&mut head).is_err() {
+                        break;
+                    }
+                    let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize - 1;
+                    let mut p = vec![0u8; len];
+                    if c.read_exact(&mut p).is_err() {
+                        break;
+                    }
+                    let mut b = Vec::new();
+                    match head[4] {
+                        proto::auth::req::HELLO => proto::auth::challenge_frame(&mut b, proto::auth::Mode::Off, None),
+                        proto::req::INFO => proto::frame(&mut b, resp::INFO, b"host=fault\nproto=4\ninterval=1\n"),
+                        proto::req::QUERY => {
+                            qcount += 1;
+                            if matches!(fault, Fault::DropAfter3) && qcount == 4 {
+                                // Abruptly drop TCP mid-stream.
+                                drop(c);
+                                return;
+                            }
+                            if matches!(fault, Fault::ErrAfter2) && qcount == 3 {
+                                proto::frame(&mut b, resp::ERR, proto::err::TOO_LARGE.as_bytes());
+                                let _ = c.write_all(&b);
+                                return;
+                            }
+                            let q = proto::decode_query(&p).unwrap();
+                            let qnames: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
+                            let res = QueryResult::new(&qnames, q.start, q.stop, q.step.max(1), "raw");
+                            proto::history_frame(&mut b, &res, Some(&q.names)).unwrap();
+                        }
+                        _ => {}
+                    }
+                    if c.write_all(&b).is_err() {
+                        break;
+                    }
+                }
+            });
+            let dir = crate::store::TmpDir::new("report-pipe-fault");
+            let cfg = local_cfg(&dir.0);
+            let mut src = Source::open_unlisted(&cfg, Some(&addr)).unwrap();
+            let mut got = 0usize;
+            let res = query_time_sliced_ref(&mut src, &names, t0, t1, 1, |_| {
+                got += 1;
+                if client_stop_at == Some(got) {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stop"));
+                }
+                Ok(())
+            });
+            drop(src);
+            serve.join().unwrap();
+            res.map(|()| got)
+        };
+
+        assert!(run(Fault::DropAfter3, None).is_err());
+        assert!(run(Fault::ErrAfter2, None).is_err());
+        let e = run(Fault::None, Some(2)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    /// `Source::grid` avoids redundant tier probe RPCs when the step is already
+    /// aligned to all tiers (`900 s`) or once the coarsest `15m` tier is hit.
+    #[cfg(feature = "net")]
+    #[test]
+    fn source_grid_skips_redundant_tier_probes_over_tcp() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let serve = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut queries = 0usize;
+            loop {
+                let mut head = [0u8; 5];
+                if c.read_exact(&mut head).is_err() {
+                    break;
+                }
+                let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize - 1;
+                let mut p = vec![0u8; len];
+                if c.read_exact(&mut p).is_err() {
+                    break;
+                }
+                let mut b = Vec::new();
+                match head[4] {
+                    proto::auth::req::HELLO => proto::auth::challenge_frame(&mut b, proto::auth::Mode::Off, None),
+                    proto::req::INFO => proto::frame(&mut b, resp::INFO, b"host=grid\nproto=4\ninterval=1\n"),
+                    proto::req::QUERY => {
+                        queries += 1;
+                        let q = proto::decode_query(&p).unwrap();
+                        let qnames: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
+                        let res = QueryResult::new(&qnames, q.start, q.stop, q.step.max(1), "15m");
+                        proto::history_frame(&mut b, &res, Some(&q.names)).unwrap();
+                    }
+                    other => panic!("unexpected req {other}"),
+                }
+                c.write_all(&b).unwrap();
+            }
+            queries
+        });
+
+        let dir = crate::store::TmpDir::new("report-grid-tcp");
+        let cfg = local_cfg(&dir.0);
+        let mut src = Source::open_unlisted(&cfg, Some(&addr)).unwrap();
+        // Already aligned to 900s: 0 probe RPCs.
+        assert_eq!(src.grid(1_790_000_000, 900).unwrap().1, 900);
+        assert_eq!(src.grid(1_790_000_000, 1800).unwrap().1, 1800);
+        // Step 60s hits `15m` (900s): resolves in 1 probe RPC instead of 2.
+        assert_eq!(src.grid(1_790_000_000, 60).unwrap().1, 900);
+        drop(src);
+        assert_eq!(serve.join().unwrap(), 1);
+    }
+
+    /// On a subscribed TCP connection, a sparse initial slice (e.g. a single
+    /// sample) must NEVER widen pipeline depth past the worst-case `MAX_OUT`
+    /// budget, otherwise subsequent dense slices would trigger daemon
+    /// `subscriber_stalled` disconnect.
+    #[cfg(feature = "net")]
+    #[test]
+    fn query_time_sliced_ref_subscribed_stays_bounded_after_sparse_slice() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let t0: i64 = 1_790_000_000 - (1_790_000_000 % 3600);
+        let n_slices: usize = 16;
+        let t1 = t0 + n_slices as i64 * 3600;
+        let names_owned: Vec<String> = (0..24).map(|i| format!("s{i:02}")).collect();
+        let names: Vec<&str> = names_owned.iter().map(String::as_str).collect();
+        let slice_nb = query_slice_buckets(&names);
+        let max_allowed = query_pipeline_depth(true, false, &names, slice_nb, true);
+        let worst_slice = subscribed_slice_wire_bound(&names, slice_nb);
+        assert!(max_allowed * worst_slice <= SUBSCRIBED_OUT_BUDGET, "max_allowed={max_allowed} worst_slice={worst_slice}");
+        assert!(max_allowed <= 8, "expected tight cap for 24 series, got {max_allowed}");
+
+        let mut dir_payload = Vec::new();
+        dir_payload.extend_from_slice(&1u32.to_le_bytes());
+        dir_payload.extend_from_slice(&(names.len() as u16).to_le_bytes());
+        for nm in &names {
+            dir_payload.extend_from_slice(&(nm.len() as u16).to_le_bytes());
+            dir_payload.extend_from_slice(nm.as_bytes());
+            dir_payload.extend_from_slice(&10u32.to_le_bytes());
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let serve = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let _ = c.set_nodelay(true);
+            let mut pending = Vec::new();
+            let mut rbuf = vec![0u8; 65536];
+            let mut max_in_flight = 0usize;
+            let mut answered = 0usize;
+            loop {
+                if proto::frame_size(&pending, proto::MAX_REQUEST as usize).ok().flatten().is_none() {
+                    let n = match c.read(&mut rbuf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    pending.extend_from_slice(&rbuf[..n]);
+                }
+                // Give the client a chance to push any burst after slice 0 (sparse),
+                // and drain any additional pipelined queries already on the socket.
+                if answered == 1 {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                let _ = c.set_nonblocking(true);
+                while let Ok(k) = c.read(&mut rbuf) {
+                    if k == 0 {
+                        break;
+                    }
+                    pending.extend_from_slice(&rbuf[..k]);
+                }
+                let _ = c.set_nonblocking(false);
+                let mut scan = 0usize;
+                let mut queued_q = 0usize;
+                while let Ok(Some(sz)) = proto::frame_size(&pending[scan..], proto::MAX_REQUEST as usize) {
+                    if pending[scan + 4] == proto::req::QUERY {
+                        queued_q += 1;
+                    }
+                    scan += sz;
+                }
+                max_in_flight = max_in_flight.max(queued_q);
+
+                // Answer at most one QUERY per loop iteration so in-flight bursts accumulate.
+                let mut pos = 0usize;
+                let mut out = Vec::new();
+                while let Ok(Some(sz)) = proto::frame_size(&pending[pos..], proto::MAX_REQUEST as usize) {
+                    let ty = pending[pos + 4];
+                    let p = &pending[pos + 5..pos + sz];
+                    pos += sz;
+                    match ty {
+                        proto::auth::req::HELLO => proto::auth::challenge_frame(&mut out, proto::auth::Mode::Off, None),
+                        proto::req::INFO => proto::frame(&mut out, resp::INFO, b"host=sub\nproto=4\ninterval=1\n"),
+                        proto::req::SUBSCRIBE => proto::frame(&mut out, resp::DIRECTORY, &dir_payload),
+                        proto::req::QUERY => {
+                            let q = proto::decode_query(p).unwrap();
+                            let qnames: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
+                            let mut res = QueryResult::new(&qnames, q.start, q.stop, q.step.max(1), "raw");
+                            for s in &mut res.series {
+                                s.scale = 10;
+                            }
+                            if answered == 0 {
+                                // Single sparse sample in slice 0 (used to flip saw_data=true and jump depth to 64).
+                                res.series[0].aggs[0].add_raw(42);
+                                res.series[0].aggs[0].add_secs(1);
+                            } else {
+                                // Subsequent slices are dense.
+                                for (si, s) in res.series.iter_mut().enumerate() {
+                                    for (bi, a) in s.aggs.iter_mut().enumerate() {
+                                        a.add_raw(((si + bi) % 1000) as i64);
+                                        a.add_secs(1);
+                                    }
+                                }
+                            }
+                            proto::history_frame(&mut out, &res, Some(&q.names)).unwrap();
+                            answered += 1;
+                            break;
+                        }
+                        other => panic!("unexpected req {other}"),
+                    }
+                }
+                if pos > 0 {
+                    pending.drain(..pos);
+                }
+                if !out.is_empty() && c.write_all(&out).is_err() {
+                    break;
+                }
+            }
+            (answered, max_in_flight)
+        });
+
+        let dir = crate::store::TmpDir::new("report-sub-bound");
+        let cfg = local_cfg(&dir.0);
+        let mut src = Source::open(&cfg, Some(&addr)).unwrap();
+        assert!(src.subscribed);
+        let mut got = 0usize;
+        query_time_sliced_ref(&mut src, &names, t0, t1, 1, |_| {
+            got += 1;
+            Ok(())
+        })
+        .unwrap();
+        drop(src);
+        let (answered, max_in_flight) = serve.join().unwrap();
+        assert_eq!((got, answered), (n_slices, n_slices));
+        assert!(max_in_flight <= max_allowed, "subscribed pipeline burst {max_in_flight} exceeded cap {max_allowed}");
+    }
+
+    /// `Source::open_unsubscribed` and `Source::reconnect` fetch `INFO` +
+    /// `DIRECTORY` on conn 1 and then open a clean unsubscribed conn 2 so
+    /// polling callers (`bedside tail`) do not receive unused `LIVE` frames.
+    #[cfg(unix)]
+    #[test]
+    fn source_open_unsubscribed_and_reconnect_drop_subscription() {
+        use std::io::Read;
+        let dir = crate::store::TmpDir::new("report-unsub");
+        let sock = std::path::PathBuf::from(format!("/tmp/bs-unsub-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let serve = std::thread::spawn(move || {
+            let mut per_conn = Vec::new();
+            for _ in 0..4 {
+                let (mut c, _) = listener.accept().unwrap();
+                let mut seen = Vec::new();
+                loop {
+                    let mut head = [0u8; 5];
+                    if c.read_exact(&mut head).is_err() {
+                        break;
+                    }
+                    let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize - 1;
+                    let mut p = vec![0u8; len];
+                    c.read_exact(&mut p).unwrap();
+                    seen.push(head[4]);
+                    let mut b = Vec::new();
+                    match head[4] {
+                        proto::auth::req::HELLO => proto::auth::challenge_frame(&mut b, proto::auth::Mode::Off, None),
+                        proto::req::INFO => proto::frame(&mut b, resp::INFO, b"host=poll\nproto=4\ninterval=1\n"),
+                        proto::req::SUBSCRIBE => proto::frame(&mut b, resp::DIRECTORY, b"\x01\0\0\0\x01\0\x03\0cpu\x0a\0\0\0"),
+                        proto::req::QUERY => {
+                            let q = proto::decode_query(&p).unwrap();
+                            let qnames: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
+                            let res = QueryResult::new(&qnames, q.start, q.stop, q.step.max(1), "raw");
+                            proto::history_frame(&mut b, &res, Some(&q.names)).unwrap();
+                        }
+                        other => panic!("unexpected req {other}"),
+                    }
+                    c.write_all(&b).unwrap();
+                }
+                per_conn.push(seen);
+            }
+            per_conn
+        });
+
+        let cfg = Config { socket: sock.to_string_lossy().into_owned(), ..local_cfg(&dir.0) };
+        let mut src = Source::open_unsubscribed(&cfg, None).unwrap();
+        assert!(!src.subscribed);
+        assert_eq!(src.names, ["cpu"]);
+        let _ = src.query(&["cpu"], 1_700_000_000, 1_700_000_001, 1).unwrap();
+        drop(src);
+
+        let mut src2 = Source::reconnect(&cfg, None).unwrap();
+        assert!(!src2.subscribed);
+        assert_eq!(src2.names, ["cpu"]);
+        let _ = src2.query(&["cpu"], 1_700_000_000, 1_700_000_001, 1).unwrap();
+        drop(src2);
+
+        let _ = std::fs::remove_file(&sock);
+        let conns = serve.join().unwrap();
+        assert_eq!(
+            conns,
+            vec![
+                vec![proto::auth::req::HELLO, proto::req::INFO, proto::req::SUBSCRIBE],
+                vec![proto::auth::req::HELLO, proto::req::QUERY],
+                vec![proto::auth::req::HELLO, proto::req::INFO, proto::req::SUBSCRIBE],
+                vec![proto::auth::req::HELLO, proto::req::QUERY],
+            ]
+        );
     }
 }
