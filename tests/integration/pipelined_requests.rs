@@ -1,7 +1,7 @@
 //! End to end: a client that sends thousands of requests for the listening
 //! sockets (`t`) at once does not cost the daemon its samples. The daemon is
 //! a scratch one, with its own config, data and socket.
-use crate::common::{Scratch, frame, read_frame, spawn_daemon};
+use crate::common::{Scratch, frame, read_frame, spawn_daemon_interval};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -29,17 +29,18 @@ fn connect(sock: &Path) -> UnixStream {
 fn pipelined_listening_requests_do_not_hold_up_the_samples() {
     const REQUESTS: usize = 3000;
     let s = Scratch::new("pipe");
-    let _d = spawn_daemon(&s.0);
+    let _d = spawn_daemon_interval(&s.0, "0.1");
     let sock = s.0.join("sock");
     let mut sub = connect(&sock);
     sub.write_all(&frame(b's', b"")).unwrap();
     let mut flood = connect(&sock);
-    // the time of each live sample, from the last one before the flood on
+    // the time of each live sample in Unix milliseconds, from the last one
+    // before the flood on
     let mut live = move || {
         loop {
             let (ty, p) = read_frame(&mut sub).unwrap();
             if ty == b'L' {
-                return i64::from_le_bytes(p[..8].try_into().unwrap()) / 1000;
+                return i64::from_le_bytes(p[..8].try_into().unwrap());
             }
         }
     };
@@ -58,10 +59,10 @@ fn pipelined_listening_requests_do_not_hold_up_the_samples() {
         let t = live();
         // one may be late on a loaded machine; a turn without an end lost
         // as many as 3000 looks at the sockets take
-        assert!(t - last <= 3, "no sample for {} s", t - last);
+        assert!(t - last <= 3_000, "no sample for {} ms", t - last);
         last = t;
         samples += 1;
-        assert!(samples < 120, "the requests are not answered");
+        assert!(samples < 300, "the requests are not answered");
     }
     flooder.join().unwrap();
 }

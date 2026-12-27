@@ -1,7 +1,7 @@
 //! The report commands and `status` as programs, against a daemon of this
 //! build on a store of its own: exit codes, the JSON forms, and `tail`
 //! across a daemon restart.
-use crate::common::{Daemon as Kill, Scratch, command as bedside, start_daemon, wait_for, wait_history_samples};
+use crate::common::{Daemon as Kill, Scratch, command as bedside, start_daemon, start_daemon_interval, wait_for, wait_history_samples, wait_sample_after_ms};
 use bedside_client::Client;
 use bedside_client::proto::json::{self, Value};
 use std::io::{BufRead, BufReader};
@@ -55,7 +55,8 @@ fn status_is_scriptable() {
 #[test]
 fn tail_follows_a_restarted_daemon() {
     let dir = Scratch::short("tail");
-    let d = start_daemon(&dir.0);
+    let d = start_daemon_interval(&dir.0, "0.1");
+    wait_sample_after_ms(&dir.0, 0, 15);
     let mut tail = Kill(bedside(&dir.0, &["tail", "-n", "1", "--ndjson"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
     let (tx, rx) = mpsc::channel();
     let so = tail.0.stdout.take().unwrap();
@@ -83,7 +84,7 @@ fn tail_follows_a_restarted_daemon() {
     wait_rx.recv_timeout(Duration::from_secs(15)).expect("tail did not report waiting for it");
     while rx.try_recv().is_ok() {}
     let back = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-    let _d = start_daemon(&dir.0);
+    let _d = start_daemon_interval(&dir.0, "0.1");
     let mut last = 0;
     for _ in 0..3 {
         let t = next();

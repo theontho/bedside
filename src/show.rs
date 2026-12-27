@@ -681,6 +681,46 @@ pub fn show_to(out: &mut dyn Write, cfg: &Config, host: Option<&str>, opts: Opts
     Ok(())
 }
 
+/// Initial and maximum delay between `bedside tail` reconnect attempts while
+/// the daemon is away (ramps 100 -> 200 -> 400 -> 800 -> 1000 ms).
+const RECONNECT_MIN_MS: u64 = 100;
+const RECONNECT_MAX_MS: u64 = 1000;
+
+fn next_reconnect_ms(cur_ms: u64) -> u64 {
+    cur_ms.saturating_mul(2).clamp(RECONNECT_MIN_MS, RECONNECT_MAX_MS)
+}
+
+/// Wait for `wait_ms` while watching `cn` for peer EOF/error so `tail` notices
+/// a stopped daemon immediately instead of sleeping through the rest of the
+/// sample interval.
+fn wait_live_conn(cn: &mut proto::Conn, wait_ms: u64) -> io::Result<()> {
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+    loop {
+        let rem = until.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return Ok(());
+        }
+        match cn.fill(Some(rem)) {
+            Ok(proto::Fill::WouldBlock) => return Ok(()),
+            Ok(proto::Fill::Eof) => return Err(cn.eof_error().into()),
+            Ok(proto::Fill::Ready) => {
+                if cn.poll_frame_ref().map_err(io::Error::from)?.is_some() {
+                    return Ok(());
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+fn wait_live(src: &mut Source<'_>, wait_ms: u64) -> io::Result<()> {
+    let Some(cn) = &mut src.conn else {
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        return Ok(());
+    };
+    wait_live_conn(cn, wait_ms)
+}
+
 /// `tail`: print each sample after `last` as it comes. While the daemon is
 /// away (it restarts, or never ran) nothing new is recorded, so this waits
 /// for it, then goes on from the last sample printed.
@@ -689,11 +729,22 @@ fn follow<'a>(out: &mut dyn Write, cfg: &'a Config, host: Option<&'a str>, src: 
     let at = host.unwrap_or(&cfg.socket);
     let mut live = Some(src).filter(Source::is_remote);
     let mut last_info = sys::now();
+    let mut reconnect_ms = RECONNECT_MIN_MS;
     if live.is_none() {
         crate::elog!("no daemon at {at}: waiting for it");
     }
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(1000 * iv as u64));
+        if let Some(s) = &mut live {
+            if let Err(e) = wait_live(s, 1000 * iv as u64) {
+                live = None;
+                reconnect_ms = RECONNECT_MIN_MS;
+                crate::elog!("lost the daemon at {at} ({}): waiting for it", crate::procs::no_controls(proto::why(&e), ' '));
+                continue;
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(reconnect_ms));
+            reconnect_ms = next_reconnect_ms(reconnect_ms);
+        }
         let now = sys::now();
         let src = match &mut live {
             Some(s) => {
@@ -709,6 +760,7 @@ fn follow<'a>(out: &mut dyn Write, cfg: &'a Config, host: Option<&'a str>, src: 
                 Ok(s) => {
                     iv = s.interval.max(1) as i64;
                     last_info = now;
+                    reconnect_ms = RECONNECT_MIN_MS;
                     // Refresh columns and power model even when query names are unchanged.
                     let cols = cols_of(&s);
                     let changed = cols.query != p.cols.query;
@@ -735,6 +787,7 @@ fn follow<'a>(out: &mut dyn Write, cfg: &'a Config, host: Option<&'a str>, src: 
             }
             Err(e) => {
                 live = None;
+                reconnect_ms = RECONNECT_MIN_MS;
                 crate::elog!("lost the daemon at {at} ({}): waiting for it", crate::procs::no_controls(proto::why(&e), ' '));
             }
         }
@@ -761,6 +814,28 @@ mod tests {
     fn hms(t: i64) -> String {
         let tm = sys::local_tm(t);
         format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec)
+    }
+
+    #[test]
+    fn tail_reconnect_delay_ramps_to_one_second() {
+        let mut d = RECONNECT_MIN_MS;
+        let mut seq = vec![d];
+        for _ in 0..5 {
+            d = next_reconnect_ms(d);
+            seq.push(d);
+        }
+        assert_eq!(seq, [100, 200, 400, 800, 1000, 1000]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_live_wakes_immediately_on_peer_eof() {
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut cn = proto::Conn::new(proto::Stream::Local(a));
+        drop(b);
+        let t0 = std::time::Instant::now();
+        assert!(wait_live_conn(&mut cn, 5_000).is_err());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1), "woke slowly: {:?}", t0.elapsed());
     }
 
     #[test]
