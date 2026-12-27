@@ -282,6 +282,15 @@ impl Conn {
         self.inbuf.get(self.start + 4).copied()
     }
 
+    /// The type byte of the next complete buffered frame, if one is already in
+    /// `inbuf`.
+    pub(crate) fn peek_complete_type(&self) -> Result<Option<u8>, ConnError> {
+        let Some(_total) = frame_size(&self.inbuf[self.start..], MAX_FRAME as usize)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.inbuf[self.start + 4]))
+    }
+
     /// The next complete buffered frame (type, payload slice), if any, without allocating.
     pub fn poll_frame_ref(&mut self) -> Result<Option<(u8, &[u8])>, ConnError> {
         let Some(total) = frame_size(&self.inbuf[self.start..], MAX_FRAME as usize)? else { return Ok(None) };

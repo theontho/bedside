@@ -24,6 +24,8 @@ fn round(o: &Opts, stop: fn() -> bool) -> Vec<Result<Pulled, String>> {
 const NO_1M: u64 = 1;
 const SHIFTED: u64 = 2;
 const SILENT: u64 = 3;
+const BLACKHOLE_AFTER_LIVE: u64 = 4;
+const NO_1M_AND_NO_MARKS: u64 = 5;
 
 /// The value the source holds for series `k` at minute `t`.
 fn val(k: usize, t: i64) -> i32 {
@@ -65,19 +67,28 @@ fn seed(root: &Path, from: i64, to: i64) {
     }
 }
 
-/// A source daemon: answers `i`, `s` and `c` from the chunk files under
-/// `root`, at the time in `now`.
+/// A source daemon: answers `i`, `s`, `c`, `m`, and `j` from the chunk files
+/// under `root`, at the time in `now`.
 struct Source {
     root: PathBuf,
     sock: String,
     now: Arc<AtomicI64>,
     up: Arc<AtomicBool>,
     dials: Arc<AtomicU64>,
+    /// Monotonic `sys::mono_ns()` of the latest accepted dial (0 if never dialed).
+    last_dial_ns: Arc<AtomicU64>,
     queries: Arc<AtomicU64>,
+    top_queries: Arc<AtomicU64>,
     /// one of the faults above (0: none)
     fault: Arc<AtomicU64>,
     /// its machine_id (0: none sent)
     machine: Arc<AtomicU64>,
+    /// advertise `marks=1` and `top_procs=1` in INFO and serve `m` / `j`
+    serve_extras: Arc<AtomicBool>,
+    /// override `m1` retention on the source (0 = use `Tiers::default()`; -1 = no 1m retention)
+    m1_ret_override: Arc<AtomicI64>,
+    /// optional extra series count beyond `NAMES` (for multi-batch chunk tests)
+    extra_series: Arc<AtomicU64>,
 }
 
 impl Source {
@@ -96,9 +107,14 @@ impl Source {
             now: Arc::new(AtomicI64::new(now)),
             up: Arc::new(AtomicBool::new(false)),
             dials: Arc::default(),
+            last_dial_ns: Arc::default(),
             queries: Arc::default(),
+            top_queries: Arc::default(),
             fault: Arc::default(),
             machine: Arc::default(),
+            serve_extras: Arc::default(),
+            m1_ret_override: Arc::default(),
+            extra_series: Arc::default(),
         };
         s.listen();
         s
@@ -109,17 +125,33 @@ impl Source {
         let l = crate::sys::LocalListener::bind(&self.sock).unwrap();
         l.set_nonblocking(true).unwrap();
         self.up.store(true, Ordering::SeqCst);
-        let (root, now, up, dials, queries, sock) =
-            (self.root.clone(), self.now.clone(), self.up.clone(), self.dials.clone(), self.queries.clone(), self.sock.clone());
-        let (fault, machine) = (self.fault.clone(), self.machine.clone());
+        let (root, now, up, dials, last_dial_ns, queries, top_queries, sock) = (
+            self.root.clone(),
+            self.now.clone(),
+            self.up.clone(),
+            self.dials.clone(),
+            self.last_dial_ns.clone(),
+            self.queries.clone(),
+            self.top_queries.clone(),
+            self.sock.clone(),
+        );
+        let (fault, machine, serve_extras, m1_ret_override, extra_series) =
+            (self.fault.clone(), self.machine.clone(), self.serve_extras.clone(), self.m1_ret_override.clone(), self.extra_series.clone());
         std::thread::spawn(move || {
             while up.load(Ordering::SeqCst) {
                 match l.accept() {
                     Ok((c, _)) => {
                         dials.fetch_add(1, Ordering::SeqCst);
-                        let (root, now, queries) = (root.clone(), now.clone(), queries.clone());
-                        let (fault, machine) = (fault.load(Ordering::SeqCst), machine.load(Ordering::SeqCst));
-                        std::thread::spawn(move || serve(c, &root, &now, &queries, fault, machine));
+                        last_dial_ns.store(sys::mono_ns(), Ordering::SeqCst);
+                        let (root, now, queries, top_queries) = (root.clone(), now.clone(), queries.clone(), top_queries.clone());
+                        let (fault, machine, extras, m1_ret, n_extra) = (
+                            fault.load(Ordering::SeqCst),
+                            machine.load(Ordering::SeqCst),
+                            serve_extras.load(Ordering::SeqCst),
+                            m1_ret_override.load(Ordering::SeqCst),
+                            extra_series.load(Ordering::SeqCst) as usize,
+                        );
+                        std::thread::spawn(move || serve(c, &root, &now, &queries, &top_queries, fault, machine, extras, m1_ret, n_extra));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
@@ -157,8 +189,21 @@ impl Drop for Source {
     }
 }
 
-fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: &AtomicU64, fault: u64, machine: u64) {
+#[allow(clippy::too_many_arguments)]
+fn serve(
+    mut c: crate::sys::LocalStream,
+    root: &Path,
+    now: &AtomicI64,
+    queries: &AtomicU64,
+    top_queries: &AtomicU64,
+    fault: u64,
+    machine: u64,
+    serve_extras: bool,
+    m1_ret_override: i64,
+    extra_series: usize,
+) {
     let _ = c.set_nonblocking(false);
+    let mut blackholed = false;
     loop {
         let mut hdr = [0u8; 4];
         if c.read_exact(&mut hdr).is_err() {
@@ -167,6 +212,9 @@ fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: 
         let mut body = vec![0u8; u32::from_le_bytes(hdr) as usize];
         if c.read_exact(&mut body).is_err() {
             return;
+        }
+        if blackholed {
+            continue;
         }
         let t = now.load(Ordering::SeqCst);
         let mut out = Vec::new();
@@ -177,6 +225,9 @@ fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: 
                 out.extend_from_slice(format!("clients=1 from pid {t}\nclients.full=0\n").as_bytes());
                 let interval = if fault == SILENT { 3600 } else { 1 };
                 out.extend_from_slice(format!("host=src\nversion=0.4.0\nproto={}\ninterval={interval}\nbaseline_watts=30\n", proto::VERSION).as_bytes());
+                if serve_extras {
+                    out.extend_from_slice(b"caps=marks,top-procs\n");
+                }
                 if machine != 0 {
                     out.extend_from_slice(format!("machine_id=m-{machine}\n").as_bytes());
                 }
@@ -185,28 +236,41 @@ fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: 
             req::SUBSCRIBE => {
                 let at = proto::begin(&mut out, resp::DIRECTORY);
                 out.u32le(1);
-                out.u16le(NAMES.len() as u16);
+                out.u16le((NAMES.len() + extra_series) as u16);
                 for (n, sc) in NAMES {
                     proto::str16(&mut out, n);
                     out.u32le(sc);
                 }
+                for i in 0..extra_series {
+                    proto::str16(&mut out, &format!("c.{i}"));
+                    out.u32le(10);
+                }
                 proto::end(&mut out, at);
                 if fault != SILENT {
-                    proto::live_frame(&mut out, t * 1000, (0..NAMES.len()).map(|k| val(k, t)));
+                    proto::live_frame(&mut out, t * 1000, (0..(NAMES.len() + extra_series)).map(|k| val(k, t)));
                 }
             }
             req::QUERY => {
                 queries.fetch_add(1, Ordering::SeqCst);
+                if fault == BLACKHOLE_AFTER_LIVE {
+                    blackholed = true;
+                    continue;
+                }
                 let mut r = crate::codec::Reader::new(&body[1..]);
                 let (start, stop, step) = (r.i64le().unwrap(), r.i64le().unwrap(), r.u32le().unwrap());
                 let n = r.u16le().unwrap();
                 let names: Vec<String> = (0..n).map(|_| proto::read_str16(&mut r).unwrap().to_string()).collect();
                 let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                let tier = store::pick_tier(&store::Tiers::default(), start, step, t);
+                let mut tiers = store::Tiers::default();
+                if m1_ret_override != 0 {
+                    tiers.m1.retention = m1_ret_override.max(0);
+                    tiers.raw.retention = 0;
+                }
+                let tier = store::pick_tier(&tiers, start, step, t);
                 let by = if fault == SHIFTED && step < 86400 { step as i64 } else { 0 };
                 let mut res = QueryResult::new(&refs, start + by, stop + by, step, tier.name);
                 store::query_files(root, &tier, &mut res);
-                if fault == NO_1M && step == 60 {
+                if matches!(fault, NO_1M | NO_1M_AND_NO_MARKS) && step == 60 {
                     let at = proto::begin(&mut out, resp::ERR);
                     out.extend_from_slice(b"Sys");
                     proto::end(&mut out, at);
@@ -214,6 +278,38 @@ fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: 
                     continue;
                 }
                 proto::history_frame(&mut out, &res, None).unwrap();
+            }
+            req::MARKS => {
+                if fault == BLACKHOLE_AFTER_LIVE {
+                    blackholed = true;
+                    continue;
+                }
+                if fault == NO_1M_AND_NO_MARKS {
+                    let at = proto::begin(&mut out, resp::ERR);
+                    out.extend_from_slice(b"UnknownRequest");
+                    proto::end(&mut out, at);
+                } else {
+                    let mut text = String::new();
+                    proto::marks::write(&mut text, t, &[]);
+                    let at = proto::begin(&mut out, resp::MARKS);
+                    out.extend_from_slice(text.as_bytes());
+                    proto::end(&mut out, at);
+                }
+            }
+            req::TOP_PROCS => {
+                top_queries.fetch_add(1, Ordering::SeqCst);
+                if fault == BLACKHOLE_AFTER_LIVE {
+                    blackholed = true;
+                    continue;
+                }
+                let mut r = crate::codec::Reader::new(&body[1..]);
+                let (start, end) = (r.i64le().unwrap(), r.i64le().unwrap());
+                let snaps = crate::top_procs::query_dir(&root.join(crate::top_procs::DIR), start, end).unwrap_or_default();
+                let mut text = String::new();
+                proto::top_procs::write(&mut text, t, &snaps);
+                let at = proto::begin(&mut out, resp::TOP_PROCS);
+                out.extend_from_slice(text.as_bytes());
+                proto::end(&mut out, at);
             }
             _ => {
                 let at = proto::begin(&mut out, resp::ERR);
@@ -252,6 +348,7 @@ fn opts_for(dir: &Path, targets: Vec<Target>, concurrency: usize) -> Opts {
         // the sources' clocks are the tests'
         max_skew: i64::MAX,
         first_sample_timeout: None,
+        req_timeout: None,
     }
 }
 
@@ -1188,4 +1285,283 @@ fn last_hours_multi_host_skip_and_gap_fill_parity() {
     assert_eq!(disk::last_hours(&cats_skip, day + 3599), vec![day]);
     assert_eq!(disk::last_hours(&cats_skip, day + 3600), vec![day, day + 3600]);
     assert!(disk::last_hours(&cats_skip, i64::MIN).is_empty());
+}
+
+/// A dead/blackholed socket aborts after the FIRST request timeout instead of
+/// burning 4x REQ_TIMEOUT across 1m, 15m, marks, and top_procs on the same
+/// dead connection.
+#[test]
+fn dead_socket_aborts_after_first_timeout_without_reusing_socket() {
+    let td = TmpDir::new("coll-dead");
+    let src = Source::start(&td.0, T0 + 86400);
+    src.serve_extras.store(true, Ordering::SeqCst);
+    src.fault.store(BLACKHOLE_AFTER_LIVE, Ordering::SeqCst);
+    let mut o = opts(&td.0, &src);
+    o.req_timeout = Some(Duration::from_millis(200));
+
+    let t0 = std::time::Instant::now();
+    let r = round(&o, never);
+    let elapsed = t0.elapsed();
+
+    let err = r[0].as_ref().unwrap_err();
+    assert!(err.contains("timed out"), "{err}");
+    // Must abort after ~1x timeout (200ms), never 4x (800ms+).
+    assert!(elapsed < Duration::from_millis(650), "reused dead socket across multiple timeouts: elapsed={elapsed:?}, err={err}");
+    // Remaining endpoints must not have been retried after the first timeout.
+    assert!(!err.contains("15m history") && !err.contains("marks") && !err.contains("top_procs"), "unexpected follow-up endpoint errors: {err}");
+}
+
+/// A protocol-level `ConnError::Server` refusal on 1m and marks keeps the
+/// connection synchronized so 15m and top_procs still complete cleanly.
+#[test]
+fn server_refusal_continues_to_other_endpoints_and_keeps_stream_in_sync() {
+    let td = TmpDir::new("coll-srv-refuse");
+    let src = Source::start(&td.0, T0 + 86400);
+    seed(&src.root, T0, T0 + 86400);
+    src.serve_extras.store(true, Ordering::SeqCst);
+    src.fault.store(NO_1M_AND_NO_MARKS, Ordering::SeqCst);
+
+    let snap = proto::top_procs::TopSnapshot::new(T0 + 3600, vec![proto::top_procs::TopProc::new(100, "mac", "worker").with_cpu(12.5)]);
+    crate::top_procs::merge_snapshots(&src.root.join(crate::top_procs::DIR), &[snap]).unwrap();
+
+    let o = opts(&td.0, &src);
+    let r = round(&o, never);
+    let err = r[0].as_ref().unwrap_err();
+    assert!(err.contains("1m history:") && err.contains("marks:") && !err.contains("15m") && !err.contains("top_procs"), "{err}");
+
+    let st = state(&o);
+    assert_eq!(st.next[1], T0 + 86400 - 900, "15m tier must succeed after 1m Server error");
+    assert_eq!(st.next_top, T0 + 86400, "top_procs must succeed after marks Server error");
+    let pulled_top = crate::top_procs::query_dir(&o.dir.join("src").join(crate::top_procs::DIR), T0, T0 + 86400).unwrap();
+    assert_eq!(pulled_top.len(), 1);
+    assert_eq!(pulled_top[0].t, T0 + 3600);
+}
+
+/// Previously-healthy hosts are scheduled ahead of hosts that failed/timed out
+/// in an earlier round (and after a daemon restart via `state.err`), so healthy
+/// hosts are not starved behind stalled peers.
+#[test]
+fn healthy_hosts_scheduled_ahead_of_previously_failing_hosts() {
+    let td = TmpDir::new("coll-sched");
+    let bad0 = Source::start_named(&td.0, "b0", T0 + 86400);
+    let bad1 = Source::start_named(&td.0, "b1", T0 + 86400);
+    let good0 = Source::start_named(&td.0, "g0", T0 + 86400);
+    let good1 = Source::start_named(&td.0, "g1", T0 + 86400);
+    for s in [&good0, &good1] {
+        seed(&s.root, T0, T0 + 86400);
+    }
+    bad0.fault.store(BLACKHOLE_AFTER_LIVE, Ordering::SeqCst);
+    bad1.fault.store(BLACKHOLE_AFTER_LIVE, Ordering::SeqCst);
+
+    let mut o = opts_for(
+        &td.0,
+        vec![target("bad0", &bad0, "", false), target("bad1", &bad1, "", false), target("good0", &good0, "", false), target("good1", &good1, "", false)],
+        2,
+    );
+    o.req_timeout = Some(Duration::from_millis(250));
+    let rounds = Rounds::default();
+
+    // Round 1 (cold): bad0/bad1 fail once (fails == 1, still due in round 2).
+    let r1 = rounds.round(&o, never);
+    assert!(r1[0].is_err() && r1[1].is_err() && r1[2].is_ok() && r1[3].is_ok(), "{r1:?}");
+
+    // Round 2 (in-memory Health): good0/good1 must be dialed BEFORE bad0/bad1.
+    for s in [&bad0, &bad1, &good0, &good1] {
+        s.last_dial_ns.store(0, Ordering::SeqCst);
+    }
+    let r2 = rounds.round(&o, never);
+    assert!(r2[0].is_err() && r2[1].is_err() && r2[2].is_ok() && r2[3].is_ok(), "{r2:?}");
+    let g_max = good0.last_dial_ns.load(Ordering::SeqCst).max(good1.last_dial_ns.load(Ordering::SeqCst));
+    let b_min = bad0.last_dial_ns.load(Ordering::SeqCst).min(bad1.last_dial_ns.load(Ordering::SeqCst));
+    assert!(g_max > 0 && b_min > 0 && g_max <= b_min, "healthy hosts must run ahead of previously failing hosts: g_max={g_max}, b_min={b_min}");
+
+    // Round 3 (fresh Rounds after daemon restart, reading state.err from disk):
+    // healthy hosts must STILL be scheduled first.
+    let restarted = Rounds::default();
+    for s in [&bad0, &bad1, &good0, &good1] {
+        s.last_dial_ns.store(0, Ordering::SeqCst);
+    }
+    let r3 = restarted.round(&o, never);
+    assert!(r3[0].is_err() && r3[1].is_err() && r3[2].is_ok() && r3[3].is_ok(), "{r3:?}");
+    let g_max = good0.last_dial_ns.load(Ordering::SeqCst).max(good1.last_dial_ns.load(Ordering::SeqCst));
+    let b_min = bad0.last_dial_ns.load(Ordering::SeqCst).min(bad1.last_dial_ns.load(Ordering::SeqCst));
+    assert!(g_max > 0 && b_min > 0 && g_max <= b_min, "post-restart healthy hosts must run ahead of failing hosts: g_max={g_max}, b_min={b_min}");
+}
+
+/// `pull_top_procs_history` handles empty stores in 1 RTT, small stores in
+/// 1 RTT, and dense (> MAX_SNAPSHOTS) stores losslessly via adaptive halving
+/// (`16h` -> `8h` -> `4h`) + pipelining.
+#[test]
+fn top_procs_probe_empty_small_and_dense_adaptive_windowing() {
+    let td = TmpDir::new("coll-top");
+    let now = T0 + 30 * 86400;
+
+    // 1. Empty store: 1 single `j` probe advances `next.top` across 30 days.
+    let src_empty = Source::start_named(&td.0, "empty", now);
+    src_empty.serve_extras.store(true, Ordering::SeqCst);
+    let mut o_empty = opts(&td.0, &src_empty);
+    o_empty.targets[0].m15_retention = 0;
+    assert!(round(&o_empty, never)[0].is_ok());
+    assert_eq!(src_empty.top_queries.load(Ordering::SeqCst), 1, "empty top_procs must finish in 1 RTT");
+    assert_eq!(state(&o_empty).next_top, now);
+
+    // 2. Small populated store (40 snapshots over 5 days <= 1024): 1 `j` probe merges all.
+    let src_small = Source::start_named(&td.0, "small", now);
+    src_small.serve_extras.store(true, Ordering::SeqCst);
+    let small_snaps: Vec<proto::top_procs::TopSnapshot> = (0..40)
+        .map(|i| proto::top_procs::TopSnapshot::new(now - 5 * 86400 + i * 3600, vec![proto::top_procs::TopProc::new(10 + i as i32, "u", "p").with_cpu(5.0)]))
+        .collect();
+    crate::top_procs::merge_snapshots(&src_small.root.join(crate::top_procs::DIR), &small_snaps).unwrap();
+    let mut o_small = opts_for(&td.0, vec![target("small", &src_small, "", false)], 2);
+    o_small.targets[0].m15_retention = 0;
+    assert!(round(&o_small, never)[0].is_ok());
+    assert_eq!(src_small.top_queries.load(Ordering::SeqCst), 1, "small top_procs must merge in 1 RTT");
+    let got_small = crate::top_procs::query_dir(&o_small.dir.join("small").join(crate::top_procs::DIR), now - 30 * 86400, now).unwrap();
+    assert_eq!(got_small.len(), 40);
+    assert_eq!(State::load(&o_small.dir.join("small")).next_top, now);
+
+    // 3. Dense store (2,600 snapshots at 24s cadence over ~17.3h > MAX_SNAPSHOTS=2048):
+    // probe detects truncation, jumps to snapshots[0].t, halves 16h -> 8h -> 4h,
+    // and pipelines remaining windows with zero snapshot loss.
+    let src_dense = Source::start_named(&td.0, "dense", now);
+    src_dense.serve_extras.store(true, Ordering::SeqCst);
+    let dense_start = now - 20 * 3600;
+    let dense_count = 2600usize;
+    let dense_snaps: Vec<proto::top_procs::TopSnapshot> = (0..dense_count)
+        .map(|i| proto::top_procs::TopSnapshot::new(dense_start + (i as i64) * 24, vec![proto::top_procs::TopProc::new(100, "u", "busy").with_cpu(50.0)]))
+        .collect();
+    crate::top_procs::merge_snapshots(&src_dense.root.join(crate::top_procs::DIR), &dense_snaps).unwrap();
+    let mut o_dense = opts_for(&td.0, vec![target("dense", &src_dense, "", false)], 2);
+    o_dense.targets[0].m15_retention = 0;
+    assert!(round(&o_dense, never)[0].is_ok());
+
+    // Count every distinct timestamp written to disk across the collected TSV files.
+    let top_dir = o_dense.dir.join("dense").join(crate::top_procs::DIR);
+    let mut collected_ts = std::collections::HashSet::new();
+    for (_, fname, _) in crate::top_procs::list_day_files(&top_dir) {
+        let txt = std::fs::read_to_string(top_dir.join(fname)).unwrap();
+        for line in txt.lines() {
+            if let Some(ts) = line.split('\t').next().and_then(|s| s.parse::<i64>().ok()) {
+                collected_ts.insert(ts);
+            }
+        }
+    }
+    assert_eq!(collected_ts.len(), dense_count, "adaptive windowing must preserve 100% of snapshots without downsampling loss");
+    assert!(src_dense.top_queries.load(Ordering::SeqCst) <= 12, "queries={}", src_dense.top_queries.load(Ordering::SeqCst));
+}
+
+/// When the remote host keeps less `1m` history than `15m` history, `1m` pulls
+/// binary-search past `15m`-backed days in ~log2(days) tiny 1-bucket probes
+/// (on cold start, on zero-1m hosts, and after long outages).
+#[test]
+fn one_minute_probe_binary_searches_past_15m_backed_days() {
+    let td = TmpDir::new("coll-1m-bsearch");
+    let now = T0 + 60 * 86400 + 3600;
+    let src = Source::start(&td.0, now);
+    // 60 days of 15m history, only 7 days of 1m retention on the remote host.
+    let mut scratch = crate::codec::Scratch::new();
+    let mut t = T0;
+    while t < now {
+        let cstart = copy::M15.chunk_start(t);
+        let cend = (cstart + copy::M15.chunk_secs as i64).min(now);
+        let first = ((t - cstart) / 900) as usize;
+        let b: Vec<Bucket> = (0..(cend - t) / 900).map(|_| Bucket { n: 900, min: 10, avg: 10, max: 10 }).collect();
+        let pulled = [store::Pulled { name: "cpu", scale: 10, first, b: &b, secs: &[] }];
+        store::merge_pulled(&mut scratch, &src.root, &copy::M15, cstart, &pulled).unwrap();
+        t = cend;
+    }
+    seed(&src.root, now - 7 * 86400, now);
+    src.m1_ret_override.store(7 * 86400, Ordering::SeqCst);
+
+    // 1. Cold start: 60d collector 1m retention vs 7d remote 1m retention.
+    let mut o = opts(&td.0, &src);
+    o.targets[0].m1_retention = 60 * 86400;
+    o.targets[0].m15_retention = 0;
+    o.catchup = 60 * 86400;
+    let q0 = src.queries.load(Ordering::SeqCst);
+    let r = round(&o, never);
+    assert!(r[0].is_ok(), "{r:?}");
+    let q_cold = src.queries.load(Ordering::SeqCst) - q0;
+    // Shared probe (1) + binary search (~8 tiny RPCs) + ~7 actual 1m day chunks << 61.
+    assert!(q_cold <= 22, "expected binary search to skip 53 15m-backed days, got {q_cold} queries");
+    let chunks = store::list_chunks(&o.dir.join("src").join("1m"));
+    assert!(chunks.len() >= 6 && chunks.len() <= 8, "chunks={chunks:?}");
+
+    // 2. Host with NO 1m retention at all: skips straight to done_to in <= 4 queries.
+    let src_no1m = Source::start_named(&td.0, "no1m", now);
+    std::fs::create_dir_all(src_no1m.root.join("15m")).unwrap();
+    for entry in std::fs::read_dir(src.root.join("15m")).unwrap() {
+        let ent = entry.unwrap();
+        std::fs::copy(ent.path(), src_no1m.root.join("15m").join(ent.file_name())).unwrap();
+    }
+    src_no1m.m1_ret_override.store(-1, Ordering::SeqCst);
+    let mut o_no1m = opts_for(&td.0, vec![target("no1m", &src_no1m, "", false)], 2);
+    o_no1m.targets[0].m1_retention = 60 * 86400;
+    o_no1m.targets[0].m15_retention = 0;
+    o_no1m.catchup = 60 * 86400;
+    assert!(round(&o_no1m, never)[0].is_ok());
+    assert!(src_no1m.queries.load(Ordering::SeqCst) <= 4, "zero-1m host should skip in <= 4 queries, got {}", src_no1m.queries.load(Ordering::SeqCst));
+    assert!(store::list_chunks(&o_no1m.dir.join("no1m").join("1m")).is_empty());
+
+    // 3. Warm outage catch-up: cursor 40 days behind jumps past 33 15m-backed days.
+    let _ = std::fs::remove_dir_all(o.dir.join("src").join("1m"));
+    let mut st = state(&o);
+    st.next[0] = now - 40 * 86400;
+    st.save(&o.dir.join("src")).unwrap();
+    let q1 = src.queries.load(Ordering::SeqCst);
+    assert!(round(&o, never)[0].is_ok());
+    let q_warm = src.queries.load(Ordering::SeqCst) - q1;
+    assert!(q_warm <= 22, "warm catch-up should binary-search past 15m days, got {q_warm} queries");
+    assert!(store::list_chunks(&o.dir.join("src").join("1m")).len() >= 6);
+}
+
+/// Multi-batch series chunks (>363 series per 1m day) coalesce into one write
+/// per chunk and pipeline cleanly across chunks with both `pause_ms = 0` and
+/// `pause_ms > 0`.
+#[test]
+fn multi_batch_chunk_coalesces_writes_and_pipelines_catchup() {
+    let td = TmpDir::new("coll-multibatch");
+    let now = T0 + 2 * 86400 + 600;
+    let extra = 400usize;
+    let src = Source::start(&td.0, now);
+    src.extra_series.store(extra as u64, Ordering::SeqCst);
+
+    // Seed 2 days of 1m data for cpu + 400 extra series (401 valid series -> 2 batches/day).
+    let mut all_names: Vec<(String, u32)> = vec![("cpu".into(), 10), ("mem.total".into(), 1)];
+    for i in 0..extra {
+        all_names.push((format!("c.{i}"), 10));
+    }
+    let mut scratch = crate::codec::Scratch::new();
+    for day in 0..2 {
+        let cstart = T0 + day * 86400;
+        let cols: Vec<Vec<Bucket>> = (0..all_names.len())
+            .map(|k| (0..1440).map(|m| Bucket { n: 60, min: (k + m) as i32, avg: (k + m) as i32, max: (k + m) as i32 }).collect())
+            .collect();
+        let pulled: Vec<store::Pulled> =
+            all_names.iter().zip(&cols).map(|((name, scale), b)| store::Pulled { name: name.as_str(), scale: *scale, first: 0, b, secs: &[] }).collect();
+        store::merge_pulled(&mut scratch, &src.root, &copy::M1, cstart, &pulled).unwrap();
+    }
+    // Seed cpu into 15m so the day-level probe sees history starting at T0.
+    let m15_b: Vec<Bucket> = (0..(2 * 86400 / 900)).map(|_| Bucket { n: 900, min: 1, avg: 1, max: 1 }).collect();
+    let m15_p = [store::Pulled { name: "cpu", scale: 10, first: 0, b: &m15_b, secs: &[] }];
+    store::merge_pulled(&mut scratch, &src.root, &copy::M15, copy::M15.chunk_start(T0), &m15_p).unwrap();
+
+    // Verify both `pause_ms = 0` (full pipeline) and `pause_ms = 5` (paced pipeline).
+    for pause_ms in [0u32, 5u32] {
+        let sub_td = TmpDir::new(&format!("coll-mb-p{pause_ms}"));
+        let mut o = opts(&sub_td.0, &src);
+        o.targets[0].m15_retention = 0;
+        o.pause_ms = pause_ms;
+        let r = round(&o, never);
+        let p = r[0].as_ref().unwrap();
+        assert_eq!(p.series, 2 + extra);
+        // 2 full days (2 batches each) + 1 partial day (1 batch) + probe = at least 5 requests.
+        assert!(p.requests >= 5, "{p:?}");
+        let c = copy_of(&o);
+        // Check series spanning batch 0 (cpu, c.360) and batch 1 (c.363, c.399).
+        let check = ["cpu", "c.360", "c.363", "c.399"];
+        let got = c.query(&check, T0, T0 + 2 * 86400, 60, now);
+        let want = src.query(&check, T0, T0 + 2 * 86400, 60);
+        assert_eq!(buckets(&got), buckets(&want), "pause_ms={pause_ms}: multi-batch chunk parity mismatch");
+    }
 }

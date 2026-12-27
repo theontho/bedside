@@ -782,6 +782,26 @@ impl Client {
         if let Err(e) = self.conn.send_req(&b, self.timeout) {
             return Err(SubscribeError::lost(e));
         }
+        self.finish_subscribe()
+    }
+
+    /// Write one or more already-framed requests without waiting for their
+    /// answers (for internal pipelining in bedside itself).
+    #[doc(hidden)]
+    pub fn send_pipelined(&mut self, frames: &[u8]) -> Result<(), ConnError> {
+        self.conn.send_req(frames, self.timeout)
+    }
+
+    /// Wait for the next pipelined answer of type `want`.
+    #[doc(hidden)]
+    pub fn recv_pipelined(&mut self, want: u8) -> Result<Vec<u8>, ConnError> {
+        self.pend.await_answer(&mut self.conn, &[want], self.timeout, None, false).map(|(_, p)| p)
+    }
+
+    /// Complete a subscribe whose `s` frame was already written via
+    /// [`Client::send_pipelined`].
+    #[doc(hidden)]
+    pub fn finish_subscribe(mut self) -> Result<Subscription, SubscribeError> {
         // late answers of requests that timed out are skipped on the way
         let p = match self.pend.await_answer(&mut self.conn, &[], self.timeout, None, true) {
             Ok((_, p)) => p,

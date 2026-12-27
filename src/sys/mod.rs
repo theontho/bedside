@@ -383,6 +383,26 @@ pub fn asleep_ns() -> u64 {
     0
 }
 
+/// Prevent glibc's dynamic `mmap`/`trim` thresholds from climbing to 32–64 MiB
+/// across collector worker thread arenas (which `malloc_trim(0)` does not trim
+/// from non-main arena top chunks, permanently pinning ~150+ MiB idle RSS).
+#[cfg_attr(not(feature = "collector"), allow(dead_code))]
+pub fn tune_collector_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn mallopt(param: libc::c_int, value: libc::c_int) -> libc::c_int;
+        }
+        const M_TRIM_THRESHOLD: libc::c_int = -1;
+        const M_MMAP_THRESHOLD: libc::c_int = -3;
+        // SAFETY: standard glibc mallopt tuning calls (thread-safe inside glibc).
+        unsafe {
+            mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+            mallopt(M_MMAP_THRESHOLD, 512 * 1024);
+        }
+    }
+}
+
 /// Advise the platform allocator to return freed heap pages to the OS after
 /// releasing a large batch of cached buffers.
 #[cfg_attr(not(feature = "storage"), allow(dead_code))]

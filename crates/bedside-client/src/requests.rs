@@ -246,6 +246,27 @@ impl Timed<'_> {
         }
         self.pend.request(self.conn, frame, &[want], self.timeout, self.within).map(|(_, p)| p)
     }
+
+    /// Write one or more already-framed requests without waiting for their
+    /// answers (for internal pipelining in bedside itself).
+    #[doc(hidden)]
+    pub fn send_pipelined(&mut self, frames: &[u8]) -> Result<(), ConnError> {
+        self.conn.send_req(frames, crate::shorter(self.timeout, self.within))
+    }
+
+    /// Wait for the next pipelined answer of type `want`, respecting this
+    /// [`Timed`] view's per-byte timeout and overall `within` deadline.
+    #[doc(hidden)]
+    pub fn recv_pipelined(&mut self, want: u8) -> Result<Vec<u8>, ConnError> {
+        self.pend.await_answer(self.conn, &[want], self.timeout, crate::deadline(self.within), false).map(|(_, p)| p)
+    }
+
+    /// Wait up to `wait` for a non-live answer frame (or EOF) to be buffered,
+    /// without marking any in-flight request stale.
+    #[doc(hidden)]
+    pub fn wait_answer_ready(&mut self, wait: Duration) -> Result<bool, ConnError> {
+        self.pend.wait_answer_ready(self.conn, wait)
+    }
 }
 
 /// The typed requests, written once: on [`Timed`] they are what is written
