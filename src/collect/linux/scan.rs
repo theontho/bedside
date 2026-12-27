@@ -554,9 +554,10 @@ impl Linux {
             }
             const NAMES: [&str; 10] = ["u", "vram", "vramt", "gtt", "gttt", "pw", "", "", "", "t"];
             for (k, n) in NAMES.iter().enumerate() {
-                if !n.is_empty() && !(a.apu && k == 5) {
-                    a.ids[k] = reg.add(&format!("a{i}.{n}"), if k == 5 { 10 } else { 1 });
+                if n.is_empty() || (a.apu && k == 5) {
+                    continue;
                 }
+                a.ids[k] = reg.add(&format!("a{i}.{n}"), if k == 5 { 10 } else { 1 });
             }
             if a.apu {
                 a.ids[5] = reg.add("p.apu", 10);
