@@ -13,6 +13,7 @@ use crate::store::{self, ChunkReader};
 use crate::{elog, sys};
 use std::fmt::Write as _;
 use std::io;
+use std::path::{Path, PathBuf};
 
 /// What `status` finds, before it is formatted.
 struct Status {
@@ -744,54 +745,159 @@ pub fn fsck(cfg: &Config, repair: bool) -> io::Result<usize> {
     Ok(bad)
 }
 
-/// Development: per-series encoded size of one chunk file.
-pub fn chunk_stats(path: &str) -> io::Result<()> {
+struct ChunkSummary {
+    kind: store::Kind,
+    entries: usize,
+    payload_bytes: usize,
+    file_bytes: usize,
+    present: usize,
+}
+
+fn collect_vch_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let ft = entry.file_type()?;
+        let p = entry.path();
+        if ft.is_dir() {
+            collect_vch_files(&p, out)?;
+        } else if ft.is_file() && p.extension().is_some_and(|ext| ext == "vch") {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+fn inspect_chunk(path: &Path, col: &mut Vec<i64>, u: &mut Vec<u64>, mut detail: Option<&mut String>) -> io::Result<ChunkSummary> {
     let data = sys::read_file(path, 256 << 20)?;
     let mut cr = ChunkReader::open(&data)?;
     let slots = cr.slots as usize;
-    let ncols = match cr.kind {
-        store::Kind::Raw => 1,
-        store::Kind::Rollup => store::ROLLUP_COLS,
-    };
-    let mut col = vec![0i64; slots * ncols];
-    let mut u = Vec::new();
-    let mut total = 0;
-    let mut o = String::new();
+    let ncols = if cr.kind == store::Kind::Raw { 1 } else { store::ROLLUP_COLS };
+    col.resize(slots * ncols, 0);
+    let (mut entries, mut payload_bytes, mut present) = (0usize, 0usize, 0usize);
     while let Some(e) = cr.next_entry()? {
-        store::decode_entry(&e, &mut col, slots, &mut u)?;
+        store::decode_entry(&e, col, slots, u)?;
         let first = &col[..slots];
-        let present = first.iter().filter(|&&v| v != MISSING).count();
-        let mut runs = 0;
-        let mut prev = MISSING;
-        for &v in first {
-            if v != prev {
-                runs += 1;
+        let p = first.iter().filter(|&&v| v != MISSING).count();
+        if let Some(o) = detail.as_deref_mut() {
+            let mut runs = 0;
+            let mut prev = MISSING;
+            for &v in first {
+                if v != prev {
+                    runs += 1;
+                }
+                prev = v;
             }
-            prev = v;
+            // mode byte of the first column, after its presence runs (FORMAT.md)
+            let mut r = codec::Reader::new(e.body);
+            let mode = (|| {
+                for _ in 0..r.varint()? {
+                    r.varint()?;
+                }
+                r.byte()
+            })()
+            .unwrap_or(0);
+            let _ = writeln!(
+                o,
+                "{:<20} {:>6} B  {:>5} present  {:>5} changes  {:.2} bits/value  mode {mode}",
+                e.name,
+                e.body.len(),
+                p,
+                runs,
+                (e.body.len() * 8) as f64 / p.max(1) as f64
+            );
         }
-        // mode byte of the first column, after its presence runs (see
-        // "Column encoding" in FORMAT.md)
-        let mut r = codec::Reader::new(e.body);
-        let mode = (|| {
-            for _ in 0..r.varint()? {
-                r.varint()?;
-            }
-            r.byte()
-        })()
-        .unwrap_or(0);
-        let _ = writeln!(
-            o,
-            "{:<20} {:>6} B  {:>5} present  {:>5} changes  {:.2} bits/value  mode {mode}",
-            e.name,
-            e.body.len(),
-            present,
-            runs,
-            (e.body.len() * 8) as f64 / present.max(1) as f64
-        );
-        total += e.body.len();
+        present += p;
+        payload_bytes += e.body.len();
+        entries += 1;
     }
-    let _ = writeln!(o, "total {total} B of {} (header+names {})", data.len(), data.len() - total);
-    print(&o)
+    if cr.seen != cr.nseries {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("ends after {} of its {} series", cr.seen, cr.nseries)));
+    }
+    if let Some(o) = detail {
+        let _ = writeln!(o, "total {payload_bytes} B of {} (header+names {})", data.len(), data.len().saturating_sub(payload_bytes));
+    }
+    Ok(ChunkSummary { kind: cr.kind, entries, payload_bytes, file_bytes: data.len(), present })
+}
+
+fn chunk_stats_report(paths: &[&Path]) -> io::Result<(String, usize)> {
+    let mut files = Vec::new();
+    let mut path_errors: Vec<(PathBuf, io::Error)> = Vec::new();
+    for &p in paths {
+        match std::fs::metadata(p) {
+            Ok(m) if m.is_dir() => {
+                if let Err(e) = collect_vch_files(p, &mut files) {
+                    path_errors.push((p.to_path_buf(), e));
+                }
+            }
+            Ok(_) => files.push(p.to_path_buf()),
+            Err(e) => path_errors.push((p.to_path_buf(), e)),
+        }
+    }
+    if paths.len() == 1 && files.is_empty() && path_errors.len() == 1 {
+        return Err(path_errors.remove(0).1);
+    }
+    let (mut col, mut u) = (Vec::new(), Vec::new());
+    let mut o = String::new();
+    if files.len() == 1 && path_errors.is_empty() {
+        inspect_chunk(&files[0], &mut col, &mut u, Some(&mut o))?;
+        return Ok((o, 0));
+    }
+    let mut errors = path_errors.len();
+    for (p, e) in &path_errors {
+        let _ = writeln!(o, "ERROR   {}: {e}", p.display());
+    }
+    let (mut ok_files, mut total_entries, mut total_payload, mut total_bytes, mut total_present) = (0, 0, 0, 0, 0);
+    for f in &files {
+        match inspect_chunk(f, &mut col, &mut u, None) {
+            Ok(s) => {
+                let kind = if s.kind == store::Kind::Raw { "raw" } else { "rollup" };
+                let bits = (s.payload_bytes * 8) as f64 / s.present.max(1) as f64;
+                let _ = writeln!(
+                    o,
+                    "{kind:<6} {:>5} entries {:>9} B of {:>9} B (header+names {:>7} B)  {:>5.2} bits/value  {}",
+                    s.entries,
+                    s.payload_bytes,
+                    s.file_bytes,
+                    s.file_bytes.saturating_sub(s.payload_bytes),
+                    bits,
+                    f.display()
+                );
+                ok_files += 1;
+                total_entries += s.entries;
+                total_payload += s.payload_bytes;
+                total_bytes += s.file_bytes;
+                total_present += s.present;
+            }
+            Err(e) => {
+                errors += 1;
+                let _ = writeln!(o, "ERROR   {}: {e}", f.display());
+            }
+        }
+    }
+    let total_files = ok_files + errors;
+    let file_word = if total_files == 1 { "file" } else { "files" };
+    let err_word = if errors == 1 { "error" } else { "errors" };
+    let bits = if total_present == 0 { 0.0 } else { (total_payload * 8) as f64 / total_present as f64 };
+    let _ = writeln!(
+        o,
+        "total {total_files} {file_word} ({ok_files} ok, {errors} {err_word}), {total_entries} entries, {total_payload} B of {total_bytes} B (header+names {}), {bits:.2} bits/value",
+        total_bytes.saturating_sub(total_payload)
+    );
+    Ok((o, errors))
+}
+
+/// Development: per-series encoded size of one chunk file, or summary across
+/// multiple chunk files / directories.
+pub fn chunk_stats(paths: &[String]) -> io::Result<()> {
+    let refs: Vec<&Path> = paths.iter().map(Path::new).collect();
+    let (o, errors) = chunk_stats_report(&refs)?;
+    print(&o)?;
+    if errors > 0 {
+        let err_word = if errors == 1 { "error" } else { "errors" };
+        return Err(io::Error::other(format!("chunk-stats: {errors} {err_word}")));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -808,10 +914,27 @@ fn arg_num(args: &Args, name: &str, default: u64) -> u64 {
     args.opt(name).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-/// Development: per-sample collection cost (`bench-sample [-n N] [--sleep-ms MS]`).
-pub fn bench_sample(args: &Args) -> io::Result<()> {
+fn bench_sample_params(args: &Args) -> (u64, u64) {
     let n = arg_num(args, "-n", 20).max(1);
-    let pause = arg_num(args, "--sleep-ms", 100);
+    let pause = if args.flag("--burst") { 0 } else { arg_num(args, "--sleep-ms", 100) };
+    (n, pause)
+}
+
+fn bench_sleep_hint(n: u64, sleep_ms: u64) -> Option<String> {
+    let total_ms = n.saturating_mul(sleep_ms);
+    if total_ms < 5_000 {
+        return None;
+    }
+    let secs = total_ms.saturating_add(500) / 1000;
+    Some(format!("note: sleeping ~{secs}s between samples; pass --burst (--sleep-ms 0) for hot-loop CPU profiling"))
+}
+
+/// Development: per-sample collection cost (`bench-sample [-n N] [--sleep-ms MS | --burst]`).
+pub fn bench_sample(args: &Args) -> io::Result<()> {
+    let (n, pause) = bench_sample_params(args);
+    if let Some(hint) = bench_sleep_hint(n, pause) {
+        eprintln!("{hint}");
+    }
     let mut reg = Registry::new();
     let mut col = Collector::new(&mut reg)?;
     let mut s = Sample::new();
@@ -1048,6 +1171,99 @@ mod tests {
         w.add_series(&mut s, "cpu", 10, &[&c, &v, &v, &v, &c]).unwrap();
         let p = dir.0.join("rollup.vch");
         std::fs::write(&p, w.finish()).unwrap();
-        chunk_stats(p.to_str().unwrap()).unwrap();
+        chunk_stats(&[p.to_str().unwrap().to_string()]).unwrap();
+    }
+
+    #[test]
+    fn bench_sample_burst_and_sleep_hint() {
+        let parse = |s: &str| crate::parse_args(&s.split_whitespace().map(str::to_string).collect::<Vec<_>>()).unwrap();
+        assert_eq!(bench_sample_params(&parse("bench-sample")), (20, 100));
+        assert_eq!(bench_sample_params(&parse("bench-sample -n 50 --burst")), (50, 0));
+        assert_eq!(bench_sample_params(&parse("bench-sample -n 50 --sleep-ms 0")), (50, 0));
+        assert_eq!(bench_sample_params(&parse("bench-sample -n 10 --sleep-ms 500")), (10, 500));
+
+        assert_eq!(bench_sleep_hint(20, 100), None);
+        assert_eq!(bench_sleep_hint(49, 100), None);
+        assert_eq!(bench_sleep_hint(50, 0), None);
+        let h = bench_sleep_hint(50, 100).unwrap();
+        assert!(h.contains("~5s") && h.contains("--burst") && h.contains("--sleep-ms 0"), "{h}");
+        let h2 = bench_sleep_hint(1000, 100).unwrap();
+        assert!(h2.contains("~100s"), "{h2}");
+    }
+
+    #[test]
+    fn chunk_stats_single_multi_directory_and_corrupt() {
+        let dir = store::TmpDir::new("cstats-batch");
+        let raw_dir = dir.0.join("raw");
+        let m1_dir = dir.0.join("1m");
+        std::fs::create_dir_all(&raw_dir).unwrap();
+        std::fs::create_dir_all(&m1_dir).unwrap();
+
+        let mut s = codec::Scratch::new();
+        let mut wr1 = store::ChunkWriter::new(store::Kind::Raw, 1_700_000_000, 1, 4);
+        wr1.add_series(&mut s, "cpu", 10, &[&[10, 20, 30, 40]]).unwrap();
+        wr1.add_series(&mut s, "mem", 10, &[&[50, 50, 50, 50]]).unwrap();
+        let p_raw1 = raw_dir.join("1700000000.vch");
+        std::fs::write(&p_raw1, wr1.finish()).unwrap();
+
+        let mut wr2 = store::ChunkWriter::new(store::Kind::Raw, 1_700_003_600, 1, 4);
+        wr2.add_series(&mut s, "cpu", 10, &[&[15, 25, 35, 45]]).unwrap();
+        let p_raw2 = raw_dir.join("1700003600.vch");
+        std::fs::write(&p_raw2, wr2.finish()).unwrap();
+
+        let mut wm1 = store::ChunkWriter::new(store::Kind::Rollup, 1_700_000_000, 60, 4);
+        let c = [60i64, 60, MISSING, 60];
+        let v = [100i64, 200, MISSING, 150];
+        wm1.add_series(&mut s, "cpu", 10, &[&c, &v, &v, &v, &c]).unwrap();
+        let p_m1 = m1_dir.join("1700000000.vch");
+        std::fs::write(&p_m1, wm1.finish()).unwrap();
+
+        // Non-.vch files in data dir are ignored when scanning directories.
+        std::fs::write(dir.0.join("wal"), b"not-a-chunk").unwrap();
+        std::fs::write(raw_dir.join("1699996400.vch.bad"), b"moved-aside").unwrap();
+
+        // Single-file output stays 100% backwards-compatible.
+        let (single, errs) = chunk_stats_report(&[p_raw1.as_path()]).unwrap();
+        assert_eq!(errs, 0);
+        assert!(
+            single.contains("cpu") && single.contains("mem") && single.contains("present") && single.contains("changes") && single.contains("mode "),
+            "{single}"
+        );
+        assert!(single.lines().last().unwrap().starts_with("total "), "{single}");
+
+        // Multiple explicit files produce per-file summary + aggregate totals.
+        let (multi, errs) = chunk_stats_report(&[p_raw1.as_path(), p_m1.as_path()]).unwrap();
+        assert_eq!(errs, 0);
+        assert!(multi.contains("raw") && multi.contains("rollup"), "{multi}");
+        let last = multi.lines().last().unwrap();
+        assert!(last.starts_with("total 2 files (2 ok, 0 errors), 3 entries,"), "{multi}");
+
+        // Recursive directory scan over data dir finds raw/ and 1m/ sorted by path and ignores wal / .vch.bad.
+        let (dir_out, errs) = chunk_stats_report(&[dir.0.as_path()]).unwrap();
+        assert_eq!(errs, 0);
+        let dir_lines: Vec<&str> = dir_out.lines().collect();
+        assert_eq!(dir_lines.len(), 4, "{dir_out}");
+        assert!(dir_lines[0].contains("1m") && dir_lines[1].contains("1700000000.vch") && dir_lines[2].contains("1700003600.vch"), "{dir_out}");
+        assert!(dir_lines[3].starts_with("total 3 files (3 ok, 0 errors), 4 entries,"), "{dir_out}");
+
+        // Empty directory reports 0 files cleanly.
+        let empty = store::TmpDir::new("cstats-empty");
+        std::fs::create_dir_all(&empty.0).unwrap();
+        let (empty_out, errs) = chunk_stats_report(&[empty.0.as_path()]).unwrap();
+        assert_eq!(errs, 0);
+        assert!(empty_out.starts_with("total 0 files (0 ok, 0 errors), 0 entries,"), "{empty_out}");
+
+        // Corrupt chunk inside directory is reported, remaining files still inspected, and chunk_stats fails.
+        let p_bad = raw_dir.join("1700007200.vch");
+        std::fs::write(&p_bad, b"corrupt-chunk-bytes").unwrap();
+        let (bad_out, errs) = chunk_stats_report(&[dir.0.as_path()]).unwrap();
+        assert_eq!(errs, 1);
+        assert!(bad_out.contains("ERROR") && bad_out.contains("1700007200.vch"), "{bad_out}");
+        assert!(bad_out.lines().last().unwrap().starts_with("total 4 files (3 ok, 1 error), 4 entries,"), "{bad_out}");
+        assert!(chunk_stats(&[dir.0.to_str().unwrap().to_string()]).is_err());
+
+        // Single missing path returns an error directly.
+        let missing = dir.0.join("missing.vch");
+        assert!(chunk_stats_report(&[missing.as_path()]).is_err());
     }
 }
