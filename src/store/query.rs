@@ -50,7 +50,13 @@ pub struct QueryScratch {
     pub(super) u: Vec<u64>,
     pub(super) file_buf: Vec<u8>,
     pub(super) path_buf: PathBuf,
-    pub(super) matches: Vec<(usize, usize)>,
+    pub(super) matches: Vec<(usize, usize, u32)>,
+    pub(super) raw_entries: Vec<RawEntry>,
+    pub(super) chunk_sids: Vec<u32>,
+    pub(super) req_sids: Vec<(usize, Option<u32>)>,
+    pub(super) req_hits: Vec<(usize, u32)>,
+    pub(super) missing_map: std::collections::HashMap<u32, usize, sys::FastBuildHasher>,
+    pub(super) occ: Vec<u32>,
 }
 
 impl QueryScratch {
@@ -61,12 +67,37 @@ impl QueryScratch {
         self.file_buf = Vec::new();
         self.path_buf = PathBuf::new();
         self.matches = Vec::new();
+        self.raw_entries = Vec::new();
+        self.chunk_sids = Vec::new();
+        self.req_sids = Vec::new();
+        self.req_hits = Vec::new();
+        self.missing_map = Default::default();
+        self.occ = Vec::new();
     }
 }
 
+struct ActiveEntry {
+    si: usize,
+    scale: u32,
+    vals: Decoded,
+}
+
+/// Single currently-active chunk held by `FileQuerySession::fill` across
+/// consecutive ascending time slices that land inside the same chunk file.
+struct ActiveChunk {
+    chunk_s: i64,
+    kind: Kind,
+    start: i64,
+    interval: u32,
+    slots: usize,
+    nseries: usize,
+    entries: Vec<ActiveEntry>,
+}
+
 /// Reusable session for ascending time-sliced local file queries: lists the tier's
-/// chunks once, reuses decode/file buffers across slices, and advances a cursor
-/// monotonically so each chunk file is opened and CRC-verified once.
+/// chunks once, reuses decode/file buffers across slices, holds the currently
+/// active chunk decoded in memory across slices that overlap it, and advances a
+/// cursor monotonically so each chunk file is opened and CRC-verified once.
 pub struct FileQuerySession<'a> {
     pub(super) dir: PathBuf,
     pub(super) tier: Tier,
@@ -77,6 +108,9 @@ pub struct FileQuerySession<'a> {
     pub(super) scratch: QueryScratch,
     /// starts of the hours not read from the files, ascending
     pub(super) without: Vec<i64>,
+    active: Option<ActiveChunk>,
+    #[cfg(test)]
+    pub(super) chunk_opens: u64,
 }
 
 impl<'a> FileQuerySession<'a> {
@@ -91,7 +125,19 @@ impl<'a> FileQuerySession<'a> {
         if scratch.path_buf.capacity() < path_cap {
             scratch.path_buf = PathBuf::with_capacity(path_cap);
         }
-        FileQuerySession { dir, tier, chunks: None, cursor: 0, names, name_idx: None, scratch, without: Vec::new() }
+        FileQuerySession {
+            dir,
+            tier,
+            chunks: None,
+            cursor: 0,
+            names,
+            name_idx: None,
+            scratch,
+            without: Vec::new(),
+            active: None,
+            #[cfg(test)]
+            chunk_opens: 0,
+        }
     }
 
     fn ensure_name_idx(&mut self) {
@@ -166,13 +212,37 @@ impl<'a> FileQuerySession<'a> {
         let chunk_secs = self.tier.chunk_secs as i64;
         // Advance cursor past chunks that end at or before res.start (ascending queries).
         self.cursor += chunks[self.cursor..].partition_point(|&s| s.saturating_add(chunk_secs) <= res.start);
-        for &s in &chunks[self.cursor..] {
-            if s >= end {
-                break;
+        if self.active.as_ref().is_some_and(|ac| ac.chunk_s.saturating_add(chunk_secs) <= res.start) {
+            self.active = None;
+        }
+        match cache {
+            Some(c) => {
+                self.ensure_name_idx();
+                let dir_id = c.dir_id(&self.dir);
+                let now_ns = sys::mono_ns();
+                // Resolve canonical requested series -> interned IDs once for
+                // all chunks visited by this fill (not repeated per chunk).
+                let all_unique = self.name_idx.as_ref().is_some_and(|m| m.len() == res.series.len());
+                self.scratch.req_sids.clear();
+                for si in 0..res.series.len() {
+                    if all_unique || self.is_first_series(res, si) {
+                        self.scratch.req_sids.push((si, c.names.get(&res.series[si].name)));
+                    }
+                }
+                for &s in &chunks[self.cursor..] {
+                    if s >= end {
+                        break;
+                    }
+                    self.fill_chunk_cached(dir_id, s, now_ns, res, c);
+                }
             }
-            match cache.as_deref_mut() {
-                Some(c) => self.fill_chunk_cached(s, res, c),
-                None => self.fill_chunk(s, res),
+            None => {
+                for &s in &chunks[self.cursor..] {
+                    if s >= end {
+                        break;
+                    }
+                    self.fill_chunk(s, res);
+                }
             }
         }
     }
@@ -185,13 +255,88 @@ impl<'a> FileQuerySession<'a> {
         }
     }
 
+    /// Whether `si` is the canonical (first) occurrence of `res.series[si].name`.
+    fn is_first_series(&self, res: &QueryResult, si: usize) -> bool {
+        let name = res.series[si].name.as_str();
+        match &self.name_idx {
+            Some(m) => m.get(name) == Some(&si),
+            None => !res.series[..si].iter().any(|r| r.name == name),
+        }
+    }
+
     pub(super) fn fill_chunk(&mut self, s: i64, res: &mut QueryResult) {
+        if let Some(ac) = self.active.as_ref().filter(|ac| ac.chunk_s == s && ac.nseries == res.series.len()) {
+            if !sys::sane_time(ac.start) {
+                return;
+            }
+            let ws = self.windows(ac.start, ac.interval, ac.slots, res);
+            if ws.is_empty() {
+                return;
+            }
+            for e in &ac.entries {
+                fold_decoded(ac.kind, &ws, &e.vals, ac.slots, &mut res.series[e.si], e.scale);
+            }
+            return;
+        }
+        // Moving to a new chunk: release the previous active chunk before loading the next.
+        self.active = None;
+        #[cfg(test)]
+        {
+            self.chunk_opens += 1;
+        }
         let mut buf = std::mem::take(&mut self.scratch.file_buf);
         chunk_path_into(&self.dir, s, &mut self.scratch.path_buf);
+        let may_revisit = res.end() < s.saturating_add(self.tier.chunk_secs as i64);
         if read_chunk_path_into(&self.scratch.path_buf, &mut buf).is_ok() {
-            self.fold_chunk(&buf, res);
+            if may_revisit {
+                self.fold_and_activate_chunk(s, &buf, res);
+            } else {
+                self.fold_chunk(&buf, res);
+            }
+        } else if may_revisit {
+            self.active =
+                Some(ActiveChunk { chunk_s: s, kind: Kind::Raw, start: i64::MIN, interval: 1, slots: 0, nseries: res.series.len(), entries: Vec::new() });
         }
         self.scratch.file_buf = buf;
+    }
+
+    /// Decode requested entries of chunk `s` into `self.active` and fold them
+    /// into `res`, so subsequent ascending slices overlapping `s` reuse the
+    /// decoded columns with zero open/read/CRC/decode work.
+    fn fold_and_activate_chunk(&mut self, chunk_s: i64, data: &[u8], res: &mut QueryResult) {
+        let Ok(mut cr) = ChunkReader::open(data) else {
+            self.active =
+                Some(ActiveChunk { chunk_s, kind: Kind::Raw, start: i64::MIN, interval: 1, slots: 0, nseries: res.series.len(), entries: Vec::new() });
+            return;
+        };
+        if !sys::sane_time(cr.start) {
+            self.active = Some(ActiveChunk {
+                chunk_s,
+                kind: cr.kind,
+                start: cr.start,
+                interval: cr.interval,
+                slots: cr.slots as usize,
+                nseries: res.series.len(),
+                entries: Vec::new(),
+            });
+            return;
+        }
+        let slots = cr.slots as usize;
+        let ws = self.windows(cr.start, cr.interval, slots, res);
+        let mut entries = Vec::with_capacity(res.series.len().min(cr.nseries as usize));
+        while let Ok(Some(e)) = cr.next_entry() {
+            let Some(si) = self.series_index(res, &e.name) else { continue };
+            let n = slots * e.ncols;
+            self.scratch.cols.resize(n, 0);
+            if decode_entry(&e, &mut self.scratch.cols, slots, &mut self.scratch.u).is_err() {
+                continue;
+            }
+            if !ws.is_empty() {
+                fold_entry(cr.kind, &ws, &self.scratch.cols[..n], slots, &mut res.series[si], e.scale);
+            }
+            entries.push(ActiveEntry { si, scale: e.scale, vals: Decoded::from_i64(&self.scratch.cols[..n]) });
+        }
+        self.active = Some(ActiveChunk { chunk_s, kind: cr.kind, start: cr.start, interval: cr.interval, slots, nseries: res.series.len(), entries });
     }
 
     /// Add the chunk file `data` to `res` (nothing when it does not read).
@@ -218,87 +363,358 @@ impl<'a> FileQuerySession<'a> {
         }
     }
 
-    pub(super) fn fill_chunk_cached(&mut self, s: i64, res: &mut QueryResult, cache: &mut ChunkCache) {
-        chunk_path_into(&self.dir, s, &mut self.scratch.path_buf);
-        // a chunk that does not fit (the chunks this query read already
-        // fill the cache) is read for this query alone
-        let mut alone = None;
-        if !cache.lookup(&self.scratch.path_buf) {
-            let Some(c) = CachedChunk::load(&self.scratch.path_buf) else { return };
-            if cache.make_room(c.bytes) {
-                cache.insert(self.scratch.path_buf.clone(), c);
-            } else {
-                alone = Some(c);
+    pub(super) fn fill_chunk_cached(&mut self, dir_id: u32, s: i64, now_ns: u64, res: &mut QueryResult, cache: &mut ChunkCache) {
+        let key: ChunkKey = (dir_id, s);
+        let trust = cache.trust_generation();
+
+        // When `generation` is absent, verify the cached chunk's file stamp before using it.
+        if cache.chunks.contains_key(&key) && !trust {
+            #[cfg(test)]
+            {
+                cache.chunk_stats += 1;
+            }
+            chunk_path_into(&self.dir, s, &mut self.scratch.path_buf);
+            if FileStamp::stat(&self.scratch.path_buf) != Some(cache.chunks[&key].stamp) {
+                cache.remove_chunk(key);
+                cache.name_catalog.remove(&key);
             }
         }
-        let mut cache_decoded = alone.is_none();
-        let c = alone.as_ref().unwrap_or_else(|| cache.map.get(&self.scratch.path_buf).expect("looked up or inserted above"));
-        if !sys::sane_time(c.start) {
-            return;
-        }
-        let (kind, slots) = (c.kind, c.slots as usize);
-        let ws = self.windows(c.start, c.interval, slots, res);
-        if ws.is_empty() {
-            return;
-        }
-        // the entries this query reads, in file order
-        self.ensure_name_idx();
-        self.scratch.matches.clear();
-        for (ei, e) in c.entries.iter().enumerate() {
-            let Some(si) = self.series_index(res, &e.name) else { continue };
-            self.scratch.matches.push((ei, si));
-        }
-        // Fold them in file order, decoding those no query read before. Of a
-        // cached chunk the decoded values are kept, as compact i32 (or i64)
-        // columns, whenever their exact size fits in the cache cap.
-        let mut at = 0;
-        while at < self.scratch.matches.len() {
-            let c = alone.as_mut().unwrap_or_else(|| cache.map.get_mut(&self.scratch.path_buf).expect("make_room keeps the chunks of this query"));
-            let mut decoded = None;
-            while decoded.is_none() && at < self.scratch.matches.len() {
-                let (ei, si) = self.scratch.matches[at];
-                at += 1;
-                let e = &mut c.entries[ei];
-                let sr = &mut res.series[si];
-                match &e.vals {
-                    Decoded::I32(v) => fold_entry(kind, &ws, v, slots, sr, e.scale),
-                    Decoded::I64(v) => fold_entry(kind, &ws, v, slots, sr, e.scale),
-                    Decoded::Bad => {}
-                    Decoded::Not => {
-                        let entry = Entry { name: std::borrow::Cow::Borrowed(""), scale: e.scale, ncols: e.ncols, body: &c.data[e.body.0..e.body.1] };
-                        let n = slots * e.ncols;
-                        self.scratch.cols.resize(n, 0);
-                        if decode_entry(&entry, &mut self.scratch.cols, slots, &mut self.scratch.u).is_err() {
-                            e.vals = Decoded::Bad;
-                            continue;
-                        }
-                        fold_entry(kind, &ws, &self.scratch.cols[..n], slots, sr, e.scale);
-                        if cache_decoded {
-                            decoded = Some((ei, n));
+        // Fast path: check whether every requested series for this chunk is
+        // already cached (decoded) or known absent via its `NameList`.
+        self.scratch.req_hits.clear();
+        self.scratch.missing_map.clear();
+        let mut have_meta = false;
+        if let Some(c) = cache.chunks.get_mut(&key) {
+            have_meta = true;
+            // When every series present in this chunk is already decoded in
+            // `c.series`, no requested series can possibly be missing: fold in
+            // a single pass with one lookup per series.
+            if c.series.len() == c.names.sorted.len() {
+                cache.hits += 1;
+                let tick = cache.tick;
+                c.used = tick;
+                c.last_used_ns = now_ns;
+                let (kind, start, interval, slots) = (c.kind, c.start, c.interval, c.slots as usize);
+                if !sys::sane_time(start) {
+                    return;
+                }
+                let ws = self.windows(start, interval, slots, res);
+                if ws.is_empty() {
+                    return;
+                }
+                for &(si, opt_sid) in &self.scratch.req_sids {
+                    let Some(sid) = opt_sid else { continue };
+                    if let Some(cs) = c.series.get_mut(&sid) {
+                        cs.used = tick;
+                        cs.last_used_ns = now_ns;
+                        for d in cs.vals.slice() {
+                            fold_decoded(kind, &ws, &d.vals, slots, &mut res.series[si], d.scale);
                         }
                     }
                 }
+                return;
             }
-            let Some((ei, n)) = decoded else { continue };
-            let compact = fits_i32(&self.scratch.cols[..n]);
-            let added = n * if compact { std::mem::size_of::<i32>() } else { std::mem::size_of::<i64>() };
-            if cache.make_room(added) {
-                let vals = if compact {
-                    Decoded::I32(self.scratch.cols[..n].iter().map(|&v| if v == MISSING { NONE32 } else { v as i32 }).collect())
-                } else {
-                    Decoded::I64(self.scratch.cols[..n].to_vec().into_boxed_slice())
-                };
-                debug_assert_eq!(vals.bytes(), added);
-                let c = cache.map.get_mut(&self.scratch.path_buf).expect("make_room keeps the chunks of this query");
-                c.entries[ei].vals = vals;
-                c.bytes += added;
-                cache.bytes += added;
-            } else if compact {
-                // Every entry currently in the cache was touched during this query,
-                // so no subsequent same-size decoded series in this chunk can fit either.
-                cache_decoded = false;
+            for &(si, opt_sid) in &self.scratch.req_sids {
+                let Some(sid) = opt_sid else { continue };
+                if c.series.contains_key(&sid) {
+                    self.scratch.req_hits.push((si, sid));
+                } else if c.names.contains(sid) {
+                    self.scratch.missing_map.insert(sid, si);
+                }
+            }
+            if self.scratch.missing_map.is_empty() {
+                cache.hits += 1;
+                let tick = cache.tick;
+                c.used = tick;
+                c.last_used_ns = now_ns;
+                let (kind, start, interval, slots) = (c.kind, c.start, c.interval, c.slots as usize);
+                if !sys::sane_time(start) {
+                    return;
+                }
+                let ws = self.windows(start, interval, slots, res);
+                if ws.is_empty() {
+                    return;
+                }
+                for &(si, sid) in &self.scratch.req_hits {
+                    if let Some(cs) = c.series.get_mut(&sid) {
+                        cs.used = tick;
+                        cs.last_used_ns = now_ns;
+                        for d in cs.vals.slice() {
+                            fold_decoded(kind, &ws, &d.vals, slots, &mut res.series[si], d.scale);
+                        }
+                    }
+                }
+                return;
             }
         }
+
+        // Second path: if the 1-chunk overflow raw buffer holds this exact chunk,
+        // serve missing series from it with zero open/read/CRC32.
+        if cache.last_raw.as_ref().is_some_and(|r| r.key == key) {
+            let valid = if trust || have_meta {
+                true
+            } else {
+                #[cfg(test)]
+                {
+                    cache.chunk_stats += 1;
+                }
+                chunk_path_into(&self.dir, s, &mut self.scratch.path_buf);
+                FileStamp::stat(&self.scratch.path_buf) == cache.last_raw.as_ref().map(|r| r.stamp)
+            };
+            if valid {
+                cache.hits += 1;
+                let tick = cache.tick;
+                let mut raw = cache.last_raw.take().expect("checked");
+                raw.used = tick;
+                raw.last_used_ns = now_ns;
+                if let Some(c) = cache.chunks.get_mut(&key) {
+                    c.used = tick;
+                    c.last_used_ns = now_ns;
+                }
+                if sys::sane_time(raw.start) {
+                    let slots = raw.slots as usize;
+                    let ws = self.windows(raw.start, raw.interval, slots, res);
+                    if !ws.is_empty() {
+                        if !have_meta {
+                            for &(si, opt_sid) in &self.scratch.req_sids {
+                                if let Some(sid) = opt_sid {
+                                    self.scratch.missing_map.insert(sid, si);
+                                }
+                            }
+                        } else if let Some(c) = cache.chunks.get_mut(&key) {
+                            for &(si, sid) in &self.scratch.req_hits {
+                                if let Some(cs) = c.series.get_mut(&sid) {
+                                    cs.used = tick;
+                                    cs.last_used_ns = now_ns;
+                                    for d in cs.vals.slice() {
+                                        fold_decoded(raw.kind, &ws, &d.vals, slots, &mut res.series[si], d.scale);
+                                    }
+                                }
+                            }
+                        }
+                        self.scratch.matches.clear();
+                        for (ei, re) in raw.entries.iter().enumerate() {
+                            if let Some(&si) = self.scratch.missing_map.get(&re.sid) {
+                                self.scratch.matches.push((ei, si, re.sid));
+                            }
+                        }
+                        let _ = self.decode_and_cache_matches(key, raw.kind, slots, &ws, &raw.data, &raw.entries, have_meta, now_ns, res, cache);
+                    }
+                }
+                cache.last_raw = Some(raw);
+                return;
+            }
+            let old = cache.last_raw.take().expect("checked");
+            cache.bytes -= old.bytes;
+        }
+
+        // Cache miss: read and CRC32-verify the chunk file once into reusable scratch.
+        cache.misses += 1;
+        chunk_path_into(&self.dir, s, &mut self.scratch.path_buf);
+        let mut buf = std::mem::take(&mut self.scratch.file_buf);
+        let Ok(file_stamp) = read_chunk_path_stamped(&self.scratch.path_buf, &mut buf) else {
+            self.scratch.file_buf = buf;
+            return;
+        };
+
+        // Fast bypass when the current query has already filled `cap` and this
+        // chunk isn't tracked in the cache: stream-fold directly without
+        // interning every entry name or touching cache structures.
+        if !have_meta && !cache.can_fit_any(CHUNK_META_OVERHEAD) {
+            self.fold_chunk(&buf, res);
+            self.scratch.file_buf = buf;
+            return;
+        }
+
+        let Ok(mut cr) = ChunkReader::open(&buf) else {
+            self.scratch.file_buf = buf;
+            return;
+        };
+        let (kind, start, interval, slots_u32) = (cr.kind, cr.start, cr.interval, cr.slots);
+
+        // If a writer rewrote this chunk on disk before bumping `generation`,
+        // drop its stale cached entries so we never mix two versions.
+        if cache.chunks.get(&key).is_some_and(|c| c.stamp != file_stamp) {
+            cache.remove_chunk(key);
+            cache.name_catalog.remove(&key);
+        }
+
+        let base = buf.as_ptr() as usize;
+        let mut raw_entries = std::mem::take(&mut self.scratch.raw_entries);
+        raw_entries.clear();
+        self.scratch.chunk_sids.clear();
+        let prev_names_len = cache.names.len();
+        while let Ok(Some(e)) = cr.next_entry() {
+            let sid = cache.names.intern(&e.name);
+            let at = e.body.as_ptr() as usize - base;
+            self.scratch.chunk_sids.push(sid);
+            raw_entries.push(RawEntry { sid, scale: e.scale, ncols: e.ncols, body: (at, at + e.body.len()) });
+        }
+        if cache.names.len() != prev_names_len {
+            for (si, opt_sid) in &mut self.scratch.req_sids {
+                if opt_sid.is_none() {
+                    *opt_sid = cache.names.get(&res.series[*si].name);
+                }
+            }
+        }
+        let name_list = cache.intern_name_list(&self.scratch.chunk_sids);
+        cache.name_catalog.insert(key, ChunkNames { stamp: file_stamp, list: std::sync::Arc::clone(&name_list) });
+
+        let can_cache_chunk = cache.ensure_chunk_meta(key, file_stamp, kind, start, interval, slots_u32, name_list, now_ns);
+        if !sys::sane_time(start) {
+            self.scratch.raw_entries = raw_entries;
+            self.scratch.file_buf = buf;
+            return;
+        }
+        let slots = slots_u32 as usize;
+        let ws = self.windows(start, interval, slots, res);
+        if ws.is_empty() {
+            self.scratch.raw_entries = raw_entries;
+            self.scratch.file_buf = buf;
+            return;
+        }
+
+        // Fold any already-cached requested series (same stamp) and collect the missing ones.
+        self.scratch.req_hits.clear();
+        self.scratch.missing_map.clear();
+        for &(si, opt_sid) in &self.scratch.req_sids {
+            let Some(sid) = opt_sid else { continue };
+            if cache.chunks.get(&key).is_some_and(|c| c.series.contains_key(&sid)) {
+                self.scratch.req_hits.push((si, sid));
+            } else {
+                self.scratch.missing_map.insert(sid, si);
+            }
+        }
+        if !self.scratch.req_hits.is_empty()
+            && let Some(c) = cache.chunks.get_mut(&key)
+        {
+            let tick = cache.tick;
+            for &(si, sid) in &self.scratch.req_hits {
+                if let Some(cs) = c.series.get_mut(&sid) {
+                    cs.used = tick;
+                    cs.last_used_ns = now_ns;
+                    for d in cs.vals.slice() {
+                        fold_decoded(kind, &ws, &d.vals, slots, &mut res.series[si], d.scale);
+                    }
+                }
+            }
+        }
+
+        self.scratch.matches.clear();
+        for (ei, re) in raw_entries.iter().enumerate() {
+            if let Some(&si) = self.scratch.missing_map.get(&re.sid) {
+                self.scratch.matches.push((ei, si, re.sid));
+            }
+        }
+
+        let any_overflow = self.decode_and_cache_matches(key, kind, slots, &ws, &buf, &raw_entries, can_cache_chunk, now_ns, res, cache);
+
+        // If THIS single wide chunk overflowed `cap` (it populated its own
+        // series up to `cap`), retain its compressed buffer in `last_raw`
+        // (strictly inside `cap`) so consecutive slices against this same
+        // chunk avoid re-opening, re-reading, and re-CRC32ing it.
+        if any_overflow && can_cache_chunk && cache.chunks.get(&key).is_some_and(|c| !c.series.is_empty()) {
+            let raw_bytes = buf.len() + raw_entries.len() * std::mem::size_of::<RawEntry>() + std::mem::size_of::<LastRawChunk>();
+            if raw_bytes.saturating_mul(2) <= cache.cap {
+                let raw = LastRawChunk {
+                    key,
+                    stamp: file_stamp,
+                    kind,
+                    start,
+                    interval,
+                    slots: slots_u32,
+                    data: buf.into_boxed_slice(),
+                    entries: raw_entries.clone().into_boxed_slice(),
+                    bytes: raw_bytes,
+                    used: cache.tick,
+                    last_used_ns: now_ns,
+                };
+                cache.install_last_raw(raw);
+                self.scratch.raw_entries = raw_entries;
+                return;
+            }
+        }
+        self.scratch.raw_entries = raw_entries;
+        self.scratch.file_buf = buf;
+    }
+
+    /// Decode every matched entry in `self.scratch.matches` in file order,
+    /// folding into `res` and caching decoded series in `cache` while room
+    /// permits. Returns `true` if any entry overflowed `cache.cap`.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_and_cache_matches(
+        &mut self,
+        key: ChunkKey,
+        kind: Kind,
+        slots: usize,
+        ws: &[SlotWindow],
+        data: &[u8],
+        entries: &[RawEntry],
+        can_cache: bool,
+        now_ns: u64,
+        res: &mut QueryResult,
+        cache: &mut ChunkCache,
+    ) -> bool {
+        if self.scratch.matches.is_empty() {
+            return false;
+        }
+        self.scratch.occ.clear();
+        self.scratch.occ.resize(res.series.len(), 0);
+        for &(_, si, _) in &self.scratch.matches {
+            self.scratch.occ[si] += 1;
+        }
+        let mut cache_decoded = can_cache;
+        let mut any_overflow = false;
+        let mut dups: std::collections::HashMap<u32, Vec<CachedDecoded>, sys::FastBuildHasher> = Default::default();
+
+        for i in 0..self.scratch.matches.len() {
+            let (ei, si, sid) = self.scratch.matches[i];
+            let re = entries[ei];
+            let entry = Entry { name: std::borrow::Cow::Borrowed(""), scale: re.scale, ncols: re.ncols, body: &data[re.body.0..re.body.1] };
+            let n = slots * re.ncols;
+            self.scratch.cols.resize(n, 0);
+            let ok = decode_entry(&entry, &mut self.scratch.cols, slots, &mut self.scratch.u).is_ok();
+            if ok {
+                fold_entry(kind, ws, &self.scratch.cols[..n], slots, &mut res.series[si], re.scale);
+            }
+            if !cache_decoded {
+                continue;
+            }
+            let count = self.scratch.occ[si];
+            if count == 1 {
+                if ok {
+                    let (compact, val_bytes) = Decoded::encoded_bytes(&self.scratch.cols[..n]);
+                    let need = val_bytes + SERIES_OVERHEAD;
+                    if cache.make_room(need) {
+                        let vals = if compact {
+                            Decoded::I32(self.scratch.cols[..n].iter().map(|&v| if v == MISSING { NONE32 } else { v as i32 }).collect())
+                        } else {
+                            Decoded::I64(self.scratch.cols[..n].to_vec().into_boxed_slice())
+                        };
+                        debug_assert_eq!(vals.bytes(), val_bytes);
+                        cache.insert_series(key, sid, CachedEntryVals::One(CachedDecoded { scale: re.scale, vals }), now_ns);
+                    } else {
+                        any_overflow = true;
+                        if compact {
+                            cache_decoded = false;
+                        }
+                    }
+                } else if !cache.insert_series(key, sid, CachedEntryVals::One(CachedDecoded { scale: re.scale, vals: Decoded::Bad }), now_ns) {
+                    any_overflow = true;
+                }
+            } else {
+                let decoded = if ok { Decoded::from_i64(&self.scratch.cols[..n]) } else { Decoded::Bad };
+                let list = dups.entry(sid).or_insert_with(|| Vec::with_capacity(count as usize));
+                list.push(CachedDecoded { scale: re.scale, vals: decoded });
+                if list.len() as u32 == count {
+                    let list = dups.remove(&sid).expect("inserted above");
+                    if !cache.insert_series(key, sid, CachedEntryVals::Many(list.into_boxed_slice()), now_ns) {
+                        any_overflow = true;
+                    }
+                }
+            }
+        }
+        any_overflow
     }
 }
 
@@ -320,6 +736,14 @@ impl SlotVal for i32 {
     #[inline(always)]
     fn decode(self) -> Option<i64> {
         (self != NONE32).then_some(self as i64)
+    }
+}
+
+fn fold_decoded(kind: Kind, ws: &[SlotWindow], vals: &Decoded, slots: usize, sr: &mut SeriesResult, scale: u32) {
+    match vals {
+        Decoded::I32(v) => fold_entry(kind, ws, v, slots, sr, scale),
+        Decoded::I64(v) => fold_entry(kind, ws, v, slots, sr, scale),
+        Decoded::Bad => {}
     }
 }
 

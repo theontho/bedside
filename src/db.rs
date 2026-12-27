@@ -2,11 +2,11 @@
 //! for crash safety, hourly sealing into chunk files, rollups and retention.
 use crate::codec::{self, MISSING, Put, Reader, Scratch};
 use crate::series::Registry;
-use crate::store::{self, HOUR, Hour, OwnedSeries, QueryResult, RawSeries, Tiers};
+use crate::store::{self, HOUR, Hour, OwnedSeries, QueryResult, RawSeries, RawSeries32, Tiers};
 use crate::{elog, sys};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const NONE32: i32 = i32::MIN;
@@ -110,6 +110,56 @@ struct Replay {
     samples: usize,
 }
 
+/// Compact in-memory representation of a sealed open hour, retaining the
+/// already-allocated `Box<[i32]>` columns from `Db::cols` instead of expanding
+/// every series into a `Vec<i64>` during sealing.
+struct OpenSeries {
+    name: String,
+    scale: u32,
+    vals: Box<[i32]>,
+}
+
+struct OpenHour {
+    start: i64,
+    interval: u32,
+    series: Vec<OpenSeries>,
+}
+
+impl OpenHour {
+    fn into_hour(self) -> Hour {
+        let series = self
+            .series
+            .into_iter()
+            .map(|s| {
+                let vals = s.vals.iter().map(|&x| if x == NONE32 { MISSING } else { x as i64 }).collect();
+                OwnedSeries { name: s.name, scale: s.scale, vals }
+            })
+            .collect();
+        Hour { start: self.start, interval: self.interval, series }
+    }
+}
+
+const MAX_WAL_BYTES: u64 = 1 << 30;
+
+enum ReadStatus {
+    Full,
+    CleanEof,
+    ShortEof,
+}
+
+fn read_exact_status(r: &mut impl Read, buf: &mut [u8]) -> io::Result<ReadStatus> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..]) {
+            Ok(0) => return Ok(if got == 0 { ReadStatus::CleanEof } else { ReadStatus::ShortEof }),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(ReadStatus::Full)
+}
+
 impl Db {
     pub fn new(root: &Path, tiers: Tiers) -> io::Result<Db> {
         sys::mkdirp(root)?;
@@ -164,10 +214,10 @@ impl Db {
     /// The open hour that `root/wal` holds and the series it defines, read
     /// only; None without a WAL, or when its hour is already sealed.
     pub fn read_wal(root: &Path, tiers: Tiers) -> Option<(Db, Registry)> {
-        let data = sys::read_file(root.join("wal"), 1 << 30).ok()?;
         let mut db = Db::detached(root, tiers);
         let mut reg = Registry::new();
-        if !db.replay(&mut reg, &data).ok || root.join("raw").join(store::chunk_name(db.open_start)).exists() {
+        let (res, _) = db.replay_file(&mut reg, &root.join("wal")).ok()?;
+        if !res.ok || root.join("raw").join(store::chunk_name(db.open_start)).exists() {
             return None;
         }
         Some((db, reg))
@@ -431,29 +481,33 @@ impl Db {
     pub fn recover(&mut self, reg: &mut Registry, now: i64) -> io::Result<()> {
         self.recovered = true;
         self.load_pending();
-        let data = match sys::read_file(self.wal_path(), 1 << 30) {
-            Ok(d) => d,
+        let wal_path = self.wal_path();
+        let (res, non_empty) = match self.replay_file(reg, &wal_path) {
+            Ok(r) => r,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.open_hour(reg, now);
+                sys::release_heap();
                 return Ok(());
             }
             // not taken for an empty one: kept as `wal.<n>`, which the next
             // start reads
             Err(e) => {
-                let kept = self.set_wal_aside().map_err(|_| io::Error::new(e.kind(), format!("{}: {e}", self.wal_path().display())))?;
-                elog!("{}: {e}; kept as {}", self.wal_path().display(), kept.display());
+                self.clear_open();
+                let kept = self.set_wal_aside().map_err(|_| io::Error::new(e.kind(), format!("{}: {e}", wal_path.display())))?;
+                elog!("{}: {e}; kept as {}", wal_path.display(), kept.display());
                 self.open_hour(reg, now);
+                sys::release_heap();
                 return Ok(());
             }
         };
-        let res = self.replay(reg, &data);
         if !res.ok {
-            if !data.is_empty() {
+            if non_empty {
                 let bad = self.root.join("wal.bad");
-                let moved = std::fs::rename(self.wal_path(), &bad).is_ok();
+                let moved = std::fs::rename(&wal_path, &bad).is_ok();
                 elog!("the WAL does not read{}", if moved { format!("; moved to {}", bad.display()) } else { String::new() });
             }
             self.open_hour(reg, now);
+            sys::release_heap();
             return Ok(());
         }
         self.wal_on_disk = true;
@@ -473,36 +527,51 @@ impl Db {
         if res.torn && !self.quiet {
             elog!("WAL: dropped torn tail after {} samples", res.samples);
         }
+        sys::release_heap();
         Ok(())
     }
 
-    fn replay(&mut self, reg: &mut Registry, data: &[u8]) -> Replay {
-        let mut r = Reader::new(data);
+    /// Stream and replay WAL records from `path` using a bounded 64 KiB read
+    /// buffer so recovery never retains the full WAL file in memory.
+    fn replay_file(&mut self, reg: &mut Registry, path: &Path) -> io::Result<(Replay, bool)> {
+        let f = File::open(path)?;
+        let file_len = f.metadata()?.len();
+        if file_len > MAX_WAL_BYTES {
+            return Err(io::Error::other("file too large"));
+        }
+        let non_empty = file_len > 0;
+        let mut br = BufReader::with_capacity(64 * 1024, f);
+        let mut pos = 0u64;
+        let mut hdr = [0u8; 8];
+        let mut payload: Vec<u8> = Vec::new();
         // wal id -> name, scale and registry id; a series joins the registry
         // with its first value, so that one no longer recorded drops out
         let mut map: Vec<(String, u32, Option<u32>)> = Vec::new();
         let mut prev: Vec<i64> = Vec::new();
         let mut have_header = false;
         let mut samples = 0;
-        let torn = |ok: bool, samples: usize| Replay { ok, torn: true, samples };
-        while r.rest() > 0 {
-            if r.rest() < 8 {
+        let torn = |ok: bool, samples: usize| Ok((Replay { ok, torn: true, samples }, non_empty));
+        loop {
+            match read_exact_status(&mut br, &mut hdr)? {
+                ReadStatus::CleanEof => break,
+                ReadStatus::ShortEof => return torn(have_header, samples),
+                ReadStatus::Full => {}
+            }
+            pos += 8;
+            let len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+            let crc = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+            if len as u64 > file_len.saturating_sub(pos) {
                 return torn(have_header, samples);
             }
-            let (Ok(len), Ok(crc)) = (r.u32le(), r.u32le()) else {
-                return torn(have_header, samples);
-            };
-            let len = len as usize;
-            if len > r.rest() {
+            payload.resize(len, 0);
+            match read_exact_status(&mut br, &mut payload)? {
+                ReadStatus::Full => pos += len as u64,
+                ReadStatus::CleanEof | ReadStatus::ShortEof => return torn(have_header, samples),
+            }
+            if payload.is_empty() || codec::crc32(&payload) != crc {
                 return torn(have_header, samples);
             }
-            let Ok(payload) = r.take(len) else {
-                return torn(have_header, samples);
-            };
-            if payload.is_empty() || codec::crc32(payload) != crc {
-                return torn(have_header, samples);
-            }
-            let mut pr = Reader::new(payload);
+            let mut pr = Reader::new(&payload);
             let Ok(tag) = pr.byte() else {
                 return torn(have_header, samples);
             };
@@ -515,12 +584,12 @@ impl Db {
                     }
                     // the interval it was sampled at, whatever is configured now
                     if iv == 0 || !HOUR.is_multiple_of(iv) {
-                        return Replay { ok: false, torn: false, samples: 0 };
+                        return Ok((Replay { ok: false, torn: false, samples: 0 }, non_empty));
                     }
                     // a CRC-valid header with an absurd start would overflow
                     // slot times (start + slot * interval) and the seal check
                     if !sys::sane_time(start) {
-                        return Replay { ok: false, torn: false, samples: 0 };
+                        return Ok((Replay { ok: false, torn: false, samples: 0 }, non_empty));
                     }
                     self.open_start = start;
                     self.interval = iv;
@@ -562,7 +631,7 @@ impl Db {
                 _ => break,
             }
         }
-        Replay { ok: have_header, torn: false, samples }
+        Ok((Replay { ok: have_header, torn: false, samples }, non_empty))
     }
 
     fn rewrite_wal(&mut self, reg: &Registry) {
@@ -623,20 +692,20 @@ impl Db {
         Ok(())
     }
 
-    /// Extract and clear the open hour; None when it holds no value.
-    fn take_open(&mut self, reg: &Registry) -> Option<Hour> {
+    /// Extract and clear the open hour without expanding `Box<[i32]>` columns
+    /// into `Vec<i64>`; None when it holds no value.
+    fn take_open_i32(&mut self, reg: &Registry) -> Option<OpenHour> {
         if self.cols.iter().all(|c| c.is_none()) {
             return None;
         }
         let series = (self.cols.iter_mut().enumerate())
             .filter_map(|(id, c)| {
-                let c = c.take()?;
+                let vals = c.take()?;
                 let s = reg.get(id as u32);
-                let vals = c.iter().map(|&x| if x == NONE32 { MISSING } else { x as i64 }).collect();
-                Some(OwnedSeries { name: s.name.clone(), scale: s.scale, vals })
+                Some(OpenSeries { name: s.name.clone(), scale: s.scale, vals })
             })
             .collect();
-        Some(Hour { start: self.open_start, interval: self.interval, series })
+        Some(OpenHour { start: self.open_start, interval: self.interval, series })
     }
 
     /// Seal the open chunk: store it right away when nothing else is
@@ -646,18 +715,23 @@ impl Db {
     /// renamed `wal.<n>` so that a crash before then does not lose it. The
     /// caller starts a new WAL.
     fn seal_open(&mut self, reg: &Registry) -> io::Result<()> {
-        let Some(mut hour) = self.take_open(reg) else { return Ok(()) };
+        let Some(open) = self.take_open_i32(reg) else { return Ok(()) };
         let start = self.open_start;
         self.fresh_seal = start;
-        let r = if self.pending.is_empty() {
-            match self.store(&mut hour) {
-                Ok(()) => Ok(()),
-                Err(e) => self.queue(hour, None).and(Err(e)),
+        let r = {
+            if self.pending.is_empty() {
+                match self.store_open(&open) {
+                    Ok(()) => Ok(()),
+                    Err(e) => self.queue_open(open, None).and(Err(e)),
+                }
+            } else {
+                self.queue_open(open, None)?;
+                self.store_pending()
             }
-        } else {
-            self.queue(hour, None)?;
-            self.store_pending()
         };
+        // `open` (all `Box<[i32]>` columns) is now dropped; return freed brk
+        // pages to the OS instead of pinning them for the daemon's lifetime.
+        sys::release_heap();
         self.fresh_seal = i64::MIN;
         let Err(e) = r else {
             self.wal_on_disk = false;
@@ -694,6 +768,22 @@ impl Db {
         sys::fsync_dir(&self.root);
         self.next_pending += 1;
         Ok(path)
+    }
+
+    /// Queue a compact open hour without allocating `Vec<i64>` columns when no
+    /// merge with a pending or on-disk chunk is needed.
+    fn queue_open(&mut self, open: OpenHour, wal: Option<PathBuf>) -> io::Result<()> {
+        let same = self.pending.iter().position(|p| p.start == open.start);
+        let raw_exists = self.root.join("raw").join(store::chunk_name(open.start)).exists();
+        if same.is_none() && !raw_exists {
+            let raws: Vec<RawSeries32> = open.series.iter().map(|s| RawSeries32 { name: &s.name, scale: s.scale, vals: &s.vals }).collect();
+            let chunk = store::encode_raw_i32(&mut self.scratch, open.start, open.interval, &raws)?;
+            let mut wals = Vec::new();
+            wals.extend(wal);
+            self.pending.push_back(Pending { start: open.start, chunk, wals });
+            return Ok(());
+        }
+        self.queue(open.into_hour(), wal)
     }
 
     /// Queue an hour that waits to be stored. One of the same hour that
@@ -761,20 +851,20 @@ impl Db {
             if self.pending.iter().any(|p| p.wals.contains(&path)) {
                 continue;
             }
-            let data = match sys::read_file(&path, 1 << 30) {
-                Ok(d) => d,
+            let mut db = Db::detached(&self.root, self.tiers);
+            let mut reg = Registry::new();
+            let replay = match db.replay_file(&mut reg, &path) {
+                Ok((r, _)) => r,
                 // not "empty": it is tried again at the next start
                 Err(e) => {
                     elog!("{}: {e}; leaving it for the next start", path.display());
                     continue;
                 }
             };
-            let mut db = Db::detached(&self.root, self.tiers);
-            let mut reg = Registry::new();
-            let hour = if db.replay(&mut reg, &data).ok { db.take_open(&reg) } else { None };
-            match hour {
+            let open = if replay.ok { db.take_open_i32(&reg) } else { None };
+            match open {
                 Some(h) => {
-                    if let Err(e) = self.queue(h, Some(path.clone())) {
+                    if let Err(e) = self.queue_open(h, Some(path.clone())) {
                         elog!("{}: {e}", path.display());
                     }
                 }
@@ -787,6 +877,91 @@ impl Db {
         if !self.pending.is_empty() {
             self.retry_pending();
         }
+    }
+
+    /// Invalidate cached entries for the raw/1m/15m chunks of `start` and, when
+    /// the write succeeded, pre-populate the newly written raw chunk's series
+    /// names in the catalog.
+    fn finish_store_cache<'a>(&mut self, start: i64, ok: bool, raw_names: impl Iterator<Item = &'a str>) {
+        let raw_dir = self.root.join("raw");
+        let mut paths = vec![raw_dir.join(store::chunk_name(start))];
+        for t in self.tiers.rollups() {
+            paths.push(store::tier_dir(&self.root, t.name).join(store::chunk_name(t.chunk_start(start))));
+        }
+        self.cache.changed(&self.root, &paths);
+        if ok {
+            self.cache.record_chunk_names(&raw_dir, start, raw_names);
+        }
+    }
+
+    /// Store a compact open hour directly from its `i32` columns when no
+    /// existing raw chunk needs merging (falling back to `Hour::merge` only
+    /// when a raw chunk for `start` already exists on disk).
+    fn store_open(&mut self, open: &OpenHour) -> io::Result<()> {
+        let start = open.start;
+        if start != self.fresh_seal {
+            crate::changes::note(&self.changes, start, start + HOUR as i64 - 1);
+        }
+        let dir = self.root.join("raw");
+        let existing = match store::read_chunk(&dir, start) {
+            Ok(old) => match Hour::decode(&old, start) {
+                Ok(old) => Some(old),
+                Err(_) => {
+                    store::preserve_corrupt(&dir, start);
+                    None
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                self.retention(sys::now());
+                self.finish_store_cache(start, false, std::iter::empty());
+                return Err(e);
+            }
+        };
+        if let Some(old) = existing {
+            let mut hour = Hour {
+                start: open.start,
+                interval: open.interval,
+                series: open
+                    .series
+                    .iter()
+                    .map(|s| OwnedSeries {
+                        name: s.name.clone(),
+                        scale: s.scale,
+                        vals: s.vals.iter().map(|&x| if x == NONE32 { MISSING } else { x as i64 }).collect(),
+                    })
+                    .collect(),
+            };
+            hour.merge(old);
+            let r = self.store_files_merged(&hour);
+            if r.is_err() {
+                self.retention(sys::now());
+            }
+            self.finish_store_cache(start, r.is_ok(), hour.series.iter().map(|s| s.name.as_str()));
+            return r;
+        }
+        let r = self.store_open_files(open);
+        if r.is_err() {
+            self.retention(sys::now());
+        }
+        self.finish_store_cache(start, r.is_ok(), open.series.iter().map(|s| s.name.as_str()));
+        r
+    }
+
+    fn store_open_files(&mut self, open: &OpenHour) -> io::Result<()> {
+        let dir = self.root.join("raw");
+        let start = open.start;
+        self.fault("rollup")?;
+        let raws: Vec<RawSeries32> = open.series.iter().map(|s| RawSeries32 { name: &s.name, scale: s.scale, vals: &s.vals }).collect();
+        for tier in self.tiers.rollups() {
+            store::rollup_into_i32(&mut self.scratch, &self.root, &tier, start, open.interval, &raws)?;
+        }
+        let data = store::encode_raw_i32(&mut self.scratch, start, open.interval, &raws)?;
+        self.fault("raw")?;
+        sys::write_atomic(&dir, &store::chunk_name(start), &data)?;
+        self.sealed += 1;
+        self.retention(sys::now());
+        Ok(())
     }
 
     /// Store one sealed hour: merge with a raw chunk already there for that
@@ -806,12 +981,7 @@ impl Db {
         if r.is_err() {
             self.retention(sys::now());
         }
-        // what it wrote or moved aside, even when a later step failed
-        let mut paths = vec![self.root.join("raw").join(store::chunk_name(start))];
-        for t in self.tiers.rollups() {
-            paths.push(store::tier_dir(&self.root, t.name).join(store::chunk_name(t.chunk_start(start))));
-        }
-        self.cache.changed(&self.root, &paths);
+        self.finish_store_cache(start, r.is_ok(), hour.series.iter().map(|s| s.name.as_str()));
         r
     }
 
@@ -826,6 +996,12 @@ impl Db {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        self.store_files_merged(hour)
+    }
+
+    fn store_files_merged(&mut self, hour: &Hour) -> io::Result<()> {
+        let dir = self.root.join("raw");
+        let start = hour.start;
         self.fault("rollup")?;
         let raws: Vec<RawSeries> = hour.series.iter().map(|s| RawSeries { name: &s.name, scale: s.scale, vals: &s.vals }).collect();
         for tier in self.tiers.rollups() {
@@ -901,13 +1077,13 @@ impl Db {
     }
 
     /// The series with data in [start, end), those recorded no longer
-    /// included ([`store::names_in`]).
+    /// included ([`store::names_in_cached`]).
     pub fn names_in(&mut self, reg: &Registry, start: i64, end: i64) -> Vec<String> {
         let now = sys::now();
         let tiers = self.query_tiers(now);
         let overlaps = |h: i64| h < end && h.saturating_add(HOUR as i64) > start;
         let waiting = self.pending.iter().filter(|p| overlaps(p.start)).map(|p| p.chunk.as_slice());
-        let mut names = store::names_in(&self.root, &tiers, start, end, now, waiting);
+        let mut names = store::names_in_cached(&self.root, &tiers, start, end, now, waiting, &mut self.cache, &mut self.query_scratch);
         if overlaps(self.open_start) {
             let have: std::collections::HashSet<&str, sys::FastBuildHasher> = names.iter().map(String::as_str).collect();
             let extra: Vec<String> =
@@ -1958,5 +2134,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn db_names_in_caches_hits_updates_on_seal_and_invalidates_on_delete_and_generation() {
+        let root = TmpDir::new("dbnames");
+        let root = &root.0;
+        let (mut db, mut reg) = fresh_db(root);
+        let hour = recent_hour();
+        let cpu = reg.add("cpu", 10);
+        let mem = reg.add("mem.used", 1);
+
+        // Seal hour 0 with cpu + mem.used
+        db.append(&mut reg, hour, &[50, 1000]).unwrap();
+        db.append(&mut reg, hour + 3600, &[60, MISSING]).unwrap();
+
+        // First names_in populates catalog on hour 0; second hits catalog with 0 misses.
+        let n0 = db.names_in(&reg, hour, hour + 3600);
+        assert_eq!(n0, ["cpu", "mem.used"]);
+        let (hits0, misses0) = (db.cache.name_catalog_hits, db.cache.name_catalog_misses);
+        let n1 = db.names_in(&reg, hour, hour + 3600);
+        assert_eq!(n1, n0);
+        assert!(db.cache.name_catalog_hits > hits0, "repeat names_in should hit catalog");
+        assert_eq!(db.cache.name_catalog_misses, misses0, "repeat names_in should have 0 catalog misses");
+
+        // Sealing hour 1 with a new series ("disk.r") pre-populates the raw chunk
+        // catalog immediately so names_in sees "disk.r" with 0 catalog misses!
+        let disk = reg.add("disk.r", 1);
+        assert_eq!(disk, 2);
+        db.append(&mut reg, hour + 3601, &[61, MISSING, 99]).unwrap();
+        db.append(&mut reg, hour + 2 * 3600, &[70, MISSING, MISSING]).unwrap();
+        let (hits1, misses1) = (db.cache.name_catalog_hits, db.cache.name_catalog_misses);
+        let n2 = db.names_in(&reg, hour, hour + 2 * 3600);
+        assert_eq!(n2, ["cpu", "mem.used", "disk.r"]);
+        assert!(db.cache.name_catalog_hits >= hits1 + 2);
+        assert_eq!(db.cache.name_catalog_misses, misses1, "sealed raw chunk pre-populated name catalog");
+
+        // Matches uncached store::names_in exactly.
+        let now = sys::now();
+        let tiers = db.query_tiers(now);
+        let uncached = store::names_in(root, &tiers, hour, hour + 2 * 3600, now, std::iter::empty());
+        assert_eq!(n2, uncached);
+
+        // Deleting hour 1 + calling changed() (as retention does) prunes deleted
+        // chunks so "disk.r" disappears from names_in!
+        std::fs::remove_file(root.join("raw").join(store::chunk_name(hour + 3600))).unwrap();
+        db.cache.changed(root, &[]);
+        let n3 = db.names_in(&reg, hour, hour + 2 * 3600);
+        assert_eq!(n3, ["cpu", "mem.used"]);
+
+        // External rewrite + generation bump invalidates catalog and reveals new series.
+        let mut s = Scratch::new();
+        let mut w = store::ChunkWriter::new(store::Kind::Raw, hour, 1, 3600);
+        w.add_series(&mut s, "net.rx", 1, &[&vec![1i64; 3600]]).unwrap();
+        sys::write_atomic(root.join("raw"), &store::chunk_name(hour), &w.finish()).unwrap();
+        store::bump_generation(root).unwrap();
+        let n4 = db.names_in(&reg, hour, hour + 3600);
+        assert_eq!(n4, ["net.rx"]);
+        let _ = (cpu, mem);
+    }
+
+    #[test]
+    fn streaming_wal_replay_tolerates_corrupt_oversized_record_length() {
+        let root = TmpDir::new("walhuge");
+        let root = &root.0;
+        let hour = recent_hour();
+        {
+            let (mut db, mut reg) = fresh_db(root);
+            db.recover(&mut reg, hour).unwrap();
+            reg.add("cpu", 10);
+            db.append(&mut reg, hour + 5, &[420]).unwrap();
+            db.sync();
+        }
+        // Append a torn record claiming u32::MAX payload length: streaming replay
+        // must treat it as a torn tail without trying to allocate 4 GiB.
+        let mut wal = std::fs::read(root.join("wal")).unwrap();
+        wal.u32le(u32::MAX);
+        wal.u32le(0xdead_beef);
+        std::fs::write(root.join("wal"), &wal).unwrap();
+
+        let (mut db, mut reg) = fresh_db(root);
+        db.recover(&mut reg, hour + 3600).unwrap();
+        assert_eq!(raw_at(root, hour, "cpu", 5), 420);
+        assert_eq!(m1_n(root, hour, 0), 1);
     }
 }
