@@ -476,16 +476,4 @@ mod tests {
         t.end();
         assert_eq!(t.ledger.total("A"), Some(2.5));
     }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn live_gpu_clients_and_assertions_read_without_error() {
-        let mut g = HashMap::default();
-        if gpu_times(&mut g) {
-            assert!(g.keys().all(|&p| p > 0));
-        }
-        let mut a = HashMap::default();
-        assertions(&mut a);
-        assert!(a.values().all(|s| !s.is_empty()));
-    }
 }

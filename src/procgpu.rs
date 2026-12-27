@@ -960,57 +960,14 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_msm_gpu_scan_aggregates_clients_and_dedupes() {
-        let root = crate::store::TmpDir::new("procgpu-msm");
-        for (pid, fd, body) in [
-            ("100", "3", "drm-driver:\tmsm\ndrm-client-id:\t15\ndrm-engine-gpu:\t100000000 ns\ndrm-resident-memory:\t200 MiB\ndrm-shared-memory:\t40 MiB\n"),
-            // Duplicate fd for the same client id -> must be deduplicated
-            ("100", "4", "drm-driver:\tmsm\ndrm-client-id:\t15\ndrm-engine-gpu:\t100000000 ns\ndrm-resident-memory:\t200 MiB\ndrm-shared-memory:\t40 MiB\n"),
-            ("200", "7", "drm-driver:\tmsm\ndrm-client-id:\t36\ndrm-engine-gpu:\t50000000 ns\ndrm-resident-memory:\t100 MiB\ndrm-shared-memory:\t40 MiB\n"),
-        ] {
-            let pdir = root.0.join(pid);
-            std::fs::create_dir_all(pdir.join("fd")).unwrap();
-            std::fs::create_dir_all(pdir.join("fdinfo")).unwrap();
-            std::os::unix::fs::symlink("/dev/dri/renderD128", pdir.join(format!("fd/{fd}"))).unwrap();
-            std::fs::write(pdir.join(format!("fdinfo/{fd}")), body).unwrap();
-        }
-        let mut scan = MsmGpuScan::new_at(root.0.to_str().unwrap());
-        // Tick 1 (baseline): util_pct is None, memory sums unique clients (200 + 100 = 300 MiB).
-        let s1 = scan.sample(1_000_000_000, true);
-        assert_eq!(s1.clients, 2);
-        assert_eq!(s1.util_pct, None);
-        assert_eq!(s1.mem_bytes, Some(300 << 20));
-
-        // Tick 2 (+1s): update both duplicate fds of client 15 (same kernel file description) + client 36.
-        let c15_t2 = "drm-driver:\tmsm\ndrm-client-id:\t15\ndrm-engine-gpu:\t200000000 ns\ndrm-resident-memory:\t220 MiB\ndrm-shared-memory:\t40 MiB\n";
-        std::fs::write(root.0.join("100/fdinfo/3"), c15_t2).unwrap();
-        std::fs::write(root.0.join("100/fdinfo/4"), c15_t2).unwrap();
-        std::fs::write(
-            root.0.join("200/fdinfo/7"),
-            "drm-driver:\tmsm\ndrm-client-id:\t36\ndrm-engine-gpu:\t100000000 ns\ndrm-resident-memory:\t100 MiB\ndrm-shared-memory:\t40 MiB\n",
-        )
-        .unwrap();
-        let s2 = scan.sample(2_000_000_000, false);
-        assert_eq!(s2.clients, 2);
-        assert!((s2.util_pct.unwrap() - 15.0).abs() < 0.01, "{:?}", s2.util_pct);
-        assert_eq!(s2.mem_bytes, Some(320 << 20));
-
-        // Single readable client with shared memory must not under-report its resident bytes.
-        let one = crate::store::TmpDir::new("procgpu-msm-one");
-        let pdir = one.0.join("300");
+    fn add_drm_fd(root: &std::path::Path, pid: &str, fd: &str, dev: &str, fdinfo: &str) {
+        let pdir = root.join(pid);
         std::fs::create_dir_all(pdir.join("fd")).unwrap();
         std::fs::create_dir_all(pdir.join("fdinfo")).unwrap();
-        std::os::unix::fs::symlink("/dev/dri/renderD128", pdir.join("fd/3")).unwrap();
-        std::fs::write(
-            pdir.join("fdinfo/3"),
-            "drm-driver:\tmsm\ndrm-client-id:\t9\ndrm-engine-gpu:\t0 ns\ndrm-resident-memory:\t100 MiB\ndrm-shared-memory:\t40 MiB\n",
-        )
-        .unwrap();
-        let mut scan_one = MsmGpuScan::new_at(one.0.to_str().unwrap());
-        let so = scan_one.sample(1_000_000_000, true);
-        assert_eq!(so.clients, 1);
-        assert_eq!(so.mem_bytes, Some(100 << 20));
+        let link = pdir.join(format!("fd/{fd}"));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(dev, link).unwrap();
+        std::fs::write(pdir.join(format!("fdinfo/{fd}")), fdinfo).unwrap();
     }
 
     #[test]
@@ -1068,15 +1025,11 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
     fn linux_proc_drm_scan_reads_fake_proc_dedupes_and_caches_per_gen() {
         let root = crate::store::TmpDir::new("procgpu-drm");
         let pdir = root.0.join("100");
-        std::fs::create_dir_all(pdir.join("fd")).unwrap();
-        std::fs::create_dir_all(pdir.join("fdinfo")).unwrap();
         // Two fds pointing to the same DRM client (deduped) plus one non-DRM fd
-        std::os::unix::fs::symlink("/dev/dri/renderD128", pdir.join("fd/3")).unwrap();
-        std::os::unix::fs::symlink("/dev/dri/renderD128", pdir.join("fd/4")).unwrap();
-        std::os::unix::fs::symlink("/dev/null", pdir.join("fd/5")).unwrap();
         let fdinfo_t1 = "drm-driver:\tamdgpu\ndrm-client-id:\t9\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram:\t256 MiB\ndrm-engine-compute:\t1000000000 ns\n";
-        std::fs::write(pdir.join("fdinfo/3"), fdinfo_t1).unwrap();
-        std::fs::write(pdir.join("fdinfo/4"), fdinfo_t1).unwrap();
+        add_drm_fd(&root.0, "100", "3", "/dev/dri/renderD128", fdinfo_t1);
+        add_drm_fd(&root.0, "100", "4", "/dev/dri/renderD128", fdinfo_t1);
+        std::os::unix::fs::symlink("/dev/null", pdir.join("fd/5")).unwrap();
 
         let mut drm = ProcDrmScan::new_at(root.0.to_str().unwrap());
         // First scan (gen 1): baseline only for busy %, VRAM immediate (not doubled!)
@@ -1106,10 +1059,13 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
     fn linux_proc_drm_scan_vram_only_fdinfo_keeps_gpu_none() {
         let root = crate::store::TmpDir::new("procgpu-drm-vram-only");
         let pdir = root.0.join("200");
-        std::fs::create_dir_all(pdir.join("fd")).unwrap();
-        std::fs::create_dir_all(pdir.join("fdinfo")).unwrap();
-        std::os::unix::fs::symlink("/dev/dri/renderD128", pdir.join("fd/3")).unwrap();
-        std::fs::write(pdir.join("fdinfo/3"), "drm-driver:\tamdgpu\ndrm-client-id:\t4\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram:\t128 MiB\n").unwrap();
+        add_drm_fd(
+            &root.0,
+            "200",
+            "3",
+            "/dev/dri/renderD128",
+            "drm-driver:\tamdgpu\ndrm-client-id:\t4\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram:\t128 MiB\n",
+        );
 
         let mut drm = ProcDrmScan::new_at(root.0.to_str().unwrap());
         assert_eq!(drm.sample_pid_once(200, 11, 1_000_000_000, 1), Some(PidGpu { gpu: None, vram: Some(128 << 20) }));
@@ -1136,9 +1092,7 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         assert_eq!(drm.sample_pid_once(300, 22, t0, 1), None);
 
         // Replace ordinary fd 3 with a DRM fd without changing the fd count.
-        std::fs::remove_file(pdir.join("fd/3")).unwrap();
-        std::os::unix::fs::symlink("/dev/dri/renderD128", pdir.join("fd/3")).unwrap();
-        std::fs::write(pdir.join("fdinfo/3"), "drm-driver:\tamdgpu\ndrm-client-id:\t7\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram:\t64 MiB\n").unwrap();
+        add_drm_fd(&root.0, "300", "3", "/dev/dri/renderD128", "drm-driver:\tamdgpu\ndrm-client-id:\t7\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram:\t64 MiB\n");
         assert_eq!(linux::fd_count_at(root_s, 300), Some(n_before));
 
         // Before RELIST_S elapses, the cached empty DRM fd list is reused.
@@ -1153,25 +1107,22 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         let root = crate::store::TmpDir::new("procgpu-msm-scan");
         let p1 = root.0.join("100");
         let p2 = root.0.join("200");
-        let p3 = root.0.join("300");
-        for p in [&p1, &p2, &p3] {
-            std::fs::create_dir_all(p.join("fd")).unwrap();
-            std::fs::create_dir_all(p.join("fdinfo")).unwrap();
-        }
         // PID 100: two fds referencing the same msm client (deduped) plus a non-DRM fd.
-        std::os::unix::fs::symlink("/dev/dri/renderD128", p1.join("fd/3")).unwrap();
-        std::os::unix::fs::symlink("/dev/dri/renderD128", p1.join("fd/4")).unwrap();
-        std::os::unix::fs::symlink("/dev/null", p1.join("fd/5")).unwrap();
         let msm1_t0 = "drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t64 MiB\ndrm-engine-gpu:\t1000000000 ns\n";
-        std::fs::write(p1.join("fdinfo/3"), msm1_t0).unwrap();
-        std::fs::write(p1.join("fdinfo/4"), msm1_t0).unwrap();
+        add_drm_fd(&root.0, "100", "3", "/dev/dri/renderD128", msm1_t0);
+        add_drm_fd(&root.0, "100", "4", "/dev/dri/renderD128", msm1_t0);
+        std::os::unix::fs::symlink("/dev/null", p1.join("fd/5")).unwrap();
         // PID 200: distinct msm client.
-        std::os::unix::fs::symlink("/dev/dri/renderD128", p2.join("fd/6")).unwrap();
         let msm2_t0 = "drm-driver:\tmsm\ndrm-client-id:\t20\ndrm-resident-memory:\t32 MiB\ndrm-engine-gpu:\t2000000000 ns\n";
-        std::fs::write(p2.join("fdinfo/6"), msm2_t0).unwrap();
+        add_drm_fd(&root.0, "200", "6", "/dev/dri/renderD128", msm2_t0);
         // PID 300: non-msm DRM client (must be ignored by MsmGpuScan).
-        std::os::unix::fs::symlink("/dev/dri/renderD129", p3.join("fd/7")).unwrap();
-        std::fs::write(p3.join("fdinfo/7"), "drm-driver:\tamdgpu\ndrm-client-id:\t30\ndrm-resident-vram:\t128 MiB\ndrm-engine-gfx:\t500000000 ns\n").unwrap();
+        add_drm_fd(
+            &root.0,
+            "300",
+            "7",
+            "/dev/dri/renderD129",
+            "drm-driver:\tamdgpu\ndrm-client-id:\t30\ndrm-resident-vram:\t128 MiB\ndrm-engine-gfx:\t500000000 ns\n",
+        );
 
         let mut scan = linux::MsmGpuScan::new_at(root.0.to_str().unwrap());
         let t0 = 10_000_000_000u64;
@@ -1208,6 +1159,20 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         assert_eq!(s3.clients, 1);
         assert_eq!(s3.mem_bytes, Some(96 << 20));
         assert!((s3.util_pct.unwrap() - 20.0).abs() < 1e-6, "got {:?}", s3.util_pct);
+
+        // Single readable client with shared memory must not under-report its resident bytes.
+        let one = crate::store::TmpDir::new("procgpu-msm-one");
+        add_drm_fd(
+            &one.0,
+            "300",
+            "3",
+            "/dev/dri/renderD128",
+            "drm-driver:\tmsm\ndrm-client-id:\t9\ndrm-engine-gpu:\t0 ns\ndrm-resident-memory:\t100 MiB\ndrm-shared-memory:\t40 MiB\n",
+        );
+        let mut scan_one = linux::MsmGpuScan::new_at(one.0.to_str().unwrap());
+        let so = scan_one.sample(1_000_000_000, true);
+        assert_eq!(so.clients, 1);
+        assert_eq!(so.mem_bytes, Some(100 << 20));
     }
 
     #[cfg(target_os = "linux")]
@@ -1216,24 +1181,16 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         let root = crate::store::TmpDir::new("procgpu-drm-scratch");
         let p1 = root.0.join("101");
         let p2 = root.0.join("102");
-        for p in [&p1, &p2] {
-            std::fs::create_dir_all(p.join("fd")).unwrap();
-            std::fs::create_dir_all(p.join("fdinfo")).unwrap();
-        }
         // PID 101: two distinct GPUs + one duplicate fd on GPU 0.
-        std::os::unix::fs::symlink("/dev/dri/renderD128", p1.join("fd/3")).unwrap();
-        std::os::unix::fs::symlink("/dev/dri/renderD128", p1.join("fd/4")).unwrap();
-        std::os::unix::fs::symlink("/dev/dri/renderD129", p1.join("fd/5")).unwrap();
         let d0_t0 = "drm-driver:\tamdgpu\ndrm-client-id:\t1\ndrm-pdev:\t0000:01:00.0\ndrm-resident-vram:\t100 MiB\ndrm-engine-gfx:\t1000000000 ns\n";
         let d1_t0 = "drm-driver:\tamdgpu\ndrm-client-id:\t2\ndrm-pdev:\t0000:02:00.0\ndrm-resident-vram:\t200 MiB\ndrm-engine-gfx:\t2000000000 ns\n";
-        std::fs::write(p1.join("fdinfo/3"), d0_t0).unwrap();
-        std::fs::write(p1.join("fdinfo/4"), d0_t0).unwrap();
-        std::fs::write(p1.join("fdinfo/5"), d1_t0).unwrap();
+        add_drm_fd(&root.0, "101", "3", "/dev/dri/renderD128", d0_t0);
+        add_drm_fd(&root.0, "101", "4", "/dev/dri/renderD128", d0_t0);
+        add_drm_fd(&root.0, "101", "5", "/dev/dri/renderD129", d1_t0);
 
         // PID 102: single i915 device reusing client id 1 on a different pdev.
-        std::os::unix::fs::symlink("/dev/dri/renderD128", p2.join("fd/3")).unwrap();
         let p2_t0 = "drm-driver:\ti915\ndrm-client-id:\t1\ndrm-pdev:\t0000:00:02.0\ndrm-resident-local0:\t50 MiB\ndrm-engine-render:\t500000000 ns\n";
-        std::fs::write(p2.join("fdinfo/3"), p2_t0).unwrap();
+        add_drm_fd(&root.0, "102", "3", "/dev/dri/renderD128", p2_t0);
 
         let mut drm = ProcDrmScan::new_at(root.0.to_str().unwrap());
         let t0 = 1_000_000_000u64;

@@ -644,20 +644,15 @@ mod tests {
         }
         assert_eq!(zigzag(-1), 1);
         assert_eq!(zigzag(1), 2);
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!((crc32(b"123456789"), crc32_sw(b"123456789")), (0xCBF4_3926, 0xCBF4_3926));
         let mut buf = Vec::with_capacity(4096);
         let mut s = 0x1234_5678_9abc_def0u64;
-        for len in (0..=260).chain([511, 512, 513, 1000, 4096]) {
+        for len in (0..=260).chain([511, 512, 513, 1000, 1031, 4096]) {
             while buf.len() < len {
                 s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
                 buf.push((s >> 56) as u8);
             }
             assert_eq!(crc32(&buf[..len]), crc32_sw(&buf[..len]), "len={len}");
-        }
-        assert_eq!(crc32_sw(b"123456789"), 0xCBF4_3926);
-        let sample: Vec<u8> = (0..1031).map(|i| (i * 37 + 13) as u8).collect();
-        for len in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1031] {
-            assert_eq!(crc32(&sample[..len]), crc32_sw(&sample[..len]), "len={len}");
         }
     }
 

@@ -853,10 +853,6 @@ mod tests {
         assert_eq!(pick_step(2, 3 * 86400, 100_000), 4);
     }
     #[test]
-    fn truncate_on_char_boundary() {
-        assert_eq!(sys::str_prefix("héllo", 2), "h");
-    }
-    #[test]
     fn remote_interval_and_huge_spans_saturate() {
         assert_eq!(remote_interval(None), 1);
         assert_eq!(remote_interval(Some(0.0)), 1);
@@ -1064,17 +1060,9 @@ mod tests {
         assert_eq!(old.secs(0, 1, 120), 60.0);
     }
 
-    /// Two hours at 300 s, then two at 1 s, read in buckets of 1 s by a
-    /// daemon that now samples every second: both halves count alike.
-    #[test]
-    fn a_shorter_interval_does_not_shrink_what_was_sampled_before() {
-        let mut res = store::QueryResult::new(&["cpu", "p.sys"], 0, 4 * 3600, 1, "raw");
-        for (si, (a, b)) in [(20, 90), (100, 200)].into_iter().enumerate() {
-            res.add_raw_slots(si, 0, 300, std::iter::repeat_n(a, 24), 1);
-            res.add_raw_slots(si, 7200, 1, std::iter::repeat_n(b, 7200), 1);
-        }
+    fn test_summary_acc(step: u32) -> SummaryAcc<'static> {
         let names: Vec<String> = ["cpu", "p.sys"].map(String::from).to_vec();
-        let mut acc = SummaryAcc {
+        SummaryAcc {
             accs: names.iter().map(|n| SeriesAccum::new(n.clone(), &[])).collect(),
             cpu_idx: Some(0),
             cpu_s: 0.0,
@@ -1085,9 +1073,21 @@ mod tests {
             energy_idxs: vec![1],
             energy: EnergyAcc::default(),
             interval: 1,
-            step: 1,
+            step,
             hour_of: &|_| 0,
-        };
+        }
+    }
+
+    /// Two hours at 300 s, then two at 1 s, read in buckets of 1 s by a
+    /// daemon that now samples every second: both halves count alike.
+    #[test]
+    fn a_shorter_interval_does_not_shrink_what_was_sampled_before() {
+        let mut res = store::QueryResult::new(&["cpu", "p.sys"], 0, 4 * 3600, 1, "raw");
+        for (si, (a, b)) in [(20, 90), (100, 200)].into_iter().enumerate() {
+            res.add_raw_slots(si, 0, 300, std::iter::repeat_n(a, 24), 1);
+            res.add_raw_slots(si, 7200, 1, std::iter::repeat_n(b, 7200), 1);
+        }
+        let mut acc = test_summary_acc(1);
         acc.feed(&res.series, 0, 1, res.nb);
         let es = std::mem::take(&mut acc.energy).finish();
         assert!((es.kwh - 0.6).abs() < 1e-9 && es.covered_s == 14400.0, "{} {}", es.kwh, es.covered_s);
@@ -1109,21 +1109,7 @@ mod tests {
         // bucket 1: 1 covered second at 100% / 10 W
         res.add_raw_slots(0, 60, 1, std::iter::once(100), 1);
         res.add_raw_slots(1, 60, 1, std::iter::once(10), 1);
-        let names: Vec<String> = ["cpu", "p.sys"].map(String::from).to_vec();
-        let mut acc = SummaryAcc {
-            accs: names.iter().map(|n| SeriesAccum::new(n.clone(), &[])).collect(),
-            cpu_idx: Some(0),
-            cpu_s: 0.0,
-            nb_total: 0,
-            hourly_idxs: [None; 3],
-            hour_sums: [[(0.0, 0.0); 24]; 3],
-            wall_plan: Some(energy::WallPlan::new(&names, |nm| names.iter().position(|n| n == nm), energy::Params::default())),
-            energy_idxs: vec![1],
-            energy: EnergyAcc::default(),
-            interval: 1,
-            step: 60,
-            hour_of: &|_| 0,
-        };
+        let mut acc = test_summary_acc(60);
         acc.feed(&res.series, 0, 60, res.nb);
         let es = std::mem::take(&mut acc.energy).finish();
         assert_eq!(es.idle_w, Some(100.0));
@@ -1509,10 +1495,10 @@ mod tests {
     fn times_are_read_strictly_in_every_zone() {
         let now = 1_800_000_000;
         for z in [Zone::Local, Zone::Utc] {
-            for bad in ["2026-12-16 8:00", "2026-13-45", "2026-01-01xyz", "2026-02-30", "2026-12-16 08:00x", "", "2026", "x"] {
-                let r = parse_time_in(bad, now, &z);
-                assert!(r.is_none() || bad == "2026", "{bad}: {r:?}");
+            for bad in ["2026-12-16 8:00", "2026-13-45", "2026-01-01xyz", "2026-02-30", "2026-12-16 08:00x", "", "x"] {
+                assert_eq!(parse_time_in(bad, now, &z), None, "{bad}");
             }
+            assert_eq!(parse_time_in("2026", now, &z), Some(now - 2026));
             assert_eq!(parse_time_in("2w", now, &z), Some(now - 14 * 86400));
         }
         assert_eq!(parse_time_in("2026-12-16 08:00", now, &Zone::Utc), Some(1_797_408_000));

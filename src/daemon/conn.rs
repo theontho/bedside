@@ -669,9 +669,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn stalled_listener_refuses_after_a_short_queue() {
-        let dir = std::env::temp_dir().join(format!("bedside-backlog-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("sock");
+        let dir = crate::store::TmpDir::new("bkl");
+        let path = dir.0.join("s");
         let path = path.to_str().unwrap();
         let l = listen_local(path).unwrap();
         let mut held = Vec::new();
@@ -697,7 +696,6 @@ mod tests {
         assert!(refused, "64 connects queued on a listener nobody accepts");
         assert!(held.len() <= LISTEN_BACKLOG as usize + 2, "{} connects queued", held.len());
         drop(l);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The local socket serves its own user (and root) only, whatever the

@@ -240,7 +240,54 @@ mod tests {
     #[test]
     fn powershell_skips_valued_flags_before_and_after_subcommand() {
         let ps = powershell();
-        assert!(ps.contains("if ($skip) { return }"), "must suppress completions while expecting a flag value");
-        assert!(ps.contains("if ($cmd -eq 'tui' -and -not $t.StartsWith('-')) { $cmd = $t }"), "must keep scanning options after subcommand");
+        // Verify the generated `$valued` metadata table matches every valued option in OPTIONS
+        // and excludes boolean flags.
+        let valued_line = ps.lines().find(|l| l.trim_start().starts_with("$valued = @(")).expect("missing $valued table");
+        let start = valued_line.find("@(").unwrap() + 2;
+        let end = valued_line[start..].find(')').unwrap() + start;
+        let listed: Vec<&str> = valued_line[start..end].split(',').map(|s| s.trim().trim_matches('\'')).collect();
+        let expected: Vec<&str> = OPTIONS.iter().map(|(n, _)| *n).filter(|n| takes_value(n)).collect();
+        assert_eq!(listed, expected);
+        for flag in ["--json", "--help", "--dry-run"] {
+            assert!(!listed.contains(&flag), "{flag} must not be in $valued");
+        }
+        // Execute the generated completer in pwsh/powershell when available.
+        let harness = format!(
+            "$ErrorActionPreference = 'Stop'\n\
+$sb = $null\n\
+function Register-ArgumentCompleter {{ param([switch]$Native, $CommandName, [scriptblock]$ScriptBlock) $script:sb = $ScriptBlock }}\n\
+{ps}\n\
+if ($null -eq $sb) {{ throw 'completer not registered' }}\n\
+function complete($line) {{\n\
+  $tokens = $null; $errs = $null\n\
+  $ast = [System.Management.Automation.Language.Parser]::ParseInput($line, [ref]$tokens, [ref]$errs)\n\
+  if ($errs.Count -gt 0) {{ throw \"parse error: $errs\" }}\n\
+  $cmdAst = $ast.Find({{ $args[0] -is [System.Management.Automation.Language.CommandAst] }}, $true)\n\
+  $word = if ($line.EndsWith(' ')) {{ '' }} else {{ $cmdAst.CommandElements[-1].ToString() }}\n\
+  (& $script:sb $word $cmdAst $line.Length | ForEach-Object {{ $_.CompletionText }}) -join ' '\n\
+}}\n\
+@(\n\
+  'bedside su',\n\
+  'bedside --data D export --me',\n\
+  'bedside token re',\n\
+  'bedside summary --since ',\n\
+  'bedside --data ',\n\
+  'bedside summary --since 1h --js'\n\
+) | ForEach-Object {{ \">$((complete $_))\" }}"
+        );
+        for exe in ["pwsh", "powershell"] {
+            match std::process::Command::new(exe).args(["-NoProfile", "-NonInteractive", "-Command", &harness]).output() {
+                Ok(out) => {
+                    assert!(out.status.success(), "{exe}: {}", String::from_utf8_lossy(&out.stderr));
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let got: Vec<&str> = stdout.lines().map(|l| l.strip_prefix('>').unwrap_or(l)).collect();
+                    assert_eq!(got, ["summary", "--metrics", "revoke", "", "", "--json"]);
+                    return;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => panic!("failed to run {exe}: {e}"),
+            }
+        }
+        eprintln!("no pwsh/powershell here: verified $valued flag table only");
     }
 }

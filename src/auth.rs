@@ -572,18 +572,24 @@ mod tests {
             assert!(e.contains("readable by others"), "{e}");
         }
         set_mode(&p, 0o400);
-        // COR-008: paths ending in .tmp must not collide with the temp file,
-        // and a failed rename must remove the temp file so secrets are not left behind.
+        // COR-008: sibling `tokens.tmp` must not be clobbered when writing `tokens.bak`,
+        // paths ending in `.tmp` must not collide with the temp file, and a failed rename
+        // must remove its temp file so secrets are not left behind.
         let dot_tmp = d.0.join("tokens.tmp");
-        write_tokens(&dot_tmp, &[Token { name: "a".into(), secret: S1, extra: String::new() }]).unwrap();
-        assert_eq!(Tokens::load(&dot_tmp).unwrap().len(), 1);
+        std::fs::write(&dot_tmp, b"sentinel\n").unwrap();
+        let bak = d.0.join("tokens.bak");
+        write_tokens(&bak, &[Token { name: "a".into(), secret: S1, extra: String::new() }]).unwrap();
+        assert_eq!(std::fs::read(&dot_tmp).unwrap(), b"sentinel\n", "writing tokens.bak must not clobber tokens.tmp");
+        assert_eq!(Tokens::load(&bak).unwrap().len(), 1);
         write_tokens(&dot_tmp, &[Token { name: "b".into(), secret: S1, extra: String::new() }]).unwrap();
-        assert_eq!(Tokens::load(&dot_tmp).unwrap().len(), 1);
+        assert!(Tokens::load(&dot_tmp).unwrap().find("b").is_some());
         assert!(!d.0.join(".tmp-tokens.tmp").exists());
-        let dir_target = d.0.join("as-dir.tmp");
+        let fail_dir = d.0.join("fail");
+        let dir_target = fail_dir.join("as-dir");
         sys::mkdirp(dir_target.join("keep")).unwrap();
         assert!(write_tokens(&dir_target, &[Token { name: "a".into(), secret: S1, extra: String::new() }]).is_err());
-        assert!(!d.0.join(".tmp-as-dir.tmp").exists(), "failed write_tokens must remove its temp file");
+        let leftover: Vec<_> = std::fs::read_dir(&fail_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(leftover, [std::ffi::OsStr::new("as-dir")], "failed write_tokens must remove its temp file");
         assert!(Tokens::load(&p).is_ok());
         // a client key file too
         let k = d.0.join("key");

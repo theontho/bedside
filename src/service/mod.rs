@@ -800,9 +800,8 @@ mod tests {
         assert_eq!(launchd_state("gui/501/x = {\n\tactive count = 1\n\tstate = running\n"), Some("running"));
     }
 
-    #[test]
-    fn windows_enable_registers_and_runs_the_task() {
-        let e = Env {
+    fn win_env() -> Env {
+        Env {
             os: Os::Windows,
             bin: r"C:\Program Files\bedside\bedside.exe".into(),
             home: r"C:\Users\dev".into(),
@@ -812,7 +811,12 @@ mod tests {
             program_data: r"C:\ProgramData\bedside".into(),
             socket: r"\\.\pipe\bedside-dev".into(),
             data: r"C:\Users\dev\AppData\Local\bedside".into(),
-        };
+        }
+    }
+
+    #[test]
+    fn windows_enable_registers_and_runs_the_task() {
+        let e = win_env();
         let d = Opts::default();
         let steps = plan(&e, "enable", &d).unwrap();
         let Step::WriteUtf16(path, xml) = &steps[0] else { panic!("{steps:?}") };
@@ -850,17 +854,7 @@ mod tests {
 
     #[test]
     fn windows_system_enable_and_disable_plan() {
-        let e = Env {
-            os: Os::Windows,
-            bin: r"C:\Program Files\bedside\bedside.exe".into(),
-            home: r"C:\Users\dev".into(),
-            uid: 0,
-            unit_dir: r"C:\Users\dev\AppData\Local\bedside".into(),
-            user: r"PC\dev".into(),
-            program_data: r"C:\ProgramData\bedside".into(),
-            socket: r"\\.\pipe\bedside-dev".into(),
-            data: r"C:\Users\dev\AppData\Local\bedside".into(),
-        };
+        let e = win_env();
         let sys_opts = Opts { system: true, ..Opts::default() };
         let steps = plan(&e, "enable", &sys_opts).unwrap();
         let expected_bin_path = concat!(
@@ -996,17 +990,7 @@ SERVICE_NAME: bedside
 
     #[test]
     fn windows_helper_enable_and_disable_plan() {
-        let e = Env {
-            os: Os::Windows,
-            bin: r"C:\Program Files\bedside\bin\bedside.exe".into(),
-            home: r"C:\Users\dev".into(),
-            uid: 0,
-            unit_dir: r"C:\Users\dev\AppData\Local\bedside".into(),
-            user: r"PC\dev".into(),
-            program_data: r"C:\ProgramData\bedside".into(),
-            socket: r"\\.\pipe\bedside-dev".into(),
-            data: r"C:\Users\dev\AppData\Local\bedside".into(),
-        };
+        let e = Env { bin: r"C:\Program Files\bedside\bin\bedside.exe".into(), ..win_env() };
         let helper_opts = Opts { helper: true, ..Opts::default() };
         let hsteps = plan(&e, "enable", &helper_opts).unwrap();
         let expected_hbin = r#""C:\Program Files\bedside\bin\bedside.exe" win-helper --windows-service"#;

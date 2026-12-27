@@ -524,6 +524,22 @@ mod linux {
 mod tests {
     use super::discover::*;
 
+    struct TmpDir(std::path::PathBuf);
+    impl TmpDir {
+        fn new(tag: &str) -> Self {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let p = std::env::temp_dir().join(format!("bedside-read-{tag}-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn v2_formatting_handles_empty_and_multi_zone() {
         let mut line = Vec::new();
@@ -540,9 +556,8 @@ mod tests {
 
     #[test]
     fn amd_energy_discovery_reads_sockets_and_cores() {
-        let dir = std::env::temp_dir().join(format!("bedside-read-bin-amd-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let hw = dir.join("hwmon3");
+        let dir = TmpDir::new("amd");
+        let hw = dir.0.join("hwmon3");
         std::fs::create_dir_all(&hw).unwrap();
         std::fs::write(hw.join("name"), "zenergy\n").unwrap();
         std::fs::write(hw.join("energy1_label"), "Ecore000\n").unwrap();
@@ -551,19 +566,17 @@ mod tests {
         std::fs::write(hw.join("energy10_input"), "5000\n").unwrap();
         std::fs::write(hw.join("energy2_label"), "Ecore001\n").unwrap();
         std::fs::write(hw.join("energy2_input"), "2000\n").unwrap();
-        let zones = amd_energy_zones(&dir);
+        let zones = amd_energy_zones(&dir.0);
         assert_eq!(zones.len(), 3);
         assert_eq!(zones.iter().map(|z| z.tag).collect::<Vec<_>>(), ["core", "core", "pkg"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn powercap_discovery_handles_multi_socket_children_and_psys() {
-        let dir = std::env::temp_dir().join(format!("bedside-read-bin-pc-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TmpDir::new("pc");
         let put = |rel: &str, body: &str| {
-            let p = dir.join(rel);
+            let p = dir.0.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, body).unwrap();
         };
@@ -580,9 +593,8 @@ mod tests {
         put("intel-rapl:2/energy_uj", "250\n");
         put("intel-rapl-mmio:0/name", "package-0\n");
         put("intel-rapl-mmio:0/energy_uj", "100\n");
-        let zones = powercap_zones(&dir);
+        let zones = powercap_zones(&dir.0);
         assert_eq!(zones.iter().map(|z| z.tag).collect::<Vec<_>>(), ["pkg", "core", "dram", "pkg", "psys"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -608,15 +620,13 @@ mod tests {
 
     #[test]
     fn discovers_msm_gem_in_dri_root() {
-        let dir = std::env::temp_dir().join(format!("bedside-read-dri-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("client-15")).unwrap();
-        std::fs::create_dir_all(dir.join("0")).unwrap();
-        std::fs::write(dir.join("0/name"), "simpledrm dev=0\n").unwrap();
-        std::fs::create_dir_all(dir.join("1")).unwrap();
-        std::fs::write(dir.join("1/name"), "msm dev=ae01000.display-controller unique=ae01000.display-controller\n").unwrap();
-        std::fs::write(dir.join("1/gem"), "Resident: 1 objects, 4096 bytes\n").unwrap();
-        assert_eq!(discover_msm_gem(&dir), Some(dir.join("1/gem")));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TmpDir::new("dri");
+        std::fs::create_dir_all(dir.0.join("client-15")).unwrap();
+        std::fs::create_dir_all(dir.0.join("0")).unwrap();
+        std::fs::write(dir.0.join("0/name"), "simpledrm dev=0\n").unwrap();
+        std::fs::create_dir_all(dir.0.join("1")).unwrap();
+        std::fs::write(dir.0.join("1/name"), "msm dev=ae01000.display-controller unique=ae01000.display-controller\n").unwrap();
+        std::fs::write(dir.0.join("1/gem"), "Resident: 1 objects, 4096 bytes\n").unwrap();
+        assert_eq!(discover_msm_gem(&dir.0), Some(dir.0.join("1/gem")));
     }
 }

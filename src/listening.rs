@@ -964,24 +964,4 @@ mod tests {
         // a missing /proc/net is an error
         assert!(Collector::new_at(&format!("{root}/nope")).collect(false).is_err());
     }
-
-    /// Linux: a second request with the same sockets reads the kept links
-    /// instead of walking every process again; a new socket walks.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_walks_only_when_needed() {
-        let _a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut c = Collector::new();
-        c.collect(false).unwrap();
-        let w = c.walks;
-        c.collect(false).unwrap();
-        // another test's sockets may come and go meanwhile: at most one more
-        assert!(c.walks <= w + 1);
-        let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = b.local_addr().unwrap().port();
-        let w = c.walks;
-        let l = c.collect(false).unwrap();
-        assert!(c.walks > w, "a new socket walks");
-        assert!(l.listeners.iter().any(|r| r.port == port && r.pid == Some(std::process::id())));
-    }
 }

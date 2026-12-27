@@ -1141,23 +1141,30 @@ mod tests {
         Ok(init.finish(&m2).unwrap())
     }
 
-    /// One frame from an encrypted daemon.
+    /// One frame from an encrypted daemon, keeping any trailing plaintext in `plain`.
     #[cfg(feature = "net")]
-    fn read_sealed(d: &mut Daemon, i: usize, c: &mut LocalStream, ch: &mut bedside_client::secure::Channel) -> (u8, Vec<u8>) {
+    fn read_sealed_from(d: &mut Daemon, i: usize, c: &mut LocalStream, ch: &mut bedside_client::secure::Channel, plain: &mut Vec<u8>) -> (u8, Vec<u8>) {
         c.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
-        let mut plain = Vec::new();
         let mut buf = vec![0u8; 1 << 16];
         for _ in 0..500 {
+            if let Ok(Some(n)) = proto::frame_size(plain, proto::MAX_FRAME as usize) {
+                let frame = (plain[4], plain[5..n].to_vec());
+                plain.drain(..n);
+                return frame;
+            }
             d.clients[i].flush();
             if let Ok(n) = c.read(&mut buf) {
                 ch.push(&buf[..n]);
-                ch.open(&mut plain, usize::MAX).unwrap();
-            }
-            if let Ok(Some(n)) = proto::frame_size(&plain, proto::MAX_FRAME as usize) {
-                return (plain[4], plain[5..n].to_vec());
+                ch.open(plain, usize::MAX).unwrap();
             }
         }
         panic!("no answer");
+    }
+
+    /// One frame from an encrypted daemon.
+    #[cfg(feature = "net")]
+    fn read_sealed(d: &mut Daemon, i: usize, c: &mut LocalStream, ch: &mut bedside_client::secure::Channel) -> (u8, Vec<u8>) {
+        read_sealed_from(d, i, c, ch, &mut Vec::new())
     }
 
     /// Send `data` sealed and read one sealed frame.
@@ -1903,9 +1910,13 @@ mod tests {
             d.read_client(i);
             c.write_all(&rec[7..]).unwrap();
             d.read_client(i);
-            let (ty, _) = read_sealed(&mut d, i, &mut c, &mut ch);
+            let mut plain = Vec::new();
+            let (ty, _) = read_sealed_from(&mut d, i, &mut c, &mut ch, &mut plain);
             assert_eq!(ty, resp::DIRECTORY);
             assert!(d.clients[i].subscribed);
+            let (ty, body) = read_sealed_from(&mut d, i, &mut c, &mut ch, &mut plain);
+            assert_eq!(ty, resp::INFO);
+            assert!(body.starts_with(&d.info), "{:?}", String::from_utf8_lossy(&body));
         }
     }
 

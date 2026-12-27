@@ -1182,11 +1182,11 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
         let e = load(Some(p)).err().unwrap();
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         assert!(e.to_string().starts_with(&format!("{p}: ")), "{e}");
-        let d = std::env::temp_dir().join(format!("bedside-badcfg-{}", std::process::id()));
+        let dir = crate::store::TmpDir::new("badcfg");
+        let d = dir.0.join("config.toml");
         std::fs::write(&d, "interval = 2\noops\n").unwrap();
         let e = load(Some(d.to_str().unwrap())).err().unwrap();
         assert_eq!(e.to_string(), format!("{}: line 2: expected key = value", d.display()));
-        let _ = std::fs::remove_file(&d);
     }
 
     /// The match arms' string patterns (`"a" | "b" =>`) in `src` between

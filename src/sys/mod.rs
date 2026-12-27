@@ -703,20 +703,19 @@ mod tests {
 
     #[test]
     fn appended_and_atomic_files_can_be_synced() {
-        let d = std::env::temp_dir().join(format!("bedside-sync-{}", std::process::id()));
-        mkdirp(&d).unwrap();
+        let tmp = crate::store::TmpDir::new("sync");
+        let d = &tmp.0;
         let mut f = open_append(d.join("a")).unwrap();
         f.write_all(b"x").unwrap();
         fsync(&f).unwrap();
         drop(f);
-        write_atomic(&d, "b", b"y").unwrap();
-        write_atomic(&d, "b", b"z").unwrap();
+        write_atomic(d, "b", b"y").unwrap();
+        write_atomic(d, "b", b"z").unwrap();
         assert_eq!(fs::read(d.join("b")).unwrap(), b"z");
         // a rename that fails leaves no temp file
         mkdirp(d.join("c/full")).unwrap();
-        assert!(write_atomic(&d, "c", b"x").is_err());
+        assert!(write_atomic(d, "c", b"x").is_err());
         assert!(!d.join(".tmp-c").exists());
-        let _ = fs::remove_dir_all(&d);
     }
 
     /// `replace_file` writes through symlinks (dangling ones too), keeps
@@ -762,8 +761,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn proc_dir_yields_numeric_entries_and_closes_on_drop() {
-        let d = std::env::temp_dir().join(format!("bedside-procdir-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
+        let tmp = crate::store::TmpDir::new("procdir");
+        let d = &tmp.0;
         for n in ["1", "42", "2147483647", "self", "12a", "a12", "2147483648", "99999999999", "0x1f"] {
             mkdirp(d.join(n)).unwrap();
         }
@@ -772,7 +771,7 @@ mod tests {
         let c = std::ffi::CString::new(d.to_str().unwrap()).unwrap();
         let mut dir = ProcDir::open(&c).unwrap();
         let fd = dir.fd().unwrap();
-        let m = fs::metadata(&d).unwrap();
+        let m = fs::metadata(d).unwrap();
         let id = (m.dev(), m.ino());
         assert!(fd_is(fd, id));
         let mut got: Vec<(i32, Vec<u8>)> = dir.by_ref().map(|e| (e.pid, e.name().to_vec())).collect();
@@ -783,7 +782,6 @@ mod tests {
         drop(dir);
         assert!(!fd_is(fd, id), "closedir on drop");
         assert!(ProcDir::open(c"/nonexistent-bedside-procdir").is_none());
-        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

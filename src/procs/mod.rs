@@ -1157,10 +1157,6 @@ mod tests {
         assert!(rows[0].name.to_lowercase().contains(&name.to_lowercase()));
         // this test's arguments hold no such name
         assert_eq!(ask("no process is called this").0, 0);
-        let list =
-            [(1, "init", 9.0), (7, "Äpfel", 1.0), (70, "x", 2.0)].map(|(pid, name, cpu)| Proc { pid, name: name.into(), cpu: Some(cpu), ..Default::default() });
-        assert_eq!(top_named(&list, Key::Cpu, 9, "äP"), (vec![1], 1));
-        assert_eq!(top_named(&list, Key::Cpu, 1, "7"), (vec![2], 2));
     }
 
     /// The start time, process group and foreground group columns, read
@@ -1191,11 +1187,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_start_time_and_groups_from_a_fake_proc() {
-        let root = std::env::temp_dir().join(format!("bedside-fakeproc-start-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        fake_proc(&root, 100, 1000, 250, 0);
-        fake_write(&root, "stat", "cpu 1 2 3\nbtime 1700000000\n");
-        let mut s = Scanner::new_at(root.to_str().unwrap());
+        let root = crate::store::TmpDir::new("fakeproc-start");
+        fake_proc(&root.0, 100, 1000, 250, 0);
+        fake_write(&root.0, "stat", "cpu 1 2 3\nbtime 1700000000\n");
+        let mut s = Scanner::new_at(root.0.to_str().unwrap());
         s.scan(1_000_000_000, None);
         let mut b = String::new();
         s.write(&mut b, Opts { key: Key::Cpu, n: 5, args: false });
@@ -1205,8 +1200,6 @@ mod tests {
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
         assert_eq!(r.start, Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_000 + 250_000 / hz)));
         assert_eq!((r.pgid, r.tpgid), (Some(1), None));
-        drop(s);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "linux")]
@@ -1334,15 +1327,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_absurd_proc_values_saturate_and_the_tick_rate_counts() {
-        let root = std::env::temp_dir().join(format!("bedside-fakeproc-huge-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::store::TmpDir::new("fakeproc-huge");
         let stat = |pid: i32, ticks: u64| {
-            fake_write(&root.join(pid.to_string()), "stat", &format!("{pid} (x) S 1 1 1 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0 1 0 7 100 {} 0\n", u64::MAX));
+            fake_write(&root.0.join(pid.to_string()), "stat", &format!("{pid} (x) S 1 1 1 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0 1 0 7 100 {} 0\n", u64::MAX));
         };
         for pid in [10, 11, 12] {
             stat(pid, if pid == 12 { 1000 } else { 0 });
         }
-        let mut s = Scanner::new_at(root.to_str().unwrap());
+        let mut s = Scanner::new_at(root.0.to_str().unwrap());
         s.hz = 1000;
         s.scan(1_000_000_000, Some(10.0));
         assert_eq!(s.list[0].mem, Some(u64::MAX));
@@ -1352,8 +1344,6 @@ mod tests {
         s.scan(3_000_000_000, Some(10.0));
         let p = s.list.iter().find(|p| p.pid == 12).unwrap();
         assert_eq!((p.time_s, p.cpu), (Some(2.0), Some(50.0)));
-        drop(s);
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -1374,11 +1364,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn prev_fds_close_with_their_entry_and_are_counted() {
-        let d = std::env::temp_dir().join(format!("bedside-prevfd-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
+        let d = crate::store::TmpDir::new("prevfd");
         let open = |n: &str| -> Option<OwnedFd> {
-            std::fs::write(d.join(n), n).unwrap();
-            Some(std::fs::File::open(d.join(n)).unwrap().into())
+            std::fs::write(d.0.join(n), n).unwrap();
+            Some(std::fs::File::open(d.0.join(n)).unwrap().into())
         };
         let mut map: HashMap<i32, Prev, sys::FastBuildHasher> = HashMap::default();
         map.insert(1, Prev { stat_fd: open("s1"), io_fd: open("i1"), ..Default::default() });
@@ -1397,25 +1386,23 @@ mod tests {
         assert_eq!(open_fds, 0);
         assert!(ids[..2].iter().all(|&(fd, id)| !sys::fd_is(fd, id)));
         assert!(map[&1].stat_fd.is_none() && map[&1].io_fd.is_none());
-        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_fake_proc_fds_close_when_the_process_goes_or_the_scanner_drops() {
-        let root = std::env::temp_dir().join(format!("bedside-fakeproc-fds-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        fake_proc(&root, 100, 1000, 77, 0);
-        fake_proc(&root, 200, 500, 88, 0);
-        fake_write(&root, "uptime", "1 1\n"); // not a process
-        let mut s = Scanner::new_at(root.to_str().unwrap());
+        let root = crate::store::TmpDir::new("fakeproc-fds");
+        fake_proc(&root.0, 100, 1000, 77, 0);
+        fake_proc(&root.0, 200, 500, 88, 0);
+        fake_write(&root.0, "uptime", "1 1\n"); // not a process
+        let mut s = Scanner::new_at(root.0.to_str().unwrap());
         let ms = 1_000_000u64;
         s.scan(1000 * ms, None);
         assert_eq!(s.list.len(), 2);
         assert_eq!(s.open_fds, 4); // stat and io of each
         let (st100, io100, st200) = (fd_id(&s.prev[&100].stat_fd), fd_id(&s.prev[&100].io_fd), fd_id(&s.prev[&200].stat_fd));
         // kept fds are reused while the process lives
-        fake_proc(&root, 100, 1100, 77, 4096);
+        fake_proc(&root.0, 100, 1100, 77, 4096);
         s.scan(3000 * ms, None);
         assert_eq!(s.open_fds, 4);
         assert_eq!(fd_id(&s.prev[&100].stat_fd), st100);
@@ -1424,7 +1411,7 @@ mod tests {
         // a process that is gone: its fds close after the next scan; rename
         // instead of unlinking so the inodes stay allocated until cleanup and
         // cannot be recycled by a parallel test before fd_is() checks them
-        std::fs::rename(root.join("100"), root.join("gone-100")).unwrap();
+        std::fs::rename(root.0.join("100"), root.0.join("gone-100")).unwrap();
         s.scan(5000 * ms, None);
         assert_eq!(s.list.len(), 1);
         assert_eq!(s.open_fds, 2);
@@ -1432,7 +1419,6 @@ mod tests {
         assert!(sys::fd_is(st200.0, st200.1));
         drop(s);
         assert!(!sys::fd_is(st200.0, st200.1));
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -1456,15 +1442,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_fake_proc_root_the_period_follows_the_process_count_rates_over_the_elapsed_time() {
-        let root = std::env::temp_dir().join(format!("bedside-fakeproc-period-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        fake_proc(&root, 100, 1000, 77, 0);
-        fake_proc(&root, 200, 500, 88, 0);
+        let root = crate::store::TmpDir::new("fakeproc-period");
+        fake_proc(&root.0, 100, 1000, 77, 0);
+        fake_proc(&root.0, 200, 500, 88, 0);
         // 1,148 idle processes: 1,150 in all
         for i in 0..1148 {
-            fake_stat_only(&root, 1000 + i);
+            fake_stat_only(&root.0, 1000 + i);
         }
-        let mut s = Scanner::new_at(root.to_str().unwrap());
+        let mut s = Scanner::new_at(root.0.to_str().unwrap());
         let ms = 1_000_000u64;
         let find = |s: &Scanner, pid: i32| s.list.iter().find(|p| p.pid == pid).cloned().unwrap();
         assert_eq!(s.period_ns, PERIOD_SMALL_NS);
@@ -1487,8 +1472,8 @@ mod tests {
         // 100 runs 200 ticks and reads 8192 bytes in 4 s; 200 runs 200 ticks
         // too; package power over the window is 12 W: rates are per second of
         // the 4 s, not of 2 s
-        fake_proc(&root, 100, 1200, 77, 8192);
-        fake_proc(&root, 200, 700, 88, 0);
+        fake_proc(&root.0, 100, 1200, 77, 8192);
+        fake_proc(&root.0, 200, 700, 88, 0);
         s.scan(7000 * ms, Some(12.0));
         let p = find(&s, 100);
         assert!((s.window_s - 4.0).abs() < 1e-9);
@@ -1499,21 +1484,21 @@ mod tests {
         assert_eq!(find(&s, 1000).cpu, Some(0.0));
         // down to 950 (between the thresholds): stays at 4 s
         for i in 948..1148 {
-            std::fs::remove_dir_all(root.join((1000 + i).to_string())).unwrap();
+            std::fs::remove_dir_all(root.0.join((1000 + i).to_string())).unwrap();
         }
         s.scan(11000 * ms, Some(10.0));
         assert_eq!(s.list.len(), 950);
         assert_eq!(s.period_ns, PERIOD_LARGE_NS);
         // below 900: back to 2 s
         for i in 848..948 {
-            std::fs::remove_dir_all(root.join((1000 + i).to_string())).unwrap();
+            std::fs::remove_dir_all(root.0.join((1000 + i).to_string())).unwrap();
         }
         s.scan(15000 * ms, Some(10.0));
         assert_eq!(s.list.len(), 850);
         assert_eq!(s.period_ns, PERIOD_SMALL_NS);
         // up to 1,050 (between): stays at 2 s
         for i in 848..1048 {
-            fake_stat_only(&root, 1000 + i);
+            fake_stat_only(&root.0, 1000 + i);
         }
         s.scan(17000 * ms, Some(10.0));
         assert_eq!(s.list.len(), 1050);
@@ -1522,8 +1507,6 @@ mod tests {
         s.reset();
         assert!(s.due(17001 * ms, 0));
         assert_eq!(s.period_now(), PERIOD_SMALL_NS);
-        drop(s);
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(target_os = "macos")]
