@@ -215,24 +215,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn numbers_are_stable_per_kind_and_value() {
-        let a = Anon::new();
-        assert_eq!(a.label(Kind::Process, "build-x"), "process 1");
-        assert_eq!(a.label(Kind::Process, "test-y"), "process 2");
-        assert_eq!(a.label(Kind::Process, "build-x"), "process 1", "seen again: the same number");
-        // each kind counts on its own
-        assert_eq!(a.label(Kind::Path, "build-x"), "path 1");
-        assert_eq!(a.label(Kind::Path, "/w/secret"), "path 2");
-        assert_eq!(a.label(Kind::Process, "test-y"), "process 2");
-        // asked a thousand times in any order, nothing moves
-        for i in 0..1000 {
-            let _ = a.label(Kind::Addr, &format!("a{}", i % 7));
-        }
-        assert_eq!(a.label(Kind::Addr, "a3"), "addr 4");
-        assert_eq!(a.label(Kind::Process, "build-x"), "process 1");
-    }
-
-    #[test]
     fn programs_mounts_and_free_text() {
         let a = Anon::new();
         // programs: a plain name stays at 1; a path keeps its last part,

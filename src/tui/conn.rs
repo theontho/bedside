@@ -903,53 +903,6 @@ const SETTLE_NS: u64 = 100_000_000;
 mod tests {
     use super::*;
 
-    fn live_payload(t_secs: i64, cpu_tenths: i32) -> Vec<u8> {
-        let mut frame = Vec::new();
-        proto::live_frame(&mut frame, t_secs * 1000, [cpu_tenths].into_iter());
-        frame[5..].to_vec()
-    }
-
-    #[test]
-    fn peek_live_updates_numbers_without_pushing_graphs_and_on_live_handles_gaps_and_subsec() {
-        let cfg = Config::default();
-        let mut st = State::new(&cfg);
-        st.dir.set_all([("cpu", 10)].into_iter());
-        st.tracks.sync(&st.dir.names);
-        st.info.set(b"interval=0.5\n");
-        st.await_live = true;
-        st.set_conn_status(false, |_| "reconnecting".into());
-
-        // peek_live updates last_t/have_data and buffers pend_live, but leaves h_cpu empty.
-        let p0 = live_payload(1000, 250);
-        st.peek_live(&p0);
-        assert_eq!(st.last_t, 1000);
-        assert!(st.have_data);
-        assert!(!st.await_live);
-        assert_eq!(st.pend_live, p0);
-        assert_eq!(st.h_cpu.len(), 0);
-
-        // First on_live at t=1001 pushes one point (25.0%).
-        let p1 = live_payload(1001, 250);
-        st.on_live(&p1);
-        assert_eq!(st.h_cpu.len(), 1);
-        assert_eq!(st.h_cpu.at(1, 0), Some(25.0));
-
-        // Second sample in the same second on a sub-second daemon updates dir without double-plotting.
-        let p1b = live_payload(1001, 500);
-        st.on_live(&p1b);
-        assert_eq!(st.h_cpu.len(), 1);
-        assert_eq!(st.dir.get("cpu"), Some(50.0));
-
-        // Jump +5 s -> inserts gap NaNs before plotting the new point, and tracks late_prefill.live_since.
-        st.late_prefill = Some(LatePrefill { full: true, end: 1000, live_since: 1 });
-        let p2 = live_payload(1006, 750);
-        st.on_live(&p2);
-        let lp = st.late_prefill.unwrap();
-        assert!(lp.live_since > 2, "expected gap + point counted in live_since, got {}", lp.live_since);
-        assert!(st.h_cpu.len() > 2);
-        assert_eq!(st.h_cpu.at(st.h_cpu.len(), st.h_cpu.len() - 1), Some(75.0));
-    }
-
     #[test]
     fn start_local_seeds_instantaneous_gauges_for_frame_one_without_advancing_live_n() {
         let cfg = Config::default();

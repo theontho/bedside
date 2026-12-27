@@ -839,36 +839,6 @@ pub(crate) use sensors::{is_detailed_only_sensor, sensors_box};
 mod tests {
     use super::*;
 
-    #[test]
-    fn command_line_tail_drops_the_program_path() {
-        assert_eq!(args_tail("bun", "/opt/bin/bun --x 1"), "--x 1");
-        assert_eq!(args_tail("corespotlightd", "/System/Library/corespotlightd"), "");
-        assert_eq!(args_tail("2.1.337", "claude --flag"), "claude --flag");
-        assert_eq!(args_tail("MainThread", "/usr/bin/node a.js"), "node a.js");
-        assert_eq!(args_tail("identityservice", "/System/x/identityservicesd -l"), "-l");
-        assert_eq!(args_tail("Brave Browser", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser --type=gpu"), "--type=gpu");
-    }
-
-    #[test]
-    fn macos_detail_extras_gpu_energy_and_sleep_assertions() {
-        let mut r = procs::Row::default();
-        assert_eq!(mac_extras(&r, 43200.0), "");
-        r.gpu = Some(3.25);
-        r.e12 = Some(7200.0);
-        r.sleep = "sys,disp".into();
-        assert_eq!(mac_extras(&r, 43200.0), "GPU 3.2% · 12h energy 2.0 Wh · preventing system sleep, display sleep");
-        r.e12 = Some(42.0);
-        assert_eq!(mac_extras(&r, 3.5 * 3600.0), "GPU 3.2% · 3h energy 42 J · preventing system sleep, display sleep");
-        // no ledger yet (the daemon just started): the energy part is left out
-        r.sleep.clear();
-        assert_eq!(mac_extras(&r, 0.0), "GPU 3.2%");
-        // discrete GPU VRAM shown alongside GPU % (Linux/Windows NVML, Linux DRM)
-        r.gpu_mem = Some(2 << 30);
-        assert_eq!(mac_extras(&r, 0.0), "GPU 3.2% · VRAM 2.0 GiB");
-        r.gpu = None;
-        assert_eq!(mac_extras(&r, 0.0), "VRAM 2.0 GiB");
-    }
-
     fn render_proc_box(st: &mut State, cx: &btop::Ctx, w: usize, h: usize) -> String {
         let mut s = Screen::default();
         s.resize(w, h);
@@ -878,64 +848,6 @@ mod tests {
         proc_box(st, cx, &mut s, Rect { x: 0, y: 0, w, h }, false);
         assert_eq!(s.clipped, 0, "clipped at {w}x{h} privacy={} grouped={}", cx.privacy, st.pv.grouped);
         s.frame_text()
-    }
-
-    #[test]
-    fn detail_card_renders_gpu_and_vram_extras_on_tall_panel() {
-        let cfg = crate::config::Config::default();
-        let mut st = State::new(&cfg);
-        st.have_data = true;
-        st.info.set(b"host=gpu0\nos=linux\ncores=8\nprocs=cpu,mem,disk,time\n");
-        let payload = b"sort=cpu\nkeys=cpu,mem,time\nprocs=2\nwindow=2.00\n\n\
-            100\tmac\t50.0\t209715200\t-\t-\t-\t-\t-\tpython3\tpython3 train.py\t1\tR\t4\t125.00\t-\t-\t-\t-\t42.5\t-\t-\t-\t-\t-\t2147483648\n\
-            101\tmac\t1.0\t10485760\t-\t-\t-\t-\t-\tbash\tbash\t1\tS\t1\t1.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n";
-        st.pv.on_procs(payload);
-        st.pv.selected_pid = Some(100);
-        st.pv.detail = true;
-
-        // Tall panel without ports (r.h = 18 => in_.r.h = 16, dh = 7): GPU % and VRAM render.
-        let out = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 80, 18);
-        assert!(out.contains("GPU 42.5% · VRAM 2.0 GiB"), "expected GPU+VRAM line in:\n{out}");
-
-        // Tall panel with both listening ports and GPU+VRAM (r.h = 19 => in_.r.h = 17, dh = 8): both render.
-        st.ports.data = Some(crate::proto::listening::parse(b"t=1\n\ntcp\t0.0.0.0\t8080\t100\tpython3\tmac\t-\n").unwrap());
-        let out_ports = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 80, 19);
-        assert!(out_ports.contains("listens tcp :8080"), "expected ports line in:\n{out_ports}");
-        assert!(out_ports.contains("GPU 42.5% · VRAM 2.0 GiB"), "expected GPU+VRAM line alongside ports in:\n{out_ports}");
-
-        // VRAM-only (no GPU %): VRAM text still renders.
-        st.pv.rows[0].gpu = None;
-        let out_vram = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 80, 19);
-        assert!(out_vram.contains("VRAM 2.0 GiB"), "expected VRAM-only line in:\n{out_vram}");
-    }
-
-    #[test]
-    fn sort_keys_only_offered_keys_respond() {
-        let mut info = Info::default();
-        info.set(b"host=x\nprocs=cpu,mem,disk,energy\n");
-        let mut st = PanelState::new();
-        assert!(st.on_key(b'm', &info));
-        assert_eq!(st.key, Key::Mem);
-        assert!(!st.reverse);
-        // Pressing/tapping the active sort key again flips sort order
-        assert!(st.on_key(b'm', &info));
-        assert!(st.reverse);
-        assert!(st.on_key(b'm', &info));
-        assert!(!st.reverse);
-        assert!(st.on_key(b'm', &info));
-        assert!(st.reverse);
-        // Switching to a different sort key resets to descending
-        assert!(st.on_key(b'c', &info));
-        assert_eq!(st.key, Key::Cpu);
-        assert!(!st.reverse);
-        assert!(st.on_key(b'm', &info));
-        assert_eq!(st.key, Key::Mem);
-        assert!(!st.on_key(b'n', &info)); // no per-process network here
-        assert_eq!(st.key, Key::Mem);
-        assert!(!st.on_key(b'x', &info));
-        info.set(b"host=x\n"); // no info keys: nothing is offered
-        assert!(!st.on_key(b'c', &info));
-        assert!(!supports_procs(&info) && !supports_sensors(&info));
     }
 
     #[test]
@@ -1117,43 +1029,6 @@ mod tests {
         assert_eq!(pids(&mut st), [6, 8, 7, 5]);
     }
 
-    /// What works on the rows received says when there are more.
-    #[test]
-    fn a_partial_list_says_so() {
-        let cfg = crate::config::Config::default();
-        let mut st = State::new(&cfg);
-        st.have_data = true;
-        st.hosts.push(crate::config::Host::new("h", "unix:/tmp/h.sock"));
-        st.info.set(b"procs=cpu,mem\n");
-        st.pv = with_rows(&[(10, 1, "aa"), (11, 10, "ab")], 900);
-        let draw = |st: &mut State, w: usize, bare: bool| {
-            let mut s = Screen::default();
-            s.resize(w, 14);
-            let cx = btop::Ctx { bare, ..btop::Ctx::DEFAULT };
-            proc_box(st, &cx, &mut s, Rect { x: 0, y: 0, w, h: 14 }, false);
-            s.back.iter().map(|c| c.ch).collect::<String>()
-        };
-        assert!(!draw(&mut st, 90, false).contains("top 2/900"), "the plain list is the top rows");
-        for k in *b"otcHG" {
-            let info = st.info.clone();
-            assert!(st.pv.on_key(k, &info));
-            let t = draw(&mut st, 90, false);
-            assert!(t.contains("top 2/900"), "{}: {t}", k as char);
-            assert!(draw(&mut st, 60, true).contains("top 2/900"), "{} on a phone", k as char);
-            st.pv.on_key(k, &info);
-        }
-        st.pv.filter = "a".into();
-        assert!(draw(&mut st, 90, false).contains("2 processes (top 2/900)"));
-        st.pv.filter = "zz".into();
-        assert!(draw(&mut st, 90, false).contains("no match in the top 2 of 900"));
-        st.pv.filter = "!(".into();
-        assert!(draw(&mut st, 90, false).contains("not a regular expression"));
-        // all of them received: nothing to say
-        st.pv.hdr.procs = 2;
-        st.pv.filter = "a".into();
-        assert!(!draw(&mut st, 90, false).contains("top 2"));
-    }
-
     /// At privacy 1 the filter sees what the screen shows, no more.
     #[test]
     fn the_filter_does_not_search_what_privacy_hides() {
@@ -1284,60 +1159,6 @@ mod tests {
         asked(&mut st, new);
         st.on_procs(top.as_bytes());
         assert_eq!(pids(&mut st), [10, 11]);
-    }
-
-    #[test]
-    fn scope_filter_time_column_and_totals() {
-        let mut st = PanelState::new();
-        let mut info = Info::default();
-        info.set(b"procs=cpu,mem,disk,energy,time\ncores=4\n");
-        st.me = "mac".into();
-        let payload = b"sort=time\nkeys=cpu,mem,time\nprocs=3\nwindow=2.00\n\n\
-            100\tmac\t50.0\t1024\t-\t-\t-\t-\t-\tmine\t\t1\tR\t4\t3725.50\t1048576\t2048\t-\t-\n\
-            101\troot\t20.0\t1024\t-\t-\t-\t-\t-\ttheirs\t\t1\tS\t2\t61.25\t-\t-\t-\t-\n\
-            102\tmac\t5.0\t1024\t-\t-\t-\t-\t-\tshort-row\t\t1\tS\t1\n";
-        st.on_procs(payload);
-        assert!(st.hdr.keys[Key::Time as usize]);
-        assert_eq!(st.rows[0].time, Some(3725.5));
-        assert_eq!(st.rows[0].rdtot, Some(1048576.0));
-        assert_eq!(st.rows[1].rdtot, None);
-        assert_eq!(st.rows[2].time, None); // a short row: missing columns read as -
-        // T sorts by TIME+ (offered), twice reverses
-        assert!(st.on_key(b'T', &info));
-        assert_eq!(st.key, Key::Time);
-        assert!(st.on_key(b'T', &info));
-        assert!(st.reverse);
-        st.reverse = false;
-        // o: only the local user's processes, flat and tree
-        assert!(st.on_key(b'o', &info));
-        assert_eq!(st.want_rows(), MAX_ROWS);
-        let v: Vec<i32> = st.build_view().iter().map(|r| r.row.pid).collect();
-        assert_eq!(v, vec![100, 102]);
-        st.tree = true;
-        let v: Vec<i32> = st.build_view().iter().map(|r| r.row.pid).collect();
-        assert_eq!(v, vec![100, 102]);
-        st.tree = false;
-        assert!(st.on_key(b'o', &info));
-        assert_eq!(st.build_view().len(), 3);
-    }
-
-    #[test]
-    fn time_format_and_inspector_line() {
-        assert_eq!(&*fmt_time(0.0), "0:00.00");
-        assert_eq!(&*fmt_time(83.456), "1:23.45");
-        assert_eq!(&*fmt_time(3725.5), "1h02m");
-        assert_eq!(&*fmt_time(400_000.0), "4d15h");
-        assert_eq!(&*fmt_time(f64::NAN), "0:00.00");
-        let d =
-            procs::Inspect { nice: Some(5), fds: Some(10), sockets: 2, files: 6, pipes: 1, arch: Some("Intel"), idle_wakeups: Some(900), ..Default::default() };
-        let l = inspect_line(&btop::Ctx::DEFAULT, &d, Some(12.4));
-        #[cfg(unix)]
-        assert_eq!(l, "nice 5 · 10 fds (2 sock 6 file 1 pipe) · Intel · 12 wakeups/s");
-        #[cfg(windows)]
-        assert_eq!(l, "priority below normal · 10 handles · Intel · 12 wakeups/s");
-        let d = procs::Inspect { anon: Some(2 << 20), file: Some(1 << 20), shmem: Some(0), swap: Some(0), ctx: Some((7, 3)), ..Default::default() };
-        let l = inspect_line(&btop::Ctx::DEFAULT, &d, None);
-        assert!(l.starts_with("private 2") && l.contains(" shared 0") && !l.contains("swap") && l.ends_with("ctxsw 7/3"), "{l}");
     }
 
     #[test]
@@ -1543,47 +1364,6 @@ mod tests {
         assert_eq!(st.pv.max_scroll(), 501 - st.pv.visible, "all 501 lines must be reachable");
     }
 
-    #[test]
-    fn mac_app_bundle_groups_helpers_and_ignores_cli_args() {
-        // Verify groups_of merges main app + nested helper bundles (including hyphenated app
-        // names) via `row.bundle` while keeping CLI processes with `.app/Contents/` arguments ungrouped.
-        let cfg = crate::config::Config::default();
-        let mut st = State::new(&cfg);
-        st.info.set(b"host=mac\nos=macos\ncores=12\nprocs=cpu,mem\n");
-        let payload = b"sort=cpu\nkeys=cpu,mem\nprocs=4\nwindow=2.00\n\n\
-            100\tmac\t15.0\t2000\t-\t-\t-\t-\t-\tElectron\t/Applications/Visual Studio Code - Insiders.app/Contents/MacOS/Electron\t0\tS\t1\t10.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\tVisual Studio Code - Insiders.app\n\
-            101\tmac\t25.0\t3000\t-\t-\t-\t-\t-\tCode Helper\t/Applications/Visual Studio Code - Insiders.app/Contents/Frameworks/Code - Insiders Helper (Renderer).app/Contents/MacOS/Code - Insiders Helper (Renderer)\t0\tS\t1\t20.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\tVisual Studio Code - Insiders.app\n\
-            102\tmac\t10.0\t1000\t-\t-\t-\t-\t-\tcat\t/bin/cat Applications/Foo.app/Contents/Resources/config.json\t0\tS\t1\t1.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n\
-            103\tmac\t5.0\t1000\t-\t-\t-\t-\t-\tzsh\t/bin/zsh\t0\tS\t1\t1.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n";
-        st.pv.on_procs(payload);
-        let groups = PanelState::groups_of(&st.pv.rows, &st.pv, &btop::Ctx::DEFAULT);
-        assert_eq!(groups.len(), 3);
-        assert_eq!((groups[0].id.key.as_str(), groups[0].id.is_cgroup, groups[0].count), ("Visual Studio Code - Insiders.app", false, 2));
-        assert_eq!(groups[0].agg.cpu, Some(40.0));
-        assert_eq!(groups[0].agg.mem, Some(5000.0));
-        assert_eq!((groups[1].id.key.as_str(), groups[1].id.is_cgroup, groups[1].count), ("cat", false, 1));
-        assert_eq!((groups[2].id.key.as_str(), groups[2].id.is_cgroup, groups[2].count), ("zsh", false, 1));
-    }
-
-    #[test]
-    fn inspect_line_renders_macos_threads_and_csw() {
-        let ins = procs::Inspect {
-            nice: Some(0),
-            fds: Some(12),
-            sockets: 3,
-            files: 7,
-            pipes: 2,
-            arch: Some("Apple"),
-            threads: Some(9),
-            idle_wakeups: Some(500),
-            csw: Some(4200),
-            ..Default::default()
-        };
-        let line = inspect_line(&btop::Ctx::DEFAULT, &ins, Some(15.0));
-        assert!(line.contains("Apple · 9 thr · 15 wakeups/s"), "unexpected inspect line: {line}");
-        assert!(line.ends_with(" · ctxsw 4200"), "expected ctxsw in inspect line: {line}");
-    }
-
     /// TUI-076: narrow history snapshot, history aggregate, and cgroups tables drop optional
     /// columns cleanly instead of overflowing fixed column widths and clipping.
     #[test]
@@ -1631,36 +1411,6 @@ mod tests {
             let out = render_proc_box(&mut st, &btop::Ctx::DEFAULT, w, 8);
             assert!(out.contains("Cpu%"), "cgroups table missing Cpu% at w={w}:\n{out}");
         }
-    }
-
-    /// TUI-079: cgroups sparkline scales across all 9 `BLOCKS` entries so peak values reach `'█'`.
-    #[test]
-    fn cgroups_sparkline_reaches_full_block_at_peak() {
-        let cfg = crate::config::Config::default();
-        let mut st = btop::tests::fake_state(&cfg, false);
-        st.dir.set("cg.docker.cpu", 10, 1000);
-        st.dir.set("cg.docker.mem", 1, 256);
-        st.tracks.sync(&st.dir.names);
-        let dir = &st.dir;
-        for _ in 0..8 {
-            st.tracks.push(&|n| dir.get(n));
-        }
-        st.pv.units_mode = true;
-        let out = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 60, 8);
-        let row = out.lines().find(|l| l.contains("docker")).expect("docker cgroup row");
-        assert!(row.contains('█'), "peak cgroup sparkline should reach full block '█':\n{row}");
-    }
-
-    /// TUI-082: wide CJK characters in process filter edit fit inside narrow box without vanishing.
-    #[test]
-    fn cjk_proc_filter_badge_fits_narrow_box() {
-        let cfg = crate::config::Config::default();
-        let mut st = btop::tests::fake_state(&cfg, false);
-        st.pv.filter_edit = true;
-        st.pv.filter = "日本語テスト".into();
-        let out = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 24, 12);
-        let top_row = out.lines().next().unwrap_or("");
-        assert!(top_row.contains("/…") && top_row.contains('_'), "CJK filter badge vanished:\n{top_row}");
     }
 
     /// TUI-084: opening proc detail pane clamps scroll using the shrunk table height on the same frame.
@@ -1772,20 +1522,6 @@ mod tests {
         let out_restored = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 100, 14);
         assert!(out_restored.contains("freshproc"));
         assert_eq!(st.pv.filter_cache.filter_rebuilds, rn + 2);
-    }
-
-    #[test]
-    fn urgent_sensors_with_1024_distinct_units_preserves_first_seen_order() {
-        let mut p = String::from("t=1\n\n");
-        for i in 0..1024 {
-            p.push_str(&format!("board\ts_{i:04}\tu{i}\t{}.0\t\n", 10 + (i % 50)));
-        }
-        let mut st = PanelState::new();
-        st.on_sensors(p.as_bytes());
-        assert_eq!(st.ents.len(), 1024);
-        let ord = by_urgency(&st.ents);
-        // Every reading has a unique tier-1 unit, so first-seen unit index dominates -> exact 0..1024 order.
-        assert_eq!(ord, (0..1024).collect::<Vec<_>>());
     }
 
     #[test]

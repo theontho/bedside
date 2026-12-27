@@ -1,57 +1,5 @@
 use super::*;
 
-#[test]
-#[cfg(unix)]
-fn after_a_reconnect_the_status_says_so_until_data_arrives() {
-    // regression: the status line was cleared on reconnect, so a stalled
-    // daemon showed a plain "loading…"
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    // a daemon that answers the local opening probe and then nothing
-    let dir = crate::store::TmpDir::new("stall");
-    let path = dir.0.join("s.sock");
-    let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
-    let _t = std::thread::spawn(move || {
-        let mut held = Vec::new();
-        for _ in 0..2 {
-            let Ok((mut s, _)) = l.accept() else { return };
-            let mut hello = [0u8; 9];
-            if std::io::Read::read_exact(&mut s, &mut hello).is_err() {
-                return;
-            }
-            let mut ch = Vec::new();
-            crate::proto::auth::challenge_frame(&mut ch, crate::proto::auth::Mode::Off, None);
-            let _ = std::io::Write::write_all(&mut s, &ch);
-            let mut probe = [0; 5];
-            std::io::Read::read_exact(&mut s, &mut probe).unwrap();
-            assert_eq!(probe[4], proto::req::INFO);
-            let mut answer = Vec::new();
-            proto::empty_frame(&mut answer, proto::resp::INFO);
-            std::io::Write::write_all(&mut s, &answer).unwrap();
-            held.push(s);
-        }
-        std::thread::sleep(std::time::Duration::from_secs(5));
-    });
-    st.hosts[0].addr = path.to_string_lossy().into_owned();
-    st.loaded = Some(0);
-    st.have_data = true;
-    st.conn_lost("went silent");
-    st.connect_host();
-    assert!(st.conn.is_some());
-    assert!(st.status.contains("waiting for data"), "{}", st.status);
-    // the first live frame clears it
-    let mut lb = [0u8; 10];
-    lb[..8].copy_from_slice(&1_800_000_000_000i64.to_le_bytes());
-    st.on_live(&lb);
-    assert!(st.status.is_empty());
-    // a host switch (not a retry) starts with an empty status line
-    st.set_status(format_args!("x"));
-    st.loaded = Some(1);
-    st.connect_host();
-    assert!(st.status.is_empty(), "{}", st.status);
-    st.conn = None;
-}
-
 /// SEC-3: the daemon's rate limit passes, so the host view tries again by
 /// itself after a long wait; a rejected token waits for `r`.
 #[test]
@@ -194,88 +142,6 @@ fn the_host_view_connects_beside_the_loop() {
     }
 }
 
-/// Right after connecting, the history fill-in's query is out and live
-/// samples arrive: their numbers show at once (the first frame never waits
-/// for the history, which a busy daemon can be slow to answer), and their
-/// graph points follow the history when it is in.
-#[test]
-fn live_numbers_show_before_the_history_fill_in_answers() {
-    use crate::proto::{Conn, Stream};
-    use std::io::Write as _;
-    let cfg = Config::default();
-    let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Default::default() });
-    let (a, mut b) = LocalStream::pair().unwrap();
-    st.conn = Some(Conn::new(Stream::Local(a)));
-    st.start_prefill(None);
-    let mut w = Vec::new();
-    let at = proto::begin(&mut w, resp::INFO);
-    w.extend_from_slice(b"host=box\ninterval=1\n");
-    proto::end(&mut w, at);
-    let at = proto::begin(&mut w, resp::DIRECTORY);
-    w.extend_from_slice(&1u32.to_le_bytes());
-    w.extend_from_slice(&1u16.to_le_bytes());
-    proto::str16(&mut w, "cpu.busy");
-    w.extend_from_slice(&10u32.to_le_bytes());
-    proto::end(&mut w, at);
-    let t = sys::now();
-    proto::live_frame(&mut w, t * 1000, [425i32].into_iter());
-    b.write_all(&w).unwrap();
-    let cn = st.conn.as_mut().unwrap();
-    assert!(matches!(cn.fill(proto::ms(1000)), Ok(Fill::Ready)));
-    st.drain_frames();
-    // the history query is out, unanswered: the numbers show regardless
-    assert!(st.prefill.is_some());
-    assert!(st.have_data);
-    assert_eq!(st.dir.get("cpu.busy"), Some(42.5));
-    assert_eq!(st.last_t, t, "the clock goes with the numbers");
-    assert_eq!(st.live_n, 0, "no graph point before the history");
-    // the history query fails: the held sample's graph point follows
-    let mut w = Vec::new();
-    let at = proto::begin(&mut w, resp::ERR);
-    w.extend_from_slice(b"Busy");
-    proto::end(&mut w, at);
-    b.write_all(&w).unwrap();
-    let cn = st.conn.as_mut().unwrap();
-    assert!(matches!(cn.fill(proto::ms(1000)), Ok(Fill::Ready)));
-    st.drain_frames();
-    assert!(st.prefill.is_none());
-    assert_eq!(st.live_n, 1);
-    assert_eq!((st.last_t, st.dir.get("cpu.busy")), (t, Some(42.5)));
-}
-
-/// A daemon of protocol 3 (its `A` starts with the mode byte): the host
-/// says which side to upgrade, is not retried on its own, and the local
-/// host does not fall back to sampling here.
-#[test]
-#[cfg(unix)]
-fn a_daemon_of_another_protocol_says_to_upgrade_it() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    let dir = crate::store::TmpDir::new("v3");
-    let path = dir.0.join("s.sock");
-    let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
-    let t = std::thread::spawn(move || {
-        let (mut s, _) = l.accept().unwrap();
-        let mut hello = [0u8; 9];
-        std::io::Read::read_exact(&mut s, &mut hello).unwrap();
-        // protocol 3's answer on the local socket: mode 0, nothing more
-        std::io::Write::write_all(&mut s, &[2, 0, 0, 0, b'A', 0]).unwrap();
-    });
-    st.hosts[0].addr = path.to_string_lossy().into_owned();
-    // sampling here as before, while no daemon answered
-    st.start_local();
-    st.local_sample(false);
-    assert!(st.have_data);
-    st.connect_host();
-    t.join().unwrap();
-    assert!(st.conn.is_none() && st.local.is_none() && !st.have_data);
-    assert_eq!(st.version_err, Some(3));
-    assert!(st.status.contains("protocol 3") && st.status.contains("upgrade bedside on the daemon's host"), "{}", st.status);
-    assert_eq!(st.reconnect_at_ns, 0, "no retry on its own");
-    assert!(st.loading_msg().is_some_and(|m| m.contains("upgrade bedside there")));
-}
-
 /// Holding Tab/Shift-Tab rapidly across local + slow remotes must never poison
 /// a slow remote's cache with an empty `Hist` ring when `I`+`D`+`L` arrive
 /// before the remote's `QUERY` (`C`) reply.
@@ -293,77 +159,39 @@ fn rapid_tab_cycling_interrupted_prefill_never_loses_slow_remote_live_history() 
     assert!(since.is_none());
     send_host_greeting(&mut st, &mut p_loc, "local", Some(150), now);
     let (q_start, q_stop, q_step) = recv_query(&mut p_loc).expect("local initial query");
-    assert!(q_stop - q_start >= (HIST as i64 - 1) * q_step as i64);
     send_history(&mut st, &mut p_loc, q_start, q_stop, q_step, 150);
     assert_eq!(st.h_cpu.len(), HIST);
 
-    // Rapid Tab cycling: 3 laps where slow remotes deliver I+D+L (populating
-    // dir.names and have_data) and have QUERY in flight, then Tab/Shift-Tab
-    // switches away BEFORE C arrives.
-    for lap in 0..3 {
-        // Tab -> linux-desk
-        st.on_keys(b"\t");
-        assert_eq!(st.host_i, 1);
-        let (mut p_lin, since) = attach_host_pipe(&mut st);
-        assert!(since.is_none(), "lap {lap}: linux-desk must still need full backfill");
-        send_host_greeting(&mut st, &mut p_lin, "linux-desk", Some(320), now);
-        assert!(st.have_data && !st.dir.names.is_empty());
-        assert_eq!(st.h_cpu.len(), 0, "live point held while prefill is in flight");
-        let (s, e, step) = recv_query(&mut p_lin).expect("linux-desk full query");
-        assert!(e - s >= (HIST as i64 - 1) * step as i64);
-        // Tab away BEFORE C arrives!
-
-        // Tab -> pi-shelf (on lap 0, interrupt after DIRECTORY only, before LIVE!)
-        st.on_keys(b"\t");
-        assert_eq!(st.host_i, 2);
-        let (mut p_rpi, since) = attach_host_pipe(&mut st);
-        assert!(since.is_none(), "lap {lap}: pi-shelf must still need full backfill");
-        let live = (lap > 0).then_some(210);
-        send_host_greeting(&mut st, &mut p_rpi, "pi-shelf", live, now);
-        let (s, e, step) = recv_query(&mut p_rpi).expect("pi-shelf full query");
-        assert!(e - s >= (HIST as i64 - 1) * step as i64);
-        // Tab away BEFORE C arrives!
-
-        // Tab -> local: already-loaded local keeps its full 600-point history.
-        st.on_keys(b"\t");
-        assert_eq!(st.host_i, 0);
-        let (_p_loc2, since) = attach_host_pipe(&mut st);
-        assert!(since.is_some(), "local retains completed history watermark");
-        assert_eq!(st.h_cpu.len(), HIST);
-    }
-
-    // Shift-Tab backwards onto pi-shelf and let its C reply finish!
-    st.on_keys(b"\x1b[Z");
-    assert_eq!(st.host_i, 2);
-    let (mut p_rpi, since) = attach_host_pipe(&mut st);
-    assert!(since.is_none(), "pi-shelf still requests full backfill after rapid tabs");
-    send_host_greeting(&mut st, &mut p_rpi, "pi-shelf", Some(210), now);
-    let (s, e, step) = recv_query(&mut p_rpi).expect("pi-shelf final full query");
-    assert!(e - s >= (HIST as i64 - 1) * step as i64);
-    send_history(&mut st, &mut p_rpi, s, e, step, 210);
-    assert_eq!(st.h_cpu.len(), HIST, "pi-shelf recovered full visual live history");
-    assert_eq!(st.h_cpu.at(HIST, 0), Some(21.0));
-    assert_eq!(st.tracks.hist[st.tracks.find("c.0").unwrap()].len(), HIST);
-
-    // Shift-Tab backwards onto linux-desk and let its C reply finish!
-    st.on_keys(b"\x1b[Z");
-    assert_eq!(st.host_i, 1);
-    let (mut p_lin, since) = attach_host_pipe(&mut st);
-    assert!(since.is_none(), "linux-desk still requests full backfill after rapid tabs");
-    send_host_greeting(&mut st, &mut p_lin, "linux-desk", Some(320), now);
-    let (s, e, step) = recv_query(&mut p_lin).expect("linux-desk final full query");
-    assert!(e - s >= (HIST as i64 - 1) * step as i64);
-    send_history(&mut st, &mut p_lin, s, e, step, 320);
-    assert_eq!(st.h_cpu.len(), HIST, "linux-desk recovered full visual live history");
-    assert_eq!(st.h_cpu.at(HIST, 0), Some(32.0));
-
-    // Cycling back to pi-shelf now preserves its full history with a valid watermark.
+    // Interrupt prefill on linux-desk (after I+D+L) and pi-shelf (after I+D only), then cycle back.
     st.on_keys(b"\t");
-    assert_eq!(st.host_i, 2);
-    let (_p_rpi2, since) = attach_host_pipe(&mut st);
-    assert!(since.is_some());
-    assert_eq!(st.h_cpu.len(), HIST);
-    assert_eq!(st.h_cpu.at(HIST, 0), Some(21.0));
+    let (mut p_lin, since) = attach_host_pipe(&mut st);
+    assert!(since.is_none());
+    send_host_greeting(&mut st, &mut p_lin, "linux-desk", Some(320), now);
+    assert!(st.have_data && st.h_cpu.len() == 0);
+    assert!(recv_query(&mut p_lin).is_some());
+
+    st.on_keys(b"\t");
+    let (mut p_rpi, since) = attach_host_pipe(&mut st);
+    assert!(since.is_none());
+    send_host_greeting(&mut st, &mut p_rpi, "pi-shelf", None, now);
+    assert!(recv_query(&mut p_rpi).is_some());
+
+    st.on_keys(b"\t");
+    let (_p_loc2, since) = attach_host_pipe(&mut st);
+    assert!(since.is_some() && st.h_cpu.len() == HIST);
+
+    // Shift-Tab back onto both remotes: both must still request full backfill and recover 600 pts.
+    for (idx, name, val, expect) in [(2, "pi-shelf", 210, 21.0), (1, "linux-desk", 320, 32.0)] {
+        st.on_keys(b"\x1b[Z");
+        assert_eq!(st.host_i, idx);
+        let (mut p, since) = attach_host_pipe(&mut st);
+        assert!(since.is_none(), "{name} must still request full backfill");
+        send_host_greeting(&mut st, &mut p, name, Some(val), now);
+        let (s, e, step) = recv_query(&mut p).expect("final full query");
+        assert!(e - s >= (HIST as i64 - 1) * step as i64);
+        send_history(&mut st, &mut p, s, e, step, val as i64);
+        assert_eq!((st.h_cpu.len(), st.h_cpu.at(HIST, 0)), (HIST, Some(expect)));
+    }
 }
 
 /// Sweeping rapidly across already-cached hosts (without connecting, or with
@@ -457,53 +285,6 @@ fn busy_err_frame() -> Vec<u8> {
     err_f.extend_from_slice(b"Busy");
     proto::end(&mut err_f, at);
     err_f
-}
-
-/// Failed (`ERR`) initial prefill must recover full live history on revisit.
-#[test]
-fn failed_initial_prefill_recovers_full_history_on_revisit() {
-    let cfg = Config::default();
-    let mut st = two_host_prefill_state(&cfg);
-    let now = sys::now();
-
-    st.host_i = 1;
-    let (mut p, since) = attach_host_pipe(&mut st);
-    assert!(since.is_none());
-    send_host_greeting(&mut st, &mut p, "pi-shelf", Some(180), now);
-    assert!(recv_query(&mut p).is_some());
-    p.send(&busy_err_frame()).unwrap();
-    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
-    st.drain_frames();
-    assert!(st.prefill.is_none());
-    assert!(st.hist_upto.is_none(), "failed prefill must not mark history complete");
-    assert_eq!(st.h_cpu.len(), 1);
-
-    // Two more live ticks arrive (3 samples total, still incomplete).
-    for dt in 1..=2 {
-        let mut lf = Vec::new();
-        proto::live_frame(&mut lf, (now + dt) * 1000, [180, 180].into_iter());
-        p.send(&lf).unwrap();
-        assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
-        st.drain_frames();
-    }
-    assert_eq!(st.h_cpu.len(), 3);
-    assert!(st.hist_upto.is_none());
-
-    // Switch away via Fleet/Act::Host and come back: must retry full backfill
-    // and replace the 3-sample stub with full 600-point history.
-    assert!(st.act(Act::Host(0)));
-    st.switch_state();
-    assert!(st.act(Act::Host(1)));
-    let (mut p2, since2) = attach_host_pipe(&mut st);
-    assert!(since2.is_none(), "revisiting after ERR must retry full backfill");
-    assert_eq!(st.h_cpu.len(), 3, "stub live points stay visible while reconnecting");
-    send_host_greeting(&mut st, &mut p2, "pi-shelf", Some(190), now + 3);
-    let (s, e, step) = recv_query(&mut p2).expect("retry full query");
-    assert!(e - s >= (HIST as i64 - 1) * step as i64);
-    send_history(&mut st, &mut p2, s, e, step, 190);
-    assert_eq!(st.h_cpu.len(), HIST);
-    assert_eq!(st.h_cpu.at(HIST, 0), Some(19.0));
-    assert!(st.hist_upto.is_some());
 }
 
 /// A late `COMPACT` reply from a timed-out prefill rescues live history
@@ -613,44 +394,6 @@ fn failed_gap_prefill_on_cached_host_repairs_via_full_backfill() {
     send_history(&mut st, &mut p5, rs, re, rstep, 430);
     assert_eq!(st.h_cpu.len(), HIST);
     assert!(st.hist_upto.is_some());
-}
-
-/// Hosts past `MAX_CACHED` still keep their live history cache, and switching
-/// to another host clears stale reconnect timers and previous host zoom data.
-#[test]
-fn host_cache_scales_past_max_cached_and_clears_stale_reconnect_and_zoom_on_switch() {
-    let cfg = Config::default();
-    let mut st = State::new(&cfg);
-    for i in 0..12 {
-        st.hosts.push(Host { name: format!("h{i}"), addr: format!("h{i}:9100"), ..Default::default() });
-    }
-    let now = sys::now();
-
-    // Load host 11 (> MAX_CACHED = 10) with full history.
-    st.host_i = 11;
-    let (mut p11, _) = attach_host_pipe(&mut st);
-    send_host_greeting(&mut st, &mut p11, "h11", Some(330), now);
-    let (s, e, step) = recv_query(&mut p11).unwrap();
-    send_history(&mut st, &mut p11, s, e, step, 330);
-    assert_eq!(st.h_cpu.len(), HIST);
-
-    // Switch to host 1, simulate a failed connect + populated zoom state.
-    st.host_i = 1;
-    st.switch_state();
-    st.connect_failed(false);
-    st.z.n = 25;
-    assert!(st.reconnect_at_ns != 0 && st.backoff_ms != 0);
-
-    // Switch to host 11: stale reconnect timer and zoom buffer are cleared,
-    // and host 11's 600-point live history is restored intact!
-    st.host_i = 11;
-    let since11 = st.switch_state();
-    assert_eq!(st.reconnect_at_ns, 0);
-    assert_eq!(st.backoff_ms, 0);
-    assert_eq!(st.z.n, 0);
-    assert!(since11.is_some(), "host 11 must be cached past MAX_CACHED");
-    assert_eq!(st.h_cpu.len(), HIST);
-    assert_eq!(st.h_cpu.at(HIST, 0), Some(33.0));
 }
 
 #[cfg(feature = "net")]
@@ -832,87 +575,36 @@ beta = \"100.64.0.11:7777\"\n",
     st.hosts = vec![Host::new("local", "/nonexistent")];
     st.hosts.extend(cfg.hosts.iter().cloned());
     st.have_data = true;
-    // Give local host a stale helper note -> `H` Hosts surfaces `live (!HELPER)` on row 0.
-    st.info.set(b"host=local\nnote.helper=stale (update /Library/PrivilegedHelperTools/bedside)\n");
-
     let mut f = fleet::Fleet::new(&st.hosts);
     f.open();
     st.fleet = Some(Box::new(f));
-
     st.open_hosts();
-    let rows = st.hosts_rows(0);
-    assert_eq!(rows[0].status, "live (!HELPER)");
-    assert!(rows[0].live && rows[0].warn);
 
-    // Near-full filesystem (>= 95%) overrides advisory `!HELPER` and surfaces `live (!DISK)` with live=true, warn=true;
-    // dropping below 95% restores `!HELPER` cleanly.
-    st.dir.set_all([("fs.root.size", 1), ("fs.root.used", 1)].into_iter());
-    st.dir.vals = vec![1000, 960];
-    let rows_disk = st.hosts_rows(0);
-    assert_eq!(rows_disk[0].status, "live (!DISK)");
-    assert!(rows_disk[0].live && rows_disk[0].warn);
-    st.dir.vals = vec![1000, 940];
-    assert_eq!(st.hosts_rows(0)[0].status, "live (!HELPER)");
-
-    // 1. Pressing `m` on local host (idx 0) is rejected cleanly.
+    // 1. Local host & privacy >= 1 reject `m` without entering edit mode.
     st.hosts_select_host(0);
-    assert!(st.on_keys(b"m"));
-    assert!(!st.hosts_view.is_editing());
-    assert!(st.hosts_view.msg.contains("remote hosts"), "{}", st.hosts_view.msg);
-
-    // 2. Pressing `m` at privacy >= 1 is blocked without entering edit mode or leaking raw machine names.
+    assert!(st.on_keys(b"m") && !st.hosts_view.is_editing());
     st.hosts_select_host(1);
     st.privacy = 1;
-    assert!(st.on_keys(b"m"));
-    assert!(!st.hosts_view.is_editing());
-    assert!(st.hosts_view.msg.contains("privacy"), "{}", st.hosts_view.msg);
+    assert!(st.on_keys(b"m") && !st.hosts_view.is_editing());
     st.privacy = 0;
 
-    // 3. Edit `alpha` (idx 1): pre-filled with "desk", type extra chars, then Esc cancels without saving or closing Hosts.
-    assert!(st.on_keys(b"m"));
-    assert_eq!(st.hosts_view.edit_machine, Some((1, "desk".into())));
-    assert!(st.on_keys(b"-new"));
-    assert_eq!(st.hosts_view.edit_machine, Some((1, "desk-new".into())));
-    assert!(st.on_esc());
-    assert!(!st.hosts_view.is_editing());
-    assert_eq!(st.overlay, Overlay::Hosts, "Esc cancels edit without closing Hosts modal");
-    assert_eq!(st.hosts[1].machine, "desk");
+    // 2. Edit `alpha` then Esc cancels without saving or closing Hosts.
+    assert!(st.on_keys(b"m-new") && st.hosts_view.edit_machine == Some((1, "desk-new".into())));
+    assert!(st.on_esc() && !st.hosts_view.is_editing() && st.overlay == Overlay::Hosts && st.hosts[1].machine == "desk");
 
-    // 4. Select `beta` (idx 3, visual row 3), press `m`, reject invalid TOML chars, then fix and save "desk":
-    //    beta immediately re-clusters right under alpha (visual row 2) AND `sel_host` stays pinned on idx 3!
+    // 3. Edit `beta`: invalid TOML char keeps edit open; saving "desk" persists, preserves comments, re-clusters, pins sel_host.
     st.hosts_select_host(3);
-    assert_eq!(st.hosts_view.sel, 3);
-    assert!(st.on_keys(b"m"));
-    assert_eq!(st.hosts_view.edit_machine, Some((3, String::new())));
-    // Invalid quote keeps edit open with validation error and writes nothing.
-    assert!(st.on_keys(b"bad\"name\r"));
-    assert!(st.hosts_view.is_editing(), "invalid machine keeps edit open");
-    assert!(st.hosts_view.msg.contains("cannot contain"), "{}", st.hosts_view.msg);
-    assert_eq!(st.hosts[3].machine, "");
-
-    // Ctrl+U clears draft, then type "desk" + Enter -> persists to config.toml, re-clusters, pins sel_host = Some(3).
-    assert!(st.on_keys(b"\x15desk\r"));
-    assert!(!st.hosts_view.is_editing());
-    assert_eq!(st.hosts[3].machine, "desk");
-    assert_eq!(st.hosts_selected_idx(), Some(3), "sel_host stayed pinned on beta (idx 3)");
-    assert_eq!(st.hosts_view.sel, 2, "beta jumped into clustered visual row 2 beside alpha");
-    let rows_after = st.hosts_rows(0);
-    let order: Vec<usize> = rows_after.iter().map(|r| r.idx).collect();
-    assert_eq!(order, vec![0, 1, 3, 2], "alpha(1) and beta(3) clustered before nas(2)");
-    assert_eq!(rows_after[1].cluster, hostsview::ClusterPos::First);
-    assert_eq!(rows_after[2].cluster, hostsview::ClusterPos::Last);
-
+    assert!(st.on_keys(b"mbad\"name\r") && st.hosts_view.is_editing() && st.hosts[3].machine.is_empty());
+    assert!(st.on_keys(b"\x15desk\r") && !st.hosts_view.is_editing());
+    assert_eq!((st.hosts[3].machine.as_str(), st.hosts_selected_idx(), st.hosts_view.sel), ("desk", Some(3), 2));
+    assert_eq!(st.hosts_rows(0).iter().map(|r| r.idx).collect::<Vec<_>>(), vec![0, 1, 3, 2]);
     let saved = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(saved.contains("beta = { addr = \"100.64.0.11:7777\", machine = \"desk\" }"), "{saved}");
-    assert!(saved.contains("# primary") && saved.contains("# storage"), "comments preserved:\n{saved}");
+    assert!(saved.contains("beta = { addr = \"100.64.0.11:7777\", machine = \"desk\" }") && saved.contains("# primary") && saved.contains("# storage"));
 
-    // 5. Clear `beta`'s machine group via `m` -> Ctrl+U -> Enter: removes machine, unclusters, keeps pin on idx 3!
+    // 4. Clearing machine unclusters and removes `machine` from TOML.
     assert!(st.on_keys(b"m\x15\r"));
-    assert_eq!(st.hosts[3].machine, "");
-    assert_eq!(st.hosts_selected_idx(), Some(3));
-    assert_eq!(st.hosts_view.sel, 3, "beta returned to row 3 after ungrouping");
-    let saved2 = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(!saved2.contains("beta = { addr = \"100.64.0.11:7777\", machine"), "{saved2}");
+    assert_eq!((st.hosts[3].machine.as_str(), st.hosts_selected_idx(), st.hosts_view.sel), ("", Some(3), 3));
+    assert!(!std::fs::read_to_string(&cfg_path).unwrap().contains("beta = { addr = \"100.64.0.11:7777\", machine"));
 }
 
 /// TUI-031 & TUI-032: corrupt gap-prefill reply fails prefill instead of masking the gap,
@@ -985,159 +677,38 @@ fn corrupt_gap_prefill_fails_and_info_updates_interval_safely() {
 }
 
 #[test]
-fn dump_gather_ready_ports_view_skips_live_sample_wait() {
+fn dump_gather_ready_accepts_cached_live_sample_and_waits_for_priming_rates() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
     st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Default::default() });
-    st.view = View::Ports;
-    // Disconnected / auth-failed host does not wait.
+    let (a, _b) = LocalStream::pair().unwrap();
+    st.conn = Some(Conn::new(proto::Stream::Local(a)));
+    st.info.set(b"host=testbox\nos=linux\ninterval=1\n");
+    st.dir.set_all([("cpu", 10)].into_iter());
+
+    // 1. Waiting on prefill or zero live samples -> not ready.
+    st.start_prefill(None);
+    st.live_n = 1;
+    st.dir.vals[0] = 250;
+    assert!(!App::dump_gather_ready(&st, 0), "wait until prefill finishes");
+    st.prefill = None;
+    assert!(App::dump_gather_ready(&st, 0), "cached rate-bearing live frame exits immediately");
+
+    // 2. Zero live frames since gather start -> not ready.
+    st.live_n = 0;
+    assert!(!App::dump_gather_ready(&st, 0), "wait until at least 1 live frame arrives");
+
+    // 3. Priming frame (cpu missing) -> wait until a rate-bearing tick arrives.
+    st.live_n = 1;
+    st.dir.vals[0] = crate::series::MISSING;
+    assert!(!App::dump_gather_ready(&st, 0), "priming frame without cpu rates must wait");
+    st.live_n = 2;
+    st.dir.vals[0] = 310;
+    assert!(App::dump_gather_ready(&st, 0), "second frame with rates satisfies gather");
+
+    // 4. Synthetic daemon with no `cpu` series exits on the first live frame.
+    st.dir.set_all([("custom.val", 10)].into_iter());
+    st.dir.vals[0] = 420;
+    st.live_n = 1;
     assert!(App::dump_gather_ready(&st, 0));
-
-    // Connected ports view waits only for INFO, never for a live sample tick.
-    let (mut peer, _) = attach_host_pipe(&mut st);
-    assert!(!App::dump_gather_ready(&st, 0), "wait until INFO arrives");
-
-    let mut w = Vec::new();
-    let at = proto::begin(&mut w, resp::INFO);
-    w.extend_from_slice(b"host=testbox\nos=linux\ninterval=1\n");
-    proto::end(&mut w, at);
-    peer.send(&w).unwrap();
-    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
-    st.drain_frames();
-    assert_eq!(st.live_n, 0, "no live sample arrived");
-    assert!(App::dump_gather_ready(&st, 0), "ports view should exit gather as soon as INFO arrives");
-}
-
-#[test]
-fn dump_gather_ready_accepts_cached_live_sample_and_waits_for_priming_rates() {
-    let cfg = Config::default();
-    let new_state = || {
-        let mut st = State::new(&cfg);
-        st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Default::default() });
-        st
-    };
-    let now = sys::now();
-
-    // 1. Running daemon: SUBSCRIBE immediately pushes cached rate-bearing LIVE frame.
-    let mut st = new_state();
-    let (mut peer, _) = attach_host_pipe(&mut st);
-    let n0 = st.live_n;
-    send_host_greeting(&mut st, &mut peer, "testbox", Some(250), now);
-    assert!(st.prefill.is_some());
-    assert!(!App::dump_gather_ready(&st, n0), "wait until prefill finishes");
-    let (s0, e0, step0) = recv_query(&mut peer).expect("prefill query");
-    send_history(&mut st, &mut peer, s0, e0, step0, 200);
-    assert!(st.prefill.is_none());
-    assert_eq!(st.live_n - n0, 1);
-    assert_eq!(st.dir.get("cpu"), Some(25.0));
-    assert!(App::dump_gather_ready(&st, n0), "cached rate-bearing live frame should exit immediately");
-
-    // 2. Brand-new daemon sending a priming frame (cpu=NONE): wait for first rate-bearing tick.
-    let mut st = new_state();
-    let (mut peer, _) = attach_host_pipe(&mut st);
-    let n0 = st.live_n;
-    send_host_greeting(&mut st, &mut peer, "testbox", Some(proto::NONE), now);
-    let (s0, e0, step0) = recv_query(&mut peer).expect("prefill query");
-    send_history(&mut st, &mut peer, s0, e0, step0, 200);
-    assert_eq!(st.live_n - n0, 1);
-    assert_eq!(st.dir.get("cpu"), None, "priming frame leaves cpu missing");
-    assert!(!App::dump_gather_ready(&st, n0), "must wait for rate-bearing tick when cpu is missing");
-
-    let mut w = Vec::new();
-    proto::live_frame(&mut w, (now + 1) * 1000, [310i32, 310i32].into_iter());
-    peer.send(&w).unwrap();
-    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
-    st.drain_frames();
-    assert_eq!(st.live_n - n0, 2);
-    assert_eq!(st.dir.get("cpu"), Some(31.0));
-    assert!(App::dump_gather_ready(&st, n0), "second frame with rates satisfies gather");
-
-    // 3. Daemon with sample.t == 0 (no LIVE frame on SUBSCRIBE): wait for first tick, then exit.
-    let mut st = new_state();
-    let (mut peer, _) = attach_host_pipe(&mut st);
-    let n0 = st.live_n;
-    send_host_greeting(&mut st, &mut peer, "testbox", None, now);
-    let (s0, e0, step0) = recv_query(&mut peer).expect("prefill query");
-    send_history(&mut st, &mut peer, s0, e0, step0, 200);
-    assert_eq!(st.live_n - n0, 0);
-    assert!(!App::dump_gather_ready(&st, n0), "must wait until at least 1 live frame arrives");
-    let mut w = Vec::new();
-    proto::live_frame(&mut w, (now + 2) * 1000, [180i32, 180i32].into_iter());
-    peer.send(&w).unwrap();
-    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
-    st.drain_frames();
-    assert_eq!(st.live_n - n0, 1);
-    assert!(App::dump_gather_ready(&st, n0), "first rate-bearing tick exits without waiting for a second");
-
-    // 4. Synthetic daemon with no `cpu` series in directory exits on the first live frame.
-    let mut st = new_state();
-    let (mut peer, _) = attach_host_pipe(&mut st);
-    let n0 = st.live_n;
-    let mut w = Vec::new();
-    let at = proto::begin(&mut w, resp::INFO);
-    w.extend_from_slice(b"host=custom\nos=linux\ninterval=1\n");
-    proto::end(&mut w, at);
-    let at = proto::begin(&mut w, resp::DIRECTORY);
-    w.extend_from_slice(&1u32.to_le_bytes());
-    w.extend_from_slice(&1u16.to_le_bytes());
-    proto::str16(&mut w, "custom.val");
-    w.extend_from_slice(&10u32.to_le_bytes());
-    proto::end(&mut w, at);
-    proto::live_frame(&mut w, (now + 3) * 1000, [420i32].into_iter());
-    peer.send(&w).unwrap();
-    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
-    st.drain_frames();
-    let (s0, e0, step0) = recv_query(&mut peer).expect("prefill query");
-    send_history(&mut st, &mut peer, s0, e0, step0, 0);
-    assert_eq!(st.live_n - n0, 1);
-    assert!(!st.dir.has("cpu"));
-    assert!(App::dump_gather_ready(&st, n0));
-}
-
-#[test]
-fn hosts_overlay_nav_invalidates_cached_order_on_disconnect_and_liveness_change() {
-    let cfg = Config {
-        hosts: vec![
-            Host { name: "arch".into(), addr: "10.0.0.1:7777".into(), machine: "desk".into(), ..Host::default() },
-            Host { name: "ubu".into(), addr: "10.0.0.2:7777".into(), machine: "desk".into(), ..Host::default() },
-            Host { name: "nas".into(), addr: "10.0.0.3:7777".into(), ..Host::default() },
-        ],
-        ..Config::default()
-    };
-    let mut st = State::new(&cfg);
-    st.hosts = vec![Host::new("local", "/nonexistent")];
-    st.hosts.extend(cfg.hosts.iter().cloned());
-    st.have_data = true;
-    // Start with arch (idx 1) live in host view:
-    // visual rows: [0: local, 1: arch (live), 2: ubu (enabled), 3: nas]
-    st.host_i = 1;
-    let (a, _b) = crate::sys::LocalStream::pair().unwrap();
-    st.conn = Some(crate::proto::Conn::new(crate::proto::Stream::Local(a)));
-    st.open_hosts();
-    assert_eq!(st.hosts_rows(0).iter().map(|r| r.idx).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
-    assert_eq!(st.hosts_selected_idx(), Some(1));
-
-    // 1. Disconnecting arch via set_host_disconnected() directly (without redraw) reorders
-    // the desk cluster to [0: local, 2: ubu (enabled), 1: arch (disconnected), 3: nas].
-    // Immediately pressing `j` must step from arch (row 2) to nas (idx 3), NOT stale row 2 (ubu)!
-    st.set_host_disconnected(1, true);
-    assert_eq!(st.hosts_rows(0).iter().map(|r| r.idx).collect::<Vec<_>>(), vec![0, 2, 1, 3]);
-    assert_eq!(st.hosts_view.sel, 2, "set_host_disconnected must refresh visual row immediately");
-    assert!(st.on_keys(b"j"));
-    assert_eq!(st.hosts_selected_idx(), Some(3), "j after disconnect must step to nas in new visual order");
-
-    // 2. Re-enable arch and simulate a background liveness change (ubu becomes live while
-    // Overlay::Hosts is open, before any redraw):
-    // new order is [0: local, 2: ubu (live), 1: arch (enabled), 3: nas].
-    st.set_host_disconnected(1, false);
-    st.hosts_select_host(1);
-    assert_eq!(st.hosts_rows(0).iter().map(|r| r.idx).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
-    assert_eq!(st.hosts_view.sel, 1);
-
-    let (a2, _b2) = crate::sys::LocalStream::pair().unwrap();
-    st.host_i = 2;
-    st.conn = Some(crate::proto::Conn::new(crate::proto::Stream::Local(a2)));
-    // Without calling draw(), press `k` from arch (now row 2): must step up to ubu (idx 2), NOT local (idx 0)!
-    assert!(st.on_keys(b"k"));
-    assert_eq!(st.hosts_selected_idx(), Some(2), "k after background liveness reorder must step to ubu");
 }

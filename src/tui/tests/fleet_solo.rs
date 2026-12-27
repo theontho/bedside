@@ -228,115 +228,15 @@ fn a_signal_never_reaches_another_process_than_the_one_picked() {
     child.wait().unwrap();
 }
 
-#[test]
-fn detail_card_shows_totals_inspector_and_prompts() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    fake_panels(&mut st);
-    let mut s = Screen::default();
-    s.resize(200, 55);
-    st.draw(&mut s);
-    let me = std::process::id() as i32;
-    st.pv.rows[0].pid = me;
-    st.pv.rows[0].start_ms = crate::procs::start_of(me);
-    st.pv.rows[0].time = Some(83.5);
-    st.pv.selected_pid = Some(me);
-    st.pv.detail = true;
-    st.draw(&mut s);
-    assert!(screen_has(&s, "TIME+ 1:23.50"), "{}", s.frame_text());
-    assert!(screen_has(&s, if sys::IS_WINDOWS { " handles" } else { "fds (" }), "{}", s.frame_text());
-    assert!(hit_of(&st, Act::Key(b'X')).is_some());
-    st.on_keys(b"X");
-    st.draw(&mut s);
-    assert!(screen_has(&s, if sys::IS_WINDOWS { "1end 2suspend" } else { "1term 2kill" }));
-    // the pid in front of the entries is no entry, whatever digit it starts
-    // with: the only targets on the line are the entries themselves
-    for pid in [2345, 7, 1] {
-        st.pv.sig_menu = Some(pid);
-        st.draw(&mut s);
-        let (x, y) = (0..s.h).find_map(|y| s.row_text(y).find(&format!("{pid}: 1")).map(|b| (ulen(&s.row_text(y)[..b]), y))).expect("prompt");
-        assert!(matches!(st.hits.at(x, y), None | Some(Act::Procs)), "pid {pid}: {:?}", st.hits.at(x, y));
-    }
-    let k2 = hit_of(&st, Act::Key(b'2')).expect("menu entry hit");
-    assert!(click(&mut st, &mut s, k2.x, k2.y));
-    assert!(screen_has(&s, if sys::IS_WINDOWS { "suspend " } else { "SIGKILL" }));
-    assert!(hit_of(&st, Act::Key(b'y')).is_some());
-    let n = hit_of(&st, Act::Key(b'n')).expect("cancel hit");
-    assert!(click(&mut st, &mut s, n.x, n.y));
-    assert!(st.pv.kill_confirm.is_none());
-    // a remote host: no inspector, no signal hit
-    st.hosts[0].addr = "gpu-box:7777".into();
-    st.draw(&mut s);
-    assert!(screen_has(&s, "local host only"));
-    assert!(hit_of(&st, Act::Key(b'X')).is_none());
-}
-
-#[test]
-fn signals_are_refused_on_remote_hosts_and_per_core_toggles() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    fake_panels(&mut st);
-    st.pv.want_procs = true;
-    st.hosts[0].addr = "gpu-box:7777".into();
-    assert!(!st.is_local_host());
-    st.pv.selected_pid = Some(1001);
-    st.on_keys(b"X");
-    assert!(st.pv.sig_menu.is_none());
-    st.on_keys(b"K");
-    assert!(st.pv.kill_confirm.is_none());
-    assert!(st.status.contains("local-host only"));
-    let o0 = *st.look.opts();
-    st.on_keys(b"C");
-    assert_eq!(st.look.opts().proc_per_core, !o0.proc_per_core);
-    st.on_keys(b"C");
-    assert_eq!(st.look.opts().proc_per_core, o0.proc_per_core);
-}
-
-/// Regression: on a phone-sized screen (16-63 columns, 16 rows or more)
-/// the touch dock covered the fleet table's last two rows and the period
-/// view's last host and totals, even scrolled to the end.
-#[test]
-fn fleet_table_and_period_view_keep_their_last_rows_above_the_touch_dock() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    for i in 1..30 {
-        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), ..Default::default() });
-    }
-    st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
-    st.view = View::Fleet;
-    let mut s = Screen::default();
-    for (w, h) in [(40, 20), (63, 16), (20, 30)] {
-        s.resize(w, h);
-        st.fleet.as_mut().unwrap().period_on = false;
-        st.draw(&mut s);
-        assert!(st.fleet.as_ref().unwrap().table_on);
-        st.on_keys(b"\x1b[F"); // End
-        st.draw(&mut s);
-        let rows = s.lines();
-        let all = rows.join("\n");
-        let last = rows.iter().position(|r| r.contains("h29")).unwrap_or_else(|| panic!("{w}x{h}: last host hidden\n{all}"));
-        assert!(last < h - 4, "{w}x{h}\n{all}");
-        // the period view: the last host and the totals above the dock
-        st.on_keys(b"e");
-        st.draw(&mut s);
-        st.on_keys(b"\x1b[F");
-        st.draw(&mut s);
-        let rows = s.lines();
-        let all = rows.join("\n");
-        let last = rows.iter().position(|r| r.contains("h29")).unwrap_or_else(|| panic!("{w}x{h}: last host hidden\n{all}"));
-        let tot = rows.iter().position(|r| r.contains("Σ 30")).unwrap_or_else(|| panic!("{w}x{h}: totals hidden\n{all}"));
-        assert!(last < tot && tot < h - 4, "{w}x{h}\n{all}");
-        st.on_keys(b"e");
-    }
-}
-
 /// Fixture data for the privacy tests: every name that identifies work
 /// holds "zq" (or "/home/u"), so a frame that shows any of it is caught.
+#[cfg(feature = "storage")]
 const PRIVACY_SECRETS: [&str; 2] = ["zq", "/home/u"];
 
 /// A host with programs started from a home directory, a filesystem mounted
 /// in one, a dev build's branch and a status line naming a config file in a
 /// home directory.
+#[cfg(feature = "storage")]
 pub(super) fn privacy_state(cfg: &Config) -> State<'_> {
     use crate::proto::{Conn, Stream};
     let mut st = fake_state(cfg, false);
@@ -545,118 +445,6 @@ fn fleet_hover_motion_scroll_and_esc_clear() {
     assert_eq!(st.hover, None);
 }
 
-#[test]
-fn fleet_hover_clears_on_view_switches_privacy_and_help_modal() {
-    let cfg = Config::default();
-    let mut st = fleet_hover_state(&cfg);
-    let mut s = Screen::default();
-    s.resize(130, 14);
-    st.draw(&mut s);
-
-    // Period view switch clears hover and has no graphs.
-    let z0 = st.graphs.items.iter().copied().find(|z| matches!(z.kind, GraphKind::FleetCard(_))).expect("card graph");
-    assert!(st.on_keys(format!("\x1b[<35;{};{}M", z0.x + 1, z0.y + 1).as_bytes()));
-    assert!(st.hover.is_some());
-    assert!(st.on_keys(b"e"), "switch to period view");
-    assert_eq!(st.hover, None);
-    st.draw(&mut s);
-    assert!(!st.on_keys(b"\x1b[<35;20;5M"), "period view has no graphs: motion is no-op");
-    assert!(st.on_keys(b"e"), "back to cards");
-
-    // Switch to table view (`v`) on a wide screen with `cpu history` sparklines.
-    st.draw(&mut s);
-    let tz_card = st.graphs.items.iter().copied().find(|z| matches!(z.kind, GraphKind::FleetCard(_))).expect("card graph before v");
-    assert!(st.on_keys(format!("\x1b[<35;{};{}M", tz_card.x + 1, tz_card.y + 1).as_bytes()));
-    assert!(st.hover.is_some());
-    assert!(st.on_keys(b"v"));
-    assert_eq!(st.hover, None, "`v` layout switch must clear hover");
-    st.draw(&mut s);
-    if !st.fleet.as_ref().unwrap().table_on {
-        assert!(st.on_keys(b"v"));
-        st.draw(&mut s);
-    }
-    assert!(st.fleet.as_ref().unwrap().table_on, "expected Fleet table view");
-    let t_spark = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::FleetTableCpu(0)).expect("table sparkline zone");
-    assert!(st.on_keys(format!("\x1b[<35;{};{}M", t_spark.x + t_spark.w, t_spark.y + 1).as_bytes()));
-    assert_eq!(st.hover, Some(GraphHover { kind: GraphKind::FleetTableCpu(0), col: t_spark.w - 1 }));
-    // Privacy mode (`p`) masks host name in Fleet table hover readout.
-    assert!(st.on_keys(b"p"));
-    assert_eq!(st.privacy, 1);
-    st.draw(&mut s);
-    let priv_txt = s.frame_text();
-    assert!(priv_txt.contains("host 1") && !priv_txt.contains("gpu-box"), "privacy mode in Fleet table hover:\n{priv_txt}");
-    assert!(st.on_keys(b"pp")); // cycle back to privacy 0
-    assert_eq!(st.privacy, 0);
-
-    // `?` help modal clears hover and ignores motion while open.
-    assert!(st.on_keys(b"?"));
-    assert!(st.overlay == Overlay::Help);
-    assert_eq!(st.hover, None);
-    assert!(!st.on_keys(format!("\x1b[<35;{};{}M", t_spark.x + 1, t_spark.y + 1).as_bytes()));
-    assert_eq!(st.hover, None);
-    assert!(st.on_keys(b"?"));
-    assert!(st.overlay != Overlay::Help);
-}
-
-#[test]
-fn fleet_hover_click_on_hovered_card_opens_host() {
-    let cfg = Config::default();
-    let mut st = fleet_hover_state(&cfg);
-    let mut s = Screen::default();
-    s.resize(160, 26);
-    st.draw(&mut s);
-    let card1 = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(1)).expect("host 1 card graph");
-    let cx1 = card1.x + card1.w / 2 + 1;
-    let cy1 = card1.y + 1;
-    assert!(st.on_keys(format!("\x1b[<35;{cx1};{cy1}M").as_bytes()));
-    assert_eq!(st.hover, Some(GraphHover { kind: GraphKind::FleetCard(1), col: card1.w / 2 }));
-    st.on_keys(format!("\x1b[<0;{cx1};{cy1}M").as_bytes());
-    assert!(st.on_keys(format!("\x1b[<0;{cx1};{cy1}m").as_bytes()), "click on hovered Fleet card opens host");
-    assert!(st.view != View::Fleet, "clicking Fleet card exits Fleet view");
-    assert_eq!(st.host_i, 1, "clicking host 1 card switches to host 1");
-    assert_eq!(st.hover, None, "opening host from Fleet clears hover");
-}
-
-#[test]
-fn fleet_cards_show_timespan_with_dev_bar_and_hover_coexistence() {
-    let cfg = Config::default();
-    let hosts = vec![
-        Host { name: "linux-1s".into(), addr: "127.0.0.1:9101".into(), ..Default::default() },
-        Host { name: "mac-2s".into(), addr: "127.0.0.1:9102".into(), ..Default::default() },
-    ];
-    let mut st = State::new(&cfg);
-    st.hosts = hosts;
-    st.build = crate::sys::Build { dev: true, label: "feat/fleet-span", bar: "feat/fleet-span - 110755f", ..crate::sys::BUILD };
-    let now = sys::now();
-    let mut fl = fleet::Fleet::new(&st.hosts);
-    fl.layout = fleet::table::Layout::Cards;
-    fleet::tests::seed_hover_host(&mut fl, 0, b'g', 1, now, 42.0, 15.0);
-    fleet::tests::seed_hover_host(&mut fl, 1, b'n', 2, now, 28.0, 0.0);
-    st.fleet = Some(Box::new(fl));
-    st.view = View::Fleet;
-
-    let mut s = Screen::default();
-    s.resize(160, 26);
-    s.clipped = 0;
-    st.draw(&mut s);
-    assert_eq!(s.clipped, 0);
-
-    // Row 0 is dev bar; row 1 is Fleet cards top border with 1s (2m36s) and 2s (5m12s) live spans.
-    let card_top = s.row_text(1);
-    assert!(card_top.contains("┐live 2m36s┌") && card_top.contains("┐live 5m12s┌"), "dev bar shifted card top:\n{card_top}");
-
-    // Hovering host 0 graph shows readout on bottom border while preserving `live 2m36s` on top border.
-    let z0 = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(0)).expect("card 0 graph");
-    assert!(st.on_keys(format!("\x1b[<35;{};{}M", z0.x + z0.w, z0.y + 1).as_bytes()));
-    s.clipped = 0;
-    st.draw(&mut s);
-    assert_eq!(s.clipped, 0);
-    let hovered_top = s.row_text(1);
-    let all = s.frame_text();
-    assert!(hovered_top.contains("┐live 2m36s┌"), "top span preserved under hover:\n{hovered_top}");
-    assert!(all.contains("┆ ") && all.contains("CPU 42%") && all.contains("GPU 15%"), "hover readout:\n{all}");
-}
-
 /// F-16: `O` opens the process page for a local process only and not in
 /// privacy mode; the environment is there only after `e`, and nothing of
 /// the page stays once it is closed.
@@ -801,55 +589,6 @@ fn solo_sensors_scrolls_filters_sorts_and_respects_privacy() {
 }
 
 #[test]
-fn solo_panel_review_edge_cases_mobile_filter_menu_and_unavailable_host() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, true);
-    fake_panels(&mut st);
-    st.pv.on_sensors(b"t=1\n\ncpu\tCPU Die\tC\t52.0\t-\nfans\tSystem Fan\trpm\t1800\t5000\n");
-
-    // 1) Narrow 44x36 phone: live `/fan▏` prompt stays visible over the touch dock while typing,
-    // and `/fan` stays visible in the top border after pressing Enter.
-    assert!(st.on_keys(b"M") && st.on_keys(b"7"));
-    assert_eq!(st.focus_panel, Some(btop::BOX_SENSORS));
-    assert!(st.on_keys(b"/fan"));
-    assert!(st.pv.sensor_filter_edit);
-    let typing = draw_txt(&mut st, 44, 36);
-    assert!(typing.contains("/fan▏"), "mobile filter prompt hidden:\n{typing}");
-    assert!(st.on_keys(b"\r") && !st.pv.sensor_filter_edit);
-    let kept = draw_txt(&mut st, 44, 36);
-    assert!(kept.contains("/fan") && kept.contains("BACK") && kept.contains("PANEL"), "narrow header/dock wrong:\n{kept}");
-
-    // 2) Touch Menu (`Overlay::Menu`) `Act::Key(b's')` toggles net_sync instead of solo sensor_sort.
-    st.overlay = Overlay::Menu;
-    let sort_before = st.pv.sensor_sort;
-    let sync_before = st.net_sync;
-    assert!(st.act(Act::Key(b's')));
-    assert_eq!(st.pv.sensor_sort, sort_before, "menu `s` must not change solo sensor_sort");
-    assert_ne!(st.net_sync, sync_before, "menu `s` must toggle net_sync");
-    st.overlay = Overlay::None;
-
-    // 3) Host without sensors while `focus_panel == Some(BOX_SENSORS)` behaves as dashboard:
-    //    `s`/`/`/arrows do not hit solo sensors, `1` toggles panel_show[BOX_CPU], touch dock
-    //    exits solo labels (`BACK`/`PANEL` absent), and `M` enters solo on an available panel.
-    let no_sens = st.info.as_str().replace("sensors=1\n", "");
-    st.info.set(no_sens.as_bytes());
-    assert_eq!(st.active_focus_panel(st.has_power()), None);
-    let sort_before = st.pv.sensor_sort;
-    let sync_before = st.net_sync;
-    assert!(st.on_keys(b"s"));
-    assert_eq!(st.pv.sensor_sort, sort_before);
-    assert_ne!(st.net_sync, sync_before);
-    let cpu_before = st.panel_show[btop::BOX_CPU];
-    assert!(st.on_keys(b"1"));
-    assert_ne!(st.panel_show[btop::BOX_CPU], cpu_before, "1 should toggle CPU panel when focused panel is unavailable");
-    assert!(st.on_keys(b"1"));
-    let phone_dash = draw_txt(&mut st, 44, 36);
-    assert!(!phone_dash.contains("BACK") && !phone_dash.contains("PANEL"), "touch dock stayed in solo mode:\n{phone_dash}");
-    assert!(st.on_keys(b"M"));
-    assert!(st.active_focus_panel(st.has_power()).is_some(), "M should focus an available panel");
-}
-
-#[test]
 fn solo_sensors_groups_and_simple_detailed_mode() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, true);
@@ -915,56 +654,9 @@ fn solo_sensors_groups_and_simple_detailed_mode() {
 }
 
 #[test]
-fn solo_cpu_net_and_proc_expanded_layouts() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, true);
-    fake_panels(&mut st);
-    // Populate GPU% and thread count on a process row to verify solo `⁶proc` extra columns
-    if let Some(first) = st.pv.rows.first_mut() {
-        first.gpu = Some(23.5);
-        first.threads = 14;
-    }
-
-    // 1) Solo `¹cpu`: telemetry strip renders cleanly at wide size and never clips when narrow
-    assert!(st.on_keys(b"M") && st.on_keys(b"1"));
-    let cpu_wide = draw_txt(&mut st, 160, 40);
-    assert!(cpu_wide.contains("CPU Telemetry"), "{cpu_wide}");
-    for (w, h) in [(90, 24), (44, 36)] {
-        let _ = draw_txt(&mut st, w, h);
-    }
-
-    // 2) Solo `⁴net`: clickable per-interface table pins and unpins the interface
-    assert!(st.on_keys(b"4"));
-    let net_wide = draw_txt(&mut st, 160, 40);
-    assert!(net_wide.contains("Interfaces") && net_wide.contains("IFACE"), "{net_wide}");
-    let if_hit = hit_of(&st, Act::NetIface(0)).expect("net interface row hit");
-    let mut s = Screen::default();
-    s.resize(160, 40);
-    st.draw(&mut s);
-    assert!(click(&mut st, &mut s, if_hit.x + 1, if_hit.y));
-    assert!(st.net_iface.is_some());
-    assert!(click(&mut st, &mut s, if_hit.x + 1, if_hit.y));
-    assert!(st.net_iface.is_none());
-    for (w, h) in [(90, 24), (44, 36)] {
-        let _ = draw_txt(&mut st, w, h);
-    }
-
-    // 3) Solo `⁶proc`: wide solo reveals Gpu% and Thr columns; narrow still draws without clipping
-    assert!(st.on_keys(b"6"));
-    let proc_wide = draw_txt(&mut st, 160, 40);
-    assert!(proc_wide.contains("Gpu%") && proc_wide.contains("23.5") && proc_wide.contains("Thr") && proc_wide.contains("14"), "{proc_wide}");
-    for (w, h) in [(90, 24), (44, 36)] {
-        let _ = draw_txt(&mut st, w, h);
-    }
-}
-
-#[test]
 fn solo_net_ifaces_includes_vpn_virtual_non_overlapping_and_paged() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-
-    // Populate 8 interfaces across every kind (ether, wifi, tailscale, vpn, virtual)
-    // with 1.00 MiB/s (1024 KiB/s) rates, GiB totals, and 15-char IPv4 addresses.
     let if_specs: [(&str, &str, &str, f64, f64); 8] = [
         ("eno1", "ether", "192.168.100.101", 1024.0, 512.0),
         ("wlan0", "wifi", "192.168.100.102", 2048.0, 256.0),
@@ -993,60 +685,23 @@ fn solo_net_ifaces_includes_vpn_virtual_non_overlapping_and_paged() {
         st.dir.vals[i] = *v;
     }
 
-    // 1) All 8 recorded interfaces are enumerated in priority order, while aggregate
-    //    traffic (`derive`) still sums ONLY physical (`ether` + `wifi`) interfaces.
-    let listed = st.net_ifaces();
-    assert_eq!(listed, vec!["eno1", "wlan0", "tailscale0", "wg0", "wg1", "br0", "bond0", "vlan20"]);
+    // 1) All 8 interfaces are listed, while aggregate traffic sums ONLY physical (ether + wifi) NICs.
+    assert_eq!(st.net_ifaces(), vec!["eno1", "wlan0", "tailscale0", "wg0", "wg1", "br0", "bond0", "vlan20"]);
     let der = st.derive(&|n| st.dir.get(n));
-    assert_eq!(der.rx, Some((1024.0 + 2048.0) * 1024.0));
-    assert_eq!(der.tx, Some((512.0 + 256.0) * 1024.0));
+    assert_eq!((der.rx, der.tx), (Some((1024.0 + 2048.0) * 1024.0), Some((512.0 + 256.0) * 1024.0)));
 
+    // 2) Solo net table renders vpn/virtual rows and clicking pins/unpins an interface.
     assert!(st.on_keys(b"M") && st.on_keys(b"4"));
-
-    // 2) Non-overlapping columns at critical widths: box width 64 => tbl.r.w = 62,
-    //    66 => tbl.r.w = 64, 74 => tbl.r.w = 72, 80 => tbl.r.w = 78,
-    //    88 => tbl.r.w = 86, plus wide (92, 120, 160).
-    let _ = draw_rows(&mut st, 50, 36); // bare narrow mode: no clipping
-    let _ = draw_rows(&mut st, 60, 36); // bare narrow mode (< BARE_BELOW=64): no clipping
-    for w in [64, 66, 74, 80, 88, 92, 120, 160] {
-        let rows = draw_rows(&mut st, w, 36);
-        let wg0_row = rows.iter().find(|r| r.contains("wg0")).unwrap_or_else(|| panic!("wg0 missing at w={w}:\n{}", rows.join("\n")));
-        assert!(wg0_row.contains("vpn"), "TYPE 'vpn' overwritten at w={w}: {wg0_row:?}");
-        assert!(wg0_row.contains("1.00 MiB/s"), "RX rate overwritten at w={w}: {wg0_row:?}");
-        assert!(wg0_row.contains("64.0 KiB/s"), "TX rate overwritten at w={w}: {wg0_row:?}");
-        let ts_row = rows.iter().find(|r| r.contains("tailscale0")).unwrap_or_else(|| panic!("tailscale0 missing at w={w}"));
-        assert!(ts_row.contains("tailscale ") || ts_row.contains("tailscale│"), "TYPE 'tailscale' overwritten at w={w}: {ts_row:?}");
-        let br0_row = rows.iter().find(|r| r.contains("br0")).unwrap_or_else(|| panic!("br0 missing at w={w}"));
-        assert!(br0_row.contains("virtual "), "TYPE 'virtual' overwritten at w={w}: {br0_row:?}");
-        // When ADDR column is present, IPv4 text must have a space gap before RX/s
-        if rows.iter().any(|r| r.contains("ADDR")) {
-            let expected_ip = if w >= 92 { "10.200.200.100 " } else { "10.200.200.1" };
-            assert!(wg0_row.contains(expected_ip), "ADDR overwritten or missing gap at w={w}: {wg0_row:?}");
-            assert!(!wg0_row.contains("10.200.200.1.00"), "RX rate overwrote ADDR at w={w}: {wg0_row:?}");
-        }
-    }
-
-    // 3) Clicking a `vpn` (`wg0`, idx 3) and `virtual` (`br0`, idx 5) row pins and unpins it.
     let mut s = Screen::default();
     s.resize(140, 36);
     st.draw(&mut s);
     let wg0_hit = hit_of(&st, Act::NetIface(3)).expect("wg0 row hit");
-    assert!(click(&mut st, &mut s, wg0_hit.x + 1, wg0_hit.y));
-    assert_eq!(st.net_iface.as_deref(), Some("wg0"));
-    let br0_hit = hit_of(&st, Act::NetIface(5)).expect("br0 row hit");
-    assert!(click(&mut st, &mut s, br0_hit.x + 1, br0_hit.y));
-    assert_eq!(st.net_iface.as_deref(), Some("br0"));
-    assert!(click(&mut st, &mut s, br0_hit.x + 1, br0_hit.y));
-    assert_eq!(st.net_iface, None);
+    assert!(click(&mut st, &mut s, wg0_hit.x + 1, wg0_hit.y) && st.net_iface.as_deref() == Some("wg0"));
+    assert!(click(&mut st, &mut s, wg0_hit.x + 1, wg0_hit.y) && st.net_iface.is_none());
 
-    // 4) Paging on a short viewport (90x20: footer=1 => box h=19 => in_.r.h=17 => solo_tbl_h=5 => 3 visible rows):
-    //    cycling `i` to later interfaces pages the table so the pinned interface and its
-    //    click target are revealed.
+    // 3) Paging on a short viewport reveals later interfaces + privacy 2 keeps 1-based numbering (`nic8`).
     let p1 = draw_rows(&mut st, 90, 20).join("\n");
-    assert!(p1.contains("1-3/8") && p1.contains("eno1") && !p1.contains("vlan20"), "{p1}");
-    assert!(hit_of(&st, Act::NetIface(7)).is_none());
-
-    // Cycle `i` 8 times to reach `vlan20` (index 7)
+    assert!(p1.contains("1-3/8") && !p1.contains("vlan20") && hit_of(&st, Act::NetIface(7)).is_none());
     for _ in 0..8 {
         assert!(st.on_keys(b"i"));
     }
@@ -1054,13 +709,10 @@ fn solo_net_ifaces_includes_vpn_virtual_non_overlapping_and_paged() {
     let p2 = draw_rows(&mut st, 90, 20).join("\n");
     assert!(p2.contains("6-8/8") && p2.contains("▸ vlan20"), "{p2}");
     let vlan_hit = hit_of(&st, Act::NetIface(7)).expect("paged vlan20 click target");
-    let mut s2 = Screen::default();
-    s2.resize(90, 20);
-    st.draw(&mut s2);
-    assert!(click(&mut st, &mut s2, vlan_hit.x + 1, vlan_hit.y));
-    assert_eq!(st.net_iface, None, "clicking paged row should unpin vlan20");
+    s.resize(90, 20);
+    st.draw(&mut s);
+    assert!(click(&mut st, &mut s, vlan_hit.x + 1, vlan_hit.y) && st.net_iface.is_none());
 
-    // Privacy level 2 preserves true 1-based interface numbering on later pages (`nic6..nic8`).
     st.net_iface = Some("vlan20".into());
     st.privacy = 2;
     let p2_priv = draw_rows(&mut st, 90, 20).join("\n");

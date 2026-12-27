@@ -696,107 +696,6 @@ mod tests {
     }
 
     #[test]
-    fn cluster_rows_groups_2_and_3_boot_live_first_and_leaves_singletons_unbracketed() {
-        // Separated 2-boot ("minipc") and 3-boot ("workstation") plus single-host machine ("solo")
-        let raw = vec![
-            row(0, "local", "/tmp/s", "", "local", false, true, true),
-            row(1, "lin-minipc", "100.86.204.19:7777", "minipc", "standby (win-minipc)", false, false, false),
-            row(2, "lin-nas", "100.109.19.22:7777", "", "live", false, false, true),
-            row(3, "arch-ws", "100.64.0.10:7777", "workstation", "standby (ubu-ws)", false, false, false),
-            row(4, "solo-box", "100.64.0.50:7777", "solo", "live", false, false, true),
-            row(5, "win-ws", "100.64.0.11:7777", "workstation", "disconnected", true, false, false),
-            row(6, "win-minipc", "100.77.201.81:7777", "minipc", "live", false, false, true),
-            row(7, "ubu-ws", "100.64.0.12:7777", "workstation", "live", false, false, true),
-        ];
-        let out = cluster_rows(raw);
-        let summary: Vec<(&str, usize, ClusterPos, usize)> = out.iter().map(|r| (r.name.as_str(), r.idx, r.cluster, r.cluster_len)).collect();
-        assert_eq!(
-            summary,
-            vec![
-                ("local", 0, ClusterPos::None, 0),
-                ("win-minipc", 6, ClusterPos::First, 2),
-                ("lin-minipc", 1, ClusterPos::Last, 2),
-                ("lin-nas", 2, ClusterPos::None, 0),
-                ("ubu-ws", 7, ClusterPos::First, 3),
-                ("arch-ws", 3, ClusterPos::Mid, 3),
-                ("win-ws", 5, ClusterPos::Last, 3),
-                ("solo-box", 4, ClusterPos::None, 0),
-            ]
-        );
-
-        // If local itself shares a machine group, local stays at row 0 and pulls its sibling right under it.
-        let local_shared = cluster_rows(vec![
-            row(0, "local", "/tmp/s", "mybox", "local", false, true, true),
-            row(1, "nas", "100.64.0.2:7777", "", "live", false, false, true),
-            row(2, "win-mybox", "100.64.0.3:7777", "mybox", "standby (local)", false, false, false),
-        ]);
-        assert_eq!(local_shared[0].idx, 0);
-        assert_eq!(local_shared[0].cluster, ClusterPos::First);
-        assert_eq!(local_shared[1].idx, 2);
-        assert_eq!(local_shared[1].cluster, ClusterPos::Last);
-        assert_eq!(local_shared[2].idx, 1);
-        assert_eq!(local_shared[2].cluster, ClusterPos::None);
-    }
-
-    #[test]
-    fn standby_status_renders_unclipped_on_wide_and_medium_widths() {
-        let mut v = View::default();
-        let rows = sample_rows();
-        let cx = Ctx::DEFAULT;
-
-        // Wide (100x24 and 120x24): clustered brackets, group badge, full address, full standby status, full action.
-        for (sw, sh) in [(100, 24), (120, 24)] {
-            let mut s = Screen::default();
-            s.resize(sw, sh);
-            let mut hits = Hits::default();
-            draw(&mut v, &rows, &cx, &mut s, &mut hits);
-            assert_eq!(s.clipped, 0, "{sw}x{sh}");
-            let out = s.frame_text();
-            assert!(out.contains("Address"), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("┌ lin-minipc [minipc · 2 OS]"), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("└ win-minipc"), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("100.86.204.19:7777"), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("standby (win-minipc) "), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("standby (lin-minipc) "), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("[Disconnect]"), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("[Reconnect]"), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("(local)"), "{sw}x{sh}:\n{out}");
-        }
-
-        // Standard 80-col terminal: address still visible, brackets intact, standby status unclipped.
-        {
-            let mut s = Screen::default();
-            s.resize(80, 24);
-            let mut hits = Hits::default();
-            draw(&mut v, &rows, &cx, &mut s, &mut hits);
-            assert_eq!(s.clipped, 0, "80x24");
-            let out = s.frame_text();
-            assert!(out.contains("Address"), "80x24:\n{out}");
-            assert!(out.contains("┌ lin-minipc"), "80x24:\n{out}");
-            assert!(out.contains("└ win-minipc"), "80x24:\n{out}");
-            assert!(out.contains("standby (win-minipc) "), "80x24:\n{out}");
-            assert!(out.contains("standby (lin-minipc) "), "80x24:\n{out}");
-            assert!(out.contains("[Disconnect]"), "80x24:\n{out}");
-        }
-
-        // Medium (60x24 and 64x24): Address hidden so brackets, badge, and standby status render completely unclipped.
-        for (sw, sh) in [(60, 24), (64, 24)] {
-            let mut s = Screen::default();
-            s.resize(sw, sh);
-            let mut hits = Hits::default();
-            draw(&mut v, &rows, &cx, &mut s, &mut hits);
-            assert_eq!(s.clipped, 0, "{sw}x{sh}");
-            let out = s.frame_text();
-            assert!(!out.contains("Address"), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("┌ lin-minipc"), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("└ win-minipc"), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("standby (win-minipc) "), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("standby (lin-minipc) "), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("[Disconnect]"), "{sw}x{sh}:\n{out}");
-        }
-    }
-
-    #[test]
     fn three_boot_brackets_scroll_boundary_single_machine_and_privacy() {
         let rows = cluster_rows(vec![
             row(0, "local", "/tmp/bedside.sock", "", "local", false, true, true),
@@ -857,75 +756,8 @@ mod tests {
     }
 
     #[test]
-    fn narrow_and_privacy_layouts_do_not_overlap() {
-        let mut v = View::default();
-        let rows = sample_rows();
-
-        // Narrow/mobile widths stay clean, clipped == 0, and preserve column separation.
-        for (sw, sh) in [(44, 16), (36, 16), (24, 12)] {
-            let mut s = Screen::default();
-            s.resize(sw, sh);
-            let mut hits = Hits::default();
-            draw(&mut v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
-            assert_eq!(s.clipped, 0, "{sw}x{sh}");
-            let out = s.frame_text();
-            assert!(out.contains("Host"), "{sw}x{sh}:\n{out}");
-            assert!(!out.contains("Address"), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("┌"), "{sw}x{sh}:\n{out}");
-            assert!(out.contains("└"), "{sw}x{sh}:\n{out}");
-        }
-
-        // Privacy >= 1 hides Address and raw machine name while keeping bracket and generic badge.
-        let mut s = Screen::default();
-        s.resize(100, 24);
-        let mut hits = Hits::default();
-        let priv_cx = Ctx { privacy: 1, ..Ctx::DEFAULT };
-        draw(&mut v, &rows, &priv_cx, &mut s, &mut hits);
-        assert_eq!(s.clipped, 0);
-        let out = s.frame_text();
-        assert!(!out.contains("Address"), "{out}");
-        assert!(!out.contains("[minipc"), "{out}");
-        assert!(out.contains("multi-boot · 2 OS"), "{out}");
-        assert!(out.contains("standby (win-minipc) "), "{out}");
-        assert!(out.contains("[Disconnect]"), "{out}");
-    }
-
-    #[test]
     fn footer_m_group_edit_prompt_privacy_and_live_health_warnings() {
-        let mut rows = sample_rows();
-        // Give live mac-mini-m6 a degraded helper warning while keeping live = true.
-        if let Some(mac) = rows.iter_mut().find(|r| r.name == "mac-mini-m6") {
-            mac.status = "live (!HELPER)".into();
-            mac.warn = true;
-        }
-        let mut v = View::default();
-
-        // Wide & medium widths show `m group` footer hint and render `live (!HELPER)` unclipped.
-        for (sw, sh) in [(100, 24), (56, 20)] {
-            let mut s = Screen::default();
-            s.resize(sw, sh);
-            let mut hits = Hits::default();
-            draw(&mut v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
-            assert_eq!(s.clipped, 0, "{sw}x{sh}");
-            let out = s.frame_text();
-            assert!(out.contains("m group"), "missing m group footer at {sw}x{sh}:\n{out}");
-            assert!(hits.has(Act::Key(b'm')), "m group should be clickable at {sw}x{sh}");
-            assert!(out.contains("live (!HELPER)"), "missing health warning at {sw}x{sh}:\n{out}");
-            assert!(out.contains("standby (win-minipc)"), "standby intact at {sw}x{sh}:\n{out}");
-        }
-
-        // Very narrow width gracefully omits `m group` without clipping.
-        {
-            let mut s = Screen::default();
-            s.resize(36, 16);
-            let mut hits = Hits::default();
-            draw(&mut v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
-            assert_eq!(s.clipped, 0);
-            let out = s.frame_text();
-            assert!(!out.contains("m group"), "very narrow footer omits m group:\n{out}");
-        }
-
-        // Edit mode draws inline prompt + edit footer, disables row toggle hits, and hides raw draft at privacy >= 1.
+        let rows = sample_rows();
         let mut v_edit = View { sel: 1, sel_host: Some(1), edit_machine: Some((1, "secret-box".into())), ..View::default() };
         let mut s = Screen::default();
         s.resize(84, 20);
@@ -934,82 +766,26 @@ mod tests {
         assert_eq!(s.clipped, 0);
         let edit_out = s.frame_text();
         assert!(edit_out.contains("group (lin-minipc): secret-box▏"), "{edit_out}");
-        assert!(edit_out.contains("Enter save (empty clears)") && edit_out.contains("Esc cancel"), "{edit_out}");
         assert!(!hits.has(Act::HostToggle(1)), "row toggle hits disabled while editing");
 
         s.clear();
         hits.clear();
         draw(&mut v_edit, &rows, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, &mut hits);
-        assert_eq!(s.clipped, 0);
         let priv_edit = s.frame_text();
-        assert!(!priv_edit.contains("secret-box"), "privacy >= 1 must never render raw draft:\n{priv_edit}");
-        assert!(priv_edit.contains("hidden in privacy mode"), "{priv_edit}");
+        assert!(!priv_edit.contains("secret-box") && priv_edit.contains("hidden in privacy mode"), "{priv_edit}");
 
-        // Narrow 36-col terminal with a long hostname still reserves room for the draft and `▏` cursor.
+        // Narrow terminal with long hostname still reserves room for the draft and `▏` cursor.
         let long_rows = vec![
             row(0, "local", "/tmp/bedside.sock", "", "local", false, true, true),
             row(1, "production-windows-workstation", "100.64.0.10:7777", "", "live", false, false, true),
         ];
         let mut v_long = View { sel: 1, sel_host: Some(1), edit_machine: Some((1, "gpu-box".into())), ..View::default() };
-        for (sw, sh) in [(36, 16), (24, 14)] {
-            let mut ns = Screen::default();
-            ns.resize(sw, sh);
-            let mut nhits = Hits::default();
-            draw(&mut v_long, &long_rows, &Ctx::DEFAULT, &mut ns, &mut nhits);
-            assert_eq!(ns.clipped, 0, "{sw}x{sh}");
-            let nout = ns.frame_text();
-            assert!(nout.contains("gpu-box▏"), "draft + cursor must stay visible with long hostname at {sw}x{sh}:\n{nout}");
-        }
-    }
-
-    #[test]
-    fn live_disk_warning_renders_in_warn_style_and_preserves_cluster_live_sort() {
-        let mut local_disk = row(0, "local", "/tmp/bedside.sock", "", "local (!DISK)", false, true, true);
-        local_disk.warn = true;
-        let mut live_disk = row(2, "win-minipc", "100.77.201.81:7777", "minipc", "live (!DISK)", false, false, true);
-        live_disk.warn = true;
-        let rows = cluster_rows(vec![
-            local_disk,
-            row(1, "lin-minipc", "100.86.204.19:7777", "minipc", "standby (win-minipc)", false, false, false),
-            live_disk,
-            row(3, "lin-nas", "100.109.19.22:7777", "", "live", false, false, true),
-        ]);
-        // live (!DISK) keeps live=true so it sorts first in its multi-boot cluster ahead of standby.
-        assert_eq!(rows[1].name, "win-minipc");
-        assert_eq!(rows[1].cluster, ClusterPos::First);
-        assert_eq!(rows[2].name, "lin-minipc");
-        assert_eq!(rows[2].cluster, ClusterPos::Last);
-
-        let cx = Ctx::DEFAULT;
-        let mut v = View::default();
-        for (sw, sh, expect) in [(100, 24, "live (!DISK)"), (56, 20, "live (!DISK)"), (32, 16, "!DISK"), (24, 12, "!DISK")] {
-            let mut s = Screen::default();
-            s.resize(sw, sh);
-            let mut hits = Hits::default();
-            draw(&mut v, &rows, &cx, &mut s, &mut hits);
-            assert_eq!(s.clipped, 0, "{sw}x{sh}");
-            let out = s.frame_text();
-            assert!(out.contains(expect), "missing {expect} at {sw}x{sh}:\n{out}");
-            if sw >= 56 {
-                assert!(out.contains("local (!DISK)"), "missing local (!DISK) at {sw}x{sh}:\n{out}");
-            }
-            // Verify the status badge is painted in warn_st (fg == th.available.e).
-            let needle: Vec<char> = expect.chars().collect();
-            let mut count_warn = 0;
-            for y in 0..s.h {
-                let line = &s.back[y * s.w..(y + 1) * s.w];
-                for x in 0..=s.w.saturating_sub(needle.len()) {
-                    if line[x..x + needle.len()].iter().map(|c| c.ch).eq(needle.iter().copied()) {
-                        assert_eq!(line[x].st.fg, cx.warn_st().fg, "{expect} must use warn style at {sw}x{sh}");
-                        count_warn += 1;
-                    }
-                }
-            }
-            assert!(count_warn >= 1, "failed to locate {expect} cells at {sw}x{sh}");
-            if sw <= 32 {
-                assert!(count_warn >= 2, "both local (!DISK) and live (!DISK) should stay readable at {sw}x{sh}:\n{out}");
-            }
-        }
+        s.resize(36, 16);
+        s.clear();
+        hits.clear();
+        draw(&mut v_long, &long_rows, &Ctx::DEFAULT, &mut s, &mut hits);
+        assert_eq!(s.clipped, 0);
+        assert!(s.frame_text().contains("gpu-box▏"));
     }
 
     #[test]

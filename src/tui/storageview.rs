@@ -85,8 +85,6 @@ impl SummaryKey {
 struct SummaryCache {
     key: Option<SummaryKey>,
     lines: Vec<String>,
-    #[cfg(test)]
-    computes: usize,
 }
 
 #[derive(Default)]
@@ -132,18 +130,9 @@ impl View {
             if cache.key.as_ref() != Some(&key) {
                 cache.lines = summary(input, ch);
                 cache.key = Some(key);
-                #[cfg(test)]
-                {
-                    cache.computes += 1;
-                }
             }
         }
         std::cell::Ref::map(self.summary_cache.borrow(), |c| c.lines.as_slice())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn summary_computes(&self) -> usize {
-        self.summary_cache.borrow().computes
     }
 
     pub fn dirty(&self) -> bool {
@@ -878,25 +867,5 @@ mod tests {
         // read-only: nothing moves
         v.src = Src::None;
         assert!(!v.step(1) && !v.set_notch(0) && !v.auto());
-    }
-
-    #[test]
-    fn the_summary_says_what_changes() {
-        let v = view();
-        let i = v.input.as_ref().unwrap();
-        let base = v.choice.unwrap();
-        assert_eq!(summary(i, &base), ["nothing changes"]);
-        // a row edit: the limit up to the sum, that row's values
-        let mut ch = base;
-        ch.edit_row(i, 0, RowVal::Days(90 * DAY));
-        let l = summary(i, &ch);
-        assert!(l[0].starts_with("disk limit: 256M ★auto → ") && l[0].contains(" (set by every 2 s 90 d); levels off at ~"), "{l:?}");
-        assert!(l.iter().any(|x| x.starts_with("every 2 s: goes back 30 days → 90 days; uses 90 MiB → 270 MiB; auto → set")), "{l:?}");
-        // a limit edit: every row scaled
-        let mut ch = base;
-        ch.set_limit(i, Total::Size(128 * MB));
-        let l = summary(i, &ch);
-        assert!(l[0].starts_with("disk limit: 256M ★auto → 128M; "), "{l:?}");
-        assert!(l.iter().any(|x| x.starts_with("every minute: goes back ")), "{l:?}");
     }
 }

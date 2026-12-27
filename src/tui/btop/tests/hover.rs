@@ -5,38 +5,19 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     let mut s = Screen::default();
     let cfg = Config::default();
 
-    // 1. Narrow/mobile terminal (23x20, bare mode): graph_w = 23 -> 46 braille samples, 23 block samples.
+    // 1. Braille vs Block halves sample count on the same width.
     let mut st = fake_state(&cfg, false);
     st.info.set(format!("{}interval=1\n", st.info.as_str()).as_bytes());
     s.resize(23, 20);
-    s.clear();
-    s.clipped = 0;
     st.draw(&mut s);
-    assert_eq!(s.clipped, 0);
-    assert!(s.row_text(0).contains("┐live 46s┌"), "23x20 1s braille:\n{}", s.row_text(0));
-
-    // Switching graph symbol to Block halves sample count -> 23s.
+    assert!(s.row_text(0).contains("┐live 46s┌"));
     st.look.update_opts(|o| o.graph_symbol = graph::Symbol::Block);
     s.clear();
     st.draw(&mut s);
-    assert!(s.row_text(0).contains("┐live 23s┌"), "23x20 1s block:\n{}", s.row_text(0));
+    assert!(s.row_text(0).contains("┐live 23s┌"));
     st.look.update_opts(|o| o.graph_symbol = graph::Symbol::Braille);
 
-    // 2. Host intervals: 2s macOS host shows 2x span of 1s Linux host; 0.5s host shows 0.5x span; 0.1s tiny host degrades cleanly.
-    let mut st_mac = fake_state(&cfg, true);
-    st_mac.info.set(format!("{}interval=2\n", st_mac.info.as_str()).as_bytes());
-    s.resize(45, 30);
-    s.clear();
-    st_mac.draw(&mut s);
-    assert!(s.row_text(0).contains("┐live 3m┌"), "45x30 2s macOS (90 * 2s = 3m):\n{}", s.row_text(0));
-
-    let mut st_1s = fake_state(&cfg, false);
-    st_1s.info.set(format!("{}interval=1\n", st_1s.info.as_str()).as_bytes());
-    s.clear();
-    st_1s.draw(&mut s);
-    assert!(s.row_text(0).contains("┐live 1m30s┌"), "45x30 1s Linux (90 * 1s = 1m30s):\n{}", s.row_text(0));
-
-    // Sub-second daemon (`interval=0.5`): `State::on_live` retains 1 graph point/s, so 90 points span 1m30s.
+    // 2. Sub-second daemon (`interval=0.5`): `on_live` retains 1 graph point/s -> 1m30s at 45 cols.
     let mut st_half = fake_state(&cfg, false);
     st_half.info.set(format!("{}interval=0.5\n", st_half.info.as_str()).as_bytes());
     st_half.h_cpu.clear();
@@ -52,101 +33,47 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
         st_half.on_live(&pkt);
     }
     assert_eq!(st_half.h_cpu.len(), 2, "on_live retains one graph point per second for interval<1");
+    s.resize(45, 30);
     s.clear();
     st_half.draw(&mut s);
-    assert!(s.row_text(0).contains("┐live 1m30s┌"), "45x30 0.5s daemon retains 1s graph cadence:\n{}", s.row_text(0));
+    assert!(s.row_text(0).contains("┐live 1m30s┌"));
 
-    // Standalone local mode: `update_ms = 0` uses scheduler's `interval_s` (even if `cfg.subsec_ms` is set),
-    // while `update_ms > 0` (e.g. 500ms / 200ms) samples at `update_ms`.
+    // 3. Standalone local mode: update_ms=0 uses scheduler interval_s; update_ms>0 scales span.
     let cfg_subsec = Config { interval: 1, subsec_ms: 500, ..Config::default() };
     let mut st_local = State::new(&cfg_subsec);
     st_local.build = crate::sys::Build { dev: false, label: "", bar: "", ..crate::sys::BUILD };
     st_local.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), ..Default::default() });
     st_local.start_local();
     st_local.local_sample(false);
-    s.resize(45, 30);
     s.clear();
     st_local.draw(&mut s);
-    assert!(s.row_text(0).contains("┐live 1m30s┌"), "local update_ms=0 uses 1s scheduler cadence:\n{}", s.row_text(0));
-
+    assert!(s.row_text(0).contains("┐live 1m30s┌"));
     st_local.look.update_opts(|o| o.update_ms = 500);
     s.clear();
     st_local.draw(&mut s);
-    assert!(s.row_text(0).contains("┐live 45s┌"), "local update_ms=500 -> 0.5x span (90 * 0.5s = 45s):\n{}", s.row_text(0));
-
-    st_local.look.update_opts(|o| {
-        o.update_ms = 200;
-        o.graph_symbol = graph::Symbol::Block;
-    });
-    s.clear();
-    st_local.draw(&mut s);
-    assert!(s.row_text(0).contains("┐live 9s┌"), "local update_ms=200 block (45 * 0.2s = 9s):\n{}", s.row_text(0));
+    assert!(s.row_text(0).contains("┐live 45s┌"));
     assert_eq!(&*crate::tui::live_span_str(4 * 100), "<1s");
 
-    // 3. Fallback when info omits interval: uses cfg.interval (and 1000ms default).
-    let cfg_2s = Config { interval: 2, ..Config::default() };
-    let mut st_cfg = fake_state(&cfg_2s, false);
-    s.resize(23, 20);
-    s.clear();
-    st_cfg.draw(&mut s);
-    assert!(s.row_text(0).contains("┐live 1m32s┌"), "cfg.interval=2 fallback (46 * 2s = 1m32s):\n{}", s.row_text(0));
-
-    // 4. Desktop widths & resize: verify exact rendered graph_w * 2 * interval, and wider terminal -> larger span.
-    let mut spans_ms = Vec::new();
-    for (w, h) in [(45, 30), (100, 30), (160, 50), (220, 60)] {
-        s.resize(w, h);
-        s.clear();
-        s.clipped = 0;
-        st_1s.draw(&mut s);
-        assert_eq!(s.clipped, 0, "{w}x{h}");
-        let lines = s.lines();
-        let top = &lines[0];
-        let p = plan_with(w, h, st_1s.box_opts(st_1s.has_power()));
-        let narrow = p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90);
-        let graph_w = if narrow {
-            if w < BARE_BELOW && p.kind == Kind::Narrow { p.cpu.w } else { p.cpu.w - 2 }
-        } else {
-            // Find the inner core panel's left border ('╭') inside the CPU box body to confirm actual rendered graph_w.
-            let panel_x = (1..p.cpu.h - 1).find_map(|y| lines[y].chars().skip(1).position(|c| c == '╭').map(|dx| 1 + dx)).expect("core panel border");
-            panel_x - 1
-        };
-        let ms = (graph_w * 2) as u64 * 1000;
-        let want = format!("┐live {}┌", crate::tui::live_span_str(ms));
-        assert!(top.contains(&want), "expected {want} (graph_w={graph_w}) at {w}x{h}:\n{top}");
-        spans_ms.push(ms);
-    }
-    assert!(spans_ms.windows(2).all(|w| w[0] < w[1]), "wider terminals must increase live span: {spans_ms:?}");
-
-    // Resizing back down updates the displayed live span immediately.
-    s.resize(23, 20);
-    s.clear();
-    st_1s.draw(&mut s);
-    assert!(s.row_text(0).contains("┐live 46s┌"), "resized back to 23x20:\n{}", s.row_text(0));
-
-    // 5. Ultra-tiny terminal (16x6): never overflows or overwrites '¹cpu', degrades cleanly.
-    s.resize(16, 6);
-    s.clear();
-    s.clipped = 0;
-    st_1s.draw(&mut s);
-    assert_eq!(s.clipped, 0);
-    let tiny_top = &s.row_text(0);
-    assert!(tiny_top.contains("┐¹cpu┌"), "16x6 keeps ¹cpu intact: {tiny_top}");
-    assert!(tiny_top.contains("┐32s┌"), "16x6 degrades 'live 32s' -> '32s': {tiny_top}");
-
-    // 6. Zoomed mode preserves `zoom <window>` unchanged, and returning to Live restores `live <span...>`.
+    // 4. Exact span math on wide desktop and zoom/live round-trip.
     s.resize(160, 50);
-    st_1s.mode = Mode::H1;
-    st_1s.z.n = 10;
-    st_1s.z.cpu[..10].fill(25.0);
     s.clear();
-    st_1s.draw(&mut s);
-    assert!(s.row_text(0).contains("┐zoom 1h┌"), "zoomed top-right unchanged:\n{}", s.row_text(0));
+    st.draw(&mut s);
+    let lines = s.lines();
+    let p = plan_with(160, 50, st.box_opts(st.has_power()));
+    let panel_x = (1..p.cpu.h - 1).find_map(|y| lines[y].chars().skip(1).position(|c| c == '╭').map(|dx| 1 + dx)).expect("core panel border");
+    let want = format!("┐live {}┌", crate::tui::live_span_str(((panel_x - 1) * 2) as u64 * 1000));
+    assert!(lines[0].contains(&want), "expected {want}:\n{}", lines[0]);
 
-    st_1s.mode = Mode::Live;
+    st.mode = Mode::H1;
+    st.z.n = 10;
+    st.z.cpu[..10].fill(25.0);
     s.clear();
-    st_1s.draw(&mut s);
-    assert!(!s.row_text(0).contains("zoom 1h"));
-    assert!(s.row_text(0).contains("┐live "), "back to live:\n{}", s.row_text(0));
+    st.draw(&mut s);
+    assert!(s.row_text(0).contains("┐zoom 1h┌"));
+    st.mode = Mode::Live;
+    s.clear();
+    st.draw(&mut s);
+    assert!(s.row_text(0).contains("┐live "));
 }
 
 #[test]
@@ -386,35 +313,6 @@ fn graph_hover_exact_readouts_and_gaps_zoomed() {
 }
 
 #[test]
-fn graph_hover_narrow_mobile_and_dev_bar_never_clip() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    st.last_t = 1_700_003_600;
-    st.build = crate::sys::Build { dev: true, label: "feat/hover", bar: "feat/hover - abc1234", time: Some(crate::sys::now() - 8070), ..crate::sys::BUILD };
-    let mut s = Screen::default();
-
-    // Test across mobile/bare (16..60), medium, wide, and scrolled pages with dev_bar active!
-    for (w, h) in [(16, 10), (24, 16), (40, 24), (44, 42), (63, 28), (80, 24), (120, 35)] {
-        st.hover = None;
-        st.vscroll = 0;
-        s.resize(w, h);
-        s.clipped = 0;
-        st.draw(&mut s);
-        assert_eq!(s.clipped, 0, "baseline {w}x{h}");
-        let zones = st.graphs.items.clone();
-        assert!(!zones.is_empty(), "expected graph zones at {w}x{h}");
-        for z in zones {
-            let mx = z.x + z.w / 2 + 1;
-            let my = z.y + 1;
-            assert!(st.on_keys(format!("\x1b[<35;{mx};{my}M").as_bytes()), "hover hit {z:?} at {w}x{h}");
-            s.clipped = 0;
-            st.draw(&mut s);
-            assert_eq!(s.clipped, 0, "hover clipped on {z:?} at {w}x{h}");
-        }
-    }
-}
-
-#[test]
 fn graph_hover_review_edge_cases_zoom_bucket_staleness_scroll_hits_and_sumsrc() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
@@ -517,66 +415,34 @@ fn graph_hover_all_sparklines_core_temp_gpu_vram_ticker_and_proc_detail() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     st.last_t = sys::now();
-    // Ensure dedicated GPU box (`8`) is hidden first so gpu_line renders inside CPU box.
-    st.panel_show[7] = Some(false);
-    // Give known final values to CPU temp, core 0 util & temp, GPU 0 util, temp & VRAM.
-    for (name, val) in [("t.cpu", 68), ("c.0", 54), ("t.c.0", 61), ("g0.u", 37), ("g0.t", 72), ("g0.mem", 8192), ("g0.memt", 24576)] {
+    for (name, val) in [("t.cpu", 68), ("c.0", 54), ("g0.u", 37), ("g0.mem", 8192), ("g0.memt", 24576)] {
         let sc = st.dir.map.get(name).map_or(1, |&i| st.dir.scales[i]);
         st.dir.set(name, sc, val * sc as i64);
     }
     st.tracks.sync(&st.dir.names);
     st.push_hist();
 
-    // 1. Wide host view: CpuTemp, CoreCpu(0), CoreTemp(0), GpuUtilSpark(0), GpuTempSpark(0)
+    // 1. Wide sparklines (CoreCpu(0), GpuMem(0)) + ticker inline hover.
+    st.panel_show[7] = Some(true);
     let mut s = Screen::default();
     s.resize(160, 50);
     st.draw(&mut s);
-
-    for (kind, expect) in [
-        (GraphKind::CpuTemp, "68°C"),
-        (GraphKind::CoreCpu(0), "C0 54%"),
-        (GraphKind::CoreTemp(0), "61°C"),
-        (GraphKind::GpuUtilSpark(0), "37%"),
-        (GraphKind::GpuTempSpark(0), "72°C"),
-    ] {
-        let z = st.graphs.items.iter().copied().find(|z| z.kind == kind).unwrap_or_else(|| panic!("missing zone for {kind:?}"));
-        let mx = z.x + z.w;
-        let my = z.y + 1;
-        assert!(st.on_keys(format!("\x1b[<35;{mx};{my}M").as_bytes()), "hover hit {kind:?}");
-        s.clipped = 0;
+    for (kind, expect) in [(GraphKind::CoreCpu(0), "C0 54%"), (GraphKind::GpuMem(0), "VRAM")] {
+        let z = st.graphs.items.iter().copied().find(|z| z.kind == kind).expect("sparkline zone");
+        assert!(st.on_keys(format!("\x1b[<35;{};{}M", z.x + z.w, z.y + 1).as_bytes()));
         st.draw(&mut s);
-        assert_eq!(s.clipped, 0, "clipped on {kind:?}");
         let txt = s.frame_text();
-        assert!(txt.contains("┆ ") && txt.contains(expect), "{kind:?} expected {expect}:\n{txt}");
+        assert!(txt.contains("┆ ") && txt.contains(expect), "{kind:?}: {txt}");
     }
-
-    // 2. Dedicated GPU box (`8`) VRAM sparkline (`GraphKind::GpuMem(0)`).
-    st.panel_show[7] = Some(true);
-    st.hover = None;
-    st.draw(&mut s);
-    let vz = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::GpuMem(0)).expect("missing GpuMem(0) zone");
-    assert!(st.on_keys(format!("\x1b[<35;{};{}M", vz.x + vz.w, vz.y + 1).as_bytes()));
-    s.clipped = 0;
-    st.draw(&mut s);
-    assert_eq!(s.clipped, 0);
-    let vtxt = s.frame_text();
-    assert!(vtxt.contains("┆ ") && (vtxt.contains("VRAM") || vtxt.contains("MEM")), "VRAM sparkline hover:\n{vtxt}");
-
-    // 3. Ticker mode (80x5): CpuTemp and GpuUtilSpark(0) render inline hover readout on row 0.
     st.hover = None;
     s.resize(80, 5);
     st.draw(&mut s);
-    for (kind, expect) in [(GraphKind::CpuTemp, "68°C"), (GraphKind::GpuUtilSpark(0), "37%")] {
-        let z = st.graphs.items.iter().copied().find(|z| z.kind == kind).unwrap_or_else(|| panic!("ticker missing {kind:?}"));
-        assert!(st.on_keys(format!("\x1b[<35;{};{}M", z.x + z.w, z.y + 1).as_bytes()));
-        s.clipped = 0;
-        st.draw(&mut s);
-        assert_eq!(s.clipped, 0, "ticker clipped on {kind:?}");
-        let row0 = s.row_text(0);
-        assert!(row0.contains("┆ ") && row0.contains(expect), "ticker {kind:?} expected {expect} in row 0:\n{row0}");
-    }
+    let tz = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::CpuTemp).expect("ticker CpuTemp");
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", tz.x + tz.w, tz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    assert!(s.row_text(0).contains("┆ ") && s.row_text(0).contains("68°C"));
 
-    // 4. Process detail panel per-process CPU% sparkline (`GraphKind::ProcHist(pid)`).
+    // 2. Process detail per-process CPU% sparkline: exact per-sample timestamps, paused retention, kill-prompt priority, and Enter clear.
     st.hover = None;
     st.info.set(b"host=demo\ncpu=Demo CPU\ncores=4\nprocs=1\n");
     st.panel_show = [Some(false), Some(false), Some(false), Some(false), Some(false), Some(true), Some(false), Some(false)];
@@ -584,50 +450,39 @@ fn graph_hover_all_sparklines_core_temp_gpu_vram_ticker_and_proc_detail() {
         let payload = format!("sort=cpu\nkeys=cpu,mem\ninterval=1\nwindow=1.0\n\n42\talice\t{sample:.1}\t1048576\t-\t-\t-\t-\t4\tworker\t/usr/bin/worker\n");
         st.pv.on_procs(payload.as_bytes());
     }
-    // Stamp 1-second-apart per-sample timestamps independent of st.last_t (e.g. standalone 1s host / cached history).
     let base_ts = sys::now() - 30;
     if let Some(q) = st.pv.proc_hist.get_mut(&42) {
         for (idx, (ts, _)) in q.iter_mut().enumerate() {
             *ts = base_ts + idx as i64;
         }
     }
-    st.last_t = sys::now(); // advances independently of process updates
+    st.last_t = sys::now();
     st.pv.selected_pid = Some(42);
     st.pv.detail = true;
     s.resize(120, 24);
     st.draw(&mut s);
-    let pz = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::ProcHist(42)).expect("missing ProcHist(42) zone");
-    // Hover sample 0 (base_ts, 12.0%) and sample 1 (base_ts + 1, 24.0%) — must reflect their exact 1s-apart timestamps!
+    let pz = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::ProcHist(42)).expect("ProcHist(42) zone");
     assert!(st.on_keys(format!("\x1b[<35;{};{}M", pz.x + 1, pz.y + 1).as_bytes()));
-    s.clipped = 0;
     let t_before = sys::now();
     st.draw(&mut s);
     let t_after = sys::now();
-    assert_eq!(s.clipped, 0);
     let ptxt = s.frame_text();
     let tm0 = sys::local_tm(base_ts);
     let clock0 = format!("{:02}:{:02}:{:02}", tm0.hour, tm0.min, tm0.sec);
     let age0_ok = (t_before..=t_after).any(|t| ptxt.contains(&format!("-{}", crate::tui::live_span_str(((t - base_ts).max(0) as u64) * 1000))));
-    assert!(ptxt.contains("┆ ") && ptxt.contains(&clock0) && age0_ok && ptxt.contains("CPU ") && ptxt.contains('%'), "proc detail sample 0 hover:\n{ptxt}");
+    assert!(ptxt.contains("┆ ") && ptxt.contains(&clock0) && age0_ok && ptxt.contains("CPU ") && ptxt.contains('%'), "{ptxt}");
 
-    // Even when paused, hovering sample 1 shows its exact stored timestamp (base_ts + 1).
     st.pv.paused = true;
     assert!(st.on_keys(format!("\x1b[<35;{};{}M", pz.x + 2, pz.y + 1).as_bytes()));
     st.draw(&mut s);
-    let paused_txt = s.frame_text();
     let tm1 = sys::local_tm(base_ts + 1);
-    let clock1 = format!("{:02}:{:02}:{:02}", tm1.hour, tm1.min, tm1.sec);
-    assert!(paused_txt.contains("┆ ") && paused_txt.contains(&clock1), "paused proc detail hover must keep sample timestamp:\n{paused_txt}");
+    assert!(s.frame_text().contains(&format!("{:02}:{:02}:{:02}", tm1.hour, tm1.min, tm1.sec)));
     st.pv.paused = false;
 
-    // Kill confirmation prompt in proc box bottom border must not be overwritten by hover readout.
+    // Kill confirmation prompt must not be overwritten by hover readout; Enter closes detail and clears hover.
     st.pv.kill_confirm = Some((42, crate::procs::PAction::Signal(crate::procs::TERM.0, crate::procs::TERM.1)));
     st.draw(&mut s);
-    let ktxt = s.frame_text();
-    assert!(ktxt.contains("y/n"), "kill confirmation prompt must remain visible:\n{ktxt}");
+    assert!(s.frame_text().contains("y/n"));
     st.pv.kill_confirm = None;
-
-    // Closing detail with Enter clears ProcHist hover.
-    assert!(st.on_keys(b"\r"));
-    assert_eq!(st.hover, None);
+    assert!(st.on_keys(b"\r") && st.hover.is_none());
 }

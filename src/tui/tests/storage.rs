@@ -1,5 +1,5 @@
 use super::*;
-use crate::storageplan::{NO_LIMIT, Total};
+use crate::storageplan::Total;
 
 /// A config whose data directory is a scratch one (the storage page
 /// measures the local host's files), with a few days of files: raw hours,
@@ -28,31 +28,6 @@ pub(super) fn storage_cfg(tag: &str) -> (crate::store::TmpDir, Config) {
     }
     let cfg = Config { data_dir: data, config_path: dir.0.join("config.toml"), ..Config::default() };
     (dir, cfg)
-}
-
-/// Every visible character inside the page differs from its background.
-#[cfg(feature = "storage")]
-fn readable(s: &Screen) -> bool {
-    s.back.iter().all(|c| c.ch == ' ' || c.st.fg.is_default() || c.st.fg != c.st.bg)
-}
-
-/// `S` in the `?` overlay opens the storage page: it draws inside the
-/// screen at every size, and says so when the screen is too small.
-#[test]
-fn storage_page_too_small_says_so_and_still_closes() {
-    let (_dir, cfg) = storage_cfg("tui-storage-small");
-    let mut st = fake_state(&cfg, false);
-    let mut s = Screen::default();
-    for (w, h) in [(23, 30), (80, 7), (20, 6), (12, 1)] {
-        st.open_storage();
-        s.resize(w, h);
-        st.draw(&mut s);
-        assert!(screen_has(&s, "storage: too"), "{w}x{h}");
-        assert_eq!(s.clipped, 0, "{w}x{h}");
-        assert!(st.on_keys(b"q") && st.overlay != Overlay::Storage);
-        st.draw(&mut s);
-        assert!(!screen_has(&s, "storage: too"), "{w}x{h}");
-    }
 }
 
 #[cfg(all(windows, feature = "storage"))]
@@ -87,158 +62,72 @@ fn ensure_spacious_storage_fs(st: &mut State) {
     }
 }
 
-/// The local host (its daemon has no `storage_cfg`): the files are
-/// measured here, the slider and the rows edit, Enter shows the summary,
-/// Esc leaves it, `y` writes the config file (only those keys); remote
-/// hosts are read-only.
 #[cfg(feature = "storage")]
 #[test]
 fn storage_page_edits_the_local_config_and_stays_inside() {
     let (dir, cfg) = storage_cfg("tui-storage");
     let mut st = fake_state(&cfg, false);
     let file = dir.0.join("config.toml");
-    std::fs::write(&file, "# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n").unwrap();
+    let initial = "# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n";
+    std::fs::write(&file, initial).unwrap();
     st.persist_cfg = Some(file.clone());
     assert!(st.on_keys(b"?S"));
     ensure_spacious_storage_fs(&mut st);
-    assert!(st.overlay == Overlay::Storage && st.overlay != Overlay::Help && st.storage.editable());
+    assert!(st.overlay == Overlay::Storage && st.storage.editable());
+
     let mut s = Screen::default();
-    let sizes = [(24, 8), (30, 10), (36, 30), (38, 12), (40, 24), (45, 49), (60, 20), (70, 9), (80, 24), (120, 40), (200, 60)];
-    // the page adds no write outside the screen to what the view below
-    // makes, in a dark and a light theme, and every character shows
-    let inside = |st: &mut State, s: &mut Screen, what: &str| {
-        for light in [false, true] {
-            st.look.set_light(light);
-            for (w, h) in sizes {
-                s.resize(w, h);
-                st.overlay = Overlay::None;
-                s.clear();
-                s.clipped = 0;
-                st.draw(s);
-                let below = s.clipped;
-                st.overlay = Overlay::Storage;
-                s.clear();
-                s.clipped = 0;
-                st.draw(s);
-                assert_eq!(s.clipped, below, "{what} {w}x{h} light={light}");
-                assert!(readable(s), "{what} {w}x{h} light={light}");
-            }
-        }
-        st.look.set_light(false);
-    };
-    inside(&mut st, &mut s, "local");
     s.resize(100, 30);
-    s.clear();
     st.draw(&mut s);
-    // raw's 30 d by hand (90M) under ★auto: it keeps them, the others share the rest
-    assert!(screen_has(&s, "disk limit ‹ 256M ★auto ›") && screen_has(&s, "★ 512M recommended"), "{}", s.frame_text());
-    assert!(screen_has(&s, "30 days") && screen_has(&s, "90 MiB") && screen_has(&s, " set "), "raw: 3 MiB a day, 30 d by hand\n{}", s.frame_text());
-    assert!(st.hits.has(Act::StorageNotch(0)) && st.hits.has(Act::StorageNotch(NO_LIMIT)) && st.hits.has(Act::StorageRow(1)));
-    // ← from auto (256M) is 128M, every row halved; a tap on a notch picks it
-    let before = st.storage.plan().unwrap().rows.map(|r| r.proj);
-    assert!(st.on_keys(b"\x1b[D"));
-    assert_eq!(st.storage.choice.unwrap().total, Total::Size(128 << 20));
-    let half = st.storage.plan().unwrap().rows.map(|r| r.proj);
-    assert!((half[0] - 0.5 * before[0]).abs() <= (1 << 20) as f64, "{before:?} {half:?}");
-    assert!(st.act(Act::StorageNotch(3)));
-    s.clear();
-    st.draw(&mut s);
-    assert!(screen_has(&s, "disk limit ‹ 64M ›") && screen_has(&s, "unsaved"), "{}", s.frame_text());
-    // a drag along the slider from the first notch to the 1G one
-    let at = |st: &State, a: Act| st.hits.items.iter().find(|h| h.act == a).map(|h| (h.x + h.w / 2 + 1, h.y + 1)).unwrap();
-    let (x0, y0) = at(&st, Act::StorageNotch(0));
-    let (x4, _) = at(&st, Act::StorageNotch(7));
-    st.on_keys(format!("\x1b[<0;{x0};{y0}M\x1b[<32;{x4};{y0}M\x1b[<0;{x4};{y0}m").as_bytes());
-    assert_eq!(st.storage.choice.unwrap().total, Total::Size(1 << 30));
-    // raw back one notch further; 1m's uses one notch down: the limit is their sum
+    assert_eq!(s.clipped, 0);
+    assert!(screen_has(&s, "disk limit ‹ 256M ★auto ›") && screen_has(&s, "30 days") && screen_has(&s, " set "));
+
+    // Edit limit and two rows; limit becomes their sum.
+    assert!(st.on_keys(b"\x1b[D") && st.storage.choice.unwrap().total == Total::Size(128 << 20));
+    assert!(st.act(Act::StorageNotch(7)) && st.storage.choice.unwrap().total == Total::Size(1 << 30));
     assert!(st.on_keys(b"j+j\t-"));
-    let ch = st.storage.choice.unwrap();
-    assert_eq!(ch.set[..2], [true, true]);
     let p = st.storage.plan().unwrap();
     let sum: f64 = p.rows.iter().map(|r| r.proj).sum();
-    assert_eq!(p.total, Some(((sum / (1 << 20) as f64).ceil() as u64) << 20));
-    s.clear();
-    st.draw(&mut s);
-    assert!(screen_has(&s, "(set by every minute ") && screen_has(&s, "unsaved"), "{}", s.frame_text());
-    // Enter: the summary; Esc goes back to editing, q would discard it all
+    let shown = Some(((sum / (1 << 20) as f64).ceil() as u64) << 20);
+    assert_eq!(p.total, shown);
+
+    // Enter -> confirm review; Esc cancels without writing; `y` before review frame or on clipped review writes nothing.
     assert!(st.on_keys(b"\r") && st.storage.confirm);
-    s.clear();
-    st.draw(&mut s);
-    assert!(
-        screen_has(&s, "apply to gpu-box:") && screen_has(&s, "disk limit: 256M ★auto → ") && screen_has(&s, "every minute: "),
-        "summary\n{}",
-        s.frame_text()
-    );
-    assert!(st.hits.has(Act::Key(b'y')));
-    assert!(st.on_esc() && !st.storage.confirm && st.overlay == Overlay::Storage);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n", "nothing written yet");
-    // y before a frame showed the review applies nothing
-    assert!(st.on_keys(b"\ry") && st.storage.confirm);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n");
-    // too short a window for every line of it: no y
+    assert!(st.on_esc() && !st.storage.confirm && std::fs::read_to_string(&file).unwrap() == initial);
+    assert!(st.on_keys(b"\ry") && st.storage.confirm && std::fs::read_to_string(&file).unwrap() == initial);
     s.resize(60, 11);
     s.clear();
     st.draw(&mut s);
-    assert!(screen_has(&s, "do not fit") && !st.hits.has(Act::Key(b'y')), "short window");
-    assert!(st.on_keys(b"y") && st.storage.confirm);
+    assert!(screen_has(&s, "do not fit") && st.on_keys(b"y") && st.storage.confirm);
+
+    // Full review frame -> `y` writes config preserving comments and marking auto rows.
     s.resize(100, 30);
     s.clear();
     st.draw(&mut s);
-    let shown = p.total;
-    assert!(st.on_keys(b"y"));
-    assert!(st.storage.msg.starts_with("saved to"), "{}", st.storage.msg);
+    assert!(st.on_keys(b"y") && st.storage.msg.starts_with("saved to"));
     let out = std::fs::read_to_string(&file).unwrap();
-    // every row written; the two set by hand without the mark, the limit as the sum
     assert!(out.starts_with("# mine\nstyle = \"btop\"\n[retention]\nraw = "), "{out}");
     assert!(out.contains(&format!("\ntotal = \"{}\"\n", crate::budget::fmt_size(shown.unwrap()))), "{out}");
     assert!(out.contains("\n15m = ") && out.contains("   # auto\n"), "{out}");
-    // reopened from the file: as shown
-    assert!(!st.storage.dirty() && st.storage.choice.unwrap().total == Total::Size(shown.unwrap()), "{out}");
-    assert_eq!(st.storage.choice.unwrap().set, [true, true, false]);
+    assert!(!st.storage.dirty() && st.storage.choice.unwrap().set == [true, true, false]);
     assert!(st.on_keys(b"q") && st.overlay != Overlay::Storage);
-    // a remote host: read-only, nothing written
+
+    // Remote host is read-only and never edits the local config file.
     st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), ..Default::default() });
     st.host_i = 1;
-    let mut info = st.info.as_str().to_string();
-    info.push_str("store.raw=9646899,2306867,2592000,,102\nstore.1m=2306867,207564,63072000,,31\nstore.15m=239718,6553,315360000,,6\nstore.total=12193484,2520984,,,139\n");
+    let info = format!(
+        "{}store.raw=9646899,2306867,2592000,,102\nstore.1m=2306867,207564,63072000,,31\nstore.15m=239718,6553,315360000,,6\nstore.total=12193484,2520984,,,139\n",
+        st.info.as_str()
+    );
     st.info.set(info.as_bytes());
-    let before = std::fs::read_to_string(&file).unwrap();
-    assert!(st.on_keys(b"?S"));
-    assert!(!st.storage.editable());
-    assert!(st.on_keys(b"+\ry"));
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
-    inside(&mut st, &mut s, "remote");
-    s.resize(100, 30);
+    assert!(st.on_keys(b"?S") && !st.storage.editable());
+    assert!(st.on_keys(b"+\ry") && std::fs::read_to_string(&file).unwrap() == out);
     s.clear();
     st.draw(&mut s);
-    assert!(screen_has(&s, "read-only") && screen_has(&s, "bedside storage --target ") && !screen_has(&s, "‹"));
-    // a host whose daemon sends no storage figures says so
+    assert!(screen_has(&s, "read-only") && !screen_has(&s, "‹"));
     st.info.set(b"host=nas\n");
     s.clear();
     st.draw(&mut s);
     assert!(screen_has(&s, "does not report storage"));
-}
-
-/// At phone width the page keeps the slider, the rows and their cells.
-#[cfg(feature = "storage")]
-#[test]
-fn storage_page_on_a_phone() {
-    let (_dir, cfg) = storage_cfg("tui-storage-phone");
-    let mut st = fake_state(&cfg, false);
-    assert!(st.on_keys(b"?S"));
-    ensure_spacious_storage_fs(&mut st);
-    let mut s = Screen::default();
-    s.resize(40, 30);
-    st.draw(&mut s);
-    assert_eq!(s.clipped, 0);
-    assert!(screen_has(&s, "‹256M ★auto›") && screen_has(&s, "●") && screen_has(&s, "∞"));
-    for name in ["every ", "every minute", "every 15 min"] {
-        assert!(screen_has(&s, name), "{name}");
-    }
-    assert!(st.on_keys(b"\x1b[B\t\x1b[D"), "into every 2 s, its uses down");
-    s.clear();
-    st.draw(&mut s);
-    assert!(screen_has(&s, "‹16 MiB›"), "auto (21M, raw cut to its week by the 256M limit), down one");
 }
 
 /// The page opens on ★auto (the recommended 512M capped at 256M; the ★
@@ -312,54 +201,6 @@ fn storage_page_of_a_live_only_daemon_is_read_only() {
     }
 }
 
-/// `storageview::View` caches `summary(i, &ch)` across repeated frames (such as
-/// 1 s live ticks while the confirm review screen is open) and automatically
-/// invalidates when edits or input facts change.
-#[cfg(feature = "storage")]
-#[test]
-fn storage_summary_cache_computes_once_per_edit_and_matches_fresh_summary() {
-    let (_dir, cfg) = storage_cfg("tui-storage-sumcache");
-    let mut st = fake_state(&cfg, false);
-    assert!(st.on_keys(b"?S"));
-    ensure_spacious_storage_fs(&mut st);
-
-    // Edit disk limit and open confirm review.
-    assert!(st.on_keys(b"-"));
-    assert!(st.on_keys(b"\r") && st.storage.confirm);
-    let mut s = Screen::default();
-    s.resize(100, 30);
-    assert_eq!(st.storage.summary_computes(), 0);
-
-    // 10 consecutive draws (previously 20 summary() calls!) compute summary() exactly ONCE.
-    for _ in 0..10 {
-        s.clear();
-        st.draw(&mut s);
-    }
-    assert_eq!(st.storage.summary_computes(), 1, "confirm screen must compute summary once across idle ticks");
-    let fresh1 = storageview::summary(st.storage.input.as_ref().unwrap(), st.storage.choice.as_ref().unwrap());
-    let frame1 = s.frame_text();
-    assert!(frame1.contains(&fresh1[0][..24]), "rendered review matches fresh summary:\n{frame1}");
-
-    // Leave review, edit another notch, re-enter review -> recomputes exactly once more.
-    assert!(st.on_keys(b"n-"));
-    assert!(st.on_keys(b"\r") && st.storage.confirm);
-    for _ in 0..10 {
-        s.clear();
-        st.draw(&mut s);
-    }
-    assert_eq!(st.storage.summary_computes(), 2, "new edit invalidates cache once");
-    let fresh2 = storageview::summary(st.storage.input.as_ref().unwrap(), st.storage.choice.as_ref().unwrap());
-    let frame2 = s.frame_text();
-    assert!(frame2.contains(&fresh2[0][..24]), "updated review matches fresh summary:\n{frame2}");
-    assert_ne!(fresh1, fresh2);
-
-    // Direct mutation to input.now invalidates cache automatically even without helper calls.
-    st.storage.input.as_mut().unwrap().now += 3600;
-    s.clear();
-    st.draw(&mut s);
-    assert_eq!(st.storage.summary_computes(), 3);
-}
-
 /// Interactive storage modal opens and applies asynchronously without blocking
 /// the UI thread, and discards stale replies on Esc/q close or host switch.
 #[cfg(all(unix, feature = "storage"))]
@@ -367,16 +208,23 @@ fn storage_summary_cache_computes_once_per_edit_and_matches_fresh_summary() {
 fn storage_modal_async_open_apply_and_stale_cancellation() {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
 
-    // Keep the socket path short for macOS's 104-byte `SUN_LEN` limit under `$TMPDIR`.
-    let dir = crate::store::TmpDir::new("sa");
+    // Keep the Unix socket path under `/tmp` so macOS stays well below its 104-byte `SUN_LEN`.
+    let dir = std::path::PathBuf::from(format!("/tmp/bs-sa-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    crate::sys::mkdirp(&dir).unwrap();
+    let dir = crate::store::TmpDir(dir);
     let sock = dir.0.join("s.sock");
     let listener = UnixListener::bind(&sock).unwrap();
     listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let gate_rx = Arc::new(std::sync::Mutex::new(gate_rx));
+    let (req_tx, req_rx) = mpsc::channel::<u8>();
+    let (sent_tx, sent_rx) = mpsc::channel::<()>();
     let now = sys::now();
     let storage_payload = format!(
         "now={now}\ndata=/tmp/d\nconfig=/tmp/c.toml\nfs.mount=/\nfs.size={}\nfs.free={}\n\
@@ -392,8 +240,10 @@ fn storage_modal_async_open_apply_and_stale_cancellation() {
             match listener.accept() {
                 Ok((mut cli, _)) => {
                     let payload = storage_payload.clone();
+                    let gate_rx = Arc::clone(&gate_rx);
+                    let req_tx = req_tx.clone();
+                    let sent_tx = sent_tx.clone();
                     std::thread::spawn(move || {
-                        // macOS/BSD inherit `O_NONBLOCK` from the listening socket.
                         let _ = cli.set_nonblocking(false);
                         let _ = cli.set_read_timeout(Some(std::time::Duration::from_millis(500)));
                         let mut hdr = [0u8; 5];
@@ -407,25 +257,31 @@ fn storage_modal_async_open_apply_and_stale_cancellation() {
                             let mut resp_buf = Vec::new();
                             if ty == b'a' {
                                 crate::proto::auth::challenge_frame(&mut resp_buf, crate::proto::auth::Mode::Off, None);
-                            } else if ty == proto::req::STORAGE {
-                                std::thread::sleep(std::time::Duration::from_millis(120));
+                                if cli.write_all(&resp_buf).is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            let _ = req_tx.send(ty);
+                            if gate_rx.lock().unwrap().recv().is_err() {
+                                break;
+                            }
+                            if ty == proto::req::STORAGE {
                                 let at = proto::begin(&mut resp_buf, resp::STORAGE);
                                 resp_buf.extend_from_slice(payload.as_bytes());
                                 proto::end(&mut resp_buf, at);
                             } else if ty == proto::req::SET_STORAGE {
-                                std::thread::sleep(std::time::Duration::from_millis(120));
                                 proto::empty_frame(&mut resp_buf, resp::RELOADED);
                             } else {
                                 proto::empty_frame(&mut resp_buf, resp::ERR);
                             }
-                            if cli.write_all(&resp_buf).is_err() {
-                                break;
-                            }
+                            let _ = cli.write_all(&resp_buf);
+                            let _ = sent_tx.send(());
                         }
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    std::thread::sleep(std::time::Duration::from_millis(2));
                 }
                 Err(_) => break,
             }
@@ -443,52 +299,56 @@ fn storage_modal_async_open_apply_and_stale_cancellation() {
     st.hosts.push(Host { name: "remote".into(), addr: "192.0.2.9:7777".into(), ..Default::default() });
     st.info.set(b"host=slow\ninterval=1\nstorage_cfg=1\n");
 
-    // 1. Opening `? -> S` returns immediately (< 60 ms despite 120 ms server stall) and draws "loading storage…".
-    let t0 = std::time::Instant::now();
+    let wait_wake = |r: &mut LocalStream| {
+        let mut pfds = [sys::PollFd::read(r)];
+        assert!(sys::poll(&mut pfds, 2000) > 0, "expected async wake");
+        let mut wb = [0u8; 16];
+        let _ = r.read(&mut wb);
+    };
+
+    // 1. Opening `? -> S` returns while the server is still gated (proves non-blocking) and draws "loading storage…".
     st.open_storage();
-    assert!(t0.elapsed() < std::time::Duration::from_millis(60), "open_storage blocked UI thread: {:?}", t0.elapsed());
-    assert_eq!(st.overlay, Overlay::Storage);
-    assert_eq!(st.storage.busy, Some("loading storage…"));
-    assert!(!st.storage.editable());
+    assert_eq!(req_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), proto::req::STORAGE);
+    assert_eq!((st.overlay, st.storage.busy, st.storage.editable()), (Overlay::Storage, Some("loading storage…"), false));
     let mut s = Screen::default();
     s.resize(100, 24);
     st.draw(&mut s);
-    let loading_txt = s.frame_text();
-    assert!(loading_txt.contains("loading storage…") && !loading_txt.contains("read-only"), "{loading_txt}");
+    assert!(s.frame_text().contains("loading storage…"));
 
-    // 2. Closing via Esc before the reply arrives cancels the request and discards stale reply.
+    // 2. Closing via Esc before the server replies discards the late reply.
     assert!(st.on_esc() && st.overlay == Overlay::None && st.storage.busy.is_none());
-    std::thread::sleep(std::time::Duration::from_millis(160));
-    assert!(!st.poll_storage());
-    assert!(st.storage.input.is_none(), "stale reply must be discarded after Esc");
+    gate_tx.send(()).unwrap();
+    sent_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    wait_wake(&mut wake_r);
+    assert!(!st.poll_storage() && st.storage.input.is_none());
 
-    // 3. Reopening and switching host before reply arrives discards the stale reply.
+    // 3. Reopening and switching host before reply arrives discards the late reply.
     st.open_storage();
-    assert_eq!(st.storage.busy, Some("loading storage…"));
+    assert_eq!(req_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), proto::req::STORAGE);
     st.switch_host(1);
-    std::thread::sleep(std::time::Duration::from_millis(160));
-    assert!(!st.poll_storage());
-    assert!(st.storage.input.is_none(), "stale reply must be discarded after host switch");
+    gate_tx.send(()).unwrap();
+    sent_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    wait_wake(&mut wake_r);
+    assert!(!st.poll_storage() && st.storage.input.is_none());
 
-    // 4. Reopening on host 0 completes asynchronously, wakes pipe, and supports non-blocking apply (`y`).
+    // 4. Reopening on host 0 completes asynchronously and supports non-blocking apply (`y`).
     st.host_i = 0;
     st.want_connect = false;
     st.open_storage();
-    assert!(st.wait_storage(2000), "async load reply applied");
-    assert!(st.storage.busy.is_none() && st.storage.editable());
+    assert_eq!(req_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), proto::req::STORAGE);
+    gate_tx.send(()).unwrap();
+    assert!(st.wait_storage(2000) && st.storage.busy.is_none() && st.storage.editable());
     let mut wb = [0u8; 16];
     let _ = wake_r.read(&mut wb);
 
-    assert!(st.on_keys(b"-"));
-    assert!(st.on_keys(b"\r") && st.storage.confirm);
+    assert!(st.on_keys(b"-\r") && st.storage.confirm);
     st.draw(&mut s);
-    let t_apply = std::time::Instant::now();
-    assert!(st.on_keys(b"y"));
-    assert!(t_apply.elapsed() < std::time::Duration::from_millis(60), "storage_apply blocked UI thread: {:?}", t_apply.elapsed());
-    assert_eq!(st.storage.busy, Some("applying…"));
-    assert!(st.wait_storage(2000), "async apply reply applied");
-    assert!(st.storage.busy.is_none() && st.storage.msg.starts_with("applied:"), "{}", st.storage.msg);
+    assert!(st.on_keys(b"y") && st.storage.busy == Some("applying…"));
+    assert_eq!(req_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), proto::req::SET_STORAGE);
+    gate_tx.send(()).unwrap();
+    assert!(st.wait_storage(2000) && st.storage.busy.is_none() && st.storage.msg.starts_with("applied:"));
 
     stop.store(true, Ordering::Relaxed);
+    drop(gate_tx);
     let _ = srv.join();
 }

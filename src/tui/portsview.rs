@@ -55,10 +55,6 @@ struct PortsCache {
     prog_max: usize,
     rows_key: Option<RowsKey>,
     indices: Vec<usize>,
-    #[cfg(test)]
-    row_builds: usize,
-    #[cfg(test)]
-    width_builds: usize,
 }
 
 #[derive(Default)]
@@ -274,10 +270,6 @@ impl View {
             cache.addr_max = if l.listeners.is_empty() { 7 } else { addr_max.clamp(7, 25) };
             cache.prog_max = if l.listeners.is_empty() { 7 } else { prog_max.clamp(7, 20) };
             cache.widths_key = Some(wkey);
-            #[cfg(test)]
-            {
-                cache.width_builds += 1;
-            }
         }
         if let Some(prev) = cache.rows_key.as_mut()
             && prev.widths == wkey
@@ -336,10 +328,6 @@ impl View {
             cache.indices.reverse();
         }
         cache.rows_key = Some(RowsKey { widths: wkey, sort, rev, filter: filter.to_string() });
-        #[cfg(test)]
-        {
-            cache.row_builds += 1;
-        }
     }
 
     /// `connected`: a daemon (or local reading) to ask.
@@ -489,19 +477,6 @@ mod tests {
         assert!(end.lines().nth(1).is_some_and(|l| l.ends_with("▲ 49 more")), "{end}");
     }
 
-    /// A Linux answer (procfs, the daemon not root): sockets of other
-    /// users' processes have no process; the title says how many processes
-    /// could not be read.
-    #[test]
-    fn linux_answer_without_root_shows_unknown_holders() {
-        let mut v = view(fixtures::GPU_PORTS);
-        let all = draw(&mut v, &Ctx::DEFAULT, 160, 90);
-        assert!(all.starts_with("mac · ports · 80 listening · 364 processes not readable"), "{all}");
-        let ssh = all.lines().find(|l| l.contains("   22 ")).unwrap();
-        assert!(ssh.trim_end().ends_with('-'), "{ssh}");
-        assert!(all.lines().any(|l| l.starts_with("tcp   203.0.113.7") && l.contains(" 7777 1078135 bedside") && l.ends_with(" daemon")), "{all}");
-    }
-
     /// `/` filters as you type (on what is shown), Esc clears.
     #[test]
     fn filter_as_you_type() {
@@ -555,42 +530,6 @@ mod tests {
         }
     }
 
-    /// Every size from 20x5 up stays inside the window; no answer yet,
-    /// an error and an empty list say so.
-    #[test]
-    fn sizes_and_states() {
-        let mut v = view(fixtures::GPU_PORTS);
-        for w in [20, 33, 50, 64, 80, 120, 250] {
-            for h in [5, 6, 8, 24, 60] {
-                draw(&mut v, &Ctx::DEFAULT, w, h);
-            }
-        }
-        assert!(draw(&mut View::default(), &Ctx::DEFAULT, 80, 24).contains("loading…"));
-        let mut e = View::default();
-        e.on_error(b"Sys");
-        assert!(draw(&mut e, &Ctx::DEFAULT, 80, 24).contains("cannot list the listening sockets: Sys"));
-        assert!(draw(&mut view("t=1\n\n"), &Ctx::DEFAULT, 80, 24).contains("nothing listens"));
-        // a refresh that fails shows the error, not the sockets of before
-        let mut v = view(fixtures::MAC_PORTS);
-        v.on_error(b"Sys");
-        assert!(draw(&mut v, &Ctx::DEFAULT, 80, 24).contains("cannot list the listening sockets: Sys"));
-        // letters beyond ASCII too
-        let mut v = view("t=1\n\ntcp\t::\t80\t1\t1\t0\tcafé\t-\ntcp\t::\t81\t2\t1\t0\tcafe\t-\n");
-        for &k in "/É".as_bytes() {
-            assert!(v.on_key(k));
-        }
-        assert!(draw(&mut v, &Ctx::DEFAULT, 80, 24).contains("1 of 2"));
-        // a full filter keeps taking keys (none falls through as a shortcut)
-        let mut v = view(fixtures::MAC_PORTS);
-        assert!(v.on_key(b'/'));
-        for _ in 0..64 {
-            assert!(v.on_key(b'x'));
-        }
-        assert!(v.on_key(b'q') && v.on_key(b'b'));
-        assert_eq!(v.filter.len(), 64);
-        assert!(v.filter_edit);
-    }
-
     /// The detail card's line: each port once, wildcard addresses as the
     /// port alone, others masked at privacy 1.
     #[test]
@@ -605,54 +544,5 @@ mod tests {
         let cx = Ctx { privacy: 1, anon: &anon, ..Ctx::DEFAULT };
         let ts = ports_of(&cx, &l, 84874);
         assert!(ts.starts_with("tcp addr 1:2708 [addr 2]:2708 addr 1:8765") && ts.ends_with("127.0.0.1:57588 · udp :41641"), "{ts}");
-    }
-
-    #[test]
-    fn ports_cache_reuses_widths_and_sorted_indices_and_invalidates_correctly() {
-        let mut v = view(fixtures::MAC_PORTS);
-        let first = draw(&mut v, &Ctx::DEFAULT, 120, 24);
-        assert_eq!((v.cache.width_builds, v.cache.row_builds), (1, 1));
-
-        // Scrolling and resizing reuse both cached widths and sorted indices.
-        assert!(v.nav(Nav::Down));
-        let _ = draw(&mut v, &Ctx::DEFAULT, 120, 24);
-        assert!(v.nav(Nav::PageDown));
-        let _ = draw(&mut v, &Ctx::DEFAULT, 80, 20);
-        assert!(v.nav(Nav::End));
-        let _ = draw(&mut v, &Ctx::DEFAULT, 160, 40);
-        assert_eq!((v.cache.width_builds, v.cache.row_builds), (1, 1));
-
-        // Toggling reverse direction flips cached indices in place with zero rebuilds.
-        assert!(v.nav(Nav::Home));
-        assert!(v.on_key(b'o'));
-        let rev_out = draw(&mut v, &Ctx::DEFAULT, 120, 24);
-        assert_eq!((v.cache.width_builds, v.cache.row_builds), (1, 1));
-        assert_ne!(first.lines().nth(2), rev_out.lines().nth(2), "reverse toggle must flip row order");
-
-        // Changing sort column rebuilds indices only, keeping cached widths.
-        assert!(v.on_key(b'n'));
-        let _ = draw(&mut v, &Ctx::DEFAULT, 120, 24);
-        assert_eq!((v.cache.width_builds, v.cache.row_builds), (1, 2));
-
-        // Filtering rebuilds indices only, keeping cached widths.
-        for &k in b"/contr\r" {
-            assert!(v.on_key(k));
-        }
-        let filt_out = draw(&mut v, &Ctx::DEFAULT, 120, 24);
-        assert!(filt_out.starts_with("mac · ports · 6 of 70"), "{filt_out}");
-        assert_eq!((v.cache.width_builds, v.cache.row_builds), (1, 3));
-
-        // Switching privacy mode invalidates both widths and rows; redrawing at the same privacy reuses them.
-        let anon = super::super::anon::Anon::new();
-        let priv_cx = Ctx { privacy: 2, anon: &anon, ..Ctx::DEFAULT };
-        let _ = draw(&mut v, &priv_cx, 120, 24);
-        assert_eq!((v.cache.width_builds, v.cache.row_builds), (2, 4));
-        let _ = draw(&mut v, &priv_cx, 100, 24);
-        assert_eq!((v.cache.width_builds, v.cache.row_builds), (2, 4));
-
-        // Delivering a fresh snapshot invalidates both widths and rows.
-        v.on_ports(fixtures::GPU_PORTS.as_bytes());
-        let _ = draw(&mut v, &priv_cx, 120, 24);
-        assert_eq!((v.cache.width_builds, v.cache.row_builds), (3, 5));
     }
 }

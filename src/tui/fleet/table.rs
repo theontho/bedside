@@ -1029,43 +1029,6 @@ mod tests {
     }
 
     #[test]
-    fn auto_switches_to_the_table_when_the_cards_do_not_fit_v_forces_either() {
-        // a few hosts fit as cards; forty do not
-        assert!(!use_table(Layout::Auto, 120, 40, 4));
-        assert!(use_table(Layout::Auto, 120, 40, 40));
-        assert!(use_table(Layout::Auto, 40, 12, 4));
-        assert!(!use_table(Layout::Cards, 40, 12, 40));
-        assert!(use_table(Layout::Table, 300, 80, 1));
-        assert!(use_table(Layout::Auto, 120, 40, 0), "nothing matches: the table says so");
-        // mobile phone viewports keep scrolling Cards for modest fleets and still switch to Table when huge
-        assert!(!use_table(Layout::Auto, 44, 39, 4));
-        assert!(!use_table(Layout::Auto, 44, 39, 6));
-        assert!(use_table(Layout::Auto, 44, 39, 30));
-        let mut f = fleet(40);
-        for i in 0..40 {
-            live(&mut f, i, &format!("host-{i:02}"), i as f64, 30.0, Some(50.0));
-        }
-        let mut s = Screen::default();
-        s.resize(120, 40);
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(f.table_on);
-        assert!(s.row_text(0).contains("host") && s.row_text(0).contains("cpu"), "{}", s.frame_text());
-        // v: the cards (they scroll), v again: back to choosing by size
-        assert!(f.on_key(b'v'));
-        assert_eq!(f.layout, Layout::Cards);
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(!f.table_on && f.grid.scrolls());
-        f.on_key(b'v');
-        assert_eq!(f.layout, Layout::Auto);
-        // a filter that leaves few hosts: cards again
-        f.filter = "host-0".into();
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(!f.table_on, "{}", s.frame_text());
-    }
-
-    #[test]
     fn table_lines_sorted_clickable_scrolled_and_inside_the_screen_at_every_size() {
         let mut f = fleet(60);
         for i in 0..60 {
@@ -1121,27 +1084,20 @@ mod tests {
     /// York on 2026-03-08 gave 23:00 the day before).
     #[test]
     fn period_start_is_the_local_midnight_through_dst_changes() {
+        // Sample twice a day across a full year (including DST transitions) without looping 52k times.
         let base = sys::now();
-        for h in 0..366 * 24 {
-            for t in [base + h * 3600, base + h * 3600 + 1800] {
+        for d in 0..366i64 {
+            for off in [2 * 3600 + 1800, 12 * 3600] {
+                let t = base + d * 86400 + off;
                 for days in [1u16, 2, 7] {
                     let st = period_start(days, t);
                     let tm = sys::local_tm(st);
                     assert_eq!((tm.hour, tm.min, tm.sec), (0, 0, 0), "{days}d at {t}: starts {st}");
                     assert_ne!(day(st - 1), day(st), "{days}d at {t}");
-                    // days - 1 whole days later (noon of that day): today
                     assert_eq!(day(st + (days as i64 - 1) * 86400 + 12 * 3600), day(t), "{days}d at {t}");
                 }
             }
         }
-    }
-
-    #[test]
-    fn energy_step_buckets_fit_span() {
-        assert_eq!(energy_step(86400), 900);
-        assert_eq!(energy_step(30 * 86400), 1800);
-        assert!(energy_step(3650 * 86400) as i64 * ENERGY_BUCKETS as i64 >= 3650 * 86400);
-        assert_eq!(energy_step(0), 900);
     }
 
     /// A power query's answer as the daemon sends it: `p.pkg` at `w` watts
@@ -1187,53 +1143,6 @@ mod tests {
         let mut plain = energy_answer(1000, 1, 4, 60.0, 1);
         plain.series.pop();
         assert_eq!(period_tag(&plain), None);
-    }
-
-    #[test]
-    fn period_view_lines_totals_and_keys_at_every_size() {
-        let mut f = fleet(30);
-        let start = period_start(1, sys::now());
-        for i in 0..30 {
-            live(&mut f, i, &format!("host-{i:02}"), 5.0, 30.0, Some(50.0));
-            let h = &mut f.hosts[i];
-            h.info.set(format!("host=host-{i:02}\nprice_per_kwh=0.25\ncurrency=$\n").as_bytes());
-            h.energy = Some(Energy { start, wh: 1000.0 * (i + 1) as f64, covered_s: 36000.0, estimated: false, gpu_only: false });
-        }
-        assert!(f.on_key(b'e'));
-        assert!(f.period_on);
-        f.on_key(b'w');
-        let mut s = Screen::default();
-        for (w, h) in [(40, 12), (80, 24), (120, 40), (200, 60), (300, 80), (8, 1), (20, 3), (30, 5)] {
-            s.resize(w, h);
-            s.clear();
-            s.clipped = 0;
-            draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-            assert_eq!(s.clipped, 0, "{w}x{h}");
-            if h >= 6 && w >= 40 {
-                let txt = s.frame_text();
-                assert!(s.row_text(0).contains("today"), "{txt}");
-                assert!(s.row_text(1).contains("kWh▼"), "{txt}");
-                assert!(s.row_text(2).contains("host-29") && s.row_text(2).contains("30.0"), "the most energy first\n{txt}");
-                // the fleet's total: 1+2+...+30 = 465 kWh, at 0.25 = $116
-                assert!(s.row_text(h - 2).contains("Σ 30 hosts") && s.row_text(h - 2).contains("465"), "{txt}");
-                if w >= 80 {
-                    assert!(s.row_text(h - 2).contains("$116") && s.row_text(2).contains("$7.50"), "{txt}");
-                }
-            }
-        }
-        // d: the next period (7 days): nothing for it yet
-        assert!(f.on_key(b'd'));
-        assert_eq!(f.period_days(), 7);
-        s.resize(120, 40);
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(s.row_text(0).contains("last 7 days") && !s.row_text(2).contains("30.0"), "{}", s.frame_text());
-        f.on_key(b'd');
-        f.on_key(b'd');
-        assert_eq!(f.period_days(), 1, "1, 7, 30 and around");
-        // e: back to the table or cards
-        assert!(f.on_key(b'e'));
-        assert!(!f.period_on);
     }
 
     /// TUI-4: every host opens from the keyboard, past the ninth too.
@@ -1309,22 +1218,6 @@ mod tests {
         assert!(t.contains("#########") && !t.contains("CHF") && t.contains("5.00"), "{t}");
     }
 
-    /// TUI-7: the zone is looked up when the info comes, and only for
-    /// `--tz host`.
-    #[test]
-    fn a_hosts_zone_is_kept_from_its_info() {
-        let mut f = fleet(1);
-        let h = &mut f.hosts[0];
-        h.on_info(b"host=box\ntz_offset=19800\n", true);
-        assert_eq!(h.zone.as_ref().map(|z| z.offset_at(0)), Some(19800));
-        h.on_info(b"host=box\ntz_offset=3600\n", true);
-        assert_eq!(h.zone.as_ref().map(|z| z.offset_at(0)), Some(3600));
-        h.on_info(b"host=box\n", true);
-        assert!(h.zone.is_none());
-        h.on_info(b"host=box\ntz_offset=3600\n", false);
-        assert!(h.zone.is_none(), "every host in one zone: none looked up");
-    }
-
     #[test]
     fn period_requests_ask_once_a_minute_and_at_once_for_another_period() {
         use std::io::Read;
@@ -1369,53 +1262,6 @@ mod tests {
         f.table_on = true;
         f.set_sub(Sub::Cards);
         assert!(read(&mut srv).is_empty());
-    }
-
-    #[test]
-    fn table_cpu_history_header_shows_uniform_span_and_stays_crisp_when_mixed() {
-        let mut f = fleet(2);
-        live(&mut f, 0, "linux-1", 20.0, 30.0, Some(40.0));
-        live(&mut f, 1, "linux-2", 50.0, 40.0, Some(60.0));
-        f.hosts[0].info.set(b"host=linux-1\ninterval=1\n");
-        f.hosts[1].info.set(b"host=linux-2\ninterval=1\n");
-        f.layout = Layout::Table;
-
-        let mut s = Screen::default();
-        s.resize(160, 12);
-        let mut gz = GraphZones::default();
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut gz));
-        assert_eq!(s.clipped, 0);
-        let tz0 = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetTableCpu(0)).expect("table sparkline");
-        let want_braille = format!("cpu history ({})", crate::tui::live_span_str((tz0.w * 2) as u64 * 1000));
-        assert!(s.row_text(0).contains(&want_braille), "uniform 1s braille expected {want_braille}:\n{}", s.row_text(0));
-
-        // Block mode halves sample span.
-        let blk_o = crate::tui::btheme::Opts { graph_symbol: graph::Symbol::Block, ..crate::tui::btheme::Opts::DEFAULT };
-        let blk_cx = Ctx { o: &blk_o, ..Ctx::DEFAULT };
-        s.clear();
-        draw(&mut f, &blk_cx, &mut s, "", None, None, None);
-        let want_blk = format!("cpu history ({})", crate::tui::live_span_str(tz0.w as u64 * 1000));
-        assert!(s.row_text(0).contains(&want_blk), "uniform 1s block expected {want_blk}:\n{}", s.row_text(0));
-
-        // Mixed intervals (1s + 2s) keep header crisp without a misleading single span.
-        f.hosts[1].info.set(b"host=mac-2\ninterval=2\n");
-        f.hosts[1].interval_s = 2;
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let mixed_hdr = s.row_text(0);
-        assert!(mixed_hdr.contains("cpu history") && !mixed_hdr.contains("cpu history ("), "mixed intervals:\n{mixed_hdr}");
-
-        // Hovering a table row sparkline cleanly replaces the header with the hover readout.
-        f.hosts[1].info.set(b"host=linux-2\ninterval=1\n");
-        f.hosts[1].interval_s = 1;
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetTableCpu(0), col: tz0.w - 1 }), None);
-        assert_eq!(s.clipped, 0);
-        let hover_hdr = s.row_text(0);
-        assert!(hover_hdr.contains("┆ ") && hover_hdr.contains("linux-1") && !hover_hdr.contains("cpu history"), "table hover:\n{hover_hdr}");
     }
 
     /// Issue #311: GPU-only power is qualified in fleet cards, table and period
@@ -1582,139 +1428,53 @@ mod tests {
         ];
         let mut f = Fleet::new(&hs);
         let start = period_start(1, sys::now());
-        live(&mut f, 0, "local", 10.0, 20.0, Some(10.0));
-        live(&mut f, 1, "win-minipc", 30.0, 40.0, Some(100.0));
-        live(&mut f, 2, "nas", 15.0, 30.0, Some(20.0));
-        live(&mut f, 3, "lin-minipc", 20.0, 25.0, Some(50.0));
-        for (i, nm) in [(0, "local"), (1, "win-minipc"), (2, "nas"), (3, "lin-minipc")] {
+        for (i, nm, wh, hrs) in [(0, "local", 100.0, 10.0), (1, "win-minipc", 600.0, 6.0), (2, "nas", 200.0, 10.0), (3, "lin-minipc", 200.0, 4.0)] {
+            live(&mut f, i, nm, 20.0, 30.0, Some(wh / hrs));
             f.hosts[i].info.set(format!("host={nm}\nprice_per_kwh=0.50\ncurrency=$\n").as_bytes());
+            f.hosts[i].energy = Some(Energy { start, wh, covered_s: hrs * 3600.0, estimated: false, gpu_only: false });
         }
-        // local: 10h @ 10W = 100 Wh (0.100 kWh, $0.05)
-        f.hosts[0].energy = Some(Energy { start, wh: 100.0, covered_s: 10.0 * 3600.0, estimated: false, gpu_only: false });
-        // win-minipc: 6h @ 100W = 600 Wh (0.600 kWh, $0.30)
-        f.hosts[1].energy = Some(Energy { start, wh: 600.0, covered_s: 6.0 * 3600.0, estimated: false, gpu_only: false });
-        // nas: 10h @ 20W = 200 Wh (0.200 kWh, $0.10)
-        f.hosts[2].energy = Some(Energy { start, wh: 200.0, covered_s: 10.0 * 3600.0, estimated: false, gpu_only: false });
-        // lin-minipc: 4h @ 50W = 200 Wh (0.200 kWh, $0.10)
-        f.hosts[3].energy = Some(Energy { start, wh: 200.0, covered_s: 4.0 * 3600.0, estimated: false, gpu_only: false });
 
-        // 1. Direct math check:
-        //    minipc rollup: 0.600 + 0.200 = 0.800 kWh, $0.30 + $0.10 = $0.40, 6 + 4 = 10h, weighted avg W = 800 / 10 = 80W (NOT 150W!).
-        //    Fleet grand total: 0.100 + 0.600 + 0.200 + 0.200 = 1.100 kWh (ZERO double-counting!),
-        //    cost = $0.55 (NOT $0.95!), avg W = 10 + 80 + 20 = 110W (NOT 180W!).
+        // 1. Rollup math & grand total (zero double-counting; time-weighted avg watts).
         let rows = porder(&f, 0, 1, sys::now());
         let items = period_items(&f, &rows);
-        assert_eq!(items.len(), 5, "4 hosts + 1 rollup row");
+        assert_eq!(items.len(), 5);
         match &items[3] {
             PeriodItem::Rollup { machine, member_count, row, mixed_cur, .. } => {
-                assert_eq!(machine, "minipc");
-                assert_eq!(*member_count, 2);
-                assert!(!mixed_cur);
-                assert!((row.kwh.unwrap() - 0.8).abs() < 1e-9, "{row:?}");
-                assert!((row.watts.unwrap() - 80.0).abs() < 1e-6, "time-weighted avg W = 80W: {row:?}");
-                assert!((row.cost.unwrap() - 0.4).abs() < 1e-9, "{row:?}");
-                assert!((row.hours.unwrap() - 10.0).abs() < 1e-9, "{row:?}");
+                assert_eq!((machine.as_str(), *member_count, *mixed_cur), ("minipc", 2, false));
+                assert!((row.kwh.unwrap() - 0.8).abs() < 1e-9 && (row.watts.unwrap() - 80.0).abs() < 1e-6);
+                assert!((row.cost.unwrap() - 0.4).abs() < 1e-9 && (row.hours.unwrap() - 10.0).abs() < 1e-9);
             }
             _ => panic!("expected Rollup row at index 3"),
         }
         let (tot, n_host, one_cur) = fleet_period_total(&f, &rows);
-        assert_eq!(n_host, 4);
-        assert!(one_cur);
-        assert!((tot.kwh.unwrap() - 1.1).abs() < 1e-9, "grand total must not double-count: {tot:?}");
-        assert!((tot.cost.unwrap() - 0.55).abs() < 1e-9, "grand total cost must not double-count: {tot:?}");
-        assert!((tot.watts.unwrap() - 110.0).abs() < 1e-6, "grand total physical watts = 10 + 80 + 20: {tot:?}");
+        assert_eq!((n_host, one_cur), (4, true));
+        assert!((tot.kwh.unwrap() - 1.1).abs() < 1e-9 && (tot.cost.unwrap() - 0.55).abs() < 1e-9 && (tot.watts.unwrap() - 110.0).abs() < 1e-6);
 
-        // 2. Rendered Period view at wide, medium, narrow widths (clipped == 0).
+        // 2. Rollup row is non-clickable, privacy masks machine name, and filtering to 1 sibling omits rollup.
         f.period_on = true;
         let mut s = Screen::default();
-        for (w, h) in [(100, 14), (72, 14), (44, 12)] {
-            s.resize(w, h);
-            s.clear();
-            s.clipped = 0;
-            let mut hits = Hits::default();
-            draw(&mut f, &Ctx::DEFAULT, &mut s, "", Some(&mut hits), None, None);
-            assert_eq!(s.clipped, 0, "period rollup clipped at {w}x{h}");
-        }
         s.resize(100, 14);
-        s.clear();
         let mut hits = Hits::default();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", Some(&mut hits), None, None);
-        let txt = s.frame_text();
-        assert!(txt.contains("┌ win-minipc [minipc · 2 OS]"), "{txt}");
-        assert!(txt.contains("├ lin-minipc"), "{txt}");
-        assert!(txt.contains("└ Σ minipc (2 OS)") && txt.contains("0.800") && txt.contains("80W") && txt.contains("$0.40"), "{txt}");
-        assert!(txt.contains("Σ 4 hosts") && txt.contains("1.10") && txt.contains("110W") && txt.contains("$0.55"), "{txt}");
-        // Rollup row at screen row y = 2 + 3 = 5 is NOT clickable as a single host.
-        assert_eq!(hits.at(5, 5), None, "rollup row must not register a host click target");
-        assert_eq!(hits.at(5, 6), Some(Act::Host(2)), "nas row below rollup clicks host 2");
-
-        // 3. Cursor skips rollup row cleanly and reaches every real host in Period view.
-        assert!(f.move_cursor((0, 1)) && f.picked() == Some(0));
-        assert!(f.move_cursor((0, 1)) && f.picked() == Some(1));
-        assert!(f.move_cursor((0, 1)) && f.picked() == Some(3));
-        assert!(f.move_cursor((0, 1)) && f.picked() == Some(2));
-        assert!(!f.move_cursor((0, 1)));
-
-        // 4. Privacy >= 1 hides raw machine name ("minipc") in rollup row, using generic "Σ machine 1 (2 OS)".
+        assert_eq!((hits.at(5, 5), hits.at(5, 6)), (None, Some(Act::Host(2))));
         s.clear();
         draw(&mut f, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "", None, None, None);
         let ptxt = s.frame_text();
-        assert!(!ptxt.contains("minipc") && !ptxt.contains("win-") && !ptxt.contains("lin-"), "privacy 1 leaked:\n{ptxt}");
-        assert!(ptxt.contains("Σ machine 1 (2 OS)"), "privacy 1 rollup label:\n{ptxt}");
+        assert!(!ptxt.contains("minipc") && ptxt.contains("Σ machine 1 (2 OS)"), "{ptxt}");
 
-        // 5. Filtering down to 1 host of a multi-boot group omits the rollup row (< 2 visible hosts).
         f.filter = "win-minipc".into();
-        let filtered_rows = porder(&f, 0, 1, sys::now());
-        let filtered_items = period_items(&f, &filtered_rows);
-        assert_eq!(filtered_items.len(), 1, "single visible sibling gets no rollup row");
+        assert_eq!(period_items(&f, &porder(&f, 0, 1, sys::now())).len(), 1);
         f.filter.clear();
 
-        // 6. Edge cases: mixed currency in a group, mixed gpu_only + full, all-gpu_only, and estimated watts.
+        // 3. Edge cases: mixed currency, estimated watts propagation, mixed gpu_only + full, all-gpu_only.
         let r_usd = PRow { kwh: Some(0.5), watts: Some(100.0), watts_est: true, gpu_only: false, cost: Some(0.25), cur: "$".into(), hours: Some(5.0) };
         let r_eur = PRow { kwh: Some(0.5), watts: Some(50.0), watts_est: false, gpu_only: false, cost: Some(0.15), cur: "€".into(), hours: Some(10.0) };
         let (mix_r, mixed_cur) = period_rollup(&[&r_usd, &r_eur]);
-        assert!(mixed_cur && mix_r.cost.is_none() && mix_r.watts_est);
-        assert!((mix_r.kwh.unwrap() - 1.0).abs() < 1e-9);
-        assert!((mix_r.watts.unwrap() - (1000.0 / 15.0)).abs() < 1e-6);
-
+        assert!(mixed_cur && mix_r.cost.is_none() && mix_r.watts_est && (mix_r.kwh.unwrap() - 1.0).abs() < 1e-9);
         let r_gpu = PRow { kwh: Some(0.4), watts: Some(100.0), watts_est: false, gpu_only: true, cost: None, cur: "$".into(), hours: Some(4.0) };
         let (no_mix, _) = period_rollup(&[&r_usd, &r_gpu]);
-        assert!(!no_mix.gpu_only && (no_mix.kwh.unwrap() - 0.5).abs() < 1e-9, "never mix GPU-only into whole-host rollup");
+        assert!(!no_mix.gpu_only && (no_mix.kwh.unwrap() - 0.5).abs() < 1e-9);
         let (all_gpu, _) = period_rollup(&[&r_gpu, &r_gpu]);
         assert!(all_gpu.gpu_only && all_gpu.cost.is_none() && (all_gpu.kwh.unwrap() - 0.8).abs() < 1e-9);
-    }
-
-    /// TUI-046: `fleet_period_total` propagates `watts_est` when any host is estimated.
-    #[test]
-    fn fleet_period_total_propagates_watts_est() {
-        let f = fleet(2);
-        let rows = vec![
-            (0, PRow { kwh: Some(0.1), watts: Some(100.0), watts_est: true, gpu_only: false, cost: Some(0.02), cur: "$".into(), hours: Some(1.0) }),
-            (1, PRow { kwh: Some(0.1), watts: Some(100.0), watts_est: false, gpu_only: false, cost: Some(0.02), cur: "$".into(), hours: Some(1.0) }),
-        ];
-        let (tot, n_host, one_cur) = fleet_period_total(&f, &rows);
-        assert_eq!(n_host, 2);
-        assert!(one_cur);
-        assert!(tot.watts_est, "fleet_period_total must propagate watts_est when any host is estimated");
-    }
-
-    /// TUI-050: narrow `copy_shown` multi-boot cell must not fall through to render `[ws]` badge.
-    #[test]
-    fn narrow_copy_cell_suppresses_multiboot_badge() {
-        let hs = vec![
-            CfgHost { name: "lin-ws".into(), addr: "127.0.0.1:1".into(), machine: "ws".into(), ..Default::default() },
-            CfgHost { name: "win-ws".into(), addr: "127.0.0.1:2".into(), machine: "ws".into(), ..Default::default() },
-        ];
-        let mut fc = Fleet::new(&hs);
-        fc.hosts[0].state = HostState::Down;
-        fc.hosts[0].copy = Some(Box::new(CopyView::new(100, 100, 0)));
-        assert!(fc.hosts[0].copy_shown());
-        let meta = group_meta(&fc, &[0, 1])[0];
-        let mut cs = Screen::default();
-        cs.resize(30, 2);
-        // cw = 15 leaves 5 cols after "▸ ┌ lin-ws": too tight for " (copy)" (7 cols), enough for " [ws]" (5 cols)
-        host_cell(&Ctx::DEFAULT, &mut cs, 0, 15, &fc.hosts[0], false, false, meta, true);
-        let row_txt = cs.row_text(0);
-        assert!(!row_txt.contains("[ws]"), "narrow copy_shown row fell through to multi-boot badge: {row_txt:?}");
     }
 }

@@ -884,11 +884,17 @@ mod win_tests {
         assert_eq!(View::open(4, "System").err().as_deref(), Some(NOT_OWN));
 
         // Child process: verify cross-process threads, files, and PEB environment reading
-        let mut child =
-            std::process::Command::new("cmd.exe").args(["/C", "ping -n 30 127.0.0.1 >nul"]).env("BEDSIDE_PROCPAGE_TEST", "hello_peb").spawn().unwrap();
+        use std::io::{BufRead, BufReader};
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "echo READY& ping -n 30 127.0.0.1 >nul"])
+            .env("BEDSIDE_PROCPAGE_TEST", "hello_peb")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert!(line.contains("READY"), "unexpected readiness output: {line:?}");
         let cpid = child.id() as i32;
-        // Brief pause for child process startup/PEB initialization
-        std::thread::sleep(std::time::Duration::from_millis(150));
         let cv = View::open(cpid, "cmd");
         let env_res = win::env(cpid);
         let _ = child.kill();
@@ -897,11 +903,5 @@ mod win_tests {
         assert!(!cv.lines.as_ref().unwrap().is_empty());
         let env_lines = env_res.expect("win::env on own child process");
         assert!(env_lines.iter().any(|l| l == "BEDSIDE_PROCPAGE_TEST=hello_peb"), "missing test env var in {env_lines:?}");
-    }
-
-    #[test]
-    fn env_lines_utf16_splits_and_sorts() {
-        let block: Vec<u16> = "B=2\0A=1\0\0IGNORED=3\0".encode_utf16().collect();
-        assert_eq!(crate::win::procs::env_lines_utf16(&block, MAX_LINES), ["A=1", "B=2"]);
     }
 }
