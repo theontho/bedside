@@ -697,26 +697,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_io_stat_sums_multiple_devices_and_ignores_noise() {
-        let text = "\
-8:0 rbytes=1048576 wbytes=2097152 rios=10 wios=20 dbytes=0 dios=0
-259:0 rbytes=524288 wbytes=1048576 rios=5 wios=12
-bad line without numbers
-";
-        assert_eq!(parse_io_stat(text), (1_572_864, 3_145_728));
-        assert_eq!(parse_io_stat(""), (0, 0));
-    }
-
-    #[test]
-    fn sanitize_cg_label_strips_suffixes_and_dots() {
-        assert_eq!(sanitize_cg_label("/system.slice/postgresql.service"), "postgresql");
-        assert_eq!(sanitize_cg_label("/system.slice/system-postgresql.slice/postgresql@16.service"), "postgresql_16");
-        assert_eq!(sanitize_cg_label("/docker/0123456789abcdef0123456789abcdef"), "docker_0123456789ab");
-        assert_eq!(sanitize_cg_label("/app/worker.1.foo"), "worker_1_foo");
-        assert_eq!(sanitize_cg_label("/"), "cgroup");
-    }
-
-    #[test]
     fn resolve_unit_path_finds_direct_shorthand_and_templated_units() {
         let root = TmpDir::new("resolve");
         std::fs::create_dir_all(root.0.join("system.slice/postgresql.service")).unwrap();

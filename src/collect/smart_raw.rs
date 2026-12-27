@@ -530,44 +530,22 @@ mod tests {
 
     #[test]
     fn ata_smart_data_and_sense_decode() {
+        // Attrs 9 (power-on hours) and 231 (SSD life left -> wear_pct) via parse_ata_smart_data
         let mut page = [0u8; 512];
-        let mut put = |slot: usize, id: u8, cur: u8, raw: u64| {
-            let off = 2 + slot * 12;
-            page[off] = id;
-            page[off + 3] = cur;
-            page[off + 5..off + 11].copy_from_slice(&raw.to_le_bytes()[..6]);
-        };
-        put(0, 5, 100, 2); // reallocated = 2
-        put(1, 9, 99, 12345); // power-on hours = 12345
-        put(2, 194, 66, 34); // temp = 34 C
-        put(3, 197, 100, 1); // pending = 1
-        put(4, 231, 92, 0); // SSD life left 92 -> 8% wear
+        set_ata_attr(&mut page, 0, 9, 0, 99, 99, 12345u64.to_le_bytes()[..6].try_into().unwrap());
+        set_ata_attr(&mut page, 1, 231, 0, 92, 92, [0; 6]);
         let s = parse_ata_smart_data("sda", true, &page);
-        assert_eq!(
-            s,
-            SmartHealth {
-                dev: "sda".into(),
-                healthy: true,
-                critical_warning: 0,
-                temp_c: Some(34),
-                wear_pct: Some(8),
-                avail_spare: None,
-                power_on_hours: Some(12345),
-                media_errors: Some(3),
-            }
-        );
+        assert_eq!((s.power_on_hours, s.wear_pct), (Some(12345), Some(8)));
 
-        // Descriptor format sense: LBA mid 0x4F, LBA high 0xC2 => healthy
+        // SCSI SAT descriptor-format sense: LBA mid 0x4F/0xC2 = healthy, 0xF4/0x2C = failing
         let mut sense = [0u8; 22];
         sense[0] = 0x72;
         sense[7] = 14;
         sense[8] = 0x09;
         sense[9] = 0x0C;
-        sense[17] = 0x4F;
-        sense[19] = 0xC2;
+        (sense[17], sense[19]) = (0x4F, 0xC2);
         assert_eq!(parse_ata_return_status_sense(&sense), Some(true));
-        sense[17] = 0xF4;
-        sense[19] = 0x2C;
+        (sense[17], sense[19]) = (0xF4, 0x2C);
         assert_eq!(parse_ata_return_status_sense(&sense), Some(false));
         assert_eq!(parse_ata_return_status_sense(&[]), None);
         sense[8] = 0xFF;

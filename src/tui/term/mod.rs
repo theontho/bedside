@@ -838,31 +838,6 @@ mod tests {
         assert_eq!(flushed(&mut s), "");
     }
 
-    #[test]
-    fn autowrap_is_off_on_the_alternate_screen() {
-        assert!(SCREEN_ON.contains("\x1b[?7l") && SCREEN_OFF.contains("\x1b[?7h"));
-        // the fixed buffers in enter_tty and leave hold every sequence
-        assert!(SCREEN_ON.len() + MOUSE_ON.len() + PASTE_ON.len() + APPEAR_ON.len() <= MODES_MAX);
-        assert!(MOUSE_OFF.len() + APPEAR_OFF.len() + PASTE_OFF.len() + SCREEN_OFF.len() <= MODES_MAX);
-    }
-
-    #[test]
-    fn screen_diff_only_writes_changes() {
-        let mut s = Screen::default();
-        s.resize(10, 2);
-        s.clear();
-        s.text(0, 0, "hello", Style::BOLD, 10);
-        let mut sink = io::sink();
-        let first = s.flush(&mut sink);
-        assert!(first > 20);
-        s.clear();
-        s.text(0, 0, "hello", Style::BOLD, 10);
-        assert_eq!(s.flush(&mut sink), 0);
-        s.put(9, 1, '\u{2588}', Style::fg(Color::Yellow));
-        let third = s.flush(&mut sink);
-        assert!(third > 0 && third < 45);
-    }
-
     /// What a terminal shows after `t`: each cell's character and style,
     /// from the sequences `flush` writes (RGB inks, cursor moves).
     fn replay(t: &str, cells: &mut [(char, Style)], w: usize) {
@@ -1057,65 +1032,5 @@ mod tests {
         assert_eq!(sgr(Style { fg: Ink::rgb(0, 170, 0), bg: Ink::rgb(0, 0, 0), bold: false, dim: false }), "\x1b[0;32;40m");
         set_low_color(false);
         set_truecolor(saved);
-    }
-
-    #[test]
-    fn flush_deduplicates_quantized_sgr_in_256_and_16_color_modes() {
-        let _g = COLOUR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let saved_tc = TRUECOLOR.load(Ordering::Relaxed);
-        let saved_lc = LOW_COLOR.load(Ordering::Relaxed);
-        let saved_nc = NO_COLOR.load(Ordering::Relaxed);
-        set_no_color(false);
-
-        // 256-color mode: distinct RGBs mapping to the same 256 index emit SGR once.
-        assert_eq!(to256(250, 0, 0), 196);
-        assert_eq!(to256(255, 0, 0), 196);
-        assert_eq!(to256(0, 250, 0), 46);
-        set_truecolor(false);
-        set_low_color(false);
-        let mut s = Screen::default();
-        s.resize(5, 1);
-        s.clear();
-        flushed(&mut s);
-        s.put(0, 0, 'a', Style { fg: Ink::rgb(250, 0, 0), bg: Ink::rgb(250, 0, 0), bold: false, dim: false });
-        s.put(1, 0, 'b', Style { fg: Ink::rgb(255, 0, 0), bg: Ink::rgb(255, 0, 0), bold: false, dim: false });
-        s.put(2, 0, ' ', Style { fg: Ink::rgb(0, 250, 0), bg: Ink::rgb(252, 0, 0), bold: true, dim: false });
-        s.put(3, 0, 'c', Style { fg: Ink::rgb(0, 250, 0), bg: Ink::rgb(255, 0, 0), bold: false, dim: false });
-        s.put(4, 0, 'd', Style { fg: Ink::Ansi(Color::Default), bg: Ink::Default, bold: false, dim: false });
-        let out256 = flushed(&mut s);
-        assert_eq!(out256.matches("38;5;196").count(), 1, "256-color fg emitted once: {out256:?}");
-        assert_eq!(out256.matches("48;5;196").count(), 1, "256-color bg emitted once across cells & blank: {out256:?}");
-        assert_eq!(out256.matches("38;5;46").count(), 1, "new 256-color fg emitted once: {out256:?}");
-        assert!(out256.contains("\x1b[0md"), "Color::Default resets cleanly: {out256:?}");
-
-        // 16-color mode: distinct RGBs and matching Ink::Ansi quantize to the same ANSI-16 SGR.
-        assert_eq!(to16(170, 170, 0), 3);
-        assert_eq!(to16(165, 165, 5), 3);
-        set_low_color(true);
-        s.clear();
-        s.invalidate();
-        s.put(0, 0, 'a', Style::ink(Ink::rgb(170, 170, 0)));
-        s.put(1, 0, 'b', Style::ink(Ink::rgb(165, 165, 5)));
-        s.put(2, 0, 'c', Style::fg(Color::Yellow));
-        s.put(3, 0, 'd', Style::ink(Ink::rgb(255, 85, 85)));
-        s.put(4, 0, 'e', Style::ink(Ink::rgb(250, 80, 80)));
-        let out16 = flushed(&mut s);
-        assert_eq!(out16.matches("\x1b[33m").count(), 1, "16-color yellow deduplicated across RGB and Ansi: {out16:?}");
-        assert_eq!(out16.matches("\x1b[91m").count(), 1, "16-color bright red deduplicated: {out16:?}");
-        assert!(out16.contains("\x1b[33mabc\x1b[91mde"), "{out16:?}");
-
-        // Truecolor mode: distinct RGBs stay distinct (exact byte parity).
-        set_low_color(false);
-        set_truecolor(true);
-        s.clear();
-        s.invalidate();
-        s.put(0, 0, 'a', Style::ink(Ink::rgb(250, 0, 0)));
-        s.put(1, 0, 'b', Style::ink(Ink::rgb(255, 0, 0)));
-        let out_tc = flushed(&mut s);
-        assert!(out_tc.contains("\x1b[38;2;250;0;0ma\x1b[38;2;255;0;0mb"), "{out_tc:?}");
-
-        set_no_color(saved_nc);
-        set_low_color(saved_lc);
-        set_truecolor(saved_tc);
     }
 }

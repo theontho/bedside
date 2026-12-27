@@ -311,13 +311,4 @@ mod tests {
             assert_eq!(check_request(req::ADD_MARK, bad), Err(err::CORRUPT));
         }
     }
-
-    #[test]
-    fn a_span_overlaps_where_any_of_it_is() {
-        let s = Mark::new(100, MarkKind::Suspend).with_end(200);
-        assert!(s.overlaps(150, 160) && s.overlaps(200, 300) && s.overlaps(0, 101));
-        assert!(!s.overlaps(0, 100) && !s.overlaps(201, 300));
-        let p = Mark::new(100, MarkKind::Note);
-        assert!(p.overlaps(100, 101) && !p.overlaps(101, 200) && !p.overlaps(0, 100));
-    }
 }

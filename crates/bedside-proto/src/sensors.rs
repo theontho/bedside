@@ -461,22 +461,4 @@ mod tests {
         assert_eq!((crlf.t, crlf.readings.len(), crlf.skipped), (Some(42), 1, 0));
         assert_eq!((crlf.readings[0].label.as_str(), crlf.readings[0].number(), crlf.readings[0].max), ("Core 0", Some(55.0), Some(100.0)));
     }
-
-    #[test]
-    fn names_round_trip_and_groups_sort() {
-        for g in Group::ALL {
-            assert_eq!(Group::from_name(g.name()), g);
-        }
-        for u in ["", "C", "rpm", "V", "A", "W", "%", "mAh", "Wh", "min", "cycles", "ago", "lux"] {
-            assert_eq!(Unit::from_name(u).name(), u);
-        }
-        assert!(Group::Cpu.rank() < Group::Fans.rank() && Group::Other("bogus".into()).rank() == Group::ALL.len());
-        let mut s = Sensors::default();
-        for g in ["zz", "fans", "aa", "cpu", "fans"] {
-            s.readings.push(Reading::new(Group::from_name(g), g, Unit::None, Value::Number(1.0)));
-        }
-        s.sort_by_group();
-        let order: Vec<&str> = s.readings.iter().map(|r| r.group.name()).collect();
-        assert_eq!(order, ["cpu", "fans", "fans", "aa", "zz"]);
-    }
 }

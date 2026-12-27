@@ -86,13 +86,3 @@ pub(crate) fn mono_ns() -> u64 {
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
 }
-
-/// CPU time of this process, kernel and user (the tests' cost figures).
-#[cfg(test)]
-pub(crate) fn process_cpu_ns() -> u64 {
-    let (mut c, mut e, mut k, mut u) = ([0u32; 2], [0u32; 2], [0u32; 2], [0u32; 2]);
-    // SAFETY: the pseudo-handle and four FILETIME out-pointers.
-    unsafe { GetProcessTimes(GetCurrentProcess(), c.as_mut_ptr(), e.as_mut_ptr(), k.as_mut_ptr(), u.as_mut_ptr()) };
-    let t = |f: [u32; 2]| (f[1] as u64) << 32 | f[0] as u64;
-    (t(k) + t(u)) * 100
-}

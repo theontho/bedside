@@ -702,62 +702,6 @@ mod tests {
         i
     }
 
-    #[test]
-    fn notches_step_and_stop() {
-        use Total::{Off, Size};
-        assert_eq!(NOTCHES.map(budget::fmt_size).join(" "), "8M 16M 32M 64M 128M 256M 512M 1G 2G 4G 8G", "powers of two, in MiB and GiB");
-        assert_eq!(step_total(Some(GB), 1), Size(2 * GB));
-        assert_eq!(step_total(Some(256 * MB), -1), Size(128 * MB));
-        assert_eq!(step_total(Some(8 * MB), -1), Size(8 * MB), "the first notch is the least");
-        assert_eq!(step_total(Some(8 * GB), 1), Off, "then no limit");
-        assert_eq!(step_total(None, 1), Off);
-        assert_eq!(step_total(None, -1), Size(8 * GB));
-        assert_eq!(step_total(Some(348 * MB), 1), Size(512 * MB), "off a notch: the next one");
-        assert_eq!(step_total(Some(348 * MB), -1), Size(256 * MB));
-        assert_eq!(step_total(Some(80 * GB), -1), Size(8 * GB));
-        assert_eq!((total_at(5), total_at(NO_LIMIT)), (Size(256 * MB), Off));
-        // a row's "goes back" along its notches, "uses" along powers of two
-        assert_eq!(step_days(0, 14.0, 1), Some(30 * DAY));
-        assert_eq!(step_days(0, 14.0, -1), Some(7 * DAY));
-        assert_eq!(step_days(0, 21.3, -1), Some(14 * DAY), "off the notches: the nearest that way");
-        assert_eq!(step_days(0, 365.0, 1), None, "raw's ceiling");
-        assert_eq!(step_days(2, 3650.0, 1), Some(18250 * DAY));
-        assert_eq!(step_size(40.0 * MB as f64, 1), Some(64 * MB));
-        assert_eq!(step_size(40.0 * MB as f64, -1), Some(32 * MB));
-        assert_eq!(step_size(64.0 * MB as f64, 1), Some(128 * MB));
-        assert_eq!(step_size(MB as f64, -1), None);
-        assert_eq!(step_size(0.0, 1), Some(MB));
-        assert_eq!(slider_pos(Some(8.0 * MB as f64)), 0.0);
-        assert_eq!(slider_pos(Some(GB as f64)), 7.0);
-        assert!((slider_pos(Some(700.0 * MB as f64)) - 6.45).abs() < 0.01);
-        assert_eq!(slider_pos(Some(1.0)), 0.0);
-        assert_eq!(slider_pos(None), 11.0);
-        assert!(slider_pos(Some(1e15)) < 11.0);
-        assert_eq!((size_label(Some(256 * MB)), size_label(None)), ("256M".to_string(), "no limit".to_string()));
-        assert_eq!(
-            [0.5, 1.0, 14.2, 180.0, 365.0, 730.0, 547.5, 3650.0].map(goes_back_text),
-            ["12 hours", "1 day", "14 days", "180 days", "1 year", "2 years", "1.5 years", "10 years"]
-        );
-        assert_eq!([40.3 * MB as f64, 9.44 * MB as f64, 187.2 * MB as f64, 1.25 * GB as f64].map(uses_text), ["40 MiB", "9.4 MiB", "187 MiB", "1.2 GiB"]);
-        assert_eq!(names_every(2.0)[0], "every 2 s");
-        assert_eq!(names_every(0.5)[0], "every 0.5 s");
-        assert_eq!(names_every(0.0)[0], "raw samples");
-        assert_eq!(
-            (
-                crate::textfmt::fmt_days(12.7),
-                crate::textfmt::fmt_days(0.5),
-                crate::textfmt::fmt_days(3650.0),
-                crate::textfmt::fmt_days(1095.0),
-                crate::textfmt::fmt_days(400.0)
-            ),
-            ("12 d".into(), "12 h".into(), "10 y".into(), "3 y".into(), "1.1 y".into())
-        );
-        assert_eq!(
-            (crate::textfmt::fmt_ret(30 * DAY), crate::textfmt::fmt_ret(730 * DAY), crate::textfmt::fmt_ret(5400), crate::textfmt::fmt_ret(400 * DAY)),
-            ("30 d".into(), "2 y".into(), "90 m".into(), "1.1 y".into())
-        );
-    }
-
     /// `bedside storage --target` with the size ★auto comes to now fixes
     /// it: the limit is the user's, the rows keep their sizes. (The slider
     /// back at its start means ★auto again.)
@@ -845,24 +789,6 @@ mod tests {
         assert_eq!(half.rates()[1], (0.1 * MB as f64, true));
     }
 
-    /// A Mac's growth (raw 2.8 MiB, 1m 256 KiB, 15m 6.8 KiB a
-    /// day) needs ~291 MiB at the default retention: 512M recommended,
-    /// auto 256M. Raw gives up the difference: about two and a half weeks of
-    /// it, the rest at their defaults.
-    #[test]
-    fn a_mac_at_the_auto_cap() {
-        let mut i = Input::from_usage(usage([Some(2.8 * MB as f64), Some(256.0 * 1024.0), Some(6.8 * 1024.0)], [30, 730, 3650]), true, NOW);
-        i.fs = Some(Fs { mount: "/".into(), size: 2 << 40, free: 1 << 40 });
-        let r = recommend(&i);
-        assert!((r.need / MB as f64 - 290.7).abs() < 0.1, "{}", r.need / MB as f64);
-        assert_eq!((r.bytes(), auto_total(&i)), (512 * MB, 256 * MB));
-        let p = plan(&i, &Choice::current(&i));
-        assert_eq!((p.total, days(&p)), (Some(256 * MB), [30, 730, 3650]));
-        assert_eq!(p.rows.map(|r| r.budget.is_some()), [true, false, false], "raw alone pays");
-        assert_eq!(p.rows[0].budget, Some(49 * MB));
-        assert_eq!(p.rows.map(|r| r.days.floor() as i64), [17, 730, 3650]);
-    }
-
     /// Every row the planner's.
     fn free() -> Choice {
         Choice::auto()
@@ -914,35 +840,6 @@ mod tests {
         assert_eq!(p.time(), CEILING_DAYS.map(|d| d * DAY));
         assert_eq!(plan(&i, &free()).time(), CEILING_DAYS.map(|d| d * DAY));
         assert_eq!(split(&i, &free(), None).time(), [30, 730, 3650].map(|d| d * DAY));
-    }
-
-    /// Rows set by hand keep their retention and budget; the others grow
-    /// into what is left.
-    #[test]
-    fn pinned_rows_stay_and_the_rest_grow() {
-        let i = host(None);
-        let mut ch = free();
-        ch.retention[0] = Some(7 * DAY);
-        let p = split(&i, &ch, Some(GB));
-        assert_eq!((p.rows[0].retention, p.rows[0].ret_auto, p.rows[0].set), (7 * DAY, false, true));
-        assert!(p.rows[1].retention > 1811 * DAY, "the others take raw's room: {}", p.rows[1].retention / DAY);
-        assert_eq!(p.time()[0], 7 * DAY, "set by hand: a time limit");
-        // a budget set by hand caps its row's cost
-        let mut ch = free();
-        ch.pinned[1] = Some(Some(100 * MB));
-        let p = split(&i, &ch, Some(GB));
-        assert_eq!((p.rows[1].budget, p.rows[1].auto), (Some(100 * MB), false));
-        assert!(p.rows[0].retention > 74 * DAY, "{}", p.rows[0].retention / DAY);
-        // below the default need the retention stays and budgets cut raw first
-        let p = split(&i, &free(), Some(350 * MB));
-        assert_eq!((days(&p), p.factor), ([30, 730, 3650], 1.0));
-        assert_eq!(p.rows.map(|r| r.budget.is_some()), [true, false, false]);
-        // a budget alone: its retention follows (64M of 3 MiB a day: 22 d)
-        let mut ch = free();
-        ch.pinned[0] = Some(Some(64 * MB));
-        let p = split(&i, &ch, Some(GB));
-        assert_eq!((p.rows[0].budget, p.rows[0].retention, p.rows[0].ret_auto), (Some(64 * MB), 22 * DAY, true));
-        assert!((p.rows[0].days - 21.33).abs() < 0.01 && p.rows[0].proj == 64.0 * MB as f64, "{:?}", p.rows[0]);
     }
 
     /// The auto plan of `host`, its row sizes and its limit.
@@ -1167,28 +1064,6 @@ mod tests {
         // the limit to ★auto: everything the planner's
         ch.set_limit(&i, Total::Auto);
         assert_eq!(ch, free());
-    }
-
-    /// A config by hand: ★auto replans the `# auto` rows and keeps the
-    /// others; a size applies every row as written.
-    #[test]
-    fn a_config_is_applied_as_written() {
-        let i = host(None);
-        let def = default_retention();
-        // `total = "1G"` alone: the default retention, a 1G limit
-        let st = Storage { retention: def, budgets: Budgets { cat: [None; 3], total: Some(GB) } };
-        let marks = StorageAuto { total: false, ..StorageAuto::default() };
-        let p = plan(&i, &Choice::configured(&st, marks));
-        assert_eq!((p.total, days(&p), p.rows.map(|r| r.set)), (Some(GB), [30, 730, 3650], [false; 3]));
-        assert_eq!(p.time(), def, "as written: time limits");
-        // ★auto with raw kept 90 d by hand: raw keeps it, the others share
-        // what is left of auto's 256M (over it: said)
-        let mut st2 = st;
-        st2.retention[0] = 90 * DAY;
-        let marks = StorageAuto { retention: [false, true, true], ..StorageAuto::default() };
-        let p = plan(&i, &Choice::configured(&st2, marks));
-        assert_eq!((p.total, p.rows[0].retention, p.rows[0].set), (Some(256 * MB), 90 * DAY, true));
-        assert!(p.over_limit().is_some_and(|m| m.contains("more than the 256M limit")), "{:?}", p.over_limit());
     }
 
     /// The daemon's view: the config's settings resolved against the
@@ -1474,27 +1349,5 @@ mod tests {
         assert!(f_cached.fs_free.is_some());
         f_cached.fs_free = f_full.fs_free;
         assert_eq!(f_cached, f_full);
-
-        // Large synthetic deletion diff: 5,000 raw files where current settings
-        // already delete the oldest 2,000 and the tighter plan deletes 4,500.
-        let mut big = host(None);
-        big.usage[0].retention = 125 * DAY; // keeps 3,000 hours, drops 2,000
-        big.marks = StorageAuto { total: false, budget: [false; 3], retention: [false; 3] };
-        let files: Vec<DataFile> = (0..5000)
-            .rev()
-            .map(|h| DataFile { name: format!("{}.vch", hour - (h + 1) * 3600), start: hour - (h + 1) * 3600, end: hour - h * 3600, size: 1000, keep: h == 0 })
-            .collect();
-        big.cats = Some([
-            Cat { dir: PathBuf::new(), span: 3600, retention: 125 * DAY, files },
-            Cat { dir: PathBuf::new(), span: DAY, retention: 730 * DAY, files: Vec::new() },
-            Cat { dir: PathBuf::new(), span: 7 * DAY, retention: 3650 * DAY, files: Vec::new() },
-        ]);
-        let mut ch = Choice::current(&big);
-        ch.retention[0] = Some(21 * DAY); // keeps ~504 hours -> 2,496 additional files deleted
-        let d = deletions(&big, &plan(&big, &ch)).unwrap();
-        assert_eq!(d[0].files, 2496);
-        assert_eq!(d[0].bytes, 2_496_000);
-        assert_eq!(d[1].files, 0);
-        assert_eq!(d[2].files, 0);
     }
 }

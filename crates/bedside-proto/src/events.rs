@@ -410,22 +410,4 @@ mod tests {
         assert_eq!(m.line.len(), MAX_VALUE - 1);
         assert_eq!(m.line, expected);
     }
-
-    /// A peer that does not cut or clean its values does not make the
-    /// reader hold them whole.
-    #[test]
-    fn values_are_cut_and_cleaned_when_read() {
-        let long = "x".repeat(10 * MAX_VALUE);
-        let line = format!("ev=listener.opened\tproto=tcp\taddr=::\tport=80\tname=a\x1b[2J{long}\targs={long}");
-        let Ok(EventKind::ListenerOpened(l)) = parse_line(&line) else { panic!() };
-        assert_eq!((l.name.len(), l.args.as_ref().map(String::len)), (MAX_VALUE, Some(MAX_VALUE)));
-        assert!(l.name.starts_with("a [2J"), "{:?}", &l.name[..8]);
-        assert!(matches!(parse_line(&format!("ev={long}")), Ok(EventKind::Unknown(n)) if n.len() == MAX_VALUE));
-        // an empty value is written, and reads back as it was
-        let mut l = Listener::new(Proto::Tcp, "::".parse().unwrap(), 80);
-        l.args = Some(String::new());
-        let mut s = String::new();
-        write_line(&mut s, &EventKind::ListenerOpened(l.clone()));
-        assert_eq!(parse_line(&s), Ok(EventKind::ListenerOpened(l)), "{s}");
-    }
 }

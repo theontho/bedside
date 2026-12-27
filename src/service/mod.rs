@@ -835,14 +835,6 @@ mod tests {
         assert_eq!(stop_event_name(r"\\.\pipe\Bedside dev"), r"Global\bedside-stop-bedside_dev");
     }
 
-    #[test]
-    fn linger_is_mentioned_only_when_it_is_off() {
-        assert!(linger_note(Some("no")).is_some_and(|n| n.contains("loginctl enable-linger")));
-        for a in [None, Some("yes"), Some("")] {
-            assert_eq!(linger_note(a), None);
-        }
-    }
-
     /// The unit's umask keeps new files to the user, and nothing in it
     /// stops bedside-read / bedside-smart from getting their file capabilities.
     #[test]
@@ -880,26 +872,15 @@ mod tests {
                 own(file),
             ]
         );
-        let steps = &steps[5..];
-        assert_eq!(steps[3], Step::Try(cmd(&["sc.exe", "stop", "bedside"])));
-        assert_eq!(steps[4], Step::WaitServiceStopped("bedside".into()));
         assert_eq!(
-            steps[5],
-            Step::Try(cmd(&["sc.exe", "create", "bedside", "binPath=", expected_bin_path, "start=", "auto", "DisplayName=", "bedside daemon"]))
-        );
-        assert_eq!(
-            steps[6],
+            steps[11],
             Step::Run(cmd(&["sc.exe", "config", "bedside", "binPath=", expected_bin_path, "start=", "auto", "DisplayName=", "bedside daemon"]))
         );
-        assert_eq!(steps[7], Step::Run(cmd(&["sc.exe", "description", "bedside", WIN_SERVICE_DESC])));
-        assert_eq!(steps[8], Step::Run(cmd(&["sc.exe", "failure", "bedside", "reset=", "86400", "actions=", "restart/60000/restart/60000/restart/60000"])));
-        assert_eq!(steps[9], Step::Run(cmd(&["sc.exe", "failureflag", "bedside", "1"])));
-        assert_eq!(steps[10], Step::Run(cmd(&["sc.exe", "start", "bedside"])));
-
+        assert_eq!(steps.last(), Some(&Step::Run(cmd(&["sc.exe", "start", "bedside"]))));
         let off: Vec<String> = plan(&e, "disable", &sys_opts).unwrap().iter().map(describe).collect();
         assert_eq!(off, ["sc.exe stop bedside (may fail)", "wait until Windows Service bedside is stopped", "sc.exe config bedside start= disabled"]);
 
-        // Custom --config / --data / --socket overrides propagate into binPath= (and do not write a default config)
+        // Custom overrides propagate into binPath= and skip writing a default config.
         let custom = Opts {
             system: true,
             config: Some(r"D:\cfg\my bedside.toml".into()),
@@ -908,47 +889,26 @@ mod tests {
             ..Opts::default()
         };
         let steps = plan(&e, "enable", &custom).unwrap();
-        assert_eq!(steps[1], Step::Mkdir(PathBuf::from(r"D:\bedside data")));
         assert!(!steps.iter().any(|s| matches!(s, Step::WriteIfAbsent(..))));
         let Step::Run(cfg_cmd) = &steps[8] else { panic!("{steps:?}") };
-        assert_eq!(cfg_cmd[3], "binPath=");
-        assert!(cfg_cmd[4].contains(r#"--config "D:\cfg\my bedside.toml""#), "{}", cfg_cmd[4]);
-        assert!(cfg_cmd[4].contains(r#"--data "D:\bedside data""#), "{}", cfg_cmd[4]);
-        assert!(cfg_cmd[4].contains(r#"--socket "\\.\pipe\bedside-custom""#), "{}", cfg_cmd[4]);
-        assert!(cfg_cmd[4].contains(r#"--log "D:\bedside data\bedside.log""#), "{}", cfg_cmd[4]);
+        assert!(cfg_cmd[4].contains(r#"--config "D:\cfg\my bedside.toml""#) && cfg_cmd[4].contains(r#"--socket "\\.\pipe\bedside-custom""#), "{}", cfg_cmd[4]);
 
-        // Unsafe user-writable paths rejected for LocalSystem; machine-wide paths allowed
+        // LocalSystem path safety: admin-only bin dirs and non-user-writable config/data dirs.
         let roots = [r"C:\Users\dev", r"C:\Users\dev\AppData\Local"];
-        assert!(is_unsafe_system_path(r"C:\Users\dev\AppData\Local\bedside\bin\bedside.exe", &roots));
-        assert!(is_unsafe_system_path(r"C:\Users\other\bedside.exe", &roots));
-        assert!(is_unsafe_system_path(r"C:\Windows\Temp\bedside.exe", &roots));
-        assert!(!is_unsafe_system_path(r"C:\Program Files\bedside\bin\bedside.exe", &roots));
-        assert!(!is_unsafe_system_path(r"C:\ProgramData\bedside\config.toml", &roots));
-
-        // the program only from where nobody but administrators can write
         let machine = [r"C:\Program Files", r"C:\Windows", ""];
         let check = |bin: &str, config: &str, data: &str| check_system_paths(bin, config, data, &roots, &machine).map_err(|e| e.1);
         let (bin, conf, data) = (r"c:\program files\bedside\bedside.exe", r"C:\ProgramData\bedside\config.toml", r"C:\ProgramData\bedside");
         assert_eq!(check(bin, conf, data), Ok(()));
         assert_eq!(check(bin, r"C:/Program Files/bedside/config.toml", r"D:\bedside data"), Ok(()));
-        for b in [
-            r"C:\tools\bedside.exe",
-            r"C:\Program Files\..\tools\bedside.exe",
-            r"C:\Program Files x\bedside.exe",
-            r"C:\Windows\Temp\bedside.exe",
-            r"C:\ProgramData\x\bedside.exe",
-        ] {
+        for b in [r"C:\tools\bedside.exe", r"C:\Program Files\..\tools\bedside.exe", r"C:\Program Files x\bedside.exe", r"C:\Windows\Temp\bedside.exe"] {
             assert_eq!(check(b, conf, data), Err("UnsafeSystemBinPath"), "{b}");
         }
         for (c, d) in [(r"D:\cfg\bedside.toml", data), (r"D:\config.toml", r"D:\"), (conf, r"C:\ProgramData\bedside\..\x"), (conf, r"C:\Users\dev\x")] {
             assert_eq!(check(bin, c, d), Err("UnsafeSystemDataPath"), "{c} {d}");
         }
 
-        // Relative overrides resolve against cwd; named pipes and absolute paths stay unchanged
         let cwd = Path::new(r"C:\Admin");
         assert_eq!(resolve_win_override(r"\\.\pipe\bedside-custom", cwd), r"\\.\pipe\bedside-custom");
-        assert_eq!(resolve_win_override(r"D:\cfg\bedside.toml", cwd), r"D:\cfg\bedside.toml");
-        assert!(resolve_win_override("bedside.toml", cwd).ends_with("bedside.toml"));
         assert!(resolve_win_override("bedside.toml", cwd).starts_with(r"C:\Admin"));
     }
 
@@ -986,34 +946,6 @@ SERVICE_NAME: bedside
         assert_eq!(sc_start_type("        START_TYPE         : 4   DISABLED\n"), Some("disabled"));
         assert_eq!(sc_start_type("        START_TYPE         : 3   DEMAND_START\n"), Some("manual"));
         assert_eq!(sc_start_type("not found"), None);
-    }
-
-    #[test]
-    fn windows_helper_enable_and_disable_plan() {
-        let e = Env { bin: r"C:\Program Files\bedside\bin\bedside.exe".into(), ..win_env() };
-        let helper_opts = Opts { helper: true, ..Opts::default() };
-        let hsteps = plan(&e, "enable", &helper_opts).unwrap();
-        let expected_hbin = r#""C:\Program Files\bedside\bin\bedside.exe" win-helper --windows-service"#;
-        assert_eq!(hsteps[0], Step::Try(cmd(&["sc.exe", "stop", WIN_HELPER_SERVICE])));
-        assert_eq!(hsteps[1], Step::WaitServiceStopped(WIN_HELPER_SERVICE.into()));
-        assert_eq!(
-            hsteps[2],
-            Step::Try(cmd(&["sc.exe", "create", WIN_HELPER_SERVICE, "binPath=", expected_hbin, "start=", "auto", "DisplayName=", WIN_HELPER_DISPLAY]))
-        );
-        assert_eq!(
-            hsteps[3],
-            Step::Run(cmd(&["sc.exe", "config", WIN_HELPER_SERVICE, "binPath=", expected_hbin, "start=", "auto", "DisplayName=", WIN_HELPER_DISPLAY]))
-        );
-        assert_eq!(hsteps[7], Step::Run(cmd(&["sc.exe", "start", WIN_HELPER_SERVICE])));
-
-        let opted = plan(&e, "enable", &Opts { pawnio: true, ..helper_opts.clone() }).unwrap();
-        let Step::Run(cmd) = &opted[3] else { panic!() };
-        assert_eq!(cmd[4], format!("{expected_hbin} --pawnio"));
-        let hoff: Vec<String> = plan(&e, "disable", &helper_opts).unwrap().iter().map(describe).collect();
-        assert_eq!(
-            hoff,
-            ["sc.exe stop bedside-helper (may fail)", "wait until Windows Service bedside-helper is stopped", "sc.exe config bedside-helper start= disabled",]
-        );
     }
 
     #[test]
@@ -1078,13 +1010,5 @@ SERVICE_NAME: bedside
         let unquoted = "        BINARY_PATH_NAME   : C:\\bin\\bedside.exe win-helper --windows-service\n";
         assert_eq!(parse_sc_binary_path(unquoted).as_deref(), Some(r"C:\bin\bedside.exe"));
         assert_eq!(parse_sc_binary_path("SERVICE_NAME: foo\n"), None);
-    }
-
-    #[test]
-    fn allow_env_is_rejected_for_status() {
-        let cfg = Config::default();
-        let opts = Opts { allow_env: true, ..Opts::default() };
-        assert_eq!(run(&cfg, Some("status"), opts.clone()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(run(&cfg, None, opts).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 }

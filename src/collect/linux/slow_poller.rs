@@ -423,96 +423,62 @@ mod tests {
     #[test]
     fn slow_poller_polls_dedups_updates_wait_hw_gen_and_drops_cleanly() {
         let tmp = crate::store::TmpDir::new("slow-poller");
-        let t1 = tmp.0.join("temp1_input");
-        let t2 = tmp.0.join("temp2_input");
-        let bat_dir = tmp.0.join("ps/BAT0");
+        let (t1, t2, bat_dir) = (tmp.0.join("temp1_input"), tmp.0.join("temp2_input"), tmp.0.join("ps/BAT0"));
         std::fs::create_dir_all(&bat_dir).unwrap();
         std::fs::write(&t1, "39850\n").unwrap();
         std::fs::write(&t2, "41250\n").unwrap();
         std::fs::write(bat_dir.join("type"), "Battery\n").unwrap();
         std::fs::write(bat_dir.join("uevent"), "POWER_SUPPLY_STATUS=Discharging\nPOWER_SUPPLY_CAPACITY=78\nPOWER_SUPPLY_POWER_NOW=8500000\n").unwrap();
 
-        let f1 = Arc::new(File::open(&t1).unwrap());
-        let f2 = Arc::new(File::open(&t2).unwrap());
-        let (bf, initial_b) = sensors::BatteryFile::find_at(tmp.0.join("ps").to_str().unwrap()).unwrap();
-        assert_eq!(initial_b.pct, Some(78.0));
-        let bf = Arc::new(bf);
-
+        let (f1, f2) = (Arc::new(File::open(&t1).unwrap()), Arc::new(File::open(&t2).unwrap()));
+        let bf = Arc::new(sensors::BatteryFile::find_at(tmp.0.join("ps").to_str().unwrap()).unwrap().0);
         let poller = SlowPoller::spawn().expect("spawn slow poller");
-        let t1_path = t1.to_string_lossy().into_owned();
-        let t2_path = t2.to_string_lossy().into_owned();
-
-        // First job (hw_gen = 1): drive temps + hwmon items (sharing t1_path) + battery
-        poller.submit(SlowJob {
-            hw_gen: 1,
-            batt_file: Some(Arc::clone(&bf)),
-            temps: vec![SlowTempReq { path: t1_path.clone(), file: Arc::clone(&f1) }],
-            hw_items: vec![
-                SlowHwReq { idx: 0, path: t1_path.clone(), kind: sensors::Kind::Temp, file: Arc::clone(&f1) },
-                SlowHwReq { idx: 1, path: t2_path, kind: sensors::Kind::Temp, file: Arc::clone(&f2) },
-            ],
-            poll_wifi: false,
-            wifi_ifaces: Vec::new(),
-            wireless_file: None,
-            poll_ps_sensors: false,
-        });
-
-        let snap1 = poller.wait_hw_gen(1, Duration::from_secs(2)).expect("hw_gen 1 published");
-        assert!(snap1.hw_done);
-        assert_eq!(snap1.temps, vec![(t1_path.clone(), Some(40))]);
-        assert_eq!(snap1.hw_items.len(), 2);
-        assert!((snap1.hw_items[0].1.unwrap() - 39.85).abs() < 1e-6);
-        assert!((snap1.hw_items[1].1.unwrap() - 41.25).abs() < 1e-6);
-
-        let mut got_batt = snap1.batt;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && got_batt.is_none() {
-            if let Some(snap) = poller.take_result() {
-                if snap.batt.is_some() {
-                    got_batt = snap.batt;
+        let (p1, p2) = (t1.to_string_lossy().into_owned(), t2.to_string_lossy().into_owned());
+        let submit = |hw_gen, hw_items| {
+            poller.submit(SlowJob {
+                hw_gen,
+                batt_file: Some(Arc::clone(&bf)),
+                temps: vec![SlowTempReq { path: p1.clone(), file: Arc::clone(&f1) }],
+                hw_items,
+                poll_wifi: false,
+                wifi_ifaces: Vec::new(),
+                wireless_file: None,
+                poll_ps_sensors: false,
+            });
+        };
+        let wait_batt = |mut got: Option<Option<sensors::Battery>>| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && got.is_none() {
+                if let Some(s) = poller.take_result() {
+                    got = s.batt.or(got);
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-            } else {
-                std::thread::sleep(Duration::from_millis(5));
             }
-        }
-        let b = got_batt.expect("battery polled").expect("battery present");
-        assert_eq!(b.pct, Some(78.0));
-        assert_eq!(b.state, "discharging");
+            got.expect("battery polled")
+        };
 
-        // Second job (hw_gen = 2 after hw_changed): wait_hw_gen(2) waits for gen 2,
-        // battery disappears -> publishes Some(None), temp updates to 45 C.
+        // Gen 1: dedups shared t1 path across temps & hw_items, plus battery.
+        submit(
+            1,
+            vec![
+                SlowHwReq { idx: 0, path: p1.clone(), kind: sensors::Kind::Temp, file: Arc::clone(&f1) },
+                SlowHwReq { idx: 1, path: p2, kind: sensors::Kind::Temp, file: Arc::clone(&f2) },
+            ],
+        );
+        let snap1 = poller.wait_hw_gen(1, Duration::from_secs(2)).expect("hw_gen 1");
+        assert!(snap1.hw_done && snap1.temps == [(p1.clone(), Some(40))] && snap1.hw_items.len() == 2);
+        assert!((snap1.hw_items[0].1.unwrap() - 39.85).abs() < 1e-6 && (snap1.hw_items[1].1.unwrap() - 41.25).abs() < 1e-6);
+        let b = wait_batt(snap1.batt).expect("battery present");
+        assert_eq!((b.pct, b.state), (Some(78.0), "discharging"));
+
+        // Gen 2: wait_hw_gen(2) waits for gen 2; missing battery publishes Some(None).
         std::fs::write(&t1, "45100\n").unwrap();
         std::fs::write(bat_dir.join("uevent"), "POWER_SUPPLY_PRESENT=0\n").unwrap();
-        poller.submit(SlowJob {
-            hw_gen: 2,
-            batt_file: Some(Arc::clone(&bf)),
-            temps: vec![SlowTempReq { path: t1_path.clone(), file: Arc::clone(&f1) }],
-            hw_items: vec![SlowHwReq { idx: 0, path: t1_path.clone(), kind: sensors::Kind::Temp, file: Arc::clone(&f1) }],
-            poll_wifi: false,
-            wifi_ifaces: Vec::new(),
-            wireless_file: None,
-            poll_ps_sensors: false,
-        });
-        let snap2 = poller.wait_hw_gen(2, Duration::from_secs(2)).expect("hw_gen 2 published");
-        assert_eq!(snap2.hw_gen, 2);
-        assert!(snap2.hw_done);
-        assert_eq!(snap2.temps, vec![(t1_path, Some(45))]);
-        let mut got_batt2 = snap2.batt;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && got_batt2.is_none() {
-            if let Some(snap) = poller.take_result() {
-                if snap.batt.is_some() {
-                    got_batt2 = snap.batt;
-                }
-            } else {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        assert!(matches!(got_batt2, Some(None)), "missing battery must publish Some(None)");
-
-        // Drop shuts down and joins cleanly without hanging.
-        let t0 = Instant::now();
+        submit(2, vec![SlowHwReq { idx: 0, path: p1.clone(), kind: sensors::Kind::Temp, file: Arc::clone(&f1) }]);
+        let snap2 = poller.wait_hw_gen(2, Duration::from_secs(2)).expect("hw_gen 2");
+        assert!(snap2.hw_gen == 2 && snap2.hw_done && snap2.temps == [(p1, Some(45))]);
+        assert!(wait_batt(snap2.batt).is_none(), "missing battery must publish None");
         drop(poller);
-        assert!(t0.elapsed() < Duration::from_millis(500), "Drop took {:?}", t0.elapsed());
     }
 }

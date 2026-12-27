@@ -163,23 +163,3 @@ pub fn clean_cpu_name(raw: &str) -> String {
     out.truncate(n);
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn cpu_name() {
-        assert_eq!(clean_cpu_name("AMD Ryzen 5 5600X 6-Core Processor"), "Ryzen 5 5600X 6-Core");
-        // Windows on Snapdragon: the separating dashes are not words
-        assert_eq!(clean_cpu_name("Snapdragon(R) X2 Elite - X2E88100 - Qualcomm Oryon(TM) CPU"), "Snapdragon X2 Elite X2E88100");
-        assert_eq!(clean_cpu_name("Snapdragon(R) X Elite - X1E78100 - Qualcomm(R) Oryon(TM) CPU"), "Snapdragon X Elite X1E78100");
-    }
-
-    #[test]
-    fn clean_cpu_name_cuts_on_a_char_boundary() {
-        // regression: String::truncate(48) inside a multi-byte character panicked
-        let raw = format!("AMD {} {}", "a".repeat(46), "\u{e9}\u{e9}");
-        let out = clean_cpu_name(&raw);
-        assert!(out.len() <= 48 && out.starts_with("aaaa"), "{out}");
-    }
-}

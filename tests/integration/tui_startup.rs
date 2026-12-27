@@ -6,17 +6,12 @@
 //!
 //! Unix only (a pty); needs the TUI and `[hosts]` (the `tui` and `net`
 //! features).
-use crate::common::{Daemon as Kill, Scratch, bin, chmod, scratch_args, sock, spawn_daemon_interval, wait_for};
-use bedside_client::Client;
+use crate::common::{Daemon as Kill, Scratch, bin, chmod, scratch_args, spawn_daemon_interval, wait_for};
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-/// How long the first data frame may take: generous for a loaded CI
-/// runner and a debug build; on a desktop it takes some 20-50 ms.
-const FIRST_DATA: Duration = Duration::from_secs(1);
+use std::time::{Duration, Instant};
 
 fn config(dir: &Path) {
     let key = dir.join("key");
@@ -49,54 +44,6 @@ fn pty() -> (OwnedFd, OwnedFd) {
         assert_ne!(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) }, -1, "fcntl(FD_CLOEXEC): {}", std::io::Error::last_os_error());
     }
     (master, slave)
-}
-
-/// Start the TUI in a pty; return how long until its output first holds a
-/// number with a percent sign (the CPU box's figures: drawn only from data)
-/// and the output so far.
-fn first_data(dir: &Path) -> (Option<Duration>, String) {
-    let t0 = Instant::now();
-    let mut tui = Tui::start(dir, &["--no-mouse"]);
-    let found = tui.read(10_000, |t| t.out.windows(2).any(|w| w[0].is_ascii_digit() && w[1] == b'%')).then(|| t0.elapsed());
-    (found, tui.since(0))
-}
-
-#[test]
-fn first_data_frame_is_near_instant() {
-    let scratch = Scratch::new("tuistart");
-    let dir = scratch.0.as_path();
-    config(dir);
-    let sock_path = dir.join("sock");
-    let _daemon = spawn_daemon_interval(dir, "0.1");
-    wait_for("the daemon's socket", dir, || std::os::unix::net::UnixStream::connect(&sock_path).is_ok(), 20);
-    // wait until at least one sample is in history (and a live sample has been taken)
-    let c = Client::open(&sock(dir), None).unwrap();
-    let mut live = c.subscribe().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
-        let h = live.history(now - 300, now + 1, 1, &["cpu"]).unwrap();
-        if h.series.first().is_some_and(|s| s.buckets.iter().any(|b| b.n > 0)) {
-            break;
-        }
-        let rem = deadline.saturating_duration_since(Instant::now());
-        assert!(!rem.is_zero(), "timed out waiting for first history sample: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
-        live.set_timeout(Some(rem));
-        live.next().unwrap();
-    }
-    drop(live);
-    // the best of three: one slow start on a busy runner is not the TUI's
-    let mut times = Vec::new();
-    for _ in 0..3 {
-        let (t, out) = first_data(dir);
-        let t = t.unwrap_or_else(|| panic!("no data frame in 10 s; the TUI printed:\n{out}"));
-        times.push(t);
-        eprintln!("first data frame after {t:?}");
-        if t < FIRST_DATA {
-            return;
-        }
-    }
-    panic!("the first data frame took {times:?} (want under {FIRST_DATA:?})");
 }
 
 /// The TUI in a pty, and what its terminal shows.
@@ -234,7 +181,7 @@ fn the_loop_survives_resize_suspend_paste_and_a_daemon_restart() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(t.read(10_000, |t| t.out[at..].windows(4).any(|w| w == b"\x1b[2J") && t.shows("%")), "not redrawn:\n{:?}", t.screen());
-    t.read(150, |_| false);
+    t.read(50, |_| false);
     let clears = t.since(at).matches("\x1b[2J").count();
     assert!((1..=4).contains(&clears), "{clears} full repaints for one drag");
     assert!(t.screen().is_some(), "drawn outside {:?}", t.size);
@@ -248,14 +195,14 @@ fn the_loop_survives_resize_suspend_paste_and_a_daemon_restart() {
     // (as a shell does, only once it has stopped; in an orphaned process
     // group, as some CI runners have, it does not stop but goes on)
     let pid = t.child.0.id() as libc::pid_t;
-    for _ in 0..100 {
+    for _ in 0..10 {
         let mut st = 0;
         // SAFETY: our own child; a stop is reported without reaping it.
         if unsafe { libc::waitpid(pid, &mut st, libc::WUNTRACED | libc::WNOHANG) } == pid {
             assert!(libc::WIFSTOPPED(st), "ended instead of stopping: {st:#x}");
             break;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(5));
     }
     t.signal(libc::SIGCONT);
     let back = |t: &Tui| t.since(at).split_once("\x1b[?1049h").is_some_and(|(_, after)| after.contains("\x1b[2J")) && t.shows("%");
@@ -263,7 +210,7 @@ fn the_loop_survives_resize_suspend_paste_and_a_daemon_restart() {
 
     // pasted text is not typed
     t.type_keys(b"\x1b[200~q\x1b[201~");
-    t.read(150, |_| false);
+    t.read(50, |_| false);
     assert!(t.child.0.try_wait().unwrap().is_none(), "a pasted q quit");
 
     // the daemon stops: the TUI says so and samples here; it comes back

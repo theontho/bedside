@@ -23,10 +23,49 @@ env:
 # be moved
 
 jobs:
+  changes:
+    # docs/site-only PRs (touching only site/** and *.md other than
+    # docs/CONFIG.md, which config::tests parses) run only `links`.
+    # Pushes to main always run every job.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+      - name: Detect code changes
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! files=$(git diff --name-only HEAD^1 HEAD^2 2>/dev/null); then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          code=false
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            case "$f" in
+              docs/CONFIG.md) code=true; break ;;
+              site/*|*.md) ;;
+              *) code=true; break ;;
+            esac
+          done <<< "$files"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
   msrv:
     # the oldest toolchain Cargo.toml's rust-version promises (read from
     # there, so the two cannot drift apart), for each OS's code: a check
     # links nothing, so Linux does all three
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -50,6 +89,8 @@ jobs:
             cargo check --locked --workspace --all-targets --target "$t"
           done
   rust:
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -91,21 +132,24 @@ jobs:
           BEDSIDE_OLD_BIN=$RUNNER_TEMP/$n/bedside cargo test --locked --workspace --test disclosure_api -- --ignored --exact protocol_3_peers_are_told_to_upgrade
       - name: Client without the remote feature
         # bedside-client for the local daemon only: no TCP, no snow/sha2
+        if: matrix.os == 'ubuntu-latest' || github.event_name != 'pull_request'
         run: |
           cargo clippy --locked -p bedside-client --all-targets --no-default-features -- -D warnings
           cargo test --locked -p bedside-client --no-default-features
       - name: Release build (release-fast)
-        # thin LTO for pull requests; full fat LTO runs on pushes to main
-        if: github.event_name == 'pull_request'
+        # thin LTO for pull requests (Linux/Windows); full fat LTO runs on all 3 OSes on pushes to main
+        if: github.event_name == 'pull_request' && matrix.os != 'macos-latest'
         run: cargo build --locked --profile release-fast
       - name: Release build
         if: github.event_name != 'pull_request'
         run: cargo build --locked --release
       - name: Collector smoke test
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         shell: bash
         run: |
           "$SMOKE_BIN" bench-sample -n 3
       - name: Daemon smoke test
+        if: github.event_name != 'pull_request' || matrix.os != 'macos-latest'
         shell: bash
         run: |
           set -euo pipefail
@@ -136,6 +180,8 @@ jobs:
     # and bedside, each packaged and built from its package alone against
     # the packages before it, so a release cannot stop halfway on a missing
     # file or a dependency that only resolves inside the workspace
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -172,6 +218,8 @@ jobs:
   targets:
     # the release.yml targets no job above builds for, full and lite, so
     # that a release is not the first to compile them
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -198,8 +246,10 @@ jobs:
     # grouped so they share one target/ directory and dependency graph:
     # none (daemon core), tui, storage, and collector (history over ssh only).
     # Each is linted for every OS (--no-deps --bin bedside --tests: workspace
-    # libs and feature-less helper binaries are linted in `rust`) and tested on
-    # Linux.
+    # libs and feature-less helper binaries are linted in `rust`) and unit-tested
+    # on Linux (`none` also runs the integration suite and live-only smoke test).
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -227,21 +277,28 @@ jobs:
             echo "::endgroup::"
           done
       - name: Tests (none)
-        run: cargo test --locked -p bedside --no-default-features
+        run: cargo test --locked -p bedside --bin bedside --test integration --no-default-features
       - name: Tests (tui)
-        run: cargo test --locked -p bedside --no-default-features --features tui
+        run: cargo test --locked -p bedside --bin bedside --no-default-features --features tui
       - name: Tests (storage)
-        run: cargo test --locked -p bedside --no-default-features --features storage
+        run: cargo test --locked -p bedside --bin bedside --no-default-features --features storage
       - name: Tests (collector)
-        run: cargo test --locked -p bedside --no-default-features --features collector
+        run: cargo test --locked -p bedside --bin bedside --no-default-features --features collector
       - name: Live-only daemon smoke test
         # no storage: the daemon keeps its history in memory and writes no
         # chunks, and a client asks it like any other
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          cargo build --locked --profile release-fast -p bedside --no-default-features
-          b=./target/release-fast/bedside
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            cargo build --locked -p bedside --bin bedside --no-default-features
+            b=./target/debug/bedside
+          else
+            cargo build --locked --profile release-fast -p bedside --bin bedside --no-default-features
+            b=./target/release-fast/bedside
+          fi
           d=$(mktemp -d)
           : > "$d/empty.toml"
           v() { "$b" "$@" --config "$d/empty.toml" --data "$d/data" --socket "$d/sock"; }
@@ -266,6 +323,8 @@ jobs:
     # bedside-client's `remote`), grouped so they share one target/ directory
     # and crypto dependency graph: net, tui,net (pure remote viewer), and
     # storage,net (bedside-lite in release.yml).
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -292,8 +351,8 @@ jobs:
             echo "::endgroup::"
           done
       - name: Tests (net)
-        run: cargo test --locked -p bedside --no-default-features --features net
+        run: cargo test --locked -p bedside --bin bedside --no-default-features --features net
       - name: Tests (tui,net)
-        run: cargo test --locked -p bedside --no-default-features --features tui,net
+        run: cargo test --locked -p bedside --bin bedside --no-default-features --features tui,net
       - name: Tests (storage,net)
-        run: cargo test --locked -p bedside --no-default-features --features storage,net
+        run: cargo test --locked -p bedside --bin bedside --test integration --no-default-features --features storage,net

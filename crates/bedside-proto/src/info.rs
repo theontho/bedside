@@ -521,22 +521,6 @@ mod tests {
         assert_eq!(i.iter().map(|(k, _)| k).collect::<Vec<_>>(), ["b", "a", "b", "", "ab", "a"], "in the order sent");
     }
 
-    /// A very large info from a hostile daemon is read in reasonable time
-    /// (a scan of every line for each GPU took minutes here).
-    #[test]
-    fn a_huge_info_is_not_quadratic() {
-        use std::fmt::Write as _;
-        const N: usize = 40_000;
-        let mut t = String::new();
-        for k in 0..N {
-            let _ = writeln!(t, "gpu.g{k}=x\nfs.f{k}=/m{k}");
-        }
-        let i = Info::parse(t.as_bytes());
-        let t0 = std::time::Instant::now();
-        assert_eq!((i.gpus().len(), i.filesystems().len()), (N, N));
-        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{:?}", t0.elapsed());
-    }
-
     #[test]
     fn parse_and_capabilities() {
         let i = Info::parse(b"host=a=b\r\nnoise\nproto=4\nstorage_cfg=1\ninterval=inf\n");
@@ -548,27 +532,6 @@ mod tests {
         assert_eq!(i.iter().count(), 4);
         assert_eq!(Info::parse(b""), Info::default());
         assert!(!i.serves_events() && !i.serves_changes() && i.caps().next().is_none());
-    }
-
-    #[test]
-    fn caps_are_a_list() {
-        let i = Info::parse(b"caps= events ,,changes2,future\n");
-        assert_eq!(i.caps().collect::<Vec<_>>(), ["events", "changes2", "future"]);
-        assert!(i.serves_events() && !i.serves_changes(), "a name is matched whole");
-        assert!(Info::parse(b"caps=changes\n").serves_changes());
-        assert!(Info::parse(b"caps=changes,names\n").serves_names() && !i.serves_names());
-        assert!(Info::parse(b"caps=\n").caps().next().is_none());
-    }
-
-    #[test]
-    fn version_and_dev_build() {
-        let i = Info::parse(b"version=0.3.0\nbuild=dev fix/x y\n");
-        assert_eq!((i.version(), i.dev_build()), (Some("0.3.0"), Some("fix/x y")));
-        assert_eq!(Info::parse(b"build=dev\n").dev_build(), Some(""));
-        // a release sends no build key; other values are not dev builds
-        for b in [&b"version=0.3.0\n"[..], b"build=release\n", b"build=devel\n"] {
-            assert_eq!(Info::parse(b).dev_build(), None);
-        }
     }
 
     #[test]

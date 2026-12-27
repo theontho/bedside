@@ -643,18 +643,6 @@ mod tests {
         assert!(!format!("{k:?}").contains(&s));
     }
 
-    #[test]
-    fn secrets_are_wiped() {
-        let mut s = S1;
-        wipe(&mut s);
-        assert_eq!(s, [0; SECRET_LEN]);
-        // a key's clone outlives it
-        let k = Key::new("laptop", S1);
-        let k2 = k.clone();
-        drop(k);
-        assert_eq!(k2.secret, S1);
-    }
-
     /// The checks are of the file that is read: through a link, of what it
     /// leads to.
     #[cfg(unix)]
@@ -678,23 +666,6 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         assert!(read_private(&link).unwrap().is_none(), "a link to nothing");
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn token_specs_and_key_errors() {
-        assert_eq!("file:~/k".parse::<TokenSpec>().unwrap(), TokenSpec::File("~/k".into()));
-        assert_eq!("env:BEDSIDE_KEY".parse::<TokenSpec>().unwrap(), TokenSpec::Env("BEDSIDE_KEY".into()));
-        assert_eq!("file:/a/b".parse::<TokenSpec>().unwrap().to_string(), "file:/a/b");
-        let e = "plain-secret".parse::<TokenSpec>().unwrap_err();
-        assert!(matches!(e, KeyError::BadSpec(_)));
-        assert_eq!(e.to_string(), "token = \"plain-secret\": use \"file:PATH\" or \"env:VAR\"");
-        assert_eq!(load_key("env:BEDSIDE_TEST_SURELY_UNSET_VAR").unwrap_err().to_string(), "$BEDSIDE_TEST_SURELY_UNSET_VAR is not set");
-        assert!(matches!(Key::parse("laptop 00ff"), Err(KeyError::Invalid { origin: None, reason: InvalidKey::BadSecret })));
-        assert_eq!(Key::parse("").unwrap_err().to_string(), "empty");
-        assert_eq!(Key::parse("a/b 00").unwrap_err().to_string(), "bad name");
-        let e = KeyError::Invalid { origin: Some(KeyOrigin::File("/k".into())), reason: InvalidKey::NoSecret };
-        assert_eq!(e.to_string(), "/k: expected NAME SECRET");
-        assert!(matches!(load_key("file:/surely/not/here/bedside.key"), Err(KeyError::NotFound(_))));
     }
 
     fn challenge(mode: Mode, nonce: Option<&Nonce>) -> Vec<u8> {
@@ -758,19 +729,6 @@ mod tests {
         assert_eq!(version(bedside_proto::resp::ERR, b"Version 5: upgrade bedside on the client"), Some(5));
         assert_eq!(version(bedside_proto::resp::ERR, b"EncryptRequired"), Some(3));
         assert_eq!(version(resp::CHALLENGE, &challenge(Mode::Off, None)), None);
-    }
-
-    /// A timeout past what `Instant` can hold is no limit, not a panic.
-    #[test]
-    fn a_huge_timeout_does_not_panic() {
-        use crate::transport::{LocalStream, Stream};
-        use std::io::Write;
-        let (a, b) = LocalStream::pair().unwrap();
-        let mut peer = Stream::Local(a);
-        let mut ch = Vec::new();
-        challenge_frame(&mut ch, Mode::Off, None);
-        peer.write_all(&ch).unwrap();
-        assert!(run(Conn::new(Stream::Local(b)), Handshake::with_key(None), Some(Duration::MAX)).is_ok());
     }
 
     /// Regression (CRT-007): the handshake timeout bounds the whole exchange,

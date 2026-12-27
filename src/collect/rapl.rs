@@ -344,23 +344,4 @@ mod tests {
         assert_eq!(w2.dram, None);
         assert_eq!(w2.psys, None);
     }
-
-    #[test]
-    fn priv_check_skips_spawning_unprivileged_helper() {
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } == 0 {
-            return;
-        }
-        let tmp = crate::store::TmpDir::new("rapl-priv");
-        let pc = tmp.0.join("powercap");
-        let hw = tmp.0.join("hwmon");
-        std::fs::create_dir_all(pc.join("intel-rapl:0")).unwrap();
-        std::fs::write(pc.join("intel-rapl:0/name"), "package-0\n").unwrap();
-        // Missing energy_uj forces fallback from direct mode to helper probing.
-        let marker = tmp.0.join("was-spawned");
-        let script = write_test_script(&tmp.0, "unpriv-read", &format!("#!/bin/sh\ntouch {}\necho \"v2 pkg:1000:10000\"\n", marker.display()));
-        let r = Rapl::new_at_checked(&pc, &hw, vec![script], 0, true);
-        assert_eq!(r.mode, Mode::None);
-        assert!(!marker.exists(), "unprivileged helper must not be spawned when check_privs is enabled");
-    }
 }

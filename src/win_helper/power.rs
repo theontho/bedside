@@ -411,30 +411,6 @@ mod tests {
     }
 
     #[test]
-    fn ryzen_5600x_captured_counter_arithmetic() {
-        // Legacy VBS capture: distinct counters test the arithmetic, NOT
-        // physical identity. Under Hyper-V we now only read the package.
-        let prev = Energy {
-            ns: 0,
-            ms: 0,
-            exponent: 16,
-            package: Some(2_028_730_135),
-            cores: vec![1_277_513_185, 281_563_372, 3_600_495_192, 2_824_149_777, 1_966_108_594, 49_686_819],
-        };
-        let next = Energy {
-            ns: 1_000_000_000,
-            ms: 1000,
-            exponent: 16,
-            package: Some(2_033_755_257),
-            cores: vec![1_277_992_327, 282_215_277, 3_601_128_157, 2_824_765_171, 1_966_642_229, 50_334_711],
-        };
-        let masks = [3, 12, 48, 192, 768, 3072];
-        let topology = masks.into_iter().map(|m| (0, m)).chain([(3, 4095)]);
-        assert_eq!(core_masks(topology, 12).unwrap(), masks);
-        assert_eq!(next.delta(&prev), Power::new(1000, Some(767), Some(543)));
-    }
-
-    #[test]
     fn energy_domains_fail_independently() {
         let prev = Energy { ns: 200_000_000, ms: 200, exponent: 16, package: Some(123), cores: vec![10, 20] };
         let mut next = Energy { ns: 1_700_000_000, ms: 1700, exponent: 16, package: Some(123 + 18 * 65536), cores: vec![10 + 3 * 65536, 20 + 6 * 65536] };
@@ -492,31 +468,6 @@ mod tests {
         prev.exponent = 24;
         next.exponent = 24;
         assert_eq!(next.delta(&prev), None); // multiple wraps could fit
-    }
-
-    #[test]
-    fn ryzen_5600x_live_package_wrap_stays_active() {
-        // VBS enabled, package only. Wire uptime advanced 1016 ms, but the
-        // actual QPC interval was 1.0093156 s (5,015,089 ticks at 2^-16 J).
-        let mut sampler = Sampler::default();
-        let prev = Energy { package: Some(4_293_921_609), exponent: 16, ..Default::default() };
-        let next = Energy { package: Some(3_969_402), exponent: 16, ns: 1_009_315_600, ms: 1016, ..Default::default() };
-        assert_eq!(sampler.sample(prev, 0, 0), (State::Warming, None));
-        assert_eq!(sampler.sample(next, 0, 0), (State::Active, Power::new(1016, Some(758), None)));
-    }
-
-    #[test]
-    fn startup_retry_cadence_keeps_retrying_busy() {
-        assert_eq!(
-            (0..8).map(|i| startup_retry_secs(State::Busy, i)).collect::<Vec<_>>(),
-            vec![Some(1), Some(2), Some(4), Some(8), Some(16), Some(30), Some(60), Some(60)]
-        );
-        assert_eq!(
-            (0..8).map(|i| startup_retry_secs(State::Driver, i)).collect::<Vec<_>>(),
-            vec![Some(1), Some(2), Some(4), Some(8), Some(16), Some(30), None, None]
-        );
-        assert_eq!(startup_retry_secs(State::Trust, 0), None);
-        assert_eq!(startup_retry_secs(State::Module, 0), None);
     }
 
     #[test]

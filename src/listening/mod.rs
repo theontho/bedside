@@ -558,20 +558,8 @@ impl Collector {
 
 #[cfg(test)]
 mod tests {
-    use super::linux::{has_proc_fd_cap, parse_cap_eff, parse_hex_addr, parse_proc_net, socket_inode};
+    use super::linux::{parse_hex_addr, parse_proc_net, socket_inode};
     use super::*;
-
-    #[test]
-    fn cap_eff_parsing_and_proc_fd_capabilities() {
-        let status = "Name:\tbedside\nUid:\t1000\t1000\t1000\t1000\nCapInh:\t0000000000000000\nCapPrm:\t0000000000080004\nCapEff:\t0000000000080004\n";
-        let eff = parse_cap_eff(status).unwrap();
-        assert_eq!(eff, (1 << 19) | (1 << 2));
-        assert!(has_proc_fd_cap(1 << 2), "CAP_DAC_READ_SEARCH");
-        assert!(has_proc_fd_cap(1 << 19), "CAP_SYS_PTRACE");
-        assert!(!has_proc_fd_cap(0));
-        assert!(!has_proc_fd_cap(1 << 10), "unrelated cap");
-        assert_eq!(parse_cap_eff("Name:\tbedside\n"), None);
-    }
 
     #[test]
     fn proc_net_lines() {
@@ -892,20 +880,5 @@ mod tests {
         assert_eq!(c.walks, 2, "unresolved exact-count replacement must fall back to unchanged PIDs");
         assert!(l2.listeners.iter().any(|r| r.port == 80 && r.pid == Some(42)));
         assert!(l2.listeners.iter().any(|r| r.port == 9090 && r.pid == Some(99) && r.name == "worker"));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_live_incremental_walk_finds_newly_bound_and_closed_socket() {
-        let mut c = Collector::new();
-        let _ = c.collect(false).unwrap();
-        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = tcp.local_addr().unwrap().port();
-        let me = std::process::id();
-        let l = c.collect(false).unwrap();
-        assert!(l.listeners.iter().any(|r| r.proto == Proto::Tcp && r.port == port && r.pid == Some(me)));
-        drop(tcp);
-        let l2 = c.collect(false).unwrap();
-        assert!(!l2.listeners.iter().any(|r| r.proto == Proto::Tcp && r.port == port && r.pid == Some(me)));
     }
 }

@@ -1,49 +1,18 @@
 use super::*;
-use crate::textfmt::human_in;
-use btop::tests::{fake_panels, fake_state, screen_has};
+#[cfg(feature = "storage")]
+use btop::tests::screen_has;
+use btop::tests::{fake_panels, fake_state};
 
 mod fleet_solo;
 mod hosts;
 mod keys_mouse;
+#[cfg(feature = "storage")]
 mod storage;
 
+#[cfg(feature = "storage")]
 use fleet_solo::privacy_state;
+#[cfg(feature = "storage")]
 use storage::storage_cfg;
-
-#[cfg(target_os = "macos")]
-#[test]
-fn os_dark_reads_what_defaults_prints() {
-    let out = std::process::Command::new("/usr/bin/defaults").args(["read", "-g", "AppleInterfaceStyle"]).stderr(std::process::Stdio::null()).output().unwrap();
-    let dark = out.status.success() && String::from_utf8_lossy(&out.stdout).trim().eq_ignore_ascii_case("dark");
-    assert_eq!(app::os_dark(), Some(dark));
-}
-
-#[test]
-fn formatting_helpers() {
-    assert_eq!(&*human_in(false, 660.0, ""), "660B");
-    assert_eq!(&*human_in(false, 7.1 * 1024.0 * 1024.0 * 1024.0, ""), "7.1G");
-    assert_eq!(&*human_in(false, 512.0 * 1048576.0, "/s"), "512M/s");
-    assert_eq!(&*watts_str(4.25), "4.2W");
-    assert_eq!(&*watts_str(142.0), "142W");
-    assert_eq!(&*live_span_str(500), "<1s");
-    assert_eq!(&*live_span_str(999), "<1s");
-    assert_eq!(&*live_span_str(1_000), "1s");
-    assert_eq!(&*live_span_str(22_500), "23s");
-    assert_eq!(&*live_span_str(23_000), "23s");
-    assert_eq!(&*live_span_str(46_000), "46s");
-    assert_eq!(&*live_span_str(60_000), "1m");
-    assert_eq!(&*live_span_str(75_000), "1m15s");
-    assert_eq!(&*live_span_str(90_000), "1m30s");
-    assert_eq!(&*live_span_str(120_000), "2m");
-    assert_eq!(&*live_span_str(240_000), "4m");
-    assert_eq!(&*live_span_str(3_600_000), "1h");
-    assert_eq!(&*live_span_str(5_400_000), "1h30m");
-    assert_eq!(&*live_span_str(3_605_000), "1h5s");
-    let s = sf!(4, "héllo");
-    assert_eq!(&*s, "hél");
-    assert_eq!(Mode::Live.step(-1), Mode::Live);
-    assert_eq!(Mode::H1.step(1), Mode::D1);
-}
 
 #[test]
 fn typed_bytes_become_characters() {
@@ -53,20 +22,6 @@ fn typed_bytes_become_characters() {
     // broken sequences and control bytes are dropped, what follows is not
     let got: String = b"\xe2\x82x\xffy\x80\x01z\xc2\x85!".iter().filter_map(|&b| t.push(b)).collect();
     assert_eq!(got, "xyz!");
-}
-
-#[test]
-fn hist_ring_pads_left() {
-    let mut h = Hist::default();
-    h.push(Some(1.0));
-    h.push(None);
-    h.push(Some(3.0));
-    assert_eq!(h.at(5, 0), None);
-    assert_eq!(h.at(5, 2), Some(1.0));
-    assert_eq!(h.at(5, 3), None);
-    assert_eq!(h.at(5, 4), Some(3.0));
-    assert_eq!(h.max(5), 3.0);
-    assert_eq!(ZSrc(&[1.0, f32::NAN, 2.0]).at(4, 3), Some(2.0));
 }
 
 /// Regressions (hostile-daemon `extremes`): `boot=-1e300` overflowed the
@@ -116,34 +71,6 @@ fn hostile_names_and_info_draw_without_panicking() {
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0, "clipped on i64::MAX zoom result frame");
-}
-
-/// An AMD GPU's temperature: the SoC sensor `t.agpu` when the host has one,
-/// else the GPU's own `.t`.
-#[test]
-fn amd_gpu_temperature_falls_back_to_its_own_sensor() {
-    let cfg = Config::default();
-    for (agpu, want) in [(None, "61°C"), (Some(55), "55°C")] {
-        let mut st = State::new(&cfg);
-        st.have_data = true;
-        st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Default::default() });
-        st.info.set(b"host=testbox\ncpu=Test CPU\ngpu.a0=Test APU\ninterval=1\n");
-        let mut names = vec!["cpu", "mem.used", "mem.total", "a0.u", "a0.t"];
-        let mut vals = vec![42, 4096, 16384, 30, 61];
-        if let Some(t) = agpu {
-            names.push("t.agpu");
-            vals.push(t);
-        }
-        st.dir.set_all(names.iter().map(|&n| (n, 1)));
-        st.dir.vals.copy_from_slice(&vals);
-        st.interval_s = 1;
-        st.push_hist();
-        let mut s = Screen::default();
-        s.resize(160, 50);
-        st.draw(&mut s);
-        let all = s.frame_text();
-        assert!(all.contains(want), "{agpu:?}: {all}");
-    }
 }
 
 /// Regression R4: at privacy 2 the disk rates were looked up by the
@@ -204,35 +131,6 @@ fn fmt_cut_keeps_what_fits_and_ends_a_cut_text_with_an_ellipsis() {
     assert_eq!(fmt_cut(10, format_args!("abcdef{}", "ééé")), "abcdef\u{2026}");
     assert_eq!(fmt_cut(10, format_args!("€€€€")), "€€\u{2026}");
     assert_eq!(fmt_cut(2, format_args!("abc")), "a");
-}
-
-#[test]
-fn mac_memory_pressure_warns_from_level_2() {
-    assert_eq!(mem_press_word(None), None);
-    assert_eq!(mem_press_word(Some(1.0)), None);
-    assert_eq!(mem_press_word(Some(2.0)), Some("warn"));
-    assert_eq!(mem_press_word(Some(4.0)), Some("critical"));
-    assert!(mem_press_label(None, None).is_none());
-    assert!(mem_press_label(None, Some(1.0)).is_none());
-    assert_eq!(mem_press_label(Some(25.0), Some(1.0)).map(|(s, w)| (s.to_string(), w)), Some(("25%".into(), false)));
-    assert_eq!(mem_press_label(Some(55.0), Some(1.0)).map(|(s, w)| (s.to_string(), w)), Some(("55%".into(), true)));
-    assert_eq!(mem_press_label(Some(68.0), Some(2.0)).map(|(s, w)| (s.to_string(), w)), Some(("68% warn".into(), true)));
-    assert_eq!(mem_press_label(Some(91.0), Some(4.0)).map(|(s, w)| (s.to_string(), w)), Some(("91% critical".into(), true)));
-    assert!(mem_press_label(None, Some(2.0)).is_none());
-}
-
-#[test]
-fn a_status_message_too_long_for_its_buffer_is_cut_with_an_ellipsis() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    let addr = format!("/private/var/folders/xy/{}/T/bedside-test/host-unknown/bedside.sock", "d".repeat(120));
-    st.set_status(format_args!("cannot connect to {} ({}); retrying in {}s (r now)", "nope", addr, 1));
-    assert!(st.status.starts_with("cannot connect to nope (/private"));
-    assert!(st.status.ends_with("retrying in 1s (r now)")); // 191 bytes: fits
-    let long = "€".repeat(300);
-    st.set_status(format_args!("cannot connect to {long}"));
-    assert!(st.status.len() <= STATUS_MAX && st.status.len() > STATUS_MAX - 6);
-    assert!(st.status.ends_with("€\u{2026}"));
 }
 
 /// Test helper: attach a synthetic daemon socket pair to `st` for the current

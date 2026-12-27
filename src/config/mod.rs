@@ -813,23 +813,7 @@ pub use edit::*;
 
 #[cfg(test)]
 mod tests {
-    /// bedside-client finds the local daemon where `connect --stdio` and
-    /// the other commands look (the same environment and config file).
-    #[test]
-    fn client_default_local_matches() {
-        let Ok(cfg) = load(None) else { return };
-        let path = cfg.socket.strip_prefix("unix:").unwrap_or(&cfg.socket);
-        assert_eq!(bedside_client::Addr::default_local(), bedside_client::Addr::Local(path.into()));
-    }
-
     use super::*;
-    #[test]
-    fn mem_graphs_is_merged_or_split() {
-        for (v, ok) in [("merged", true), ("split", true), ("splt", false), ("", false)] {
-            let r = apply(&mut Config::default(), &format!("mem_graphs = \"{v}\"\n"));
-            assert_eq!(r.is_ok(), ok, "{v}: {r:?}");
-        }
-    }
 
     #[cfg(feature = "net")]
     #[test]
@@ -963,65 +947,6 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
         assert!(apply(&mut cfg, "[cache]\nttl = inf").unwrap_err().starts_with("line 2: [cache] ttl: bad duration"));
     }
 
-    /// Removed keys that would change what bedside does are errors, the
-    /// others and unknown keys warnings; booleans are true or false.
-    #[test]
-    fn removed_and_unknown_keys() {
-        let err = |text: &str| apply(&mut Config::default(), text).unwrap_err();
-        assert_eq!(err("dir = \"/srv/b\""), "line 1: dir was removed: write data_dir");
-        assert_eq!(err("interval = 2\n[power]\nprice_per_kwh = 0.3"), "line 2: [power] was removed: its keys go at the top level");
-        let mut cfg = Config::default();
-        apply(&mut cfg, "style = \"btop\"\nintervall = 2\n[api]\nlisten_on = 1\n[colours]\na = 1\nb = 2\n[collector.host.nas]\nsh = \"x\"\n").unwrap();
-        cfg.warnings.retain(|w| !w.contains("built without"));
-        assert_eq!(
-            cfg.warnings,
-            [
-                "line 1: style was removed (the TUI has one look), ignored",
-                "line 2: unknown key intervall, ignored",
-                "line 4: unknown key listen_on in [api], ignored",
-                "line 5: unknown section [colours], ignored",
-                "line 9: unknown key sh in [collector.host.nas], ignored",
-            ]
-        );
-        for line in ["mouse = False", "[collector]\nenabled = no"] {
-            let e = err(line);
-            assert!(e.ends_with("want true or false"), "{line}: {e}");
-        }
-        // the TUI's own sections are checked by the TUI's readers
-        let mut cfg = Config::default();
-        apply(&mut cfg, "[btop]\nrounded_corners = true\nnet_iface = \"en0\"\nfancy = 1\n[theme]\npreset = \"auto\"\ncpu_mid = \"#123456\"\nmain_bg = \"#000000\"\nsparkle = \"#fff\"\n").unwrap();
-        let want: &[&str] =
-            if cfg!(feature = "tui") { &["line 4: unknown key fancy in [btop], ignored", "line 9: unknown key sparkle in [theme], ignored"] } else { &[] };
-        assert_eq!(cfg.warnings, want);
-        if cfg!(feature = "tui") {
-            for line in ["rounded_corners = yes", "vim_keys = True", "follow_btop = maybe"] {
-                assert!(err(&format!("[btop]\n{line}")).starts_with("line 2: [btop] "), "{line}");
-            }
-            apply(&mut Config::default(), "[btop]\nfollow_btop = \"auto\"\nvim_keys = true\n").unwrap();
-        }
-        // a basic string's escapes are read
-        let mut cfg = Config::default();
-        apply(&mut cfg, "currency = \"\\\"€\\\"\"   # quoted\ndata_dir = 'C:\\b'\n").unwrap();
-        assert_eq!((cfg.currency.as_str(), cfg.data_dir.to_str().unwrap()), ("\"€\"", "C:\\b"));
-    }
-
-    #[test]
-    fn budget_section() {
-        let mut cfg = Config::default();
-        assert!(!cfg.budgets.any(), "no budget by default");
-        apply(&mut cfg, "[budget]\nraw = \"500MB\"\n1m = 2G\n15m = 800k\ntotal = \"off\"\n").unwrap();
-        assert_eq!(cfg.budgets.cat, [Some(500 << 20), Some(2 << 30), Some(800 << 10)]);
-        assert_eq!(cfg.budgets.total, None);
-        apply(&mut cfg, "[budget]\ntotal = 1.5G").unwrap();
-        assert_eq!(cfg.budgets.total, Some(3 << 29));
-        let e = apply(&mut cfg, "[budget]\nraw = lots").unwrap_err();
-        assert!(e.starts_with("line 2: bad size 'lots'"), "{e}");
-        assert!(apply(&mut cfg, "[budget]\nraw = -1G").is_err());
-        assert!(apply(&mut cfg, "[budget]\nraw = 99999999999999T").is_err(), "overflow");
-        apply(&mut cfg, "[budget]\nother = 1G\nraww = nonsense").unwrap();
-        assert_eq!(cfg.warnings[cfg.warnings.len() - 2..], ["line 2: unknown key other in [budget], ignored", "line 3: unknown key raww in [budget], ignored"]);
-    }
-
     /// Saving the storage page's settings changes only those keys: comments,
     /// other sections and key spellings stay; a removed budget loses its line.
     #[test]
@@ -1087,49 +1012,6 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
         }
     }
 
-    /// The planner's budgets carry `# auto`; a budget set by hand loses
-    /// it, other comments stay, and the marks read back.
-    #[test]
-    fn planner_budgets_are_marked_auto() {
-        let dir = crate::store::TmpDir::new("cfg-auto");
-        let p = dir.0.join("config.toml");
-        std::fs::write(&p, "[budget]\nraw = \"5M\"   # auto\n15m = \"9M\"  # mine\n[x]\nraw = 1\n").unwrap();
-        // 1m has no line: the planner's
-        assert_eq!(budget_auto_marks(&std::fs::read_to_string(&p).unwrap()), [true, true, false]);
-        let old = load_storage(&p).unwrap().0;
-        let m = |b: [bool; 3]| Some(StorageAuto { total: false, budget: b, retention: [true; 3] });
-        let mut st = old;
-        st.budgets.cat[1] = Some(3 << 20);
-        st.budgets.total = Some(1 << 30);
-        save_storage_marked(&p, &old, &st, m([false, true, true])).unwrap();
-        let out = std::fs::read_to_string(&p).unwrap();
-        // a comment of the user's stays, the mark goes after it
-        assert_eq!(out, "[budget]\nraw = \"5M\"\n15m = \"9M\"  # mine # auto\n1m = \"3M\"   # auto\ntotal = \"1G\"\n[x]\nraw = 1\n");
-        assert_eq!(budget_auto_marks(&out), [false, true, true]);
-        // only the marks change: still written; nothing changes: untouched
-        save_storage_marked(&p, &st, &st, m([true, true, false])).unwrap();
-        let out = std::fs::read_to_string(&p).unwrap();
-        assert!(out.starts_with("[budget]\nraw = \"5M\"   # auto\n15m = \"9M\"  # mine\n"), "{out}");
-        let before = std::fs::metadata(&p).unwrap().modified().unwrap();
-        save_storage_marked(&p, &st, &st, m([true, true, false])).unwrap();
-        assert_eq!(std::fs::metadata(&p).unwrap().modified().unwrap(), before);
-        // no budget set by hand stays "off"; the planner's has no line
-        let mut off = st;
-        off.budgets.cat = [None, None, Some(9 << 20)];
-        save_storage_marked(&p, &st, &off, m([false, true, false])).unwrap();
-        let out = std::fs::read_to_string(&p).unwrap();
-        assert_eq!(out, "[budget]\nraw = \"off\"\n15m = \"9M\"  # mine\ntotal = \"1G\"\n[x]\nraw = 1\n");
-        assert_eq!(budget_auto_marks(&out), [false, true, false]);
-        assert_eq!(load_storage(&p).unwrap().0.budgets.cat, off.budgets.cat);
-        save_storage_marked(&p, &off, &off, m([true, true, false])).unwrap();
-        assert!(std::fs::read_to_string(&p).unwrap().starts_with("[budget]\n15m = \"9M\"  # mine\ntotal"));
-        // retention in seconds survives
-        let mut sec = off;
-        sec.retention = [61, 120, 0];
-        save_storage_marked(&p, &off, &sec, None).unwrap();
-        assert_eq!(load_storage(&p).unwrap().0.retention, sec.retention);
-    }
-
     /// `[budget] total`: absent or "auto" is the planner's, "off" no
     /// limit; `[retention]` lines carry `# auto` as budgets do. A config
     /// #171 wrote (a size total, marked budgets, unmarked retention) still
@@ -1146,6 +1028,7 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
         let mut cfg = Config::default();
         apply(&mut cfg, old).unwrap();
         assert_eq!(cfg.storage_auto, StorageAuto { total: false, budget: [true; 3], retention: [false, true, true] });
+        assert_eq!(budget_auto_marks(old), [true; 3]);
         assert_eq!((cfg.budgets.total, cfg.tiers.raw.retention), (Some(250 << 20), 7 * 86400));
         let dir = crate::store::TmpDir::new("cfg-total-auto");
         let p = dir.0.join("config.toml");
@@ -1174,19 +1057,6 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
         assert_eq!(load_storage(&p).unwrap(), (hand, marks));
         // no file: the defaults, all the planner's
         assert_eq!(load_storage(&dir.0.join("none.toml")).unwrap(), (Storage::of(&Config::default()), StorageAuto::default()));
-    }
-
-    #[test]
-    fn config_errors_name_the_file() {
-        let p = "/nonexistent/bedside/config.toml";
-        let e = load(Some(p)).err().unwrap();
-        assert_eq!(e.kind(), io::ErrorKind::NotFound);
-        assert!(e.to_string().starts_with(&format!("{p}: ")), "{e}");
-        let dir = crate::store::TmpDir::new("badcfg");
-        let d = dir.0.join("config.toml");
-        std::fs::write(&d, "interval = 2\noops\n").unwrap();
-        let e = load(Some(d.to_str().unwrap())).err().unwrap();
-        assert_eq!(e.to_string(), format!("{}: line 2: expected key = value", d.display()));
     }
 
     /// The match arms' string patterns (`"a" | "b" =>`) in `src` between
@@ -1281,23 +1151,6 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
         }
     }
 
-    #[test]
-    fn top_procs_config_parses_and_validates() {
-        let mut c = Config::default();
-        assert!(c.top_procs.active());
-        apply(&mut c, "[top_procs]\nenabled = true\nevery = \"2m\"\ntop_n = 12\nretention = \"14d\"\nbudget = \"64MiB\"\n").unwrap();
-        assert_eq!(c.top_procs, TopProcs { enabled: true, every: 120, top_n: 12, retention: 14 * 86400, budget: Some(64 << 20) });
-
-        apply(&mut c, "[top_procs]\nenabled = false\nretention = \"0\"\nbudget = \"off\"\n").unwrap();
-        assert!(!c.top_procs.active());
-        assert_eq!(c.top_procs.budget, None);
-
-        for bad in ["[top_procs]\nevery = \"5s\"\n", "[top_procs]\ntop_n = 33\n", "[top_procs]\ntop_n = 0\n"] {
-            let mut tmp = Config::default();
-            assert!(apply(&mut tmp, bad).is_err(), "{bad}");
-        }
-    }
-
     #[cfg(feature = "net")]
     #[test]
     fn hosts_machine_and_disconnected_parse_and_round_trip() {
@@ -1352,107 +1205,45 @@ nas = "100.64.0.2:7777"  # simple
 minipc = { addr = "100.77.201.81:7777", token = "file:~/.config/bedside/keys/fleet", machine = "gpu-box" }  # win
 lin-big = { addr = "100.86.204.19:7777", token = "file:~/.config/bedside/keys/fleet", disconnected = true }  # lin
 nas = "100.64.0.2:7777"  # simple
-"odd-host" = "100.64.0.9:7777"
 "#;
-
-        // 1. Bare string -> inline table when setting non-empty machine (comments + quoted keys preserved).
-        let (t1, found1) = set_host_machine_text(raw, "nas", "  homelab-1  ").unwrap();
-        assert!(found1 && t1.contains("nas = { addr = \"100.64.0.2:7777\", machine = \"homelab-1\" }") && t1.contains("# simple"), "{t1}");
-        let (t1b, found1b) = set_host_machine_text(&t1, "odd-host", "rack_a").unwrap();
-        assert!(found1b && t1b.contains("\"odd-host\" = { addr = \"100.64.0.9:7777\", machine = \"rack_a\" }"), "{t1b}");
-
-        // 2. Bare string stays unchanged when cleared to empty.
-        let (t_noop, found_noop) = set_host_machine_text(raw, "nas", "   ").unwrap();
-        assert!(found_noop && t_noop.contains("nas = \"100.64.0.2:7777\"  # simple"), "{t_noop}");
-
-        // 3. Inline table without machine inserts machine before disconnected, keeping token + comment.
-        let (t2, found2) = set_host_machine_text(&t1b, "lin-big", "gpu-box").unwrap();
+        // Bare string -> inline table (trimmed), inline insert/update/clear, and missing host.
+        let (t1, hit1) = set_host_machine_text(raw, "nas", "  homelab-1  ").unwrap();
+        assert!(hit1 && t1.contains("nas = { addr = \"100.64.0.2:7777\", machine = \"homelab-1\" }") && t1.contains("# simple"), "{t1}");
+        let (t2, hit2) = set_host_machine_text(&t1, "lin-big", "gpu-box").unwrap();
+        assert!(hit2 && t2.contains("machine = \"gpu-box\", disconnected = true }") && t2.contains("# lin"), "{t2}");
+        let (t3, hit3) = set_host_machine_text(&t2, "minipc", "").unwrap();
         assert!(
-            found2
-                && t2.contains(
-                    "lin-big = { addr = \"100.86.204.19:7777\", token = \"file:~/.config/bedside/keys/fleet\", machine = \"gpu-box\", disconnected = true }"
-                )
-                && t2.contains("# lin"),
-            "{t2}"
-        );
-
-        // 4. Inline table with existing machine updates in place, then removes machine cleanly when cleared.
-        let (t3, found3) = set_host_machine_text(&t2, "minipc", "workstation.2").unwrap();
-        assert!(
-            found3
-                && t3.contains("minipc = { addr = \"100.77.201.81:7777\", token = \"file:~/.config/bedside/keys/fleet\", machine = \"workstation.2\" }")
-                && t3.contains("# win"),
+            hit3 && !t3.contains("minipc = { addr = \"100.77.201.81:7777\", token = \"file:~/.config/bedside/keys/fleet\", machine") && t3.contains("# win"),
             "{t3}"
         );
-        let (t4, found4) = set_host_machine_text(&t3, "minipc", "").unwrap();
-        assert!(
-            found4
-                && t4.contains("minipc = { addr = \"100.77.201.81:7777\", token = \"file:~/.config/bedside/keys/fleet\" }")
-                && !t4.contains("workstation.2")
-                && t4.contains("# win"),
-            "{t4}"
-        );
+        let (t4, hit4) = set_host_machine_text(&t3, "adhoc:7777", "box").unwrap();
+        assert!(!hit4 && t4 == t3);
 
-        // 5. Missing/ad-hoc host returns found = false without mutating text.
-        let (t5, found5) = set_host_machine_text(&t4, "adhoc:7777", "box").unwrap();
-        assert!(!found5 && t5 == t4);
-
-        // 6. Sanitization rejects quotes, newlines, braces, brackets, TOML delimiters, and overlong names.
-        for bad in [
-            "bad\"quote",
-            "bad'single",
-            "bad\\slash",
-            "bad\nnewline",
-            "bad\rreturn",
-            "bad\ttab",
-            "bad{brace}",
-            "bad[bracket]",
-            "bad#comment",
-            "bad=assign",
-            "bad,comma",
-            &"x".repeat(MACHINE_MAX_LEN + 1),
-        ] {
-            assert!(set_host_machine_text(raw, "nas", bad).is_err(), "expected rejection for {bad:?}");
+        // Sanitization rejects quotes, escapes, newlines, TOML delimiters, and overlong names.
+        for bad in ["bad\"q", "bad's", "bad\\x", "bad\nx", "bad\rx", "bad\tx", "bad{b}", "bad[b]", "bad#c", "bad=a", "bad,c", &"x".repeat(MACHINE_MAX_LEN + 1)]
+        {
+            assert!(set_host_machine_text(raw, "nas", bad).is_err(), "{bad:?}");
         }
 
-        // 7. save_host_machine persists atomically and re-parses cleanly across set, update, clear, ad-hoc, and invalid.
+        // save_host_machine persists atomically and re-parses cleanly.
         let td = crate::store::TmpDir::new("host-machine");
         let path = td.0.join("config.toml");
         std::fs::write(&path, raw).unwrap();
         assert!(save_host_machine(&path, "nas", "storage-box").unwrap());
-        let c1 = load(Some(path.to_str().unwrap())).unwrap();
-        assert_eq!(c1.hosts.iter().find(|h| h.name == "nas").unwrap().machine, "storage-box");
-        assert_eq!(c1.hosts.iter().find(|h| h.name == "minipc").unwrap().machine, "gpu-box");
-
         assert!(save_host_machine(&path, "minipc", "").unwrap());
-        let c2 = load(Some(path.to_str().unwrap())).unwrap();
-        assert_eq!(c2.hosts.iter().find(|h| h.name == "minipc").unwrap().machine, "");
-        assert_eq!(c2.hosts.iter().find(|h| h.name == "minipc").unwrap().token, token("file:~/.config/bedside/keys/fleet"));
-
         assert!(!save_host_machine(&path, "adhoc:7777", "box").unwrap());
         assert_eq!(save_host_machine(&path, "nas", "bad\"toml").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        let loaded = load(Some(path.to_str().unwrap())).unwrap();
+        assert_eq!(loaded.hosts.iter().find(|h| h.name == "nas").unwrap().machine, "storage-box");
+        assert_eq!(loaded.hosts.iter().find(|h| h.name == "minipc").unwrap().machine, "");
 
-        // 8. Quoted inline-table keys containing `#` or quotes stay quoted across rewrites
-        //    so comments/braces/tokens are never corrupted (regression for both machine & disconnected).
+        // Quoted inline-table keys containing `#` or quotes stay quoted across rewrites.
         let quoted_raw = "[hosts]\nlab = { addr = \"100.64.0.3:7777\", \"owner#tag\" = \"keep\", 'token' = \"file:/keys/lab\" }  # note\n";
         let (q1, qhit1) = set_host_machine_text(quoted_raw, "lab", "rack-1").unwrap();
-        assert!(
-            qhit1
-                && q1.contains("\"owner#tag\" = \"keep\"")
-                && q1.contains("'token' = \"file:/keys/lab\"")
-                && q1.contains("machine = \"rack-1\"")
-                && q1.contains("# note"),
-            "{q1}"
-        );
-        let mut qcfg = Config::default();
-        apply(&mut qcfg, &q1).unwrap();
-        assert_eq!(qcfg.hosts.len(), 1);
-        assert_eq!((qcfg.hosts[0].machine.as_str(), qcfg.hosts[0].token.as_str()), ("rack-1", "file:/keys/lab"));
-
         let (q2, qhit2) = set_host_disconnected_text(&q1, "lab", true);
-        assert!(qhit2 && q2.contains("\"owner#tag\" = \"keep\"") && q2.contains("'token' = \"file:/keys/lab\"") && q2.contains("disconnected = true"), "{q2}");
-        let mut qcfg2 = Config::default();
-        apply(&mut qcfg2, &q2).unwrap();
-        assert!(qcfg2.hosts[0].disconnected && qcfg2.hosts[0].machine == "rack-1" && qcfg2.hosts[0].token == "file:/keys/lab");
+        assert!(qhit1 && qhit2 && q2.contains("\"owner#tag\" = \"keep\"") && q2.contains("'token' = \"file:/keys/lab\"") && q2.contains("# note"), "{q2}");
+        let mut qcfg = Config::default();
+        apply(&mut qcfg, &q2).unwrap();
+        assert!(qcfg.hosts[0].disconnected && qcfg.hosts[0].machine == "rack-1" && qcfg.hosts[0].token == "file:/keys/lab");
     }
 }

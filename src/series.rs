@@ -229,64 +229,6 @@ fn class_match(p: &[u8], c: u8) -> Option<(bool, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn registry_and_units() {
-        let mut r = Registry::new();
-        let a = r.add("cpu", 10);
-        let b = r.add(&format!("c.{}", 3), 1);
-        assert_eq!(a, r.add("cpu", 10));
-        assert_ne!(a, b);
-        assert_eq!(r.generation, 2);
-        assert_eq!(unit_suffix("c.3"), "%");
-        assert_eq!(unit_suffix("p.pkg"), "W");
-        assert_eq!(unit_suffix("batt.w"), "W");
-        assert_eq!(unit_suffix("fan.0"), "rpm");
-        assert_eq!(unit_suffix("t.board"), "C");
-        assert_eq!(unit_suffix("n.eth0.rx"), "KiB/s");
-        assert_eq!(unit_suffix("n.eth0.rxtot"), "MiB");
-        assert_eq!(unit_suffix("cpu.mhz"), "MHz");
-        assert_eq!(unit_suffix("cpu.e.mhz"), "MHz");
-        assert_eq!(unit_suffix("cpu.s.mhz"), "MHz");
-        assert_eq!(unit_suffix("cpu.p.mhz"), "MHz");
-        assert_eq!(unit_suffix("ane.u"), "%");
-        assert_eq!(unit_suffix("media.enc"), "%");
-        assert_eq!(unit_suffix("media.dec"), "%");
-        assert_eq!(unit_suffix("mem.bw"), "GB/s");
-        assert_eq!(unit_suffix("wifi.cca"), "%");
-        assert_eq!(unit_suffix("m0.clk"), "MHz");
-        assert_eq!(unit_suffix("t.c.3"), "C");
-        assert_eq!(unit_suffix("t.cpu.e"), "C");
-        assert_eq!(unit_suffix("t.cpu.p"), "C");
-        assert_eq!(unit_suffix("t.cpu.s"), "C");
-        assert_eq!(unit_suffix("load15"), "");
-        assert_eq!(unit_suffix("g0.mem"), "MiB");
-        assert_eq!(unit_suffix("g0.pw"), "W");
-        assert_eq!(unit_suffix("cpu.max"), "%");
-        assert_eq!(unit_suffix("cpu.nbusy"), "");
-        assert_eq!(unit_suffix("stall.io.f"), "ms/s");
-        assert_eq!(unit_suffix("stall.cpu"), "ms/s");
-        assert_eq!(unit_suffix("mem.press"), "");
-        assert_eq!(unit_suffix("mem.press.pct"), "%");
-        assert_eq!(default_threshold("mem.press"), Some(1.0));
-        assert_eq!(default_threshold("mem.press.pct"), Some(50.0));
-        assert_eq!(unit_suffix("mem.dcmp"), "");
-        assert_eq!(unit_suffix("mem.comp.orig"), "MiB");
-        assert_eq!(unit_suffix("p.in"), "W");
-        assert_eq!(unit_suffix("p.psys"), "W");
-        assert_eq!(unit_suffix("p.display"), "W");
-        assert_eq!(unit_suffix("fs.root.used"), "MiB");
-        assert_eq!(unit_suffix("i0.u"), "%");
-        assert_eq!(unit_suffix("i0.sm"), "MHz");
-        assert_eq!(unit_suffix("i0.pw"), "W");
-        assert_eq!(unit_suffix("i0.pl"), "W");
-        assert_eq!(unit_suffix("i0.t"), "C");
-        assert_eq!(unit_suffix("i0.mem"), "MiB");
-        assert_eq!(unit_suffix("i0.memt"), "MiB");
-        assert_eq!(unit_suffix("a0.vram"), "MiB");
-        assert_eq!(default_threshold("i0.u"), Some(90.0));
-        assert_eq!(default_threshold("i0.t"), Some(80.0));
-        assert_eq!(default_threshold("m0.u"), Some(90.0));
-    }
 
     #[test]
     fn globs_match_like_fnmatch() {

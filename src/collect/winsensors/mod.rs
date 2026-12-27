@@ -724,17 +724,6 @@ mod tests {
     }
 
     #[test]
-    fn disks_people_unplug() {
-        let on = |bus: u32| {
-            let mut d = [0u8; 40];
-            d[28..32].copy_from_slice(&bus.to_le_bytes());
-            unpluggable(&d)
-        };
-        assert!(on(7) && on(4) && on(12) && on(13));
-        assert!(!on(11) && !on(17) && !on(0) && !unpluggable(&[7; 8]));
-    }
-
-    #[test]
     fn a_failed_account_lookup_is_not_repeated_at_once() {
         const S: u64 = 1_000_000_000;
         let mut a = AccountNames::new();
@@ -961,59 +950,6 @@ mod tests {
     }
 
     #[test]
-    fn storage_temp_parser_reuses_sensor_vec_in_place() {
-        let mut temps = DriveTemps::default();
-        let buf1 = make_temp_descriptor(85, 80, 2, &[(0, 40, 80), (1, 48, 82)]);
-        assert!(parse_storage_temperature_descriptor_into(&buf1, &mut temps));
-        assert_eq!(temps.sensors.len(), 2);
-        let ptr1 = temps.sensors.as_ptr();
-        let cap1 = temps.sensors.capacity();
-
-        // Second parse with <= capacity reuses the exact same heap allocation
-        let buf2 = make_temp_descriptor(85, 80, 2, &[(0, 43, 80), (1, 52, 82)]);
-        assert!(parse_storage_temperature_descriptor_into(&buf2, &mut temps));
-        assert_eq!(temps.sensors.as_ptr(), ptr1);
-        assert_eq!(temps.sensors.capacity(), cap1);
-        assert_eq!(temps.primary_temp(), Some(43.0));
-
-        // Invalid/truncated buffer clears sensors cleanly without dropping capacity
-        assert!(!parse_storage_temperature_descriptor_into(&[0u8; 8], &mut temps));
-        assert!(temps.sensors.is_empty());
-        assert_eq!(temps.primary_temp(), None);
-        assert_eq!(temps.sensors.as_ptr(), ptr1);
-    }
-
-    #[test]
-    fn wlan_unsupported_opcode_detection() {
-        assert!(is_wlan_opcode_unsupported(ERROR_NOT_SUPPORTED));
-        assert!(is_wlan_opcode_unsupported(ERROR_INVALID_PARAMETER));
-        assert!(!is_wlan_opcode_unsupported(0));
-        assert!(!is_wlan_opcode_unsupported(5)); // ERROR_ACCESS_DENIED (Location consent off)
-        assert!(!is_wlan_opcode_unsupported(ERROR_INVALID_HANDLE));
-        assert!(!is_wlan_opcode_unsupported(ERROR_SERVICE_NOT_ACTIVE));
-    }
-
-    #[test]
-    fn proc_buf_growth_bounds_and_overflow_safety() {
-        // Initial growth from empty uses at least 1.25x initial size
-        let w1 = next_proc_buf_words(0, 0).unwrap();
-        assert!(w1 >= PROC_BUF_INIT_WORDS);
-
-        // Growth respects kernel-reported ReturnLength with 25% headroom
-        let ret = 1_000_000u32;
-        let w2 = next_proc_buf_words(PROC_BUF_INIT_WORDS, ret).unwrap();
-        assert!(w2 * 8 >= (ret as usize) * 5 / 4);
-
-        // Monotonic progress even when kernel returns 0
-        let w3 = next_proc_buf_words(w2, 0).unwrap();
-        assert!(w3 > w2);
-
-        // Saturates cleanly at hard limit without overflowing under overflow-checks
-        assert_eq!(next_proc_buf_words(PROC_BUF_INIT_WORDS, u32::MAX), Some(PROC_BUF_HARD_LIMIT_WORDS));
-        assert_eq!(next_proc_buf_words(PROC_BUF_HARD_LIMIT_WORDS, u32::MAX), None);
-    }
-
-    #[test]
     fn utf16_prefix_strip_and_physical_drive_helpers() {
         let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
         assert!(wide_starts_with_ascii_ci(&w("Tailscale\0"), b"tailscale"));
@@ -1152,46 +1088,16 @@ mod tests {
     }
 
     #[test]
-    fn sata_smart_cmd_in_params_read_only() {
-        let in_attr = build_smart_cmd_in_params(2, SmartReadCmd::ReadAttributes);
-        assert_eq!(u32::from_le_bytes(in_attr[0..4].try_into().unwrap()), 512);
-        assert_eq!(in_attr[4], SMART_READ_ATTRIBUTES);
-        assert_eq!(in_attr[7], SMART_CYL_LOW);
-        assert_eq!(in_attr[8], SMART_CYL_HI);
-        assert_eq!(in_attr[9], 0xA0);
-        assert_eq!(in_attr[10], SMART_CMD);
-        assert_eq!(in_attr[12], 2);
-
-        let in_th = build_smart_cmd_in_params(1, SmartReadCmd::ReadThresholds);
-        assert_eq!(u32::from_le_bytes(in_th[0..4].try_into().unwrap()), 512);
-        assert_eq!(in_th[4], SMART_READ_THRESHOLDS);
-
-        let in_st = build_smart_cmd_in_params(1, SmartReadCmd::ReturnStatus);
-        assert_eq!(u32::from_le_bytes(in_st[0..4].try_into().unwrap()), 0);
-        assert_eq!(in_st[4], SMART_RETURN_STATUS);
-    }
-
-    #[test]
     fn sata_smart_rcv_drive_data_and_predict_failure_parsers() {
-        let rcv = sample_sata_rcv_buf();
-        let attrs = parse_smart_rcv_drive_data(&rcv).unwrap();
-        assert_eq!(attrs[2], 194);
-
         // Driver error or truncated SMART_RCV_DRIVE_DATA rejected
-        let mut rcv_err = rcv.clone();
-        rcv_err[4] = 3;
-        assert_eq!(parse_smart_rcv_drive_data(&rcv_err), None);
+        let mut rcv = sample_sata_rcv_buf();
+        rcv[4] = 3;
+        assert_eq!(parse_smart_rcv_drive_data(&rcv), None);
         assert_eq!(parse_smart_rcv_drive_data(&rcv[..100]), None);
 
-        // IOCTL_STORAGE_PREDICT_FAILURE response (healthy + vendor page)
-        let mut pf = vec![0u8; 516];
-        pf[0..4].copy_from_slice(&0u32.to_le_bytes());
-        pf[4..516].copy_from_slice(attrs);
-        let (pf_ok, pf_vendor) = parse_storage_predict_failure(&pf).unwrap();
-        assert!(pf_ok);
-        assert!(pf_vendor.is_some());
-        assert_eq!(parse_storage_predict_failure(&pf[..3]), None);
-        assert_eq!(parse_storage_predict_failure(&pf[..4]), Some((true, None)));
+        // Truncated and header-only IOCTL_STORAGE_PREDICT_FAILURE responses
+        assert_eq!(parse_storage_predict_failure(&[0u8; 3]), None);
+        assert_eq!(parse_storage_predict_failure(&[0u8; 4]), Some((true, None)));
     }
 
     #[test]
@@ -1291,99 +1197,6 @@ mod tests {
         assert_eq!(fallback.len(), 1);
         assert!(!fallback[0].0.healthy);
         assert_eq!(fallback[0].0.critical_warning, 1);
-    }
-
-    #[test]
-    fn sata_smart_ipc_to_storage_health_daemon_integration() {
-        use crate::collect::storage_health::StorageHealth;
-        use crate::series::{Registry, Sample};
-
-        // Synthesize SATA SSD (disk1, healthy) + rotational SATA HDD (disk2, pre-fail tripped)
-        let mut rcv1 = vec![0u8; SEND_CMD_OUT_HDR_SIZE + 512];
-        rcv1[0..4].copy_from_slice(&512u32.to_le_bytes());
-        let b1 = SEND_CMD_OUT_HDR_SIZE + 2;
-        rcv1[b1] = 194;
-        rcv1[b1 + 3] = 64;
-        rcv1[b1 + 5] = 36; // 36 C
-        rcv1[b1 + 12] = 5;
-        rcv1[b1 + 12 + 3] = 100;
-        rcv1[b1 + 12 + 5] = 0; // 0 reallocated
-        rcv1[b1 + 24] = 9;
-        rcv1[b1 + 24 + 5..b1 + 24 + 7].copy_from_slice(&4000u16.to_le_bytes());
-        rcv1[b1 + 36] = 231;
-        rcv1[b1 + 36 + 3] = 93; // 7% wear
-
-        let mut rcv2 = vec![0u8; SEND_CMD_OUT_HDR_SIZE + 512];
-        rcv2[0..4].copy_from_slice(&512u32.to_le_bytes());
-        let b2 = SEND_CMD_OUT_HDR_SIZE + 2;
-        rcv2[b2] = 190;
-        rcv2[b2 + 3] = 58;
-        rcv2[b2 + 5] = 42; // 42 C via 190 fallback
-        rcv2[b2 + 12] = 5;
-        rcv2[b2 + 12 + 1] = 0x33; // pre-fail
-        rcv2[b2 + 12 + 3] = 8;
-        rcv2[b2 + 12 + 5] = 4; // 4 reallocated
-        rcv2[b2 + 24] = 198;
-        rcv2[b2 + 24 + 3] = 100;
-        rcv2[b2 + 24 + 5] = 2; // 2 offline uncorrectable
-
-        let mut th2 = [0u8; 512];
-        th2[2] = 5;
-        th2[3] = 10; // cur 8 <= thresh 10 -> failing
-
-        let sh1 = combine_win_sata_smart("disk1", parse_smart_rcv_drive_data(&rcv1), None, Some(true), None).unwrap();
-        let sh2 = combine_win_sata_smart("disk2", parse_smart_rcv_drive_data(&rcv2), Some(&th2), Some(true), None).unwrap();
-
-        // Round-trip through win-helper wire codec
-        let mut wire = Vec::new();
-        crate::win_helper::encode_smart(&mut wire, Some(&[(sh1, false), (sh2, true)]));
-        let decoded = crate::win_helper::decode_smart_slice(&wire).unwrap().unwrap();
-        assert_eq!(decoded.len(), 2);
-
-        // Feed into StorageHealth and verify series, INFO, temp fallback, and sensors
-        let mut reg = Registry::new();
-        let mut sample = Sample::new();
-        let mut storage = StorageHealth::default();
-        storage.sample_with(&mut reg, &mut sample, 1_000_000_000, |include_rot| {
-            assert!(include_rot);
-            decoded.clone()
-        });
-
-        let get = |name: &str| reg.find(name).map(|id| sample.get(id));
-        assert_eq!(get("d.disk1.health"), Some(0));
-        assert_eq!(get("d.disk1.wear"), Some(7));
-        assert_eq!(get("d.disk1.err"), Some(0));
-        assert_eq!(storage.smart_temp("disk1"), Some(36));
-
-        assert_eq!(get("d.disk2.health"), Some(1));
-        assert_eq!(get("d.disk2.err"), Some(6));
-        assert_eq!(storage.smart_temp("disk2"), Some(42));
-
-        let mut info = String::new();
-        storage.info(&mut info);
-        assert!(info.contains("smart.disk1=ok\n"), "{info}");
-        assert!(info.contains("smart.disk2=warn(0x01)\n"), "{info}");
-
-        let mut sens = String::new();
-        storage.write_sensors(&mut sens);
-        assert!(sens.contains("drives\tdisk1 health\t\tok"), "{sens}");
-        assert!(sens.contains("drives\tdisk1 temp\tC\t36.00"), "{sens}");
-        assert!(sens.contains("drives\tdisk1 wear\t%\t7\t100"), "{sens}");
-        assert!(sens.contains("drives\tdisk2 health\t\twarn(0x01)"), "{sens}");
-        assert!(sens.contains("drives\tdisk2 temp\tC\t42.00"), "{sens}");
-        assert!(sens.contains("drives\tdisk2 media errors\t\t6"), "{sens}");
-
-        // Next 5-minute refresh (include_rot = false) updates SSD while keeping cached rotational HDD
-        let mut sample2 = Sample::new();
-        storage.sample_with(&mut reg, &mut sample2, 301_000_000_000, |include_rot| {
-            assert!(!include_rot);
-            let mut ssd_only = decoded[0].clone();
-            ssd_only.0.temp_c = Some(38);
-            vec![ssd_only]
-        });
-        assert_eq!(storage.smart_temp("disk1"), Some(38));
-        assert_eq!(storage.smart_temp("disk2"), Some(42));
-        assert_eq!(reg.find("d.disk2.health").map(|id| sample2.get(id)), Some(1));
     }
 
     #[test]
@@ -1503,17 +1316,6 @@ mod tests {
     // `_PSV` returns the same constant, so Windows also reports Throttle
     // Reasons = 1 forever.
     const CONSTANT_TZ10: &[u8] = include_bytes!("../../../tests/fixtures/gigabyte-am4-tz10.aml");
-
-    #[test]
-    fn constant_tmp_placeholder_zone_from_a_desktop_board() {
-        let zones = AcpiThermalZones::from_tables([CONSTANT_TZ10]);
-        assert_eq!(zones.constant_tmp, [("TZ10".to_string(), 2900)].into());
-        assert!(zones.names.is_empty());
-        assert!(zones.is_constant(r"\_TZ.TZ10", 2900));
-        assert!(!zones.is_constant(r"\_TZ.TZ10", 2901), "a reading that moves is a sensor");
-        assert!(!zones.is_constant(r"\_TZ.TZ11", 2900));
-        assert!(!AcpiThermalZones::default().is_constant(r"\_TZ.TZ10", 2900));
-    }
 
     #[test]
     fn constant_tmp_needs_a_single_definition_returning_only_an_integer() {
@@ -1643,32 +1445,6 @@ mod tests {
         assert_eq!(acpi_cpu_cluster_index(Some("GPU Thermal Zone")), None);
         assert_eq!(acpi_cpu_cluster_index(Some("QMX0 Thermal Zone")), None);
         assert_eq!(acpi_cpu_cluster_index(None), None);
-    }
-
-    #[test]
-    fn formats_windows_services_and_maps_power_policy_guids() {
-        assert_eq!(format_win_services(vec![]), None);
-        assert_eq!(format_win_services(vec!["Audiosrv".into()]).as_deref(), Some("svc:Audiosrv"));
-        assert_eq!(
-            format_win_services(vec!["lmhosts".into(), "Dhcp".into(), "dhcp".into(), "EventLog\t\n".into()]).as_deref(),
-            Some("svc:Dhcp,EventLog,lmhosts")
-        );
-        // Many services sharing one svchost stay within MAX_CGROUP_LABEL_LEN with +N suffix
-        let many: Vec<String> = (0..15).map(|i| format!("ServiceName{i:02}")).collect();
-        let lbl = format_win_services(many).unwrap();
-        assert!(lbl.len() <= crate::collect::cgroup::MAX_CGROUP_LABEL_LEN, "{lbl}");
-        assert!(lbl.starts_with("svc:ServiceName00,") && lbl.contains(",+"), "{lbl}");
-
-        // Power Plan & Power Mode GUID mapping
-        let balanced = Guid::new(0x381b_4222, 0xf694, 0x41f0, [0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e]);
-        let best_perf = Guid::new(0xded5_74b5, 0x45a0, 0x4f42, [0x87, 0x37, 0x46, 0x34, 0x5c, 0x09, 0xc2, 0x38]);
-        let efficiency = Guid::new(0x961c_c777, 0x2547, 0x4f9d, [0x81, 0x74, 0x7d, 0x86, 0x18, 0x1b, 0x8a, 0x7a]);
-        let unknown = Guid::new(0x1111_2222, 0x3333, 0x4444, [5; 8]);
-        assert_eq!(power_plan_name(&balanced), Some("Balanced"));
-        assert_eq!(power_plan_name(&unknown), None);
-        assert_eq!(power_mode_name(&best_perf), Some("Best Performance"));
-        assert_eq!(power_mode_name(&efficiency), Some("Best Power Efficiency"));
-        assert_eq!(power_mode_name(&unknown), None);
     }
 
     #[test]

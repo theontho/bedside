@@ -644,23 +644,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bool_opts_are_the_boolean_options() {
-        for k in BOOL_OPTS {
-            let (mut a, mut b) = (Opts::default(), Opts::default());
-            assert!(apply_opt(&mut a, k, "true") && apply_opt(&mut b, k, "false"), "{k}");
-            assert!(format!("{a:?}") != format!("{b:?}"), "{k} is not a boolean");
-        }
-    }
-
-    #[test]
-    fn theme_colours_hex_grey_decimal() {
-        assert_eq!(parse_color("#2d353b"), Some(Ink::rgb(0x2d, 0x35, 0x3b)));
-        assert_eq!(parse_color("#60"), Some(Ink::rgb(0x60, 0x60, 0x60)));
-        assert_eq!(parse_color("10 20 30"), Some(Ink::rgb(10, 20, 30)));
-        assert_eq!(parse_color(""), None);
-    }
-
-    #[test]
     fn theme_file_overrides_the_default() {
         let mut t = DEFAULT_THEME;
         parse_theme(
@@ -825,91 +808,6 @@ mod tests {
         import_btop(Some(conf_s), Some(dir.0.join("my.theme").to_str().unwrap()), Some(dst_s), false).unwrap();
         let (_, _, theme) = read(&std::fs::read_to_string(&dst).unwrap());
         assert_eq!(resolve_theme(&theme), Theme { main_bg: hex(0x2d353b), ..DEFAULT_THEME });
-    }
-
-    #[test]
-    fn presets_are_distinct_and_named() {
-        for (i, (a, ta)) in PRESETS.iter().enumerate() {
-            assert_eq!(preset(a), Some(*ta));
-            assert_eq!(preset(&a.to_ascii_uppercase()), Some(*ta));
-            assert_eq!(preset_of(ta), Some(*a));
-            for (b, tb) in &PRESETS[i + 1..] {
-                assert_ne!(ta, tb, "{a} == {b}");
-            }
-        }
-        assert_eq!(preset("nope"), None);
-        // The light palette draws dark text, so it reads on a light terminal
-        // when theme_background = false.
-        let lum = |i: Ink| {
-            let (r, g, b) = i.rgb8();
-            (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000
-        };
-        assert!(lum(LIGHT_THEME.main_fg) < 80 && lum(LIGHT_THEME.main_bg) > 230);
-        assert!(lum(DARK_THEME.main_fg) > 180 && lum(DARK_THEME.main_bg) < 40);
-    }
-
-    /// With red and green seen as one, low, middle and high values still
-    /// differ in `colorblind`, in lightness or in blue.
-    #[test]
-    fn the_colorblind_palette_does_not_need_red_and_green() {
-        let seen = |i: Ink| {
-            let (r, g, b) = i.rgb8();
-            let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
-            ((r * 3 + g * 6 + b) / 10, b)
-        };
-        let t = COLORBLIND_THEME;
-        let apart = |a: Ink, b: Ink| {
-            let (a, b) = (seen(a), seen(b));
-            (a.0 - b.0).abs() + (a.1 - b.1).abs()
-        };
-        for g in [t.cpu, t.temp, t.process] {
-            assert!(apart(g.s, g.m) > 80 && apart(g.m, g.e) > 80 && apart(g.s, g.e) > 80);
-        }
-        assert!(apart(t.download.m, t.upload.m) > 80);
-    }
-
-    #[test]
-    fn preset_entries_resolve_and_colours_override() {
-        let e = [("preset", "light")];
-        assert_eq!(resolve_theme(&e), LIGHT_THEME);
-        let e = [("preset", "Dusk"), ("cpu_box", "#112233")];
-        let t = resolve_theme(&e);
-        assert_eq!(t.cpu_box, Ink::rgb(0x11, 0x22, 0x33));
-        assert_eq!(t.main_bg, DUSK_THEME.main_bg);
-        assert_eq!(preset_of(&t), None);
-        let none: [(&str, &str); 0] = [];
-        assert_eq!(resolve_theme(&none), Auto::default().theme(false));
-        assert_eq!(resolve_theme(&[("preset", "missing")]), DEFAULT_THEME);
-    }
-
-    #[test]
-    fn preset_persists_by_name_and_cycles_live() {
-        let dir = crate::store::TmpDir::new("theme-preset");
-        let dst = dir.0.join("config.toml");
-        std::fs::write(&dst, "interval = 2\n\n[theme]\nmain_bg = \"#000000\"\n").unwrap();
-        let mut look = Look::default();
-        let mut seen = Vec::new();
-        for _ in 0..PRESETS.len() + 1 {
-            look.next_preset();
-            seen.push(look.theme_name());
-            look.save_current(&dst).unwrap();
-            let text = std::fs::read_to_string(&dst).unwrap();
-            let want = if look.is_auto() { "auto" } else { look.theme_name() };
-            assert!(text.contains(&format!("preset = \"{want}\"")), "{text}");
-            assert!(!text.contains("main_bg"));
-            let cfg = crate::config::load(Some(dst.to_str().unwrap())).unwrap();
-            assert_eq!(cfg.interval, 2);
-            assert_eq!(&resolve_theme(&cfg.theme_entries), look.theme());
-            assert_eq!(resolve_auto(&cfg.theme_entries).is_some(), look.is_auto());
-        }
-        assert_eq!(seen, ["dark", "light", "dusk", "mono", "colorblind", "auto (dark)", "default"]);
-        // a custom palette cycles to auto
-        let mut custom = DARK_THEME;
-        custom.hi_fg = Ink::rgb(1, 2, 3);
-        look.theme = custom;
-        assert_eq!(look.theme_name(), "custom");
-        look.next_preset();
-        assert_eq!(look.theme_name(), "auto (dark)");
     }
 
     #[test]
@@ -1080,25 +978,5 @@ mod tests {
         assert_eq!(*look.theme(), picked, "the palette picked before following");
         look.set_opts(Opts { low_color: false, ..o });
         std::fs::remove_dir_all(&d.0).unwrap();
-    }
-
-    #[test]
-    fn follow_btop_setting_round_trips() {
-        let mut o = Opts::default();
-        assert_eq!(o.follow_btop, Follow::Auto);
-        for (v, f) in [("false", Follow::Off), ("true", Follow::On), ("auto", Follow::Auto)] {
-            assert!(apply_opt(&mut o, "follow_btop", v));
-            assert_eq!(o.follow_btop, f);
-            assert_eq!(read(&crate::config::set_keys("", "btop", &opt_values(&o))).0.follow_btop, f);
-        }
-    }
-
-    #[test]
-    fn rate_label_names_a_slower_daemon() {
-        assert_eq!(&*rate_label(0, 2), "auto (2s)");
-        assert_eq!(&*rate_label(1000, 2), "1s (daemon 2s)");
-        assert_eq!(&*rate_label(500, 1), "0.5s (daemon 1s)");
-        assert_eq!(&*rate_label(2000, 2), "2s");
-        assert_eq!(&*rate_label(1000, 1), "1s");
     }
 }

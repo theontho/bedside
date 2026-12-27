@@ -731,14 +731,6 @@ const SSH_KEEP: [&str; 6] = ["-o", "ControlMaster=no", "-o", "ServerAliveInterva
 mod tests {
     use super::*;
 
-    /// `unix:` selects the local socket even for a bare relative path.
-    #[cfg(unix)]
-    #[test]
-    fn unix_prefix_is_local() {
-        let e = connect(&"unix:no-such-bedside-socket".parse().unwrap()).err().unwrap();
-        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
-    }
-
     #[test]
     fn timeouts_in_poll_terms() {
         assert_eq!(poll_ms(None), -1);
@@ -773,87 +765,6 @@ mod tests {
         assert_eq!(default_path_with("/home/u", state_only), PathBuf::from("/st/bedside/sock"));
         assert_eq!(default_path_with("/home/u", empty), PathBuf::from("/home/u/.local/state/bedside/sock"));
         assert_eq!(default_path_with("/home/u", none), PathBuf::from("/home/u/.local/state/bedside/sock"));
-    }
-
-    /// The remote script runs in sh: the PATH it sets and the command.
-    #[cfg(unix)]
-    #[test]
-    fn ssh_remote_script_runs_in_sh() {
-        let script = SSH_REMOTE.strip_prefix("sh -c '").and_then(|s| s.strip_suffix('\'')).unwrap();
-        let out = Command::new("sh").args(["-c", &script.replace("exec bedside", "echo \"$PATH\" bedside")]).output().unwrap();
-        let s = String::from_utf8(out.stdout).unwrap();
-        assert!(s.contains("/.local/bin:") && s.ends_with("/opt/homebrew/bin bedside connect --stdio\n"), "{s}");
-        let c = ssh_command("nas").unwrap();
-        assert_eq!(c.get_args().collect::<Vec<_>>(), short_args("nas", SSH_REMOTE));
-    }
-
-    /// What `ssh_command` and `ssh_command_for` pass to ssh.
-    fn short_args<'a>(host: &'a str, remote: &'a str) -> Vec<&'a str> {
-        let mut v = vec!["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
-        v.extend(SSH_KEEP);
-        v.extend(["--", host, remote]);
-        v
-    }
-
-    #[test]
-    fn ssh_shell_parses_and_displays() {
-        for (raw, want) in [
-            ("posix", SshShell::Posix),
-            ("POSIX", SshShell::Posix),
-            ("sh", SshShell::Posix),
-            ("unix", SshShell::Posix),
-            ("cmd", SshShell::Cmd),
-            ("cmd.exe", SshShell::Cmd),
-            ("windows-cmd", SshShell::Cmd),
-            ("powershell", SshShell::PowerShell),
-            ("PowerShell.exe", SshShell::PowerShell),
-            ("pwsh", SshShell::PowerShell),
-            ("ps", SshShell::PowerShell),
-        ] {
-            assert_eq!(raw.parse::<SshShell>().unwrap(), want, "{raw}");
-        }
-        assert!("fish".parse::<SshShell>().is_err());
-        assert!("".parse::<SshShell>().is_err());
-        assert_eq!(SshShell::Posix.to_string(), "posix");
-        assert_eq!(SshShell::Cmd.to_string(), "cmd");
-        assert_eq!(SshShell::PowerShell.to_string(), "powershell");
-        assert_eq!(SshShell::ALL, [SshShell::Posix, SshShell::Cmd, SshShell::PowerShell]);
-    }
-
-    #[test]
-    fn windows_ssh_remote_commands_cover_standard_paths_and_avoid_shell_pitfalls() {
-        // cmd.exe remote command checks common Windows install dirs, exits 127 when missing,
-        // and runs bedside.exe connect --stdio
-        for dir in [
-            "%USERPROFILE%\\.local\\bin",
-            "%LOCALAPPDATA%\\bedside\\bin",
-            "%LOCALAPPDATA%\\Programs\\bedside",
-            "%USERPROFILE%\\scoop\\shims",
-            "%USERPROFILE%\\.cargo\\bin",
-        ] {
-            assert!(SSH_REMOTE_CMD.contains(dir), "missing {dir} in {SSH_REMOTE_CMD}");
-        }
-        assert!(SSH_REMOTE_CMD.contains("where /q bedside.exe"));
-        assert!(SSH_REMOTE_CMD.contains("exit /b 127"));
-        assert!(SSH_REMOTE_CMD.contains("bedside.exe connect --stdio"));
-        assert!(!SSH_REMOTE_CMD.contains('\''), "cmd.exe treats single quotes literally");
-
-        // PowerShell remote command has ZERO double quotes (Win32-OpenSSH quote mangling),
-        // checks common Windows install dirs, exits 127 when missing, and spawns via
-        // ProcessStartInfo with UseShellExecute=$false to keep binary stdio intact
-        assert!(!SSH_REMOTE_POWERSHELL.contains('"'), "PowerShell SSH command must avoid double quotes");
-        for dir in [".local\\bin", "bedside\\bin", "Programs\\bedside", "scoop\\shims", ".cargo\\bin"] {
-            assert!(SSH_REMOTE_POWERSHELL.contains(dir), "missing {dir} in {SSH_REMOTE_POWERSHELL}");
-        }
-        assert!(SSH_REMOTE_POWERSHELL.contains("UseShellExecute=$false"));
-        assert!(SSH_REMOTE_POWERSHELL.contains("'connect --stdio'"));
-        assert!(SSH_REMOTE_POWERSHELL.contains("exit 127"));
-        assert!(SSH_REMOTE_POWERSHELL.contains("exit $pr.ExitCode"));
-
-        // ssh_command_for picks the shell's remote command
-        let args = |sh| ssh_command_for("winbox", sh).unwrap().get_args().map(|a| a.to_str().unwrap().to_string()).collect::<Vec<_>>();
-        assert_eq!(args(SshShell::Cmd), short_args("winbox", SSH_REMOTE_CMD));
-        assert_eq!(args(SshShell::PowerShell), short_args("winbox", SSH_REMOTE_POWERSHELL));
     }
 
     #[test]

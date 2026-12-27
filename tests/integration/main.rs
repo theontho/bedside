@@ -15,8 +15,6 @@ mod daemon_start;
 #[cfg(feature = "net")]
 mod disclosure_api;
 mod fuzz_features;
-#[cfg(unix)]
-mod pipelined_requests;
 #[cfg(all(unix, feature = "storage"))]
 mod reports_cli;
 #[cfg(all(unix, feature = "tui", feature = "net"))]

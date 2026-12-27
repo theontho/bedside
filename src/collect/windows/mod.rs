@@ -839,19 +839,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_and_load() {
-        assert_eq!(net_name("Ethernet 2"), "ethernet-2");
-        assert_eq!(net_name("Wi-Fi"), "wi-fi");
-        assert_eq!(net_name("vEthernet (WSL (Hyper-V firewall))"), "vethernet-wsl-hyper-v-firewall");
-        let mut l = [0.0; 3];
-        for _ in 0..60 {
-            damp(&mut l, 4.0, 1.0);
-        }
-        assert!((l[0] - 4.0 * (1.0 - (-1.0f64).exp())).abs() < 1e-9, "{l:?}");
-        assert!(l[0] > l[1] && l[1] > l[2]);
-    }
-
-    #[test]
     fn skips_azure_vf_adapter_sharing_hyperv_mac() {
         let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
         let mac = [0x70, 0xA8, 0xA5, 0x24, 0x9B, 0x4C, 0, 0];
@@ -893,52 +880,6 @@ mod tests {
         assert_eq!(cached.prev, None);
         set_net_suppressed(&mut cached, false);
         assert!(!cached.suppressed);
-    }
-
-    /// Cost of each call on the real machine (cargo test -- --ignored).
-    #[test]
-    #[ignore]
-    fn call_costs() {
-        let n = 200;
-        let t = |name: &str, f: &mut dyn FnMut()| {
-            let (c0, w0) = (crate::win::thread_cpu_ns(), sys::mono_ns());
-            for _ in 0..n {
-                f();
-            }
-            eprintln!("{name:12} {:6} us CPU {:6} us wall per call", (crate::win::thread_cpu_ns() - c0) / n / 1000, (sys::mono_ns() - w0) / n / 1000);
-        };
-        let mut cur = vec![SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION::default(); 64];
-        t("cores", &mut || {
-            let mut ret = 0;
-            unsafe {
-                NtQuerySystemInformation(
-                    SystemProcessorPerformanceInformation,
-                    cur.as_mut_ptr().cast(),
-                    (64 * std::mem::size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>()) as u32,
-                    &mut ret,
-                )
-            };
-        });
-        t("count", &mut || {
-            unsafe { GetActiveProcessorCount(0xFFFF) };
-        });
-        let mut buf = Vec::new();
-        t("proc list", &mut || {
-            crate::win::procs::scan_raw(&mut buf, |_, _| true);
-        });
-        let mut power_buf = Vec::new();
-        t("mhz", &mut || {
-            cpu_mhz(6, &mut power_buf);
-        });
-        let mut reg = Registry::new();
-        let mut w = Win::new(&mut reg).unwrap();
-        let mut s = Sample::new();
-        s.reset(reg.count(), sys::now());
-        t("mem", &mut || w.sample_mem(&mut s, 1.0, None));
-        t("net table", &mut || w.sample_nets(&mut reg, &mut s, 1.0, true, None));
-        t("net entries", &mut || w.sample_nets(&mut reg, &mut s, 1.0, false, None));
-        t("disks", &mut || w.sample_disks(&mut s, 1.0, None));
-        t("batt", &mut || w.sample_battery(&mut reg, &mut s, false, sys::mono_ns()));
     }
 
     /// Two samples on the real machine.

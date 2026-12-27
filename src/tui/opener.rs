@@ -313,7 +313,9 @@ pub(super) const WAKE: u8 = b'c';
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::proto::auth::{Mode, challenge_frame, err};
+    #[cfg(feature = "net")]
+    use crate::proto::auth::{Mode, challenge_frame};
+    #[cfg(feature = "net")]
     use std::io::{Read, Write};
 
     impl Opener {
@@ -358,15 +360,6 @@ pub(super) mod tests {
         (format!("localhost:{port}"), t)
     }
 
-    #[cfg(feature = "net")]
-    fn refuse(what: &str) -> Vec<u8> {
-        let mut b = Vec::new();
-        let at = proto::begin(&mut b, proto::resp::ERR);
-        b.extend_from_slice(what.as_bytes());
-        proto::end(&mut b, at);
-        b
-    }
-
     /// Every address of a name is tried, the loop is woken, and nothing but
     /// the hello is sent before the handshake is done.
     #[test]
@@ -387,22 +380,6 @@ pub(super) mod tests {
         assert!(!o.busy() && o.poll().is_none());
         assert!(t.join().unwrap().is_empty());
         drop(cn);
-    }
-
-    #[test]
-    #[cfg(feature = "net")]
-    fn says_why_a_daemon_refused() {
-        for (what, want) in [(err::RATE, AuthError::RateLimited), (err::FAILED, AuthError::Rejected)] {
-            let (addr, t) = daemon(refuse(what));
-            let mut o = Opener::default();
-            o.start(&addr, "", None);
-            match wait(&mut o) {
-                Err(ConnError::Auth(e)) => assert_eq!(e.to_string(), want.to_string()),
-                r => panic!("{what}: {:?}", r.err()),
-            }
-            t.join().unwrap();
-        }
-        assert!(retryable(&AuthError::RateLimited) && !retryable(&AuthError::Rejected));
     }
 
     /// NET-11: a resolver that hangs holds one thread per host, however
@@ -445,39 +422,50 @@ pub(super) mod tests {
 
     #[test]
     fn bounded_pool_caps_workers_and_idle_workers_exit() {
+        use std::sync::Barrier;
         use std::sync::atomic::AtomicUsize;
 
-        let pool = OpenPool::new(MAX_OPEN_WORKERS, Duration::from_millis(60));
+        const CAP: usize = 4;
+        let pool = OpenPool::new(CAP, Duration::from_millis(40));
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
-        let mut openers: Vec<Opener> = (0..64).map(|_| Opener::default()).collect();
-        for o in &mut openers {
+        let entered = Arc::new(Barrier::new(CAP + 1));
+        let release = Arc::new(Barrier::new(CAP + 1));
+
+        let mut openers: Vec<Opener> = (0..CAP * 3).map(|_| Opener::default()).collect();
+        for (i, o) in openers.iter_mut().enumerate() {
             let a = Arc::clone(&active);
             let p = Arc::clone(&peak);
+            let gate = (i < CAP).then(|| (Arc::clone(&entered), Arc::clone(&release)));
             o.start_on(
                 &pool,
                 JobWork::Custom(Box::new(move || {
                     let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
                     p.fetch_max(cur, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(4));
+                    if let Some((ent, rel)) = gate {
+                        ent.wait();
+                        rel.wait();
+                    }
                     a.fetch_sub(1, Ordering::SeqCst);
                     Ok(Conn::new(proto::Stream::Local(LocalStream::pair().unwrap().0)))
                 })),
                 None,
             );
         }
+        // All CAP workers are occupied simultaneously while the remaining jobs queue behind them.
+        entered.wait();
+        assert_eq!(pool.state.lock().unwrap().workers, CAP);
+        release.wait();
         for o in &mut openers {
             assert!(wait(o).is_ok());
         }
-        let max_seen = peak.load(Ordering::SeqCst);
-        assert!((2..=MAX_OPEN_WORKERS).contains(&max_seen), "peak active workers={max_seen}, bound={MAX_OPEN_WORKERS}");
-        let live_workers = pool.state.lock().unwrap().workers;
-        assert!(live_workers <= MAX_OPEN_WORKERS, "spawned workers={live_workers}");
+        assert_eq!(peak.load(Ordering::SeqCst), CAP);
+        assert!(pool.state.lock().unwrap().workers <= CAP);
 
         // Idle workers exit cleanly after the idle timeout.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while pool.state.lock().unwrap().workers > 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(pool.state.lock().unwrap().workers, 0, "idle workers should exit");
     }

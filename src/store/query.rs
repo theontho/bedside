@@ -427,10 +427,6 @@ impl<'a> FileQuerySession<'a> {
 
         // When `generation` is absent, verify the cached chunk's file stamp before using it.
         if cache.chunks.contains_key(&key) && !trust {
-            #[cfg(test)]
-            {
-                cache.chunk_stats += 1;
-            }
             chunk_path_into(&self.dir, s, &mut self.scratch.path_buf);
             if FileStamp::stat(&self.scratch.path_buf) != Some(cache.chunks[&key].stamp) {
                 cache.remove_chunk(key);
@@ -513,10 +509,6 @@ impl<'a> FileQuerySession<'a> {
             let valid = if trust || have_meta {
                 true
             } else {
-                #[cfg(test)]
-                {
-                    cache.chunk_stats += 1;
-                }
                 chunk_path_into(&self.dir, s, &mut self.scratch.path_buf);
                 FileStamp::stat(&self.scratch.path_buf) == cache.last_raw.as_ref().map(|r| r.stamp)
             };

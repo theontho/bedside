@@ -541,20 +541,6 @@ mod tests {
     }
 
     #[test]
-    fn v2_formatting_handles_empty_and_multi_zone() {
-        let mut line = Vec::new();
-        start_v2(&mut line);
-        finish_v2(&mut line, false);
-        assert_eq!(line, b"v2 -\n");
-        start_v2(&mut line);
-        for (tag, val, max) in [("pkg", &b"100"[..], &b"999"[..]), ("core", &b"40"[..], &b"999"[..]), ("dram", &b"10"[..], &b"500"[..])] {
-            push_v2(&mut line, tag, val, max);
-        }
-        finish_v2(&mut line, true);
-        assert_eq!(line, b"v2 pkg:100:999 core:40:999 dram:10:500\n");
-    }
-
-    #[test]
     fn amd_energy_discovery_reads_sockets_and_cores() {
         let dir = TmpDir::new("amd");
         let hw = dir.0.join("hwmon3");

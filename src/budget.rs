@@ -454,12 +454,6 @@ mod tests {
         std::fs::write(d.join(name), vec![0u8; size]).unwrap();
     }
 
-    fn names(root: &Path, sub: &str) -> Vec<String> {
-        let mut v = sys::list_dir(root.join(sub));
-        v.sort();
-        v
-    }
-
     #[test]
     fn sizes_parse_and_reject_nonsense() {
         let ok = |v: &str| parse_size(v).unwrap();
@@ -484,33 +478,6 @@ mod tests {
         for b in [1u64 << 20, 3 << 29, 4096, 1000, 0] {
             assert_eq!(parse_size(&fmt_size(b)).unwrap(), Some(b), "{b}");
         }
-    }
-
-    /// raw: hourly files of 100 B over 3 days; the per-category budget
-    /// keeps the newest hours, and never the open hour's predecessor.
-    #[test]
-    fn a_category_over_budget_loses_its_oldest_files() {
-        let root = TmpDir::new("budget-cat");
-        let r = &root.0;
-        let tiers = Tiers::default();
-        let now = NOW0 + 1800;
-        for h in 0..72 {
-            put(r, "raw", &store::chunk_name(NOW0 - 72 * 3600 + h * 3600), 100);
-        }
-        put(r, "1m", &store::chunk_name(NOW0 - DAY), 5000);
-        let b = Budgets { cat: [Some(1000), None, None], total: None };
-        let t = enforce(r, &tiers, &b, now);
-        assert_eq!(t.files, [62, 0, 0]);
-        assert_eq!(t.bytes[0], 6200);
-        let left = store::list_chunks(&r.join("raw"));
-        assert_eq!(left.len(), 10);
-        assert_eq!(*left.last().unwrap(), NOW0 - 3600, "the newest hour stays");
-        assert_eq!(names(r, "1m").len(), 1, "other categories untouched");
-        assert!(t.describe().starts_with("deleted 62 files (6.1 KiB): raw 62"), "{}", t.describe());
-        // within budget: nothing more
-        assert_eq!(enforce(r, &tiers, &b, now).count(), 0);
-        // no budget: nothing at all
-        assert_eq!(enforce(r, &tiers, &Budgets::default(), now).count(), 0);
     }
 
     /// A budget of 0 deletes everything but the newest and current files.

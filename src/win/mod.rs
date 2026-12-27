@@ -50,23 +50,7 @@ pub fn asleep_ns() -> u64 {
     if ok == 0 { 0 } else { all.saturating_mul(1_000_000).saturating_sub(awake.saturating_mul(100)) }
 }
 
-/// CPU time (user + kernel) of the calling thread in ns. Windows charges thread times a whole clock
-/// tick (15.6 ms) at a time, so short spans read 0: count CPU cycles
-/// instead, in the time-stamp counter's units, and convert.
-#[cfg(test)]
-pub fn thread_cpu_ns() -> u64 {
-    let mut c = 0u64;
-    // SAFETY: the pseudo-handle and an out-pointer.
-    if unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) } == 0 {
-        let (mut a, mut b, mut k, mut u) = Default::default();
-        // SAFETY: the pseudo-handle and four valid out-pointers.
-        unsafe { GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u) };
-        return (k.u64() + u.u64()) * 100;
-    }
-    cycles_to_ns(c)
-}
-
-/// CPU time of this process, in cycles converted as for `thread_cpu_ns`.
+/// CPU time of this process, in cycles converted against the monotonic clock.
 /// Falls back to `GetProcessTimes` (15.6 ms ticks) only if `QueryProcessCycleTime` fails.
 pub fn process_cpu_ns() -> u64 {
     let mut c = 0u64;

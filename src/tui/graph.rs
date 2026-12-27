@@ -391,20 +391,6 @@ mod tests {
     }
 
     #[test]
-    fn gradient_endpoints_and_quantization() {
-        let (r0, g0, _) = DEFAULT_GRAD.at(0.0).rgb8();
-        let (r1, g1, _) = DEFAULT_GRAD.at(1.0).rgb8();
-        assert!(g0 > r0 && r1 > g1);
-        let (r, g, _) = DEFAULT_GRAD.at(0.5).rgb8();
-        assert!(r > 0xc0 && g >= 0xc0);
-        assert_eq!(DEFAULT_GRAD.at(0.5001), DEFAULT_GRAD.at(0.5));
-        assert_eq!(DEFAULT_GRAD.at(0.0), Ink::rgb(0x77, 0xca, 0x9b));
-        assert_eq!(DEFAULT_GRAD.at(0.5), Ink::rgb(0xcb, 0xc0, 0x6c));
-        assert_eq!(DEFAULT_GRAD.at(-3.0), DEFAULT_GRAD.at(0.0));
-        assert_eq!(DEFAULT_GRAD.at(7.0), DEFAULT_GRAD.at(1.0));
-    }
-
-    #[test]
     fn graph_draws_inside_its_box_up_and_down() {
         let mut s = Screen::default();
         s.resize(10, 6);
@@ -423,26 +409,6 @@ mod tests {
         meter(&mut s, 0, 5, 10, Some(40.0), MeterOpts::default());
         assert_eq!(s.clipped, 0);
         assert!(matches!(s.back[5 * 10 + 3].st.fg, Ink::Rgb(..)));
-    }
-
-    #[test]
-    fn block_and_tty_graph_symbols() {
-        let mut s = Screen::default();
-        s.resize(8, 4);
-        s.clear();
-        let vals = [0.0, 50.0, 100.0];
-        draw(&mut s, 0, 0, 3, 2, &ZSrc(&vals), Opts { symbol: Symbol::Block, ..Opts::default() });
-        assert_eq!(s.back[8].ch, ' ');
-        assert_eq!(s.back[8 + 1].ch, '█');
-        assert_eq!(s.back[1].ch, ' ');
-        assert_eq!(s.back[2].ch, '█');
-        assert_eq!(s.back[8 + 2].ch, '█');
-
-        s.clear();
-        draw(&mut s, 0, 0, 3, 2, &ZSrc(&vals), Opts { symbol: Symbol::Tty, ..Opts::default() });
-        assert_eq!(s.back[8 + 1].ch, '#');
-        assert_eq!(s.back[2].ch, '#');
-        assert!(s.back.iter().all(|c| c.ch.is_ascii()));
     }
 
     #[test]

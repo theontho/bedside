@@ -167,14 +167,6 @@ pub fn array_items_into(a: CFTypeRef, out: &mut Vec<CFTypeRef>) {
     }
 }
 
-/// Borrowed items of a CFArray.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn array_items(a: CFTypeRef) -> Vec<CFTypeRef> {
-    let mut out = Vec::new();
-    array_items_into(a, &mut out);
-    out
-}
-
 /// Owned bytes copied from a CFData (None if NULL or not a CFData).
 pub fn data_bytes(p: CFTypeRef) -> Option<Vec<u8>> {
     if type_of(p) != CFDataGetTypeID() {

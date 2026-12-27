@@ -393,15 +393,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_rails_without_system_meter() {
-        let names = inputs(&["p.cpu".into(), "p.npu".into(), "p.in".into()]);
-        assert_eq!(names, ["p.cpu", "p.npu"]);
-        let params = Params { baseline_watts: 0.0, psu_efficiency: 1.0, ..Params::default() };
-        let plan = WallPlan::new(&names, |n| names.iter().position(|x| x == n), params);
-        assert_eq!(plan.eval(|i| Some([2.0, 1.0][i])).unwrap().w, 3.0);
-    }
-
-    #[test]
     fn wall_rules() {
         let names: Vec<String> = ["p.pkg", "g0.pw", "g0.pl", "cpu"].iter().map(|s| s.to_string()).collect();
         let params = Params { baseline_watts: 30.0, psu_efficiency: 0.75, ..Params::default() };

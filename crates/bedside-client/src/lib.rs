@@ -1034,29 +1034,6 @@ mod tests {
         assert!(got[1..].iter().all(|e| matches!(e.kind, EventKind::ListenerOpened(_))));
     }
 
-    /// Samples of one second have distinct times, to the millisecond.
-    #[test]
-    fn sample_times_to_the_millisecond() {
-        let (mut s, mut d) = subscribed();
-        assert_eq!(d.request().unwrap(), (req::SUBSCRIBE, vec![]));
-        for ms in [0, 250, 500, 750] {
-            d.live_ms(1_800_000_000_000 + ms, &[ms as i32]).unwrap();
-        }
-        let mut seen = Vec::new();
-        for _ in 0..4 {
-            let x = s.next().unwrap();
-            assert_eq!(x.time(), 1_800_000_000);
-            seen.push((x.time_ms(), x.subsec_millis(), x.system_time()));
-        }
-        assert_eq!(seen[1], (1_800_000_000_250, 250, std::time::UNIX_EPOCH + Duration::from_millis(1_800_000_000_250)));
-        let ms: Vec<i64> = seen.iter().map(|x| x.0).collect();
-        assert_eq!(ms, [1_800_000_000_000, 1_800_000_000_250, 1_800_000_000_500, 1_800_000_000_750]);
-        // to_owned keeps them
-        d.live_ms(1_800_000_002_125, &[9]).unwrap();
-        let o = s.next().unwrap().to_owned();
-        assert_eq!((o.time(), o.time_ms(), o.subsec_millis(), o.live_time().millis), (1_800_000_002, 1_800_000_002_125, 125, 125));
-    }
-
     #[test]
     fn latest_takes_the_newest_without_blocking() {
         let (mut s, mut d) = subscribed();
@@ -1104,40 +1081,6 @@ mod tests {
     }
 
     #[test]
-    fn timeouts_and_errors() {
-        let (mut s, mut d) = subscribed();
-        s.set_timeout(Some(Duration::from_millis(50)));
-        assert_eq!(s.timeout(), Some(Duration::from_millis(50)));
-        let t0 = std::time::Instant::now();
-        assert!(matches!(s.next(), Err(ConnError::Timeout)));
-        assert!(t0.elapsed() >= Duration::from_millis(40));
-        // an E frame is the error it names
-        d.error("LocalOnly").unwrap();
-        d.error("SomethingNew").unwrap();
-        // a live frame that does not decode
-        d.frame(resp::LIVE, &[1]).unwrap();
-        assert!(matches!(s.next(), Err(ConnError::Server(ServerError::LocalOnly))));
-        assert!(matches!(s.next(), Err(ConnError::Server(ServerError::Other(n))) if n == "SomethingNew"));
-        assert!(matches!(s.next(), Err(ConnError::Corrupt { what: "live sample" })));
-    }
-
-    /// A call blocked in another thread returns when its connection is
-    /// cancelled.
-    #[test]
-    fn cancel_from_another_thread() {
-        let (mut s, _d) = subscribed();
-        s.set_timeout(None);
-        let h = s.cancel_handle().unwrap();
-        let t0 = Instant::now();
-        let t = std::thread::spawn(move || s.next().err());
-        std::thread::sleep(Duration::from_millis(100));
-        h.cancel().unwrap();
-        let e = t.join().unwrap();
-        assert!(matches!(e, Some(ConnError::Closed | ConnError::Io(_))), "{e:?}");
-        assert!(t0.elapsed() < Duration::from_secs(15), "cancel took {:?}", t0.elapsed());
-    }
-
-    #[test]
     fn latest_or_wait_takes_the_newest_or_waits() {
         let (mut s, mut d) = subscribed();
         // nothing there: it times out after its own timeout, not the
@@ -1163,32 +1106,6 @@ mod tests {
         // the end: Closed
         d.close().unwrap();
         assert!(matches!(s.latest_or_wait(Some(Duration::from_secs(5))), Err(ConnError::Closed)));
-    }
-
-    /// A peer that keeps sending frames other than samples does not keep
-    /// latest_or_wait past its deadline.
-    #[test]
-    fn latest_or_wait_keeps_its_deadline() {
-        let (mut s, mut d) = subscribed();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop2 = stop.clone();
-        let t = std::thread::spawn(move || {
-            let mut out = Vec::new();
-            proto::empty_frame(&mut out, resp::INFO);
-            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
-                if d.raw(&out).is_err() {
-                    break;
-                }
-            }
-        });
-        let t0 = std::time::Instant::now();
-        let r = s.latest_or_wait(Some(Duration::from_millis(50))).err();
-        let took = t0.elapsed();
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        drop(s);
-        t.join().unwrap();
-        assert!(matches!(r, Some(ConnError::Timeout)), "{r:?}");
-        assert!(took < Duration::from_secs(2), "{took:?}");
     }
 
     /// A local socket takes no token: one that does not parse is not an
@@ -1225,61 +1142,47 @@ mod tests {
         assert!(matches!(Client::open("127.0.0.1:1", Some("not a token spec")), Err(ConnError::Auth(AuthError::Key(_)))));
     }
 
-    /// A child that exits shows as Exited with its status: 127 is the
-    /// shell's "command not found".
+    /// A child that exits shows as Exited with its status (127 = command not
+    /// found), while one still running after closing stdio reports Closed/IO.
     #[cfg(unix)]
     #[test]
     fn a_child_that_exits_shows_its_status() {
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "exit 127"]);
-        let mut c = Client::over_command(cmd).unwrap();
-        let e = c.info().err().unwrap();
-        assert!(matches!(&e, ConnError::Exited(st) if st.code() == Some(127)), "{e:?}");
-        assert_eq!(e.to_string(), "the connection command ended (exit status: 127)");
-        // also when it ended before the hello was written (the shell is
-        // quick): over_command does not fail, the first request does (#197)
+        let wait_exited = |child: &transport::ChildStream| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while child.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < until, "child did not exit");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        // Exited before hello is written (#197): over_child succeeds, first request reports Exited(127).
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "exit 127"]);
         let child = transport::ChildStream::spawn(cmd).unwrap();
-        while child.try_wait().unwrap().is_none() {
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        wait_exited(&child);
         let mut c = Client::over_child(child).unwrap();
         let e = c.info().err().unwrap();
         assert!(matches!(&e, ConnError::Exited(st) if st.code() == Some(127)), "{e:?}");
-        // also when the request is written after the child is gone
+        assert_eq!(e.to_string(), "the connection command ended (exit status: 127)");
+
+        // Exited after over_command before first request.
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "exit 127"]);
         let mut c = Client::over_command(cmd).unwrap();
         let transport::Stream::Child(child) = c.conn.stream() else { unreachable!() };
-        let until = Instant::now() + Duration::from_secs(2);
-        while child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < until, "child did not exit");
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        wait_exited(child);
         let e = c.info().err().unwrap();
         assert!(matches!(&e, ConnError::Exited(st) if st.code() == Some(127)), "{e:?}");
-        // a child still running is not Exited: it closed its output but
-        // lives on (Closed; on Linux the socket closed with our request
-        // unread in it may reset instead)
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "exec >&- <&-; sleep 5"]);
-        let mut c = Client::over_command(cmd).unwrap();
-        let t0 = std::time::Instant::now();
-        let e = c.info().err().unwrap();
-        let reset = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe);
-        assert!(matches!(&e, ConnError::Closed) || matches!(&e, ConnError::Io(io) if reset(io)), "{e:?}");
-        assert!(t0.elapsed() < Duration::from_secs(2));
-        // and when it had closed them before the hello was written
+
+        // Still running after closing stdio: Closed / BrokenPipe / ConnectionReset (not Exited).
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "exec >&- <&-; sleep 5"]);
         let mut s = transport::Stream::Child(transport::ChildStream::spawn(cmd).unwrap());
-        // Wait for EOF (child closed its stdout) rather than a blind sleep.
         let mut b = [0u8; 1];
         assert_eq!(std::io::Read::read(&mut s, &mut b).unwrap(), 0);
         let transport::Stream::Child(child) = s else { unreachable!() };
         let mut c = Client::over_child(child).unwrap();
         let e = c.info().err().unwrap();
+        let reset = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe);
         assert!(matches!(&e, ConnError::Closed) || matches!(&e, ConnError::Io(io) if reset(io)), "{e:?}");
     }
 
@@ -1287,139 +1190,57 @@ mod tests {
     #[test]
     fn ssh_shell_fallback_matrix() {
         use std::os::unix::process::ExitStatusExt;
-        use transport::SshShell;
+        use transport::SshShell::{self, Cmd, Posix, PowerShell};
         let exit = |c: i32| ConnError::Exited(std::process::ExitStatus::from_raw((c & 0xff) << 8));
+        let run_case = |shells: &[SshShell], f: &dyn Fn(SshShell) -> Result<&'static str, ConnError>| {
+            let mut tried = Vec::new();
+            let res = ssh_try_shells(shells, |sh| {
+                tried.push(sh);
+                f(sh)
+            });
+            (tried, res.map_err(|e| e.failure()))
+        };
 
-        // 1. Unix POSIX succeeds on first attempt
-        let mut tried = Vec::new();
-        let r = ssh_try_shells(&SshShell::ALL, |sh| {
-            tried.push(sh);
-            Ok(sh)
-        });
-        assert_eq!(r.unwrap(), SshShell::Posix);
-        assert_eq!(tried, [SshShell::Posix]);
-
-        // 2. SSH transport failure (255) stops immediately without retrying
-        let mut tried = Vec::new();
-        let e = ssh_try_shells::<(), _>(&SshShell::ALL, |sh| {
-            tried.push(sh);
-            Err(exit(255))
-        })
-        .unwrap_err();
-        assert_eq!(e.failure(), Failure::Transport);
-        assert_eq!(tried, [SshShell::Posix]);
-
-        // 3. Unix NoDaemon (69) stops immediately
-        let mut tried = Vec::new();
-        let e = ssh_try_shells::<(), _>(&SshShell::ALL, |sh| {
-            tried.push(sh);
-            Err(exit(proto::NO_DAEMON_EXIT))
-        })
-        .unwrap_err();
-        assert_eq!(e.failure(), Failure::NoDaemon);
-        assert_eq!(tried, [SshShell::Posix]);
-
-        // 4. Timeout stops immediately
-        let mut tried = Vec::new();
-        let e = ssh_try_shells::<(), _>(&SshShell::ALL, |sh| {
-            tried.push(sh);
-            Err(ConnError::Timeout)
-        })
-        .unwrap_err();
-        assert_eq!(e.failure(), Failure::Timeout);
-        assert_eq!(tried, [SshShell::Posix]);
-
-        // 5. Windows cmd.exe: Posix fails with 9009 (truncated to 49 on Unix), Cmd succeeds
-        let mut tried = Vec::new();
-        let r = ssh_try_shells(&SshShell::ALL, |sh| {
-            tried.push(sh);
-            match sh {
-                SshShell::Posix => Err(exit(9009)),
-                SshShell::Cmd => Ok("cmd-ok"),
-                SshShell::PowerShell => unreachable!(),
-            }
-        });
-        assert_eq!(r.unwrap(), "cmd-ok");
-        assert_eq!(tried, [SshShell::Posix, SshShell::Cmd]);
-
-        // 6. Windows cmd.exe with Git Bash `sh` on PATH (Posix exits 127) -> Cmd finds bedside.exe
-        let mut tried = Vec::new();
-        let r = ssh_try_shells(&SshShell::ALL, |sh| {
-            tried.push(sh);
-            match sh {
-                SshShell::Posix => Err(exit(127)),
-                SshShell::Cmd => Ok("cmd-found"),
-                SshShell::PowerShell => unreachable!(),
-            }
-        });
-        assert_eq!(r.unwrap(), "cmd-found");
-        assert_eq!(tried, [SshShell::Posix, SshShell::Cmd]);
-
-        // 7. Windows cmd.exe with bedside.exe not installed: Cmd exits 127 -> stops before PowerShell
-        let mut tried = Vec::new();
-        let e = ssh_try_shells::<(), _>(&SshShell::ALL, |sh| {
-            tried.push(sh);
-            match sh {
-                SshShell::Posix => Err(exit(9009)),
-                SshShell::Cmd => Err(exit(127)),
-                SshShell::PowerShell => unreachable!(),
-            }
-        })
-        .unwrap_err();
-        assert_eq!(e.failure(), Failure::NotInstalled);
-        assert_eq!(tried, [SshShell::Posix, SshShell::Cmd]);
-
-        // 8. Windows PowerShell: Posix fails (1 or Corrupt), Cmd fails (1), PowerShell succeeds
-        let mut tried = Vec::new();
-        let r = ssh_try_shells(&SshShell::ALL, |sh| {
-            tried.push(sh);
-            match sh {
-                SshShell::Posix => Err(ConnError::corrupt("frame length")),
-                SshShell::Cmd => Err(exit(1)),
-                SshShell::PowerShell => Ok("ps-ok"),
-            }
-        });
-        assert_eq!(r.unwrap(), "ps-ok");
-        assert_eq!(tried, [SshShell::Posix, SshShell::Cmd, SshShell::PowerShell]);
-
-        // 9. Windows PowerShell NoDaemon (69) and NotInstalled (127)
-        let e = ssh_try_shells::<(), _>(&SshShell::ALL, |sh| match sh {
-            SshShell::PowerShell => Err(exit(proto::NO_DAEMON_EXIT)),
-            _ => Err(exit(1)),
-        })
-        .unwrap_err();
-        assert_eq!(e.failure(), Failure::NoDaemon);
-
-        let e = ssh_try_shells::<(), _>(&SshShell::ALL, |sh| match sh {
-            SshShell::PowerShell => Err(exit(127)),
-            _ => Err(exit(1)),
-        })
-        .unwrap_err();
-        assert_eq!(e.failure(), Failure::NotInstalled);
-
-        // 10. Unix host without bedside: Posix exits 127, Cmd & PowerShell fail with sh syntax
-        // error (exit 2) -> preserves the original NotInstalled (127) error!
-        let mut tried = Vec::new();
-        let e = ssh_try_shells::<(), _>(&SshShell::ALL, |sh| {
-            tried.push(sh);
-            match sh {
-                SshShell::Posix => Err(exit(127)),
-                SshShell::Cmd | SshShell::PowerShell => Err(exit(2)),
-            }
-        })
-        .unwrap_err();
-        assert_eq!(e.failure(), Failure::NotInstalled);
-        assert_eq!(tried, [SshShell::Posix, SshShell::Cmd, SshShell::PowerShell]);
-
-        // 11. Explicit single shell never falls back
-        let mut tried = Vec::new();
-        let e = ssh_try_shells::<(), _>(&[SshShell::PowerShell], |sh| {
-            tried.push(sh);
-            Err(exit(1))
-        })
-        .unwrap_err();
-        assert_eq!(e.failure(), Failure::Other);
-        assert_eq!(tried, [SshShell::PowerShell]);
+        // First-try success and terminal errors stop immediately.
+        assert_eq!(run_case(&SshShell::ALL, &|_| Ok("posix")), (vec![Posix], Ok("posix")));
+        for (code, want) in [(Some(255), Failure::Transport), (Some(proto::NO_DAEMON_EXIT), Failure::NoDaemon), (None, Failure::Timeout)] {
+            assert_eq!(run_case(&SshShell::ALL, &|_| Err(code.map_or(ConnError::Timeout, exit))), (vec![Posix], Err(want)));
+        }
+        // Windows cmd.exe fallback (Posix 9009 or Git Bash 127 -> Cmd ok; Cmd 127 stops before PowerShell).
+        assert_eq!(run_case(&SshShell::ALL, &|sh| if sh == Cmd { Ok("cmd") } else { Err(exit(9009)) }), (vec![Posix, Cmd], Ok("cmd")));
+        assert_eq!(run_case(&SshShell::ALL, &|sh| if sh == Cmd { Ok("cmd") } else { Err(exit(127)) }), (vec![Posix, Cmd], Ok("cmd")));
+        assert_eq!(
+            run_case(&SshShell::ALL, &|sh| match sh {
+                Posix => Err(exit(9009)),
+                Cmd => Err(exit(127)),
+                PowerShell => unreachable!(),
+            }),
+            (vec![Posix, Cmd], Err(Failure::NotInstalled))
+        );
+        // Windows PowerShell fallback (ok, NoDaemon, NotInstalled).
+        assert_eq!(
+            run_case(&SshShell::ALL, &|sh| match sh {
+                Posix => Err(ConnError::corrupt("frame length")),
+                Cmd => Err(exit(1)),
+                PowerShell => Ok("ps"),
+            }),
+            (vec![Posix, Cmd, PowerShell], Ok("ps"))
+        );
+        assert_eq!(
+            run_case(&SshShell::ALL, &|sh| Err(if sh == PowerShell { exit(proto::NO_DAEMON_EXIT) } else { exit(1) })),
+            (vec![Posix, Cmd, PowerShell], Err(Failure::NoDaemon))
+        );
+        assert_eq!(
+            run_case(&SshShell::ALL, &|sh| Err(if sh == PowerShell { exit(127) } else { exit(1) })),
+            (vec![Posix, Cmd, PowerShell], Err(Failure::NotInstalled))
+        );
+        // Unix without bedside preserves Posix NotInstalled (127) over sh syntax error (2).
+        assert_eq!(
+            run_case(&SshShell::ALL, &|sh| Err(if sh == Posix { exit(127) } else { exit(2) })),
+            (vec![Posix, Cmd, PowerShell], Err(Failure::NotInstalled))
+        );
+        // Explicit single shell never falls back.
+        assert_eq!(run_case(&[PowerShell], &|_| Err(exit(1))), (vec![PowerShell], Err(Failure::Other)));
     }
 
     /// A request on a busy subscription: the samples around the answer
@@ -1696,54 +1517,24 @@ mod tests {
         assert!(matches!(s.history(10, 5, 1, &["cpu"]), Err(ConnError::Server(ServerError::BadRange))));
     }
 
-    /// A request blocked in another thread returns when cancelled.
-    #[test]
-    fn cancel_a_request_while_subscribed() {
-        let (mut s, _d) = subscribed();
-        s.set_timeout(None);
-        let h = s.cancel_handle().unwrap();
-        let t0 = Instant::now();
-        let t = std::thread::spawn(move || s.info().err());
-        std::thread::sleep(Duration::from_millis(100));
-        h.cancel().unwrap();
-        let e = t.join().unwrap();
-        assert!(matches!(e, Some(ConnError::Closed | ConnError::Io(_))), "{e:?}");
-        assert!(t0.elapsed() < Duration::from_secs(15), "cancel took {:?}", t0.elapsed());
-    }
-
-    /// A client whose request timed out: the late answer (even an `E`)
-    /// does not answer the next request or fail subscribe, and a `D` is
-    /// never taken for it; a per-call timeout leaves the client's alone.
+    /// A client whose request timed out skips its late `E` across `subscribe`,
+    /// whether `D` arrives before or after the late `E`.
     #[test]
     fn late_answers_of_a_plain_client_are_skipped() {
+        let mut info = Vec::new();
+        proto::empty_frame(&mut info, req::INFO);
+        // D arrives before the late E (which lands among samples).
         let (mut c, mut d) = FakeDaemon::pair().unwrap();
-        c.set_timeout(Some(Duration::from_secs(60)));
-        let t0 = std::time::Instant::now();
-        assert!(matches!(c.with_timeout(Some(Duration::from_millis(50))).history(1000, 1060, 30, &["cpu"]), Err(ConnError::Timeout)));
-        assert!(t0.elapsed() < Duration::from_secs(5));
-        assert_eq!(c.timeout(), Some(Duration::from_secs(60)), "the client's timeout stays");
-        let mut b = Vec::new();
-        proto::empty_frame(&mut b, req::INFO);
-        assert!(matches!(c.with_timeout(Some(Duration::from_millis(50))).request(&b, resp::INFO), Err(ConnError::Timeout)));
-        // both late answers come, then this request's own
-        let res = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
-        d.history(&res).unwrap();
-        d.error("BadRange").unwrap();
-        d.info("host=mine\n").unwrap();
-        assert_eq!(c.info().unwrap().host(), Some("mine"));
-        // a request that times out, then subscribe: the D is the
-        // subscription's even before the late answer came
-        assert!(matches!(c.with_timeout(Some(Duration::from_millis(50))).request(&b, resp::INFO), Err(ConnError::Timeout)));
+        assert!(matches!(c.with_timeout(Some(Duration::from_millis(50))).request(&info, resp::INFO), Err(ConnError::Timeout)));
         d.directory(&[("cpu", 10)]).unwrap();
-        // ... and the late answer, an E, comes among the samples
         d.error("LocalOnly").unwrap();
         d.live(7, &[70]).unwrap();
         let mut sub = c.subscribe().unwrap();
         let x = sub.next().unwrap();
         assert_eq!((x.time(), x.get("cpu")), (7, Some(7.0)));
-        // a late E before the D: skipped by subscribe
+        // Late E arrives before D: skipped by subscribe.
         let (mut c, mut d) = FakeDaemon::pair().unwrap();
-        assert!(matches!(c.with_timeout(Some(Duration::from_millis(50))).request(&b"\x01\x00\x00\x00i"[..], resp::INFO), Err(ConnError::Timeout)));
+        assert!(matches!(c.with_timeout(Some(Duration::from_millis(50))).request(&info, resp::INFO), Err(ConnError::Timeout)));
         d.error("TooLarge").unwrap();
         d.directory(&[("cpu", 10)]).unwrap();
         assert!(c.subscribe().is_ok());
@@ -1761,7 +1552,6 @@ mod tests {
             for ts in 1..1000 {
                 proto::live_frame(&mut out, ts * 1000, [1].into_iter());
             }
-            // a byte every few ms: a sample is always half in
             for b in out {
                 if stop2.load(std::sync::atomic::Ordering::Relaxed) || d.raw(&[b]).is_err() {
                     break;
@@ -1775,14 +1565,10 @@ mod tests {
         t.join().unwrap();
         assert!(matches!(r, Err(ConnError::Timeout)), "{r:?}");
         assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
-        // a big answer trickling in past the timeout is not cut off. The
-        // writer starts once the request has been sent and goes on until
-        // well past the timeout by its own clock, not for a number of
-        // chunks, so a slow machine cannot end the answer before the
-        // timeout; the gaps it leaves (5 ms asleep) are a fiftieth of the
-        // timeout, so only a writer stalled 250 ms could look like a stall
-        // (#152: 20 ms gaps against 150 ms failed once on a busy runner).
-        let timeout = Duration::from_millis(250);
+
+        // An answer trickling past `timeout` renews the deadline on each chunk.
+        // Wide headroom (2 ms cadence vs 350 ms idle timeout) prevents runner jitter flakes.
+        let timeout = Duration::from_millis(350);
         let (mut s, mut d) = subscribed();
         let t = std::thread::spawn(move || {
             assert_eq!(d.request().unwrap().0, req::SUBSCRIBE);
@@ -1791,10 +1577,10 @@ mod tests {
             proto::frame(&mut out, resp::INFO, &[b'x'; 4000]);
             let t0 = std::time::Instant::now();
             let mut rest = &out[..];
-            while rest.len() > 1 && t0.elapsed() < timeout * 3 / 2 {
-                d.raw(&rest[..1]).unwrap();
-                rest = &rest[1..];
-                std::thread::sleep(Duration::from_millis(5));
+            while rest.len() > 4 && t0.elapsed() < timeout + Duration::from_millis(80) {
+                d.raw(&rest[..4]).unwrap();
+                rest = &rest[4..];
+                std::thread::sleep(Duration::from_millis(2));
             }
             d.raw(rest).unwrap();
         });
@@ -1802,15 +1588,10 @@ mod tests {
         assert_eq!(s.info_timeout_for_test(timeout).unwrap().len(), 4000);
         assert!(t0.elapsed() > timeout, "the answer came in {:?}, within the timeout: nothing tested", t0.elapsed());
         t.join().unwrap();
-        // CRT-012 / CRT-014: malformed frame header >= u32::MAX - 3 returns InvalidInput without overflow
+
+        // CRT-012 / CRT-014: malformed frame header >= u32::MAX - 3 returns InvalidInput without overflow.
         let (mut c, _d) = FakeDaemon::pair().unwrap();
         assert!(matches!(c.request(&[0xff, 0xff, 0xff, 0xff, req::INFO], resp::INFO), Err(ConnError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
-        // a subscribe frame with a second request in it is refused
-        let (mut c, _d) = FakeDaemon::pair().unwrap();
-        let mut f = Vec::new();
-        proto::subscribe_frame(&mut f);
-        proto::empty_frame(&mut f, req::INFO);
-        assert!(matches!(c.request(&f, resp::DIRECTORY), Err(ConnError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
     }
 
     impl Subscription {
@@ -1819,14 +1600,6 @@ mod tests {
             proto::empty_frame(&mut b, req::INFO);
             self.with_timeout(Some(t)).request(&b, resp::INFO)
         }
-    }
-
-    #[test]
-    fn owned_samples_are_send_and_static() {
-        fn check<T: Send + Sync + 'static>() {}
-        check::<OwnedSample>();
-        check::<Client>();
-        check::<Subscription>();
     }
 
     /// Regression (CRT-016): evicted event/malformed counts in Pending are

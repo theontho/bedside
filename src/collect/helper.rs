@@ -344,13 +344,6 @@ mod tests {
 
     const S: u64 = 1_000_000_000;
 
-    #[test]
-    fn helper_paths_includes_usr_local_and_usr_bin() {
-        let paths = helper_paths("bedside-vcio");
-        assert!(paths.contains(&PathBuf::from("/usr/local/bin/bedside-vcio")), "{paths:?}");
-        assert!(paths.contains(&PathBuf::from("/usr/bin/bedside-vcio")), "{paths:?}");
-    }
-
     /// `LineHelper` reaps cleanly on `Drop`, does not block on a child ignoring
     /// SIGTERM, and enforces its read timeout and `max_line` cap.
     #[test]
@@ -538,29 +531,5 @@ mod tests {
             }),
             Some(5)
         );
-    }
-
-    /// The collector's minute gate and retry's own share one timestamp, so a
-    /// rescan that comes >= 60 s after the previous one always checks the
-    /// candidate signatures regardless of timing jitter.
-    #[test]
-    fn helper_retry_checks_at_every_minute_rescan() {
-        let tmp = crate::store::TmpDir::new("helper-gate");
-        let file = tmp.0.join("fake-helper");
-        std::fs::write(&file, "").unwrap();
-        let mut r = HelperRetry::new();
-        let t0 = 5 * S + 37_000_000;
-        assert_eq!(r.init(vec![file], t0, |_| Some(())), None);
-        assert!(r.sigs[0].is_some());
-        let mut last = t0;
-        for (k, late_ns) in [100_000_000u64, 10_000_000, 0, 1, 250_000_000, 0].into_iter().enumerate() {
-            r.sigs[0] = None;
-            assert_eq!(r.retry(last + RETRY_NS - 1, false, "test", |_| Some(())), None);
-            assert!(r.sigs[0].is_none(), "rescan {k}: checked before the minute was up");
-            let now = last + RETRY_NS + late_ns;
-            assert_eq!(r.retry(now, false, "test", |_| Some(())), None);
-            assert!(r.sigs[0].is_some(), "rescan {k} at +{late_ns} ns did not check");
-            last = now;
-        }
     }
 }

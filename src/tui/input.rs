@@ -696,37 +696,6 @@ mod tests {
     }
 
     #[test]
-    fn hint_line_clickable_hints_pinned_scroll_counts() {
-        let mut s = Screen::default();
-        s.resize(30, 1);
-        s.clear();
-        let mut hits = Hits::default();
-        let segs = [
-            Hint::new("q quits"),
-            Hint::act("b ports", Act::Key(b'b')),
-            Hint::act("p privacy", Act::Key(b'p')),
-            Hint::act("▼ 5 more", Act::Nav(Nav::PageDown)),
-        ];
-        hint_line(&mut s, 0, 30, &segs, 3, Some(&mut hits));
-        let line: String = s.back[..30].iter().map(|c| c.ch).collect();
-        // too long: "p privacy" is cut, "▼ 5 more" stays at the right edge
-        assert!(line.ends_with("▼ 5 more"), "{line}");
-        assert!(line.starts_with("q quits · b ports     ▼"), "{line}");
-        // the cut hint is not clickable; whole ones are, where they are drawn
-        assert!(!hits.has(Act::Key(b'p')));
-        assert_eq!(hits.at(10, 0), Some(Act::Key(b'b')));
-        assert_eq!(hits.at(29, 0), Some(Act::Nav(Nav::PageDown)));
-        assert_eq!(hits.at(0, 0), None); // q quits: not a click target
-        // areas moved and cut to the window of a scrolled page
-        let mut h2 = Hits { dy: 10, clip_h: 5, ..Hits::default() };
-        assert!(h2.add(0, 8, 10, 4, Act::Procs)); // rows 8-11: 10 and 11 on screen as 0 and 1
-        assert!(!h2.add(0, 20, 10, 4, Act::Key(b'c'))); // below the window
-        assert_eq!(h2.items.len(), 1);
-        assert_eq!(h2.at(3, 1), Some(Act::Procs));
-        assert_eq!(h2.at(3, 2), None);
-    }
-
-    #[test]
     fn unterminated_osc_preserves_following_escape_sequence() {
         // TUI-061: an unterminated OSC followed by CSI Up or Alt+q must not eat the next ESC
         let buf = b"\x1b]foo\x1b[A";

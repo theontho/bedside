@@ -63,7 +63,7 @@ fn a_daemon_without_its_socket_fails() {
     assert_eq!(std::fs::read_to_string(s.0.join("s")).unwrap(), "precious");
 }
 
-/// A log file is the user's only, and its messages say when.
+/// A log file is the user's only (tightened to 0o600), and its messages say when.
 #[test]
 fn the_log_file_is_private_and_has_times() {
     let s = Scratch::new("log");
@@ -71,19 +71,13 @@ fn the_log_file_is_private_and_has_times() {
     std::fs::create_dir_all(log.parent().unwrap()).unwrap();
     std::fs::write(&log, "").unwrap();
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let mut child = daemon(&s.0, &["--data", s.0.join("data").to_str().unwrap(), "--log", log.to_str().unwrap()]).stderr(Stdio::null()).spawn().unwrap();
-    let until = Instant::now() + Duration::from_secs(60);
-    let mut delay = Duration::from_millis(10);
-    let mut text = String::new();
-    while !text.contains("daemon on") && Instant::now() < until {
-        std::thread::sleep(delay);
-        delay = (delay * 2).min(Duration::from_millis(50));
-        text = std::fs::read_to_string(&log).unwrap();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    let line = text.lines().find(|l| l.contains("daemon on")).unwrap_or_else(|| panic!("{text}"));
-    // "2026-12-16 08:03:00 bedside: daemon on ..."
+    // Block the socket path so `daemon --log` opens the log, tightens its mode,
+    // writes a timestamped error line, and exits immediately without spinning up collectors.
+    std::fs::write(s.0.join("s"), "block").unwrap();
+    let _ = ends(&mut daemon(&s.0, &["--data", s.0.join("data").to_str().unwrap(), "--log", log.to_str().unwrap()]));
+    let text = std::fs::read_to_string(&log).unwrap();
+    let line = text.lines().find(|l| l.contains("bedside: ")).unwrap_or_else(|| panic!("{text}"));
+    // "2026-12-16 08:03:00 bedside: ..."
     let digits: String = line.chars().take(20).map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
     assert!(digits == "0000-00-00 00:00:00 " && line[20..].starts_with("bedside: "), "{line}");
     assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);

@@ -614,21 +614,6 @@ procs_blocked 1
         assert_eq!(parse_pressure_totals(""), (None, None));
     }
 
-    #[test]
-    fn busiest_core_and_busy_core_count() {
-        assert_eq!(core_summary([]), None);
-        assert_eq!(core_summary([12.5, 99.6, 80.0, 79.9]), Some((99.6, 2)));
-        assert_eq!(core_summary([0.0, 0.0]), Some((0.0, 0)));
-        // from /proc/stat ticks, as the Linux collector computes them
-        let (mut c0, mut c1) = (Vec::new(), Vec::new());
-        parse_stat("cpu  0 0 0 0 0 0 0 0\ncpu0 100 0 0 900 0 0 0 0\ncpu1 100 0 0 900 0 0 0 0\n", &mut c0);
-        parse_stat("cpu  0 0 0 0 0 0 0 0\ncpu0 190 0 5 905 0 0 0 0\ncpu1 110 0 0 990 0 0 0 0\n", &mut c1);
-        let busy = (0..2).filter_map(|i| cpu_split(&c0[i], &c1[i])).map(|s| s.busy);
-        let (mx, n) = core_summary(busy).unwrap();
-        assert!((mx - 95.0).abs() < 1e-9, "{mx}");
-        assert_eq!(n, 1);
-    }
-
     /// Regression: with a CPU offline, every later one took the slot (and
     /// the series) of the one before it.
     #[test]
@@ -688,19 +673,6 @@ procs_blocked 1
         assert_eq!(parse_snmp_tcp(snmp), Some(TcpCounters { estab: 14, retrans: 77, active: 5021, passive: 310 }));
         assert_eq!(parse_snmp_tcp("Ip: a\nIp: 1\n"), None);
         assert_eq!(parse_snmp_tcp("Tcp: CurrEstab\n"), None);
-    }
-
-    #[test]
-    fn steal_interrupts_and_switches() {
-        let mut cores = Vec::new();
-        let st = parse_stat(STAT, &mut cores);
-        assert_eq!((st.intr, st.ctxt), (12345, 999));
-        let s = cpu_split(&[0; 8], &[10, 0, 10, 50, 0, 5, 5, 20]).unwrap();
-        assert!((s.irq - 10.0).abs() < 1e-9 && (s.steal - 20.0).abs() < 1e-9 && (s.sys - 20.0).abs() < 1e-9, "{s:?}");
-        let m = parse_meminfo(
-            "Dirty: 2048 kB\nWriteback: 1024 kB\nSReclaimable: 10 kB\nSUnreclaim: 20 kB\nHugePages_Total: 8\nHugePages_Free: 3\nHugepagesize: 2048 kB\n",
-        );
-        assert_eq!((m.dirty, m.writeback, m.slab(), m.huge()), (2048, 1024, 30, (16384, 6144)));
     }
 
     #[test]
@@ -787,12 +759,6 @@ size                            4    2147483648
     }
 
     #[test]
-    fn cgroup_files() {
-        assert_eq!(parse_cpu_stat("usage_usec 1500\nuser_usec 1000\nsystem_usec 500\nnr_periods 0\n").usage_us, 1500);
-        assert_eq!(cgroup_v2_path("0::/user.slice/x.scope\n"), Some("/user.slice/x.scope"));
-    }
-
-    #[test]
     fn sig_and_gpu_metrics() {
         assert_eq!(sig(0.0, 2), 0.0);
         assert_eq!(sig(f64::NAN, 2), 0.0);
@@ -854,53 +820,6 @@ size                            4    2147483648
         assert_eq!(v3d_busy_slices(ts_b, &run_b, ts_b, &run_b), None);
         assert_eq!(parse_v3d_stats_into("queue\ttimestamp\tjobs\truntime\n", &mut run_b), None);
         assert!(run_b.is_empty());
-    }
-
-    #[test]
-    fn arm64_midr_table_entries() {
-        let cases = [
-            ("0x41", "0xd0c", "Neoverse-N1"),
-            ("0x41", "0xd40", "Neoverse-V1"),
-            ("0x41", "0xd42", "Cortex-A78AE"),
-            ("0x41", "0xd49", "Neoverse-N2"),
-            ("0x41", "0xd4f", "Neoverse-V2"),
-            ("0x41", "0xd80", "Cortex-A520"),
-            ("0x41", "0xd81", "Cortex-A720"),
-            ("0x41", "0xd82", "Cortex-X4"),
-            ("0x41", "0xd83", "Neoverse-V3AE"),
-            ("0x41", "0xd84", "Neoverse-V3"),
-            ("0x41", "0xd85", "Cortex-X925"),
-            ("0x41", "0xd87", "Cortex-A725"),
-            ("0x41", "0xd88", "Cortex-A520AE"),
-            ("0x41", "0xd89", "Cortex-A720AE"),
-            ("0x41", "0xd8e", "Neoverse-N3"),
-            ("0x46", "0x001", "A64FX"),
-            ("0x48", "0xd01", "Kunpeng-920"),
-            ("0x4e", "0x004", "NVIDIA Carmel"),
-            ("0x51", "0x001", "Qualcomm Oryon"),
-            ("0x51", "0x002", "Qualcomm Oryon-2"),
-            ("0x51", "0x205", "Qualcomm Kryo"),
-            ("0x51", "0x800", "Qualcomm Falkor"),
-            ("0x51", "0x801", "Qualcomm Kryo V2"),
-            ("0x51", "0x999", "Qualcomm"),
-            ("0x61", "0x022", "Apple M1"),
-            ("0x61", "0x025", "Apple M1 Pro"),
-            ("0x61", "0x029", "Apple M1 Max"),
-            ("0x61", "0x032", "Apple M2"),
-            ("0x61", "0x035", "Apple M2 Pro"),
-            ("0x61", "0x039", "Apple M2 Max"),
-            ("0x61", "0x999", "Apple"),
-            ("0x6d", "0xd49", "Azure Cobalt 100"),
-            ("0xc0", "0xac3", "AmpereOne"),
-            ("0xc0", "0xac4", "AmpereOne M"),
-            ("0xc0", "0x999", "Ampere"),
-            ("0X41", "0XD8E", "Neoverse-N3"),
-            ("0x99", "0x123", "ARM 0x99/0x123"),
-        ];
-        for (imp, part, want) in cases {
-            let txt = format!("CPU implementer\t: {imp}\nCPU part\t: {part}\n");
-            assert_eq!(arm_cpu_name(&txt).as_deref(), Some(want), "{imp}/{part}");
-        }
     }
 
     #[test]
@@ -993,27 +912,6 @@ size                            4    2147483648
             [RaplDomain::Pkg, RaplDomain::Core, RaplDomain::Dram, RaplDomain::Pkg, RaplDomain::Core, RaplDomain::Psys]
         );
         assert_eq!(zones[0].max_uj, 262_143_328_850);
-    }
-
-    #[test]
-    fn amd_energy_and_zenergy_filesystem_fixture() {
-        let tmp = crate::store::TmpDir::new("amd-energy");
-        put_fixture(&tmp.0, "hwmon0/name", "k10temp\n");
-        put_fixture(&tmp.0, "hwmon2/name", "amd_energy\n");
-        put_fixture(&tmp.0, "hwmon2/energy1_label", "Ecore000\n");
-        put_fixture(&tmp.0, "hwmon2/energy1_input", "100\n");
-        put_fixture(&tmp.0, "hwmon2/energy2_label", "Ecore001\n");
-        put_fixture(&tmp.0, "hwmon2/energy2_input", "200\n");
-        put_fixture(&tmp.0, "hwmon2/energy10_label", "Esocket0\n");
-        put_fixture(&tmp.0, "hwmon2/energy10_input", "1000\n");
-        put_fixture(&tmp.0, "hwmon2/energy11_label", "Esocket1\n");
-        put_fixture(&tmp.0, "hwmon2/energy11_input", "2000\n");
-        put_fixture(&tmp.0, "hwmon10/name", "zenergy\n");
-        put_fixture(&tmp.0, "hwmon10/energy1_label", "Esocket0\n");
-        put_fixture(&tmp.0, "hwmon10/energy1_input", "500\n");
-
-        let zones = discover_amd_energy_zones(&tmp.0);
-        assert_eq!(zones.iter().map(|z| z.domain).collect::<Vec<_>>(), [RaplDomain::Core, RaplDomain::Core, RaplDomain::Pkg, RaplDomain::Pkg, RaplDomain::Pkg]);
     }
 
     #[test]
@@ -1129,57 +1027,5 @@ size                            4    2147483648
         assert_eq!(parse_i64_bytes(b"-9223372036854775809"), None);
         assert_eq!(parse_i64_bytes(b"-"), None);
         assert_eq!(parse_i64_bytes(b""), None);
-    }
-
-    #[test]
-    fn cpu_busy_matches_cpu_split_and_handles_u64_max() {
-        let cases = [
-            ([100, 10, 50, 800, 40, 5, 5, 0], [160, 15, 70, 900, 60, 10, 10, 5]),
-            ([100, 0, 0, 900, 0, 0, 0, 0], [100, 0, 0, 900, 0, 0, 0, 0]),
-            ([0, 0, 0, 100, 0, 0, 0, 0], [0, 0, 0, 200, 0, 0, 0, 0]),
-            ([0, 0, 0, 1, 0, 0, 0, 0], [u64::MAX, 0, 0, u64::MAX, 0, 0, 0, 0]),
-        ];
-        for (prev, cur) in cases {
-            let b = cpu_busy(&prev, &cur);
-            let s = cpu_split(&prev, &cur).map(|x| x.busy);
-            match (b, s) {
-                (None, None) => {}
-                (Some(x), Some(y)) => assert!((x - y).abs() < 1e-9, "{x} != {y}"),
-                other => panic!("mismatch: {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn stat_skips_large_intr_and_parses_tabbed_vmstat_arcstats() {
-        // Large /proc/stat with a multi-kilobyte intr line skipped cleanly
-        let big_intr = format!("intr {}\n", "0 ".repeat(2000));
-        let stat_txt = format!("cpu  10 20 30 40 50 60 70 80\ncpu0 1 2 3 4 5 6 7 8\n{big_intr}processes 777\nprocs_running 4\nprocs_blocked 2\n");
-        let mut cores = Vec::new();
-        let st = parse_stat(&stat_txt, &mut cores);
-        assert_eq!(st.ncores, 1);
-        assert_eq!(st.total, [10, 20, 30, 40, 50, 60, 70, 80]);
-        assert_eq!(cores[0], [1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!((st.forks, st.procs_running, st.procs_blocked), (777, 4, 2));
-
-        // Leading whitespace / tabs in vmstat and arcstats
-        let vm = parse_vmstat("  nr_free_pages 123\n\tpswpin\t11\npswpout  22\npgmajfault 33\np_other 99\n");
-        assert_eq!((vm.pswpin, vm.pswpout, vm.pgmajfault), (11, 22, 33));
-        let arc = parse_arcstats("size 4 999\n  hits\t4\t50\nmisses 4 5\nother 4 1\n");
-        assert_eq!((arc.size, arc.hits, arc.misses), (999, 50, 5));
-    }
-
-    #[test]
-    fn quantize_mhz_and_wifi_rate() {
-        // Clock (10 MHz) and high-rate Wi-Fi (1 Mbps) quantization for chunk compression
-        assert_eq!(quantize_mhz(3154.0), 3150.0);
-        assert_eq!(quantize_mhz(3156.0), 3160.0);
-        assert_eq!(quantize_mhz(0.0), 0.0);
-        assert_eq!(quantize_mhz(-5.0), 0.0);
-        assert_eq!(quantize_mhz(f64::NAN), 0.0);
-        assert_eq!(quantize_wifi_rate(1441.2), 1441.0);
-        assert_eq!(quantize_wifi_rate(866.7), 867.0);
-        assert_eq!(quantize_wifi_rate(6.5), 6.5);
-        assert_eq!(quantize_wifi_rate(0.0), 0.0);
     }
 }

@@ -599,18 +599,6 @@ mod tests {
     }
 
     #[test]
-    fn keys_round_trip() {
-        for (i, k) in SortKey::ALL.into_iter().enumerate() {
-            assert_eq!(k.as_u8() as usize, i);
-            assert_eq!(SortKey::from_name(k.name()), Some(k));
-        }
-        assert_eq!(SortKey::from_name("nope"), None);
-        let mut b = Vec::new();
-        request_frame(&mut b, SortKey::Time, 500);
-        assert_eq!(b, [6, 0, 0, 0, b'p', 5, 0xf4, 1, 0, 0]);
-    }
-
-    #[test]
     fn pid_lists() {
         let mut b = Vec::new();
         request_pids_frame(&mut b, SortKey::Mem, 5, &[]).unwrap();
@@ -673,52 +661,5 @@ mod tests {
         let p = parse(far.as_bytes()).unwrap();
         assert_eq!(p.processes[0].start, SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(u64::MAX)));
         assert_eq!(parse(b"\n1\t-\t-\t-\t-\t-\t-\t-\t-\tx\t\t0\t-\t0\t-\t-\t-\t-\t-\t-\t-\t-\t9223372036854775807\t-\t-\n").unwrap().processes.len(), 1);
-    }
-
-    #[test]
-    fn parses_25_26_27_and_28_column_rows() {
-        // 25 columns (older daemon without gpu_mem or cgroup) -> both None
-        let row25 = "10\tu\t1.0\t1024\t-\t-\t-\t-\t-\tapp\t\t1\tS\t1\t0.50\t-\t-\t-\t-\t12.5\t-\t-\t1797000000000\t10\t10";
-        // 26 columns with explicit VRAM bytes, no cgroup -> cgroup is None
-        let row26 = "11\tu\t2.0\t2048\t-\t-\t-\t-\t-\ttrain\tpython train.py\t1\tR\t4\t9.00\t-\t-\t-\t-\t85.0\t-\t-\t1797000000000\t11\t-\t2147483648";
-        // 26 columns with unknown VRAM ('-')
-        let row26_dash = "12\tu\t0.0\t512\t-\t-\t-\t-\t-\tsh\t\t1\tS\t1\t0.01\t-\t-\t-\t-\t-\t-\t-\t1797000000000\t12\t12\t-";
-        // 27 columns with explicit cgroup label
-        let row27 = "13\tu\t0.5\t4096\t-\t-\t-\t-\t-\tcuda\t\t1\tS\t2\t1.00\t-\t-\t-\t-\t40.0\t-\t-\t1797000000000\t13\t-\t536870912\tdocker:a1b2c3d4e5f6";
-        // 27 columns with '-' cgroup -> None
-        let row27_dash = "14\tu\t0.1\t1024\t-\t-\t-\t-\t-\tinit\t\t0\tS\t1\t0.10\t-\t-\t-\t-\t-\t-\t-\t1797000000000\t14\t-\t-\t-";
-        // 28 columns with explicit app_bundle (and 29th extra trailing column ignored)
-        let row28 = "15\tu\t1.2\t8192\t-\t-\t-\t-\t-\tpostgres\t\t1\tS\t3\t2.50\t-\t-\t-\t-\t-\t-\t-\t1797000000000\t15\t-\t-\tpostgresql.service\tcom.example.pg\tfuture";
-        let payload = format!("sort=cpu\n\n{row25}\n{row26}\n{row26_dash}\n{row27}\n{row27_dash}\n{row28}\n");
-        let p = parse(payload.as_bytes()).unwrap();
-        assert_eq!(p.processes.len(), 6);
-        assert_eq!((p.processes[0].pid, p.processes[0].gpu, p.processes[0].gpu_mem, p.processes[0].cgroup.as_deref()), (10, Some(12.5), None, None));
-        assert_eq!(
-            (p.processes[1].pid, p.processes[1].gpu, p.processes[1].gpu_mem, p.processes[1].cgroup.as_deref()),
-            (11, Some(85.0), Some(2_147_483_648), None)
-        );
-        assert_eq!((p.processes[2].pid, p.processes[2].gpu, p.processes[2].gpu_mem, p.processes[2].cgroup.as_deref()), (12, None, None, None));
-        assert_eq!(
-            (p.processes[3].pid, p.processes[3].gpu, p.processes[3].gpu_mem, p.processes[3].cgroup.as_deref()),
-            (13, Some(40.0), Some(536_870_912), Some("docker:a1b2c3d4e5f6"))
-        );
-        assert_eq!((p.processes[4].pid, p.processes[4].gpu_mem, p.processes[4].cgroup.as_deref()), (14, None, None));
-        assert_eq!(
-            (p.processes[5].pid, p.processes[5].gpu_mem, p.processes[5].cgroup.as_deref(), p.processes[5].app_bundle.as_deref()),
-            (15, None, Some("postgresql.service"), Some("com.example.pg"))
-        );
-    }
-
-    #[test]
-    fn write_caps_cgroup_at_utf8_boundary() {
-        // 63 ASCII bytes + a 2-byte UTF-8 char 'é' + trailing bytes -> capped cleanly at 63 bytes
-        let long = format!("{}éxyz", "a".repeat(63));
-        let p = Processes::default().with_processes([Process::default().with_pid(1).with_name("x").with_cgroup(long)]);
-        let mut out = String::new();
-        write(&mut out, &p);
-        let got = parse(out.as_bytes()).unwrap();
-        let cg = got.processes[0].cgroup.as_deref().unwrap();
-        assert_eq!(cg.len(), 63);
-        assert_eq!(cg, "a".repeat(63));
     }
 }

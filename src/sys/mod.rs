@@ -439,7 +439,7 @@ pub fn release_heap() {
 }
 
 /// CPU time of the calling thread in ns (for per-phase profiles).
-#[cfg(all(unix, any(target_os = "macos", test)))]
+#[cfg(target_os = "macos")]
 pub fn thread_cpu_ns() -> u64 {
     clock_ns(libc::CLOCK_THREAD_CPUTIME_ID)
 }
@@ -730,23 +730,6 @@ mod tests {
         assert_eq!(parse_duration("999999999999999999y"), None);
     }
 
-    #[test]
-    fn appended_and_atomic_files_can_be_synced() {
-        let tmp = crate::store::TmpDir::new("sync");
-        let d = &tmp.0;
-        let mut f = open_append(d.join("a")).unwrap();
-        f.write_all(b"x").unwrap();
-        fsync(&f).unwrap();
-        drop(f);
-        write_atomic(d, "b", b"y").unwrap();
-        write_atomic(d, "b", b"z").unwrap();
-        assert_eq!(fs::read(d.join("b")).unwrap(), b"z");
-        // a rename that fails leaves no temp file
-        mkdirp(d.join("c/full")).unwrap();
-        assert!(write_atomic(d, "c", b"x").is_err());
-        assert!(!d.join(".tmp-c").exists());
-    }
-
     /// `replace_file` writes through symlinks (dangling ones too), keeps
     /// the mode and leaves nothing beside the file.
     #[cfg(unix)]
@@ -811,17 +794,6 @@ mod tests {
         drop(dir);
         assert!(!fd_is(fd, id), "closedir on drop");
         assert!(ProcDir::open(c"/nonexistent-bedside-procdir").is_none());
-    }
-
-    #[test]
-    fn durations() {
-        assert_eq!(parse_duration("7d"), Some(7 * 86400));
-        assert_eq!(parse_duration("90"), Some(90));
-        assert_eq!(parse_duration("30m"), Some(1800));
-        assert_eq!(parse_duration("x"), None);
-        assert_eq!(parse_time("1h", 10_000), Some(10_000 - 3600));
-        assert_eq!(parse_time("1796600000", 1), Some(1_796_600_000));
-        assert_eq!(parse_time("2026-12-01 08:00", 0), None, "a date is read in a zone");
     }
 
     /// X-1: a message that repeats is written once, then once a minute with

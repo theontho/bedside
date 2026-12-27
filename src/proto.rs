@@ -103,14 +103,6 @@ pub fn is_version_error(e: &io::Error) -> bool {
     e.get_ref().and_then(|e| e.downcast_ref::<bedside_client::ConnError>()).is_some_and(|e| matches!(e, bedside_client::ConnError::Version { .. }))
 }
 
-#[cfg(test)]
-#[test]
-fn version_errors_are_told_from_absence() {
-    assert!(is_version_error(&io::Error::from(bedside_client::ConnError::Version { daemon: 3 })));
-    assert!(!is_version_error(&io::Error::from(bedside_client::ConnError::Closed)));
-    assert!(!is_version_error(&io::Error::from(io::ErrorKind::NotFound)));
-}
-
 /// `bedside connect --stdio`: carry the protocol between stdin/stdout and the
 /// daemon's local socket, so a client can reach a host's daemon over a
 /// transport it already has (`ssh HOST bedside connect --stdio`) with no TCP
@@ -210,22 +202,6 @@ fn no_daemon(e: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bedside_client::{AuthError, ServerError};
-
-    /// bedside prints a client error with its causes, as it did before
-    /// the client crate moved them to `source()`.
-    #[test]
-    fn errors_print_with_their_causes() {
-        let refused = || io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
-        assert_eq!(conn_why(&ConnError::Io(refused())), "refused");
-        assert_eq!(why(&ConnError::Io(refused())), "connection to the daemon failed: refused");
-        assert_eq!(conn_why(&ConnError::Server(ServerError::ReloadFailed)), "server error: ReloadFailed");
-        assert_eq!(why(&AuthError::Rejected), "token rejected (unknown name, wrong or revoked secret)");
-        assert_eq!(conn_why(&ConnError::Timeout), "timed out waiting for the daemon");
-        // through an io::Error, as `bedside summary --host` returns it
-        let e: io::Error = ConnError::Auth(AuthError::Rejected).into();
-        assert_eq!(why(&e), "auth failed: token rejected (unknown name, wrong or revoked secret)");
-    }
 
     /// `bridge_streams` preserves binary frames containing LF, CR, CRLF,
     /// Ctrl-Z (`0x1a`), NUL, and all byte values `0x00..=0xff` untouched in

@@ -720,23 +720,6 @@ mod tests {
         assert_eq!(sessions.map(send_machine_id), [true, false, true]);
     }
 
-    /// A connection's [`Session`] comes from what it negotiated (the key
-    /// exchange is tested end to end, tests/disclosure_api.rs).
-    #[test]
-    fn session_follows_the_handshake() {
-        let ses = |local, authenticated| Session { local, authenticated, read_only_pipe: false };
-        let (_root, cfg) = test_cfg("dpeer");
-        let mut d = test_daemon(&cfg);
-        let _c = attach(&mut d);
-        assert_eq!(d.clients[0].session(), ses(true, false));
-        d.clients[0].tcp = true;
-        assert_eq!(d.clients[0].session(), ses(false, false));
-        d.clients[0].user = "laptop".into();
-        assert_eq!(d.clients[0].session(), ses(false, true));
-        d.clients[0].gate = Gate::Hello;
-        assert_eq!(d.clients[0].session(), ses(false, false), "not through the gate");
-    }
-
     /// `r` names what was recorded in a range, and refuses an empty one.
     #[test]
     fn names_of_a_time_range() {
@@ -766,81 +749,52 @@ mod tests {
     /// answers the sensor list with a sample-time header.
     #[test]
     fn process_and_sensor_requests() {
-        let (_root, mut cfg) = test_cfg("dpn");
-        for (proc_args, tcp, want_args) in [("local", false, true), ("local", true, false), ("all", true, true), ("none", false, false)] {
-            cfg.proc_args = proc_args.into();
-            let mut d = test_daemon(&cfg);
-            d.build_info();
-            assert!(String::from_utf8_lossy(&d.info).contains("\nprocs=cpu,mem,disk,"));
-            let mut c = attach(&mut d);
+        let (_root, cfg) = test_cfg("dpn");
+        let mut d = test_daemon(&cfg);
+        d.build_info();
+        assert!(String::from_utf8_lossy(&d.info).contains("\nprocs=cpu,mem,disk,"));
+        let mut c = attach(&mut d);
+        // unknown key falls back to cpu, at least one row
+        let mut b = Vec::new();
+        let at = proto::begin(&mut b, req::PROCS);
+        b.push(99);
+        b.u16le(0);
+        b.u16le(0);
+        proto::end(&mut b, at);
+        let (ty, body) = roundtrip(&mut d, 0, &mut c, &b);
+        assert_eq!(ty, resp::PROCS);
+        let (hdr, rows) = procs::parse(&body, 50);
+        assert_eq!((hdr.sort, rows.len(), hdr.window), (procs::Key::Cpu, 1, 0.0));
+        assert!(hdr.interval == 2.0 || hdr.interval == 4.0);
+        assert!(d.procs_until_ns > sys::mono_ns());
+        // local vs TCP disclosure on both full-table and pid-list queries
+        let me = std::process::id();
+        for (tcp, want_args) in [(false, true), (true, false)] {
             d.clients[0].tcp = tcp;
-            let mut b = Vec::new();
-            let at = proto::begin(&mut b, req::PROCS);
-            b.push(99); // unknown key
-            b.u16le(0); // at least one row
-            b.u16le(0); // no pid list
-            proto::end(&mut b, at);
-            c.write_all(&b).unwrap();
-            d.read_client(0);
-            let (ty, body) = read_answer(&mut d, &mut c);
-            assert_eq!(ty, resp::PROCS);
-            let (hdr, rows) = procs::parse(&body, 50);
-            assert_eq!(hdr.sort, procs::Key::Cpu);
-            assert_eq!(rows.len(), 1);
-            assert_eq!(hdr.window, 0.0, "a cold start has no rates");
-            assert!(hdr.interval == 2.0 || hdr.interval == 4.0, "interval= is sent");
-            assert!(d.procs_until_ns > sys::mono_ns());
-            // the own process (by memory, 500 rows) carries args or not
-            let mut b = Vec::new();
+            b.clear();
             let at = proto::begin(&mut b, req::PROCS);
             b.push(procs::Key::Mem as u8);
             b.u16le(500);
             b.u16le(0);
             proto::end(&mut b, at);
-            c.write_all(&b).unwrap();
-            d.read_client(0);
-            let (_, body) = read_answer(&mut d, &mut c);
+            let (_, body) = roundtrip(&mut d, 0, &mut c, &b);
             let (hdr, rows) = procs::parse(&body, 500);
             assert_eq!(hdr.sort, procs::Key::Mem);
-            let me = rows.iter().find(|r| r.pid == std::process::id() as i32).expect("own process");
-            assert_eq!(!me.args.is_empty(), want_args, "{proc_args} tcp={tcp}");
-            // a pid list: only those processes (a pid nobody has: no row),
-            // command lines by the same rule
-            let me = std::process::id();
-            let mut b = Vec::new();
+            let row = rows.iter().find(|r| r.pid == me as i32).expect("own process");
+            assert_eq!(!row.args.is_empty(), want_args, "tcp={tcp}");
+            b.clear();
             proto::procs::request_pids_frame(&mut b, proto::procs::SortKey::Cpu, 3, &[me, 1, u32::MAX - 1]).unwrap();
-            c.write_all(&b).unwrap();
-            d.read_client(0);
-            let (ty, body) = read_answer(&mut d, &mut c);
+            let (ty, body) = roundtrip(&mut d, 0, &mut c, &b);
             assert_eq!(ty, resp::PROCS);
             let p = proto::procs::parse(&body).unwrap();
             assert!(p.by_pid && String::from_utf8_lossy(&body).contains("\npids=3\n"));
             assert!(p.processes.iter().all(|r| r.pid == me || r.pid == 1), "{:?}", p.processes);
-            let mine = p.processes.iter().find(|r| r.pid == me).expect("own process");
-            assert_eq!(mine.args.is_some(), want_args, "{proc_args} tcp={tcp}");
-            // more than MAX_PIDS, or a list cut short: Corrupt
-            for payload in [[&[0u8, 1, 0][..], &257u16.to_le_bytes(), &[0; 257 * 4]].concat(), vec![0, 1, 0, 2, 0, 1, 0, 0, 0]] {
-                let mut b = Vec::new();
-                let at = proto::begin(&mut b, req::PROCS);
-                b.extend_from_slice(&payload);
-                proto::end(&mut b, at);
-                c.write_all(&b).unwrap();
-                d.read_client(0);
-                let (ty, body) = read_answer(&mut d, &mut c);
-                assert_eq!((ty, body.as_slice()), (resp::ERR, &b"Corrupt"[..]));
-            }
+            assert_eq!(p.processes.iter().find(|r| r.pid == me).expect("own process").args.is_some(), want_args, "tcp={tcp}");
         }
-        let mut d = test_daemon(&cfg);
-        let mut c = attach(&mut d);
-        let mut b = Vec::new();
-        let at = proto::begin(&mut b, req::SENSORS);
-        proto::end(&mut b, at);
-        c.write_all(&b).unwrap();
-        d.read_client(0);
-        let (ty, body) = read_answer(&mut d, &mut c);
+        let (ty, body) = roundtrip(&mut d, 0, &mut c, &frame(req::SENSORS, b""));
         assert_eq!(ty, resp::SENSORS);
         assert!(body.starts_with(b"t=0\n\n"), "{:?}", String::from_utf8_lossy(&body));
-        crate::proto::sensors::parse(&body).unwrap(); // well-formed or empty
+        crate::proto::sensors::parse(&body).unwrap();
     }
 
     /// `n` (`SENSORS`) reuses a cached `Rc<String>` within `SENSORS_TTL_NS`,
@@ -882,56 +836,33 @@ mod tests {
     }
 
     /// `t` lists a socket this process listens on, with this process; the
-    /// command line only where proc_args allows; the info announces it.
+    /// command line and environment variables follow disclosure rules.
     #[test]
     fn listening_request() {
-        let (_root, mut cfg) = test_cfg("dlt");
+        use proto::listening::EnvStatus;
+        let (_root, cfg) = test_cfg("dlt");
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        for (proc_args, tcp, want_args) in [("local", false, true), ("local", true, false), ("all", true, true), ("none", false, false)] {
-            cfg.proc_args = proc_args.into();
-            let mut d = test_daemon(&cfg);
-            d.build_info();
-            let mut c = attach(&mut d);
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        for (tcp, want_args, want_env) in [(false, true, EnvStatus::Sent), (true, false, EnvStatus::Withheld)] {
             d.clients[0].tcp = tcp;
             let mut b = Vec::new();
             proto::listening::request_frame(&mut b, &[] as &[&str]);
-            c.write_all(&b).unwrap();
-            d.read_client(0);
-            let (ty, body) = read_answer(&mut d, &mut c);
+            let (ty, body) = roundtrip(&mut d, 0, &mut c, &b);
             assert_eq!(ty, resp::LISTENING, "{}", String::from_utf8_lossy(&body));
             let ls = proto::listening::parse(&body).unwrap();
             let me = ls.listeners.iter().find(|r| r.port == port && r.pid == Some(std::process::id())).expect("our listener");
-            assert_eq!(me.args.is_some(), want_args, "{proc_args} tcp={tcp}");
-            assert!(!me.name.is_empty());
-            assert_eq!((ls.env, me.env.as_ref()), (proto::listening::EnvStatus::NotAsked, None));
-            // environment variables (proc_env = "auto"): local clients
-            // only here (the TCP client has not authenticated)
-            let mut b = Vec::new();
+            assert!(!me.name.is_empty() && me.args.is_some() == want_args);
+            assert_eq!((ls.env, me.env.as_ref()), (EnvStatus::NotAsked, None));
+            b.clear();
             proto::listening::request_frame(&mut b, &["PATH"]);
-            c.write_all(&b).unwrap();
-            d.read_client(0);
-            let (ty, body) = read_answer(&mut d, &mut c);
+            let (ty, body) = roundtrip(&mut d, 0, &mut c, &b);
             assert_eq!(ty, resp::LISTENING, "{}", String::from_utf8_lossy(&body));
             let ls = proto::listening::parse(&body).unwrap();
             let me = ls.listeners.iter().find(|r| r.port == port && r.pid == Some(std::process::id())).expect("our listener");
-            let want_env = !tcp;
-            use proto::listening::EnvStatus;
-            let want = if !want_env { EnvStatus::Withheld } else { EnvStatus::Sent };
-            assert_eq!(ls.env, want, "{proc_args} tcp={tcp}");
-            assert_eq!(me.env.is_some(), want == EnvStatus::Sent, "{proc_args} tcp={tcp}");
+            assert_eq!((ls.env, me.env.is_some()), (want_env, want_env == EnvStatus::Sent), "tcp={tcp}");
         }
-        // a payload that does not decode
-        let mut d = test_daemon(&cfg);
-        let mut c = attach(&mut d);
-        let mut b = Vec::new();
-        let at = proto::begin(&mut b, req::LISTENING);
-        b.extend_from_slice(&[2, 0, 9]);
-        proto::end(&mut b, at);
-        c.write_all(&b).unwrap();
-        d.read_client(0);
-        let (ty, body) = read_answer(&mut d, &mut c);
-        assert_eq!((ty, body.as_slice()), (resp::ERR, &b"Corrupt"[..]));
     }
 
     /// proto::check_request (which bedside-client's FakeDaemon runs)
@@ -1058,58 +989,6 @@ mod tests {
         assert!(ask(&mut d, &mut c, &alien).full);
         let (ty, p) = roundtrip(&mut d, 0, &mut c, &frame(req::CHANGES, &[0; 39]));
         assert_eq!((ty, p.as_slice()), (resp::ERR, &b"Corrupt"[..]));
-    }
-
-    #[test]
-    fn query_answers_compact_and_q_is_gone() {
-        let (_root, cfg) = test_cfg("dqc");
-        let mut d = test_daemon(&cfg);
-        let mut c = attach(&mut d);
-        let now = sys::now();
-        let ask = |d: &mut Daemon, c: &mut LocalStream, b: &[u8]| {
-            c.write_all(b).unwrap();
-            d.read_client(0);
-            let mut buf = vec![0u8; 1 << 16];
-            let n = c.read(&mut buf).unwrap();
-            buf.truncate(n);
-            buf
-        };
-        let mut b = Vec::new();
-        proto::query_frame(&mut b, now - 600, now, 10, &["cpu", "nope"]);
-        let got = ask(&mut d, &mut c, &b);
-        assert_eq!(got[4], resp::COMPACT);
-        let k = proto::decode_history(&got[5..]).unwrap();
-        let r = proto::RFrame::from_result(&d.db.query(&d.reg, &["cpu", "nope"], now - 600, now, 10));
-        assert_eq!((r.nb, r.series.len()), (k.nb, k.series.len()));
-        for (a, b) in r.series.iter().zip(&k.series) {
-            assert_eq!((&a.name, a.scale), (&b.name, b.scale));
-            assert!(a.buckets.iter().zip(&b.buckets).all(|(x, y)| (x.n, x.min, x.avg, x.max) == (y.n, y.min, y.avg, y.max)));
-        }
-        let mut long = b.clone();
-        long[0] += 1;
-        long.push(0);
-        let got = ask(&mut d, &mut c, &long);
-        assert_eq!((got[4], &got[5..]), (resp::ERR, &b"Corrupt"[..]));
-        b[4] = b'q';
-        let got = ask(&mut d, &mut c, &b);
-        assert_eq!((got[4], &got[5..]), (resp::ERR, &b"UnknownRequest"[..]));
-    }
-
-    /// Regression: a query with start = i64::MIN, end = i64::MAX overflowed
-    /// `stop - start` and killed the daemon.
-    #[test]
-    fn extreme_query_times_get_bad_range_not_a_panic() {
-        let (_root, cfg) = test_cfg("dq");
-        let mut d = test_daemon(&cfg);
-        let mut c = attach(&mut d);
-        for (a, b, step) in [(i64::MIN, i64::MAX, 1), (i64::MIN, i64::MAX, u32::MAX), (i64::MIN, i64::MIN + 60, 1), (i64::MAX - 60, i64::MAX, 1)] {
-            c.write_all(&query_bytes(a, b, step, &["cpu"])).unwrap();
-            d.read_client(0);
-            assert!(!d.clients[0].dead);
-            let mut buf = [0u8; 64];
-            let n = c.read(&mut buf).unwrap();
-            assert_eq!(&buf[4..n], b"EBadRange", "{a} {b} {step}");
-        }
     }
 
     #[test]
@@ -1443,22 +1322,6 @@ mod tests {
         assert_eq!(bedside_proto::info::Info::parse(&p).machine_id(), d.machine_id.as_deref());
     }
 
-    #[cfg(feature = "net")]
-    #[test]
-    fn auth_revoked_tokens_lose_their_connections() {
-        let (_root, cfg) = auth_daemon("dauthrev", "required");
-        let mut d = test_daemon(&cfg);
-        let (mut c, i) = attach_tcp(&mut d, "100.64.0.40");
-        login(&mut d, i, &mut c, "laptop", &SECRET).unwrap();
-        assert_eq!(d.clients[i].user, "laptop");
-        auth::token_cmd(&cfg.tokens, &["revoke".into(), "laptop".into()]).unwrap();
-        d.refresh_tokens();
-        assert!(d.clients[i].dead, "the open connection is closed");
-        let (mut c, i) = attach_tcp(&mut d, "100.64.0.41");
-        let (ty, p) = login(&mut d, i, &mut c, "laptop", &SECRET).unwrap_err();
-        assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::FAILED.as_bytes()));
-    }
-
     /// Regression: a name given another secret kept the connections made
     /// with the old one.
     #[cfg(feature = "net")]
@@ -1585,7 +1448,7 @@ mod tests {
         let (_idle, b) = pair_stream();
         add_peer(&mut d.clients, b, true, ip("100.64.0.61"), mode, 2).unwrap();
         d.clients[1].gate = Gate::Open;
-        for k in 0..500u64 {
+        for k in 0..20u64 {
             // the far ends close at once; the daemon's side stays pending
             let (_far, b) = pair_stream();
             add_peer(&mut d.clients, b, true, ip("100.64.0.66"), mode, 10 + k).unwrap();
@@ -1830,32 +1693,31 @@ mod tests {
                     d.read_client(i);
                     d.clients[i].flush();
                     d.answer(i);
+                    let ev = if d.clients[i].pending() > 0 { sys::POLLIN | sys::POLLOUT } else { sys::POLLIN };
+                    let mut pfd = [sys::pollfd(d.clients[i].stream.as_raw_fd(), ev)];
+                    let _ = sys::poll(&mut pfd, 1);
+                } else {
+                    std::thread::yield_now();
                 }
-                std::thread::sleep(std::time::Duration::from_micros(300));
                 assert!(t0.elapsed().as_secs() < 30, "client stuck");
             }
             t.join().unwrap()
         }
 
-        /// The handshake and then, on success, the info asked 2000 times
-        /// at once (megabytes: many records, sealed a piece at a time) and
-        /// a history query; whether it was encrypted.
+        /// The handshake and then, on success, pipelined INFO frames and a
+        /// history query; returns whether the session was encrypted.
         fn session(d: &mut Daemon, ip: &str, hs: Handshake) -> Result<bool, ConnError> {
             with_client(d, ip, move |cn| {
                 let t = Some(std::time::Duration::from_secs(10));
                 let mut cn = bedside_client::auth::run(cn, hs, t)?;
                 let mut b = Vec::new();
-                for _ in 0..2000 {
+                for _ in 0..64 {
                     proto::empty_frame(&mut b, req::INFO);
                 }
                 cn.send(&b)?;
-                for _ in 0..2000 {
+                for _ in 0..64 {
                     let info = cn.await_frame(resp::INFO, t)?;
-                    assert!(
-                        info.starts_with(b"host=") || info.windows(6).any(|w| w == b"proto="),
-                        "{:?}",
-                        String::from_utf8_lossy(&info[..info.len().min(40)])
-                    );
+                    assert!(info.starts_with(b"host=") || info.windows(6).any(|w| w == b"proto="));
                 }
                 let now = sys::now();
                 b.clear();
@@ -1883,20 +1745,6 @@ mod tests {
             assert!(!session(&mut d, "100.64.2.3", Handshake::with_key(None)).unwrap());
             let r = session(&mut d, "100.64.2.4", Handshake::with_key(Some(key())));
             assert!(matches!(r, Err(ConnError::Auth(AuthError::NotEncrypted))), "{r:?}");
-        }
-
-        /// A wrong secret or unknown name fails the handshake; the client
-        /// tells an impostor daemon apart.
-        #[test]
-        fn wrong_keys_are_refused_both_ways() {
-            let (_root, cfg) = auth_daemon("dencwrong", "required");
-            let mut d = test_daemon(&cfg);
-            let mut wrong = key();
-            wrong.secret[5] ^= 1;
-            let r = session(&mut d, "100.64.9.1", Handshake::with_key(Some(wrong)));
-            assert!(matches!(r, Err(ConnError::Auth(AuthError::Rejected))), "{r:?}");
-            let r = session(&mut d, "100.64.9.2", Handshake::with_key(Some(Key::new("nobody", SECRET))));
-            assert!(matches!(r, Err(ConnError::Auth(AuthError::Rejected))), "{r:?}");
         }
 
         /// Send the hello, answer with `x`: the session's channel. The

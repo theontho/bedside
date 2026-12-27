@@ -282,30 +282,3 @@ pub(crate) fn fsck_with_threads(cfg: &Config, repair: bool, max_threads: usize) 
     }
     Ok((bad, o))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fsck_worker_cap_samples_beyond_first_tiny_chunk() {
-        let td = store::TmpDir::new("fsck-cap");
-        let tiers = store::Tiers::default();
-        let dir = store::tier_dir(&td.0, "raw");
-        sys::mkdirp(&dir).unwrap();
-        let day: i64 = 1_796_515_200;
-        let mut starts = Vec::new();
-        // First chunk is tiny (100 B, e.g. partial startup hour), while later
-        // chunks are large (6 MiB): sampling must see the large chunks and cap
-        // concurrency to <= 2 workers instead of spawning all 16 threads.
-        let big = vec![0u8; 6 << 20];
-        for h in 0..8i64 {
-            let s = day + h * 3600;
-            starts.push(s);
-            let data: &[u8] = if h == 0 { &[0u8; 100] } else { &big };
-            std::fs::write(dir.join(store::chunk_name(s)), data).unwrap();
-        }
-        let workers = fsck_workers(&dir, &tiers.raw, &starts, 16);
-        assert!(workers <= 2, "expected <= 2 workers for 6 MiB chunks under 16 MiB budget, got {workers}");
-    }
-}

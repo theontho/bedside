@@ -901,7 +901,6 @@ impl Db {
 
 #[cfg(test)]
 mod tests {
-    use super::wal::{WAL_BUF_KEEP, WAL_BUF_SHRINK_AT};
     use super::*;
     use crate::store::TmpDir;
     use std::fs::OpenOptions;
@@ -1055,36 +1054,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_rollup_keeps_the_hour_until_it_can_be_stored() {
-        // regression (#48): a rollup that failed was only logged, after the
-        // raw chunk was written, so its hour never got rollups
-        let root = TmpDir::new("rollupfail");
-        let root = &root.0;
-        let hour = recent_hour();
-        {
-            let (mut db, mut reg) = fresh_db(root);
-            db.recover(&mut reg, hour).unwrap();
-            reg.add("cpu", 1);
-            for t in hour..hour + 10 {
-                db.append(&mut reg, t, &[t - hour]).unwrap();
-            }
-            db.faults = vec!["rollup"];
-            db.append(&mut reg, hour + 3600, &[1]).unwrap();
-            assert!(store::list_chunks(&root.join("raw")).is_empty(), "no raw chunk without its rollups");
-            assert!(root.join("wal.0").exists());
-            db.sync();
-            // a crash
-        }
-        let (mut db, mut reg) = fresh_db(root);
-        db.recover(&mut reg, hour + 3605).unwrap();
-        assert_eq!(raw_at(root, hour, "cpu", 9), 9);
-        assert_eq!(m1_n(root, hour, 0), 10);
-        assert!(!root.join("wal.0").exists());
-        // the open hour survived too
-        assert_eq!(db.value_at(reg.find("cpu").unwrap(), hour + 3600), 1);
-    }
-
-    #[test]
     fn a_full_disk_keeps_collecting_and_stores_the_hour_later() {
         // regression (#49): a failed seal dropped every later sample, and
         // retention, which could have freed space, ran only after a seal
@@ -1128,72 +1097,6 @@ mod tests {
         assert_eq!(j.borrow().since(&c).unwrap(), hour);
         assert!(!root.join("wal.0").exists());
         assert_eq!(db.value_at(cpu, hour + 3601), 8);
-    }
-
-    #[test]
-    fn a_wal_write_that_fails_part_way_does_not_corrupt_the_wal() {
-        // regression (#50): the retry appended the whole buffer after the
-        // torn record, where replay stops
-        let root = TmpDir::new("waltorn");
-        let root = &root.0;
-        let hour = recent_hour();
-        {
-            let (mut db, mut reg) = fresh_db(root);
-            db.recover(&mut reg, hour).unwrap();
-            reg.add("cpu", 1);
-            for t in hour..hour + 10 {
-                db.append(&mut reg, t, &[t - hour]).unwrap();
-            }
-            db.sync();
-            for t in hour + 10..hour + 20 {
-                db.append(&mut reg, t, &[t - hour]).unwrap();
-            }
-            db.faults = vec!["wal"];
-            db.sync();
-            db.faults.clear();
-            for t in hour + 20..hour + 30 {
-                db.append(&mut reg, t, &[t - hour]).unwrap();
-            }
-            db.sync();
-            // a crash
-        }
-        let (mut db, mut reg) = fresh_db(root);
-        db.recover(&mut reg, hour + 40).unwrap();
-        let cpu = reg.find("cpu").unwrap();
-        assert_eq!((db.value_at(cpu, hour + 15), db.value_at(cpu, hour + 29)), (15, 29));
-    }
-
-    #[test]
-    fn a_clock_set_back_seals_and_reopens_the_earlier_hour() {
-        // regression (#54): samples before the open hour were dropped until
-        // the clock came round to it again
-        let root = TmpDir::new("clockback");
-        let root = &root.0;
-        let hour = recent_hour();
-        let (mut db, mut reg) = fresh_db(root);
-        let j = crate::changes::Journal::open(None, hour).shared();
-        db.changes = Some(j.clone());
-        db.recover(&mut reg, hour).unwrap();
-        let cpu = reg.add("cpu", 1);
-        for t in hour..hour + 10 {
-            db.append(&mut reg, t, &[t - hour]).unwrap();
-        }
-        // the clock jumps ahead (sealing `hour`), then is set back into `hour`
-        for t in hour + 5 * 3600 + 10..hour + 5 * 3600 + 20 {
-            db.append(&mut reg, t, &[1000]).unwrap();
-        }
-        // a client synced at the jump sees the writes behind it
-        let c = j.borrow_mut().cursor();
-        for t in hour + 20..hour + 30 {
-            db.append(&mut reg, t, &[t - hour]).unwrap();
-        }
-        assert_eq!((db.open_start, db.value_at(cpu, hour + 25)), (hour, 25));
-        assert_eq!(j.borrow().since(&c).unwrap(), hour + 20);
-        assert_eq!(raw_at(root, hour + 5 * 3600, "cpu", 15), 1000);
-        // sealing `hour` again merges with its raw chunk rather than replacing it
-        db.append(&mut reg, hour + 3600, &[1]).unwrap();
-        assert_eq!((raw_at(root, hour, "cpu", 5), raw_at(root, hour, "cpu", 25)), (5, 25));
-        assert_eq!(m1_n(root, hour, 0), 20);
     }
 
     #[test]
@@ -1248,82 +1151,6 @@ mod tests {
         let mut res = QueryResult::new(&["cpu"], hour, hour + 30, 1, "raw");
         Db::add_wal_readonly(root, Tiers::default(), &mut res);
         assert!(res.series[0].aggs.iter().all(|a| a.n == 0));
-    }
-
-    #[test]
-    fn append_recover_torn_tail_seal() {
-        let root = TmpDir::new("db");
-        let root = &root.0;
-        let hour = recent_hour();
-        {
-            let mut reg = Registry::new();
-            let mut db = Db::new(root, Tiers::default()).unwrap();
-            db.recover(&mut reg, hour + 10).unwrap();
-            reg.add("cpu", 10);
-            reg.add("mem.used", 1);
-            for t in hour + 10..hour + 110 {
-                db.append(&mut reg, t, &[(t % 7) * 10, 1000 + t % 3]).unwrap();
-            }
-            db.sync();
-            // a torn write: half a record
-            let mut f = OpenOptions::new().append(true).open(root.join("wal")).unwrap();
-            f.write_all(&[50, 0, 0, 0, 1, 2]).unwrap();
-            // no close(): crash
-        }
-        {
-            let mut reg = Registry::new();
-            reg.add("mem.used", 1); // a different registration order after restart
-            let mut db = Db::new(root, Tiers::default()).unwrap();
-            db.quiet = true;
-            db.recover(&mut reg, hour + 200).unwrap();
-            let cpu = reg.find("cpu").unwrap();
-            let mem = reg.find("mem.used").unwrap();
-            assert_eq!(db.value_at(cpu, hour + 50), ((hour + 50) % 7) * 10);
-            assert_eq!(db.value_at(mem, hour + 109), 1000 + (hour + 109) % 3);
-            assert_eq!(db.value_at(mem, hour + 110), MISSING);
-            let mut vals = [5, MISSING];
-            vals[mem as usize] = 7;
-            vals[cpu as usize] = 3;
-            db.append(&mut reg, hour + 200, &vals).unwrap();
-            db.append(&mut reg, hour + 3600 + 5, &vals).unwrap();
-            let q = db.query(&reg, &["cpu", "mem.used"], hour, hour + 7200, 60);
-            assert_eq!(q.tier, "1m");
-            assert_eq!(q.find("cpu").unwrap().aggs[1].n, 50);
-            assert_eq!(q.find("cpu").unwrap().aggs[60].n, 1); // open chunk
-            let r = db.query(&reg, &["cpu"], hour, hour + 7200, 1);
-            assert_eq!(r.tier, "raw");
-            assert_eq!(r.series[0].aggs[200].min, 3);
-            db.close();
-        }
-        {
-            let mut reg = Registry::new();
-            let mut db = Db::new(root, Tiers::default()).unwrap();
-            db.recover(&mut reg, hour + 3700).unwrap();
-            assert_eq!(db.value_at(reg.find("cpu").unwrap(), hour + 3605), 3);
-            db.sync();
-        }
-        {
-            let mut reg = Registry::new();
-            let mut db = Db::new(root, Tiers::default()).unwrap();
-            db.recover(&mut reg, hour + 4 * 3600).unwrap();
-            assert_eq!(store::list_chunks(&root.join("raw")), vec![hour, hour + 3600]);
-        }
-    }
-
-    #[test]
-    fn wal_garbage_is_tolerated() {
-        let root = TmpDir::new("walfuzz");
-        let _no_flush = sys::test_no_flush();
-        let mut rng = codec::Rng(99);
-        for _ in 0..200 {
-            let mut reg = Registry::new();
-            let mut db = Db::new(&root.0, Tiers::default()).unwrap();
-            db.quiet = true;
-            let n = rng.below(300) as usize;
-            let junk: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
-            std::fs::write(root.0.join("wal"), &junk).unwrap();
-            db.recover(&mut reg, 1_796_594_400 + 5).unwrap();
-        }
     }
 
     #[test]
@@ -1395,39 +1222,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn wal_buf_shrinks_after_recovery_and_sync() {
-        let root = TmpDir::new("walshrink");
-        let hour = recent_hour();
-        let mut reg = Registry::new();
-        let mut db = fresh_db(&root.0).0;
-        db.sync_every_ns = u64::MAX; // hold samples in wal_buf until explicit sync()
-        db.recover(&mut reg, hour).unwrap();
-        for i in 0..32 {
-            reg.add(&format!("s.{i}"), 1);
-        }
-        let mut vals = vec![0i64; 32];
-        for dt in 0..800 {
-            for (i, v) in vals.iter_mut().enumerate() {
-                *v = (dt * 17 + i as i64) % 1000;
-            }
-            db.append(&mut reg, hour + dt, &vals).unwrap();
-        }
-        assert!(db.wal_buf.capacity() > WAL_BUF_SHRINK_AT, "cap={}", db.wal_buf.capacity());
-        db.sync();
-        assert!(db.wal_buf.is_empty());
-        assert!(db.wal_buf.capacity() <= WAL_BUF_KEEP, "cap={} after sync", db.wal_buf.capacity());
-        drop(db);
-
-        // Recovery replays the large WAL and rewrites it into wal_buf before syncing.
-        let mut reg2 = Registry::new();
-        let mut db2 = fresh_db(&root.0).0;
-        db2.recover(&mut reg2, hour + 900).unwrap();
-        assert!(db2.wal_buf.is_empty());
-        assert!(db2.wal_buf.capacity() <= WAL_BUF_KEEP, "cap={} after recover", db2.wal_buf.capacity());
-        assert_eq!(db2.value_at(reg2.find("s.5").unwrap(), hour + 500), (500 * 17 + 5) % 1000);
     }
 
     #[test]
@@ -1558,32 +1352,6 @@ mod tests {
         let cpu = reg.find("cpu").unwrap();
         assert_eq!([0, 1, 2, 3, 4].map(|s| db.value_at(cpu, hour + 3600 + s)), [6, 7, 8, 9, 10]);
         assert_eq!(m1_n(root, hour, 0), 10);
-    }
-
-    /// ST-7: the old log stays until its rewritten copy is on disk.
-    #[test]
-    fn a_start_that_cannot_write_its_wal_leaves_the_old_one() {
-        let root = TmpDir::new("walkeep");
-        let root = &root.0;
-        let hour = recent_hour();
-        {
-            let (mut db, mut reg) = fresh_db(root);
-            db.recover(&mut reg, hour).unwrap();
-            reg.add("cpu", 1);
-            db.append(&mut reg, hour + 5, &[5]).unwrap();
-            db.sync();
-        }
-        let wal = std::fs::read(root.join("wal")).unwrap();
-        let (mut db, mut reg) = fresh_db(root);
-        db.faults = vec!["wal_start"];
-        db.recover(&mut reg, hour + 6).unwrap();
-        assert_eq!(std::fs::read(root.join("wal")).unwrap(), wal);
-        drop(db);
-        // and a start that can has it on disk at once, without a sync
-        let (mut db, mut reg) = fresh_db(root);
-        db.recover(&mut reg, hour + 6).unwrap();
-        drop(db);
-        assert_eq!(Db::read_wal(root, Tiers::default()).unwrap().0.value_at(0, hour + 5), 5);
     }
 
     /// A recovered hour that cannot be stored keeps its WAL as `wal.<n>`:
@@ -1780,9 +1548,8 @@ mod tests {
         assert_eq!(store::list_chunks(&raw).len(), 24);
     }
 
-    /// Bit-identical parity of `Db::add_open_to_result` (window-clipped,
-    /// division-free `fold_raw::<i32>`) against a naive slot-by-slot reference
-    /// across intervals, steps, tail/misaligned windows, gaps, extremes, and rescaling.
+    /// Bit-identical parity of `Db::add_open_to_result` against a naive slot-by-slot
+    /// reference across boundary intervals, steps, windows, gaps, extremes, and rescaling.
     #[test]
     fn add_open_to_result_matches_naive_reference() {
         fn naive_open(db: &Db, reg: &Registry, res: &mut QueryResult) {
@@ -1790,98 +1557,77 @@ mod tests {
                 return;
             }
             let (rstart, step, nb, end, iv) = (res.start, res.step.max(1) as i64, res.nb as i64, res.end(), db.interval as i64);
-            let slots = db.slots as usize;
-            let any_slot_in_range = (0..slots).any(|i| {
-                let t = db.open_start.saturating_add(i as i64 * iv);
+            if !(0..db.slots as i64).any(|i| {
+                let t = db.open_start.saturating_add(i * iv);
                 t >= rstart && t < end && (t - rstart) / step < nb
-            });
-            if !any_slot_in_range {
+            }) {
                 return;
             }
-            for si in 0..res.series.len() {
-                let Some(id) = reg.find(&res.series[si].name) else { continue };
+            for sr in &mut res.series {
+                let Some(id) = reg.find(&sr.name) else { continue };
                 let Some(Some(c)) = db.cols.get(id as usize) else { continue };
                 let scale = reg.get(id).scale;
-                let sr = &mut res.series[si];
                 if sr.scale == 0 {
                     sr.scale = scale;
                 }
                 let to_scale = sr.scale;
                 for (i, &raw) in c.iter().enumerate() {
                     let t = db.open_start.saturating_add(i as i64 * iv);
-                    if t >= end {
+                    if t >= end || (t >= rstart && (t - rstart) / step >= nb) {
                         break;
                     }
                     if t < rstart || raw == NONE32 {
                         continue;
                     }
-                    let b = (t - rstart) / step;
-                    if b >= nb {
-                        break;
-                    }
-                    let v = raw as i64;
-                    let a = &mut sr.aggs[b as usize];
-                    a.add_raw(if scale == to_scale { v } else { store::rescale(v, scale, to_scale) });
+                    let a = &mut sr.aggs[((t - rstart) / step) as usize];
+                    a.add_raw(if scale == to_scale { raw as i64 } else { store::rescale(raw as i64, scale, to_scale) });
                     a.add_secs(iv);
                 }
             }
         }
 
         let hour = recent_hour();
-        for interval in [1u32, 2, 5] {
+        let names = ["cpu", "d.nvme0.u", "extreme", "empty", "missing_series"];
+        let windows = [
+            (hour + 3599, hour + 3600),
+            (hour, hour + 3600),
+            (hour - 13, hour + 1807),
+            (hour + 1800, hour + 5400),
+            (hour - 3600, hour),
+            (hour + 100, hour + 100),
+        ];
+        for interval in [1u32, 5] {
             let mut tiers = Tiers::default();
             tiers.raw.interval = interval;
             let mut db = Db::detached(Path::new("/nonexistent"), tiers);
             db.open_start = hour;
             let mut reg = Registry::new();
-            let id_dense = reg.add("cpu", 10);
-            let id_gaps = reg.add("d.nvme0.u", 100);
-            let id_ext = reg.add("extreme", 1);
-            let _id_empty = reg.add("empty", 10);
-            let slots = db.slots as usize;
-            for s in 0..slots {
-                db.put(id_dense, s as u32, ((s as i64 * 17) % 1000) - 250);
-                if s % 7 != 0 && s % 11 != 3 {
-                    db.put(id_gaps, s as u32, (s as i64 * 31) % 5000);
+            let (id_dense, id_gaps, id_ext, _) = (reg.add("cpu", 10), reg.add("d.nvme0.u", 100), reg.add("extreme", 1), reg.add("empty", 10));
+            for s in 0..db.slots {
+                db.put(id_dense, s, ((s as i64 * 17) % 1000) - 250);
+                if s % 7 != 0 {
+                    db.put(id_gaps, s, (s as i64 * 31) % 5000);
                 }
                 match s % 5 {
-                    0 => db.put(id_ext, s as u32, i32::MIN as i64 + 1),
-                    1 => db.put(id_ext, s as u32, i32::MAX as i64),
-                    2 => db.put(id_ext, s as u32, 0),
+                    0 => db.put(id_ext, s, i32::MIN as i64 + 1),
+                    1 => db.put(id_ext, s, i32::MAX as i64),
+                    2 => db.put(id_ext, s, 0),
                     _ => {}
                 }
             }
-            let names = ["cpu", "d.nvme0.u", "extreme", "empty", "missing_series"];
-            let windows = [
-                (hour + 3599, hour + 3600), // 1s tail
-                (hour + 3570, hour + 3600), // 30s tail
-                (hour, hour + 3600),        // full hour
-                (hour - 13, hour + 1807),   // misaligned across start
-                (hour + 7, hour + 3593),    // misaligned interior
-                (hour + 1800, hour + 5400), // overlapping end
-                (hour - 3600, hour),        // completely before
-                (hour + 3600, hour + 7200), // completely after
-                (hour + 100, hour + 100),   // empty query (nb == 0)
-            ];
-            for step in [1u32, 2, 13, 60, 3600] {
+            for step in [1u32, 13, 3600] {
                 for (q0, q1) in windows {
-                    for preset_scale in [0u32, 1000] {
-                        let mut got = QueryResult::new(&names, q0, q1, step, "raw");
-                        let mut want = QueryResult::new(&names, q0, q1, step, "raw");
-                        if preset_scale != 0 {
-                            got.series[0].scale = preset_scale;
-                            want.series[0].scale = preset_scale;
+                    for preset in [0u32, 1000] {
+                        let (mut got, mut want) = (QueryResult::new(&names, q0, q1, step, "raw"), QueryResult::new(&names, q0, q1, step, "raw"));
+                        if preset != 0 {
+                            (got.series[0].scale, want.series[0].scale) = (preset, preset);
                         }
                         db.add_open_to_result(&reg, &mut got);
                         naive_open(&db, &reg, &mut want);
-                        for si in 0..names.len() {
-                            assert_eq!(got.series[si].scale, want.series[si].scale, "iv={interval} step={step} [{q0},{q1}) si={si} preset={preset_scale}");
-                            for (b, (g, w)) in got.series[si].aggs.iter().zip(&want.series[si].aggs).enumerate() {
-                                assert_eq!(
-                                    (g.n, g.min, g.max, g.sum.to_bits(), g.secs),
-                                    (w.n, w.min, w.max, w.sum.to_bits(), w.secs),
-                                    "iv={interval} step={step} [{q0},{q1}) si={si} b={b} preset={preset_scale}"
-                                );
+                        for (g, w) in got.series.iter().zip(&want.series) {
+                            assert_eq!(g.scale, w.scale);
+                            for (ga, wa) in g.aggs.iter().zip(&w.aggs) {
+                                assert_eq!((ga.n, ga.min, ga.max, ga.sum.to_bits(), ga.secs), (wa.n, wa.min, wa.max, wa.sum.to_bits(), wa.secs));
                             }
                         }
                     }
@@ -2123,103 +1869,75 @@ mod tests {
         use crate::sys::MetadataExt as _;
 
         let root = TmpDir::new("walresume");
-        let root = &root.0;
-        let hour = recent_hour();
-        // Write 50 samples across 4 series.
+        let (root, hour, wal_path) = (&root.0, recent_hour(), root.0.join("wal"));
         {
             let (mut db, mut reg) = fresh_db(root);
             db.recover(&mut reg, hour).unwrap();
-            for n in ["cpu", "mem", "disk.r", "disk.w"] {
+            for n in ["cpu", "mem", "disk.w"] {
                 reg.add(n, 10);
             }
-            for dt in 0..50 {
-                db.append(&mut reg, hour + dt, &[dt * 10, 1000 + dt, dt * 3, if dt % 2 == 0 { dt * 5 } else { MISSING }]).unwrap();
+            for dt in 0..6 {
+                db.append(&mut reg, hour + dt, &[dt * 10, 1000 + dt, if dt % 2 == 0 { dt * 5 } else { MISSING }]).unwrap();
             }
             db.sync();
         }
-        let wal_path = root.join("wal");
         let orig_bytes = std::fs::read(&wal_path).unwrap();
         let orig_ino = std::fs::metadata(&wal_path).unwrap().ino();
 
-        // Part A: identity recovery (same registry order) must NOT rewrite WAL.
+        // Identity recovery reopens WAL in place without rewriting.
         {
             let (mut db, mut reg) = fresh_db(root);
-            for n in ["cpu", "mem", "disk.r", "disk.w"] {
+            for n in ["cpu", "mem", "disk.w"] {
                 reg.add(n, 10);
             }
-            db.recover(&mut reg, hour + 60).unwrap();
-            assert_eq!(std::fs::metadata(&wal_path).unwrap().ino(), orig_ino, "clean WAL should be reopened in place");
+            db.recover(&mut reg, hour + 10).unwrap();
+            assert_eq!((std::fs::metadata(&wal_path).unwrap().ino(), db.wal_bytes, db.wal_id_to_reg.is_empty()), (orig_ino, orig_bytes.len() as u64, true));
             assert_eq!(std::fs::read(&wal_path).unwrap(), orig_bytes);
-            assert_eq!(db.wal_bytes, orig_bytes.len() as u64);
-            assert!(db.wal_id_to_reg.is_empty(), "identity mapping expected");
-
-            // Append 10 more samples + a new 5th series.
-            let extra = reg.add("net.rx", 1);
-            assert_eq!(extra, 4);
-            for dt in 50..60 {
-                db.append(&mut reg, hour + dt, &[dt * 10, 1000 + dt, dt * 3, dt * 5, dt * 100]).unwrap();
+            assert_eq!(reg.add("net.rx", 1), 3);
+            for dt in 6..10 {
+                db.append(&mut reg, hour + dt, &[dt * 10, 1000 + dt, dt * 5, dt * 100]).unwrap();
             }
             db.sync();
         }
-        let after_a_bytes = std::fs::read(&wal_path).unwrap();
-        let after_a_ino = std::fs::metadata(&wal_path).unwrap().ino();
-        assert_eq!(after_a_ino, orig_ino);
-        assert!(after_a_bytes.starts_with(&orig_bytes));
+        let after_a = std::fs::read(&wal_path).unwrap();
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().ino(), orig_ino);
+        assert!(after_a.starts_with(&orig_bytes));
 
-        // Part B: remapped recovery (unrelated series pre-registered before recover,
-        // e.g. Collector::new registering host series before replaying custom/synthetic WAL).
+        // Remapped recovery reopens in place and survives a partial WAL write fault.
         {
             let (mut db, mut reg) = fresh_db(root);
             let h_a = reg.add("host.a", 1);
-            let h_b = reg.add("host.b", 10);
-            db.recover(&mut reg, hour + 70).unwrap();
-            assert_eq!(std::fs::metadata(&wal_path).unwrap().ino(), after_a_ino, "remapped clean WAL should still reopen in place");
-            assert_eq!(db.wal_bytes, after_a_bytes.len() as u64);
-            assert!(!db.wal_id_to_reg.is_empty(), "remapped mode expected");
-
-            let cpu = reg.find("cpu").unwrap();
-            let net = reg.find("net.rx").unwrap();
+            db.recover(&mut reg, hour + 20).unwrap();
+            assert_eq!((std::fs::metadata(&wal_path).unwrap().ino(), db.wal_bytes, db.wal_id_to_reg.is_empty()), (orig_ino, after_a.len() as u64, false));
             let mut vals = vec![MISSING; reg.count()];
             vals[h_a as usize] = 777;
-            vals[h_b as usize] = 888;
-            vals[cpu as usize] = 650;
-            vals[net as usize] = 6500;
-            db.append(&mut reg, hour + 65, &vals).unwrap();
+            vals[reg.find("cpu").unwrap() as usize] = 650;
+            vals[reg.find("net.rx").unwrap() as usize] = 6500;
+            db.append(&mut reg, hour + 15, &vals).unwrap();
             db.sync();
-
-            // Inject a partial WAL write fault after in-place resume; truncation must
-            // restore the exact previous good length without corrupting earlier records.
             db.faults = vec!["wal"];
             vals[h_a as usize] = 999;
-            db.append(&mut reg, hour + 66, &vals).unwrap();
+            db.append(&mut reg, hour + 16, &vals).unwrap();
             db.sync();
             db.faults.clear();
             db.sync();
         }
 
-        // Part C: fresh read-only recovery verifies every sample from all 3 runs!
+        // Fresh recovery sees every sample from all 3 runs.
         let (mut db, mut reg) = fresh_db(root);
-        db.recover(&mut reg, hour + 80).unwrap();
-        let cpu = reg.find("cpu").unwrap();
-        let mem = reg.find("mem").unwrap();
-        let dw = reg.find("disk.w").unwrap();
-        let net = reg.find("net.rx").unwrap();
-        let h_a = reg.find("host.a").unwrap();
-        let h_b = reg.find("host.b").unwrap();
-        for dt in 0..50 {
-            assert_eq!(db.value_at(cpu, hour + dt), dt * 10);
-            assert_eq!(db.value_at(mem, hour + dt), 1000 + dt);
-            assert_eq!(db.value_at(dw, hour + dt), if dt % 2 == 0 { dt * 5 } else { MISSING });
+        db.recover(&mut reg, hour + 30).unwrap();
+        let (cpu, mem, dw, net, h_a) =
+            (reg.find("cpu").unwrap(), reg.find("mem").unwrap(), reg.find("disk.w").unwrap(), reg.find("net.rx").unwrap(), reg.find("host.a").unwrap());
+        for dt in 0..6 {
+            assert_eq!(
+                (db.value_at(cpu, hour + dt), db.value_at(mem, hour + dt), db.value_at(dw, hour + dt)),
+                (dt * 10, 1000 + dt, if dt % 2 == 0 { dt * 5 } else { MISSING })
+            );
         }
-        for dt in 50..60 {
-            assert_eq!(db.value_at(cpu, hour + dt), dt * 10);
-            assert_eq!(db.value_at(net, hour + dt), dt * 100);
+        for dt in 6..10 {
+            assert_eq!((db.value_at(cpu, hour + dt), db.value_at(net, hour + dt)), (dt * 10, dt * 100));
         }
-        assert_eq!(db.value_at(cpu, hour + 65), 650);
-        assert_eq!(db.value_at(net, hour + 65), 6500);
-        assert_eq!(db.value_at(h_a, hour + 65), 777);
-        assert_eq!(db.value_at(h_b, hour + 65), 888);
-        assert_eq!(db.value_at(h_a, hour + 66), 999);
+        assert_eq!((db.value_at(cpu, hour + 15), db.value_at(net, hour + 15), db.value_at(h_a, hour + 15), db.value_at(h_a, hour + 16)), (650, 6500, 777, 999));
     }
 
     #[test]

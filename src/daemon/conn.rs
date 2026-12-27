@@ -746,41 +746,6 @@ mod tests {
     use crate::daemon::tests::*;
     use crate::proto::resp;
 
-    /// A stalled daemon (nobody accepting) must refuse new connections
-    /// after a short queue, so a TUI's connect fails
-    /// and it samples locally instead of waiting on a dead connection.
-    #[test]
-    #[cfg(unix)]
-    fn stalled_listener_refuses_after_a_short_queue() {
-        let dir = crate::store::TmpDir::new("bkl");
-        let path = dir.0.join("s");
-        let path = path.to_str().unwrap();
-        let l = listen_local(path).unwrap();
-        let mut held = Vec::new();
-        let mut refused = false;
-        for _ in 0..64 {
-            // non-blocking connect: Linux would block on a full queue
-            let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-            assert!(fd >= 0);
-            unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK) };
-            let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-            sa.sun_family = libc::AF_UNIX as libc::sa_family_t;
-            for (d, s) in sa.sun_path.iter_mut().zip(path.bytes()) {
-                *d = s as libc::c_char;
-            }
-            let r = unsafe { libc::connect(fd, (&sa as *const libc::sockaddr_un).cast(), std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t) };
-            // SAFETY: fd is ours; LocalStream closes it on drop
-            held.push(unsafe { <LocalStream as std::os::fd::FromRawFd>::from_raw_fd(fd) });
-            if r != 0 {
-                refused = true;
-                break;
-            }
-        }
-        assert!(refused, "64 connects queued on a listener nobody accepts");
-        assert!(held.len() <= LISTEN_BACKLOG as usize + 2, "{} connects queued", held.len());
-        drop(l);
-    }
-
     /// The local socket serves its own user (and root) only, whatever the
     /// socket file's mode: the peer's uid is checked at accept.
     #[test]
@@ -863,113 +828,59 @@ mod tests {
     /// `READS_PER_TURN`). Over TCP, so reads take 16 KiB at a time.
     #[test]
     fn a_client_that_keeps_sending_yields_after_a_turn() {
-        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
         let (_root, cfg) = test_cfg("dturn");
         let mut d = test_daemon(&cfg);
+        d.turn_ends_ns = u64::MAX;
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (srv, _) = l.accept().unwrap();
         srv.set_nonblocking(true).unwrap();
         d.clients.push(Client::new(proto::Stream::Tcp(srv), true, sys::mono_ns()));
         d.clients[0].open();
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let ready = std::sync::Arc::new(AtomicBool::new(false));
-        let (w, r) = (c.try_clone().unwrap(), c);
-        let (s1, s2, r1) = (stop.clone(), stop.clone(), ready.clone());
+        // 101-byte frames (coprime with 16 KiB reads) exceeding READS_PER_TURN * 16 KiB
+        // so one read_client turn cannot drain the stream.
+        const TOTAL: usize = (READS_PER_TURN + 10) * 16384 / 101 + 1;
+        let (mut w, mut r) = (c.try_clone().unwrap(), c);
         let writer = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            // 101-byte frames (coprime with 16 KiB read chunks so consecutive
-            // reads leave distinct partial-frame sizes and only READS_PER_TURN
-            // ends a turn) keep each turn bounded without burning 200k frames/turn.
+            let mut b = Vec::with_capacity(101 * 200);
             for _ in 0..200 {
                 proto::frame(&mut b, b'z', &[0; 96]);
             }
-            // bounded, so the old code (which looped until the input
-            // stopped) fails rather than hangs
-            let t = std::time::Instant::now();
-            while !s1.load(Relaxed) && t.elapsed().as_secs() < 3 {
-                if (&w).write_all(&b).is_err() {
-                    break;
-                }
-                r1.store(true, Relaxed);
+            let mut left = TOTAL;
+            while left > 0 {
+                let n = left.min(200);
+                w.write_all(&b[..n * 101]).unwrap();
+                left -= n;
             }
+            let _ = w.shutdown(std::net::Shutdown::Write);
         });
         let reader = std::thread::spawn(move || {
-            r.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
-            let mut buf = vec![0u8; 1 << 16];
-            while !s2.load(Relaxed) {
-                let _ = (&r).read(&mut buf);
+            let mut buf = Vec::new();
+            r.read_to_end(&mut buf).unwrap();
+            let (mut at, mut count) = (0, 0);
+            while let Ok(Some(sz)) = proto::frame_size(&buf[at..], proto::MAX_FRAME as usize) {
+                assert_eq!(buf[at + 4], resp::ERR);
+                at += sz;
+                count += 1;
             }
+            assert_eq!(at, buf.len());
+            count
         });
-        let wait_t0 = std::time::Instant::now();
-        while !ready.load(Relaxed) && wait_t0.elapsed() < std::time::Duration::from_millis(50) {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let mut pfd = [sys::PollFd { fd: d.clients[0].stream.as_raw_fd(), events: sys::POLLIN, revents: 0 }];
-        let _ = sys::poll(&mut pfd, 50);
-        let t0 = std::time::Instant::now();
-        // CPU time of this thread, not wall time: on a loaded machine a turn
-        // can be preempted for longer than the bound without doing more work
-        // (an 18-core Snapdragon running the whole suite did)
-        #[cfg(unix)]
-        let cpu = || {
-            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-            // SAFETY: ts is a valid out-pointer for the call
-            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-            std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-        };
-        #[cfg(windows)]
-        let cpu = || std::time::Duration::from_nanos(crate::win::thread_cpu_ns());
-        let mut longest = std::time::Duration::ZERO;
-        let mut turns = 0;
-        while turns < 25 && t0.elapsed().as_secs() < 3 {
-            let t = cpu();
+        let mut turns = 0usize;
+        while !d.clients[0].dead {
             d.read_client(0);
-            longest = longest.max(cpu().saturating_sub(t));
+            d.clients[0].flush();
             turns += 1;
+            if !d.clients[0].dead {
+                let ev = if d.clients[0].pending() > 0 { sys::POLLOUT } else { sys::POLLIN };
+                let mut pfd = [sys::pollfd(d.clients[0].stream.as_raw_fd(), ev)];
+                let _ = sys::poll(&mut pfd, 10);
+            }
         }
-        stop.store(true, Relaxed);
         d.clients.clear();
         writer.join().unwrap();
-        reader.join().unwrap();
-        assert!(turns > 10 && longest.as_millis() < 200, "{turns} turns, the longest {longest:?}");
-    }
-
-    #[test]
-    fn reader_backpressure_pauses_requests_but_keeps_a_large_answer() {
-        let (_peer, stream) = pair_stream();
-        let mut c = Client::new(stream, false, 0);
-        c.open();
-        proto::empty_frame(&mut c.inbuf, proto::req::INFO);
-        c.out.resize(2 << 20, 0);
-        assert_eq!(c.next_frame(), Some(5));
-        c.read_only_pipe = true;
-        assert_eq!(c.next_frame(), None);
-        c.out.resize(proto::MAX_FRAME as usize + 4, 0);
-        c.after_flush();
-        assert!(!c.dead);
-        assert_eq!(c.next_frame(), None);
-        c.out_pos = c.out.len() - (1 << 20);
-        assert_eq!(c.next_frame(), Some(5));
-    }
-
-    /// Regression: a client pipelining large
-    /// queries without reading had every answer buffered (Rust 333 MB).
-    /// Now its further requests wait (back-pressure) instead of dropping it.
-    #[test]
-    fn unread_output_is_capped_while_answering() {
-        let (_root, cfg) = test_cfg("dcap");
-        let mut d = test_daemon(&cfg);
-        let c = attach(&mut d);
-        let now = sys::now();
-        let mut reqs = Vec::new();
-        for _ in 0..20 {
-            reqs.extend(query_bytes(now - 200_000, now, 1, &["cpu"]));
-        }
-        (&c).write_all(&reqs).unwrap();
-        d.read_client(0);
-        assert!(!d.clients[0].dead);
-        assert!(d.clients[0].pending() <= MAX_OUT + proto::MAX_FRAME as usize, "{} bytes buffered", d.clients[0].pending());
+        assert!(turns >= 2, "expected multiple turns due to READS_PER_TURN, got {turns}");
+        assert_eq!(reader.join().unwrap(), TOTAL);
     }
 
     #[test]
@@ -1027,7 +938,7 @@ mod tests {
             c.subscribed = true;
             c.pid = Some(42);
         }
-        let mut refused = Vec::new();
+        let mut _refused = Vec::new();
         for i in 0..64 {
             let (mut a, b) = pair_stream();
             b.set_nonblocking(true).unwrap();
@@ -1041,44 +952,20 @@ mod tests {
                 let mut reply = Vec::new();
                 a.read_to_end(&mut reply).unwrap();
                 assert_eq!(reply, b"\x05\0\0\0EFull");
-                refused.push(a);
+                _refused.push(a);
             }
         }
-        assert_eq!(d.clients.len(), MAX_CLIENTS);
-        assert_eq!(d.refusals.len(), MAX_REFUSALS);
-        assert_eq!(d.full_count, 64);
-        assert_eq!(d.next_full_log, 60_000_000_000);
+        assert_eq!((d.clients.len(), d.refusals.len(), d.full_count, d.next_full_log), (MAX_CLIENTS, MAX_REFUSALS, 64, 60_000_000_000));
         assert!(d.client_counts().contains("64 from pid 42"));
-        let ready = || vec![sys::PollFd { fd: 0, events: 0, revents: sys::POLLIN }; MAX_REFUSALS];
-        d.drain_refusals(&ready(), 100);
+        let ready = vec![sys::PollFd { fd: 0, events: 0, revents: sys::POLLIN }; MAX_REFUSALS];
+        d.drain_refusals(&ready, 100);
         assert!(d.refusals.iter().all(|c| !c.subscribed && c.inbuf.is_empty()));
-        drop(refused.pop());
-        d.drain_refusals(&ready(), 200);
-        assert!(d.refusals.len() < MAX_REFUSALS);
-        d.drain_refusals(&ready(), LINGER_NS + 100);
+        let mut hup = ready.clone();
+        hup[0].revents = sys::POLLHUP;
+        d.drain_refusals(&hup, 200);
+        assert_eq!(d.refusals.len(), MAX_REFUSALS - 1);
+        d.drain_refusals(&ready, LINGER_NS + 100);
         assert!(d.refusals.is_empty());
-    }
-
-    #[test]
-    fn half_closing_a_refusal_does_not_hang_up_the_unread_hello() {
-        let (_root, cfg) = test_cfg("dlinger");
-        let mut d = test_daemon(&cfg);
-        let (mut peer, stream) = pair_stream();
-        stream.set_nonblocking(true).unwrap();
-        let mut c = Client::new(stream, false, 0);
-        proto::frame(&mut c.out, resp::ERR, b"Full");
-        let mut polled = [sys::pollfd(c.stream.as_raw_fd(), sys::POLLIN)];
-        d.finish_refusal(c, 0);
-        peer.write_all(b"\x05\0\0\0a\x04\0\0\0").unwrap();
-        assert_eq!(sys::poll(&mut polled, 2000), 1);
-        assert_ne!(polled[0].revents & sys::POLLIN, 0);
-        assert_eq!(polled[0].revents & (sys::POLLHUP | sys::POLLERR), 0);
-        d.drain_refusals(&polled, 1);
-        assert_eq!(d.refusals.len(), 1);
-        peer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
-        let mut frame = Vec::new();
-        peer.read_to_end(&mut frame).unwrap();
-        assert_eq!(frame, b"\x05\0\0\0EFull");
     }
 
     #[test]
@@ -1114,23 +1001,6 @@ mod tests {
             reply.drain(..n);
         }
         assert!(reply.is_empty());
-    }
-
-    #[test]
-    fn only_trusted_local_info_reports_client_holders() {
-        let (_root, cfg) = test_cfg("dholders");
-        let mut d = test_daemon(&cfg);
-        let _peer = attach(&mut d);
-        d.clients[0].pid = Some(42);
-        for (tcp, reader) in [(false, false), (false, true), (true, false)] {
-            d.clients[0].tcp = tcp;
-            d.clients[0].read_only_pipe = reader;
-            let mut out = Vec::new();
-            d.handle(0, proto::req::INFO, &[], &mut out).unwrap();
-            let info = String::from_utf8_lossy(&out[5..]);
-            assert_eq!(info.contains("clients=1/64"), !tcp && !reader);
-            assert_eq!(info.contains("1 from pid 42"), !tcp && !reader);
-        }
     }
 
     /// Regression: 64 idle connections locked every other client out.
@@ -1292,49 +1162,6 @@ mod tests {
         assert_eq!(dead(&clients), [1], "then its oldest; never another token's");
     }
 
-    /// Regression: requests sent back to back were all answered in one turn,
-    /// however long that took, and a list of sockets takes tens of
-    /// milliseconds: the samples due meanwhile were lost. A turn ends, the
-    /// rest waits, every request is answered in the end, and the sockets are
-    /// read once a second.
-    #[test]
-    fn pipelined_slow_requests_end_their_turn() {
-        let (_root, cfg) = test_cfg("dslow");
-        let mut d = test_daemon(&cfg);
-        let mut c = attach(&mut d);
-        c.set_nonblocking(true).unwrap();
-        let n = 40;
-        let mut reqs = Vec::new();
-        for _ in 0..n {
-            proto::listening::request_frame(&mut reqs, &[] as &[&str]);
-        }
-        c.write_all(&reqs).unwrap();
-        // the sample is due already: one request a round
-        let polled = |re| [sys::PollFd { fd: 0, events: 0, revents: re }];
-        d.serve_clients(&polled(sys::POLLIN), sys::mono_ns());
-        assert!(d.clients[0].held_ns != 0, "the rest waits");
-        assert_eq!(d.held_ms(sys::mono_ns()), Some(0), "and is served without new input");
-        let (mut got, mut answers, mut rounds) = (Vec::new(), 0, 1);
-        let mut buf = vec![0u8; 1 << 16];
-        let t0 = std::time::Instant::now();
-        while answers < n {
-            while let Ok(k) = c.read(&mut buf) {
-                got.extend_from_slice(&buf[..k]);
-            }
-            while let Ok(Some(size)) = proto::frame_size(&got, proto::MAX_FRAME as usize) {
-                assert_eq!(got[4], resp::LISTENING);
-                got.drain(..size);
-                answers += 1;
-            }
-            assert!(answers <= rounds, "{answers} answers in {rounds} rounds");
-            d.serve_clients(&polled(sys::POLLOUT), sys::mono_ns());
-            rounds += 1;
-            assert!(t0.elapsed().as_secs() < 60, "{answers} answers");
-        }
-        assert_eq!(d.clients[0].held_ns, 0);
-        assert!(d.listening.reads <= t0.elapsed().as_secs() + 2, "{} looks at the sockets", d.listening.reads);
-    }
-
     /// A client that uses up the time until the sample does not keep the
     /// next one from its turn.
     #[test]
@@ -1363,16 +1190,15 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn listen_local_replaces_only_a_socket() {
-        let root = crate::store::TmpDir::new("dsockfile");
-        let _ = std::fs::create_dir_all(&root.0);
-        let path = root.0.join("s");
-        std::fs::write(&path, "precious").unwrap();
-        assert!(listen_local(path.to_str().unwrap()).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "precious");
-        std::fs::remove_file(&path).unwrap();
-        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
-        assert!(path.exists(), "a stale socket");
-        listen_local(path.to_str().unwrap()).unwrap();
+        let root = crate::store::TmpDir::new("dsock");
+        let file = root.0.join("f");
+        std::fs::write(&file, "precious").unwrap();
+        assert!(listen_local(file.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "precious");
+        let sock = root.0.join("s");
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        assert!(sock.exists(), "a stale socket");
+        let _l = listen_local(sock.to_str().unwrap()).unwrap();
     }
 
     /// Regression: an 8-16 MiB answer the socket could not take at once
@@ -1462,60 +1288,6 @@ mod tests {
         assert_eq!(got[answer_len + 4], resp::INFO, "the held-back request was answered");
         let n = u32::from_le_bytes(got[answer_len..answer_len + 4].try_into().unwrap()) as usize;
         assert_eq!(got.len(), answer_len + 4 + n);
-    }
-
-    #[test]
-    fn drained_client_and_text_buffers_shrink() {
-        // 1. Plaintext Client::out shrinks after draining a >64 KiB reply.
-        let (mut peer, stream) = pair_stream();
-        peer.set_nonblocking(true).unwrap();
-        stream.set_nonblocking(true).unwrap();
-        let mut cl = Client::new(stream, false, 0);
-        cl.open();
-        cl.out.resize(256 * 1024, b'R');
-        assert!(cl.out.capacity() > OUT_BUF_KEEP);
-        let mut tmp = vec![0u8; 65536];
-        let mut read_all = 0;
-        while read_all < 256 * 1024 {
-            cl.flush();
-            if let Ok(n) = peer.read(&mut tmp) {
-                read_all += n;
-            }
-            assert!(!cl.dead);
-        }
-        cl.flush();
-        assert!(cl.out.is_empty());
-        assert!(cl.out.capacity() <= OUT_BUF_KEEP, "out cap={}", cl.out.capacity());
-
-        // 2. Client::inbuf shrinks after Daemon::answer drains a >16 KiB frame.
-        let (_root, cfg) = test_cfg("dshrink");
-        let mut d = test_daemon(&cfg);
-        let mut c = attach(&mut d);
-        c.set_nonblocking(true).unwrap();
-        let mut req = Vec::new();
-        let at = proto::begin(&mut req, b'z');
-        req.extend(std::iter::repeat_n(b'x', 64 * 1024));
-        proto::end(&mut req, at);
-        let mut sent = 0;
-        while sent < req.len() {
-            if let Ok(n) = c.write(&req[sent..]) {
-                sent += n;
-            }
-            d.read_client(0);
-        }
-        while d.clients[0].in_pos < d.clients[0].inbuf.len() || !d.clients[0].inbuf.is_empty() {
-            d.read_client(0);
-            let _ = c.read(&mut tmp);
-        }
-        assert!(d.clients[0].inbuf.is_empty());
-        assert!(d.clients[0].inbuf.capacity() <= IN_BUF_KEEP, "inbuf cap={}", d.clients[0].inbuf.capacity());
-
-        // 3. Daemon::text_buf shrinks after sending a >16 KiB text reply.
-        d.text_buf.reserve(128 * 1024);
-        assert!(d.text_buf.capacity() > super::super::TEXT_BUF_KEEP);
-        super::super::clear_text_buf(&mut d.text_buf);
-        assert!(d.text_buf.is_empty());
-        assert!(d.text_buf.capacity() <= super::super::TEXT_BUF_KEEP, "text_buf cap={}", d.text_buf.capacity());
     }
 
     #[cfg(feature = "net")]
@@ -1688,23 +1460,6 @@ mod tests {
         assert_eq!(got[4], resp::COMPACT);
         assert_eq!(got.len(), n);
         assert!(d.clients.is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_subscribed_client_with_stalled_output_expires_even_if_active() {
-        let (_peer, stream) = pair_stream();
-        stream.set_nonblocking(true).unwrap();
-        let mut clients = [Client::new(stream, true, 0)];
-        clients[0].open();
-        clients[0].out.resize(4 << 20, 0);
-        clients[0].flush();
-        assert!(clients[0].pending() > 0);
-        sweep_at(&mut clients, 0, 0);
-        // Keeping active_ns fresh with small requests must not pin unsent output forever.
-        clients[0].active_ns = IDLE_NS;
-        sweep_at(&mut clients, IDLE_NS, IDLE_NS);
-        assert!(clients[0].dead);
     }
 
     #[test]

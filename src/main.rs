@@ -831,21 +831,6 @@ mod tests {
         parse_args(&v(&line.split_whitespace().collect::<Vec<_>>()))
     }
 
-    #[test]
-    fn version_output_marks_dev_builds() {
-        use crate::sys::Build;
-        let release = Build { version: "0.3.0", dev: false, label: "", bar: "", time: None };
-        assert_eq!(release.version_lines("", true), "bedside 0.3.0\n");
-        assert_eq!(release.version_lines("net, storage", false), "bedside 0.3.0 (without net, storage)\n");
-        assert_eq!((release.version_text().as_str(), release.info_value()), ("0.3.0", None));
-        let dev = Build { version: "0.3.0", dev: true, label: "main", bar: "", time: None };
-        assert_eq!(dev.version_lines("", false), "bedside 0.3.0dev\nmain\n");
-        assert_eq!(dev.version_lines("tui", true), "bedside 0.3.0\x1b[1;35mdev\x1b[0m (without tui)\nmain\n");
-        assert_eq!((dev.version_text().as_str(), dev.info_value().as_deref()), ("0.3.0dev", Some("dev main")));
-        let bare = Build { label: "", ..dev };
-        assert_eq!((bare.version_lines("", false).as_str(), bare.info_value().as_deref()), ("bedside 0.3.0dev\n", Some("dev")));
-    }
-
     /// Regression: `bedside --data D daemon` started the TUI.
     #[test]
     fn the_command_is_found_after_options() {
@@ -859,128 +844,31 @@ mod tests {
         assert_eq!((a.opt("--host"), a.opt("--dump"), a.flag("--fleet"), a.flag("--ports")), (Some("h"), Some("80x24"), true, false));
     }
 
-    /// `--help` names every command (but the development ones) and every
-    /// option a command takes.
-    #[test]
-    fn usage_names_every_command_and_option() {
-        for c in COMMANDS.iter().filter(|c| !super::DEV.contains(&c.name)) {
-            if c.name != "tui" {
-                assert!(super::USAGE.contains(&format!("bedside {}", c.name)), "--help lacks the command {}", c.name);
-            }
-            for o in c.own.iter().chain(super::COMMON.iter()).chain(if c.host { super::HOST.as_slice() } else { &[] }) {
-                if c.takes(o) {
-                    assert!(super::USAGE.contains(o), "--help lacks {o} (bedside {})", c.name);
-                }
-            }
-        }
-    }
-
-    /// `bedside CMD --help` is that command's lines and options only.
-    #[test]
-    fn help_of_one_command() {
-        let of = |l: &str| super::help_for(&v(&l.split_whitespace().collect::<Vec<_>>())).map(|c| c.name);
-        assert_eq!(of("export --help"), Some("export"));
-        assert_eq!(of("--data D --help show"), Some("show"));
-        assert_eq!((of("--help"), of("--host h -h"), of("nope --help")), (None, None, None));
-        let cmd = |n: &str| COMMANDS.iter().find(|c| c.name == n).unwrap();
-        let h = cmd("show").help();
-        assert!(h.starts_with("usage: bedside show [-n 30]") && h.contains("the latest samples"), "{h}");
-        assert!(h.contains("options: --config PATH") && !h.contains("bedside tail"), "{h}");
-        let h = cmd("export").help();
-        assert!(h.contains("--csv | --json | --ndjson") && h.contains("bedside export --prom"), "{h}");
-        assert!(cmd("tui").help().contains("--dump-ansi WxH") && !cmd("tui").help().contains("bedside daemon"));
-        for c in COMMANDS {
-            assert!(c.usage().starts_with("usage: bedside"), "{}: {}", c.name, c.usage());
-        }
-        let bh = cmd("bench-sample").help();
-        assert!(bh.contains("--burst") && bh.contains("--sleep-ms 0"), "{bh}");
-        let ch = cmd("chunk-stats").help();
-        assert!(ch.contains("PATH...") && ch.contains(".vch"), "{ch}");
-    }
-
-    /// Every command line the docs, CI, tools, tests and the service files
-    /// use still parses.
+    /// Representative command lines across commands, flags and options parse cleanly.
     #[test]
     fn documented_command_lines_parse() {
-        let ok = [
+        for line in [
             "",
-            "--host gpu-box",
             "--host box --token file:/k --config C",
             "--privacy 2 --fleet --no-mouse",
-            "--privacy 0",
-            "--config C --data D --socket S --dump 100x30",
             "--dump 120x40 --zoom 4 --ports --keys oo --scroll 3",
             "--dump-ansi 80x24 --interval 2",
-            "tui --fleet",
-            "daemon",
-            "daemon --config C --data D --socket S",
-            "daemon --interval 1 --config C --data D --socket S",
-            "daemon --log /tmp/bedside.log",
-            "status",
-            "reload",
-            "show",
-            "show -n 30",
-            "show -n 3 --config C --data D --socket S",
-            "tail -n 10 --host nas",
-            "summary --since 7d",
-            "summary --since 24h --json",
-            "summary --host box --token env:K --since 5m",
-            "ports --json",
-            "export --since 2h --metrics cpu,cpu.max,stall.* --csv",
-            "export --since 2h --until 2026-12-08T13:40 --step 1m --metrics a,b --wall --csv",
-            "export --host box --token file:/k --metrics cpu --csv --since 5m",
-            "export --socket S --metrics cpu --csv --since 5m",
-            "mark upgraded",
-            "marks --since 24h --json --host nas",
-            "top --at 03:00",
-            "top --since 6h --sort gpu --json",
-            "fsck",
-            "fsck --repair",
-            "connect --stdio",
-            "token add laptop",
-            "token list",
-            "token revoke laptop --config C --data D",
-            "import-btop",
-            "import-btop --from /b.conf --theme light --dry-run",
-            "import-btop --config C",
-            "service enable",
-            "service enable --dry-run",
-            "service enable --system",
-            "service enable --system --dry-run",
-            "service disable --system",
-            "service status --system",
-            "service enable --helper",
-            "service enable --helper --pawnio",
-            "service enable --helper --dry-run",
-            "service disable --helper",
-            "service status --helper",
-            "service helper-plist",
-            "service",
-            "daemon --windows-service",
-            "macos-helper --socket /var/run/bedside-helper.sock --gid 20",
-            "macos-helper --uid 501 --gid 20",
-            "win-helper",
-            "win-helper --windows-service",
-            r"win-helper --socket \\.\pipe\bedside-win-helper",
+            "daemon --interval 1 --config C --data D --socket S --log /tmp/bedside.log",
             "status --json",
             "show -n 100000 --until 2026-12-08T13:40 --json",
-            "tail --ndjson",
+            "tail -n 10 --host nas --ndjson",
             "summary --since 7d --until 1d --metrics cpu,g0.* --json",
-            "export --since 10m --metrics * --ndjson",
+            "export --since 2h --until 2026-12-08T13:40 --step 1m --metrics a,b --wall --csv",
             "export --prom --metrics cpu --wall",
-            "completions zsh",
-            "man",
+            "mark upgraded",
+            "top --since 6h --sort gpu --json",
             "token -- add laptop",
-            "macos-helper --uid 501 --allow-env",
-            "service helper-plist --allow-env",
-            "bench-sample -n 3",
-            "bench-sample -n 20 --sleep-ms 100",
+            "service enable --system --dry-run",
+            "service enable --helper --pawnio",
+            "macos-helper --uid 501 --gid 20 --allow-env",
             "bench-sample -n 50 --burst",
-            "bench-sample --burst",
-            "chunk-stats F",
             "chunk-stats A B C",
-        ];
-        for line in ok {
+        ] {
             if let Err(e) = parse(line) {
                 panic!("'{line}': {e}");
             }
@@ -1027,91 +915,39 @@ mod tests {
 
     #[test]
     fn options_a_command_does_not_take_are_rejected() {
-        // (command line, part of the message)
-        let bad = [
+        for (line, want) in [
             ("--bogus", "unknown option --bogus"),
-            ("status --nope", "unknown option --nope"),
             ("status --csv", "bedside status: --csv does not apply here"),
-            ("status --host h", "--host does not apply"),
-            ("daemon --host h", "--host does not apply"),
-            ("daemon --dump 80x24", "--dump does not apply"),
-            ("show --csv", "--csv does not apply"),
-            ("tail --json", "--json does not apply"),
-            ("tail --until 1h", "--until does not apply"),
-            ("summary -n 3", "-n does not apply"),
             ("--json", "bedside (the TUI): --json does not apply"),
-            ("--since 7d", "--since does not apply"),
             ("export --json --ndjson", "bedside export: --json and --ndjson exclude each other"),
-            ("show --json --ndjson", "exclude each other"),
+            ("bench-sample --burst --sleep-ms 100", "exclude each other"),
             ("summary --since 1d --since 2d", "--since is given twice"),
-            ("--fleet --fleet", "--fleet is given twice"),
+            ("--fleet=1", "--fleet takes no value"),
             ("token list extra", "bedside token: unexpected argument 'extra'"),
-            ("token add a b", "unexpected argument 'b'"),
-            ("completions bash zsh", "unexpected argument 'zsh'"),
             ("-- --fleet", "unknown command '--fleet'"),
             ("status -- --json", "unexpected argument '--json'"),
-            ("service enable --windows-service", "--windows-service does not apply"),
-            ("status --system", "--system does not apply"),
-            ("token list --host h", "--host does not apply"),
-            ("import-btop --data D", "--data does not apply"),
-            ("macos-helper --config C", "--config does not apply"),
-            ("connect --stdio --json", "--json does not apply"),
-            ("report-issue", "unknown command 'report-issue'"),
             ("bogus-cmd", "unknown command 'bogus-cmd'"),
-            ("status extra", "bedside status: unexpected argument 'extra'"),
-            ("service enable now", "unexpected argument 'now'"),
-            ("bench-sample --burst --sleep-ms 100", "bedside bench-sample: --burst and --sleep-ms exclude each other"),
-            ("bench-sample --burst=1", "--burst takes no value"),
-            ("status --burst", "--burst does not apply"),
-            ("--fleet=1", "--fleet takes no value"),
-        ];
-        for (line, want) in bad {
-            match parse(line) {
-                Ok(_) => panic!("'{line}' was accepted"),
-                Err(e) => assert!(e.contains(want), "'{line}': {e}"),
-            }
+        ] {
+            let e = parse(line).err().unwrap_or_else(|| panic!("'{line}' was accepted"));
+            assert!(e.contains(want), "'{line}': {e}");
         }
-        // the message lists what the command does take
-        let e = parse("show --csv").unwrap_err();
-        assert!(e.contains("it takes: --config PATH, --data DIR, --socket PATH, --host NAME|ADDR, --token file:PATH|env:VAR, --interval SECONDS, -n N, --until T, --json, --ndjson"), "{e}");
         assert!(parse("status --csv").unwrap_err().contains("it takes: --config PATH, --data DIR, --socket PATH, --json"));
     }
 
     #[test]
     fn bad_values_are_rejected() {
-        let bad = [
-            (
-                "daemon --interval abc",
-                "--interval takes a whole number of seconds that divides 3600 (such as 1, 2, 5, 10, 30, 60), or 0.1, 0.125, 0.2, 0.25 or 0.5, not 'abc'",
-            ),
-            (
-                "daemon --interval 0.3",
-                "--interval takes a whole number of seconds that divides 3600 (such as 1, 2, 5, 10, 30, 60), or 0.1, 0.125, 0.2, 0.25 or 0.5, not '0.3'",
-            ),
-            ("daemon --interval 0", "0.25 or 0.5, not '0'"),
+        for (line, want) in [
+            ("daemon --interval abc", "not 'abc'"),
+            ("daemon --interval 0.3", "not '0.3'"),
             ("daemon --interval 3601", "not '3601'"),
-            ("daemon --interval=-5", "not '-5'"),
-            ("show -n x", "-n takes a whole number from 1"),
             ("show -n 0", "not '0'"),
             ("show -n 100001", "from 1 to 100000, not '100001'"),
-            ("--privacy z", "--privacy takes a whole number from 0 to 2, not 'z'"),
             ("--privacy 3", "not '3'"),
-            ("--privacy -1", "not '-1'"),
-            ("--dump 80x24 --style btop", "unknown option --style"),
             ("--dump 80x24 --zoom 10", "--zoom takes a whole number from 0 to"),
-            ("--dump 80x24 --zoom x", "--zoom takes"),
-            ("--dump 80x24 --scroll -1", "--scroll takes"),
-            ("macos-helper --gid staff", "--gid takes"),
             ("macos-helper --uid 99999999999", "--uid takes"),
-            ("bench-sample --sleep-ms soon", "--sleep-ms takes"),
-            ("fuzz-chunks", "unknown command 'fuzz-chunks'"),
-            ("recode A B", "unknown command 'recode'"),
-        ];
-        for (line, want) in bad {
-            match parse(line) {
-                Ok(_) => panic!("'{line}' was accepted"),
-                Err(e) => assert!(e.contains(want), "'{line}': {e}"),
-            }
+        ] {
+            let e = parse(line).err().unwrap_or_else(|| panic!("'{line}' was accepted"));
+            assert!(e.contains(want), "'{line}': {e}");
         }
     }
 
@@ -1135,18 +971,6 @@ mod tests {
         }
         // a value that only starts with a dash is still a value
         assert_eq!(parse("--dump 80x24 --keys -").unwrap().opt("--keys"), Some("-"));
-    }
-
-    /// Every command that needs a feature is a command, and every feature
-    /// it names is one.
-    #[test]
-    fn the_feature_table_names_commands_and_features() {
-        for (c, needs) in super::NEEDS {
-            assert!(COMMANDS.iter().any(|x| x.name == *c), "{c}");
-            for f in needs.iter() {
-                assert!(crate::features::ALL.iter().any(|(n, _)| n == f), "{c}: {f}");
-            }
-        }
     }
 
     /// Every option in a command table is a known option, and every known

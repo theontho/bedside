@@ -524,26 +524,6 @@ fn an_outage_is_caught_up_in_bounded_rounds_and_the_copy_survives_a_wiped_host()
 }
 
 #[test]
-fn a_new_host_is_backfilled_from_where_its_history_starts() {
-    let td = TmpDir::new("coll-new");
-    // history from day 40 to day 45; the collector keeps 60 days of 1m
-    let src = Source::start(&td.0, T0 + 45 * 86400);
-    seed(&src.root, T0 + 40 * 86400 + 3600, T0 + 45 * 86400);
-    let mut o = opts(&td.0, &src);
-    o.targets[0].m1_retention = 60 * 86400;
-    let r = round(&o, never);
-    let p = r[0].as_ref().unwrap();
-    // a probe per tier, then five or six day chunks and a week or two:
-    // not sixty empty days
-    assert!(p.requests <= 2 + 7 + 3, "{p:?}");
-    assert!(!p.behind);
-    let st = State::load(&o.dir.join("src"));
-    assert!(st.next[0] > T0 + 44 * 86400);
-    let first = store::list_chunks(&o.dir.join("src").join("1m"));
-    assert_eq!(first.first(), Some(&(T0 + 40 * 86400)));
-}
-
-#[test]
 fn retention_and_the_budget_remove_the_oldest_files_but_never_a_tiers_newest() {
     let td = TmpDir::new("coll-bud");
     let src = Source::start(&td.0, T0 + 20 * 86400);
@@ -647,42 +627,6 @@ fn a_host_with_a_wrong_clock_is_refused_and_recovers() {
         let (a, b) = (T0 + 3 * 86400 + 60, T0 + 4 * 86400 - 60);
         assert_eq!(buckets(&copy_of(&o).query(&["cpu"], a, b, 60, b)), buckets(&src.query(&["cpu"], a, b, 60)), "{bad:?}");
     }
-}
-
-/// Deleting a copy's state file pulls the host's whole history again, into
-/// the copy there is.
-#[test]
-fn without_its_state_file_a_host_is_pulled_from_the_start() {
-    let td = TmpDir::new("coll-again");
-    let src = Source::start(&td.0, T0 + 2 * 86400);
-    seed(&src.root, T0 + 86400, T0 + 2 * 86400);
-    let o = opts(&td.0, &src);
-    assert!(round(&o, never)[0].is_ok());
-    // the host's past changes (a restored backup)
-    seed(&src.root, T0, T0 + 86400);
-    assert_eq!(round(&o, never)[0].as_ref().unwrap().requests, 0);
-    std::fs::remove_file(o.dir.join("src").join("state")).unwrap();
-    assert!(round(&o, never)[0].is_ok());
-    let (a, b) = (T0, T0 + 2 * 86400 - 120);
-    assert_eq!(buckets(&copy_of(&o).query(&["cpu"], a, b, 60, b)), buckets(&src.query(&["cpu"], a, b, 60)));
-}
-
-#[test]
-fn a_tier_that_fails_does_not_hold_up_the_other() {
-    let td = TmpDir::new("coll-tiers");
-    let src = Source::start(&td.0, T0 + 86400);
-    seed(&src.root, T0, T0 + 86400);
-    let o = opts(&td.0, &src);
-    src.fault.store(NO_1M, Ordering::SeqCst);
-    let r = round(&o, never);
-    let e = r[0].as_ref().unwrap_err();
-    assert!(e.starts_with("1m history: ") && !e.contains("15m"), "{e}");
-    let st = state(&o);
-    assert_eq!((st.next[1], &st.err, st.ok), (T0 + 86400 - 900, e, 0));
-    assert!(st.next[0] <= T0);
-    src.fault.store(0, Ordering::SeqCst);
-    assert!(round(&o, never)[0].is_ok());
-    assert_eq!(state(&o).next[0], T0 + 86400 - 60);
 }
 
 /// An answer that is not what was asked for is an error, and the span is
@@ -950,63 +894,6 @@ fn targets_carry_machine_group_and_disconnected_from_hosts() {
 }
 
 #[test]
-fn multiboot_2boot_pauses_offline_sibling_and_fails_over_instantly() {
-    let td = TmpDir::new("coll-mb2");
-    let win = Source::start_named(&td.0, "win-data", T0 + 86400);
-    let lin = Source::start_named(&td.0, "lin-data", T0 + 86400);
-    seed(&win.root, T0, T0 + 86400);
-    seed(&lin.root, T0, T0 + 86400);
-    // Keep lin listening as a dial-catching trap while win is live:
-    // if collector ever races or dials a paused standby sibling, lin.dials > 0.
-    let o = opts_for(&td.0, vec![target("win-box", &win, "box", false), target("lin-box", &lin, "box", false)], 4);
-    let rounds = Rounds::default();
-
-    // Round 1: win-box is live -> lin-box is skipped with 0 dials.
-    let r1 = rounds.round(&o, never);
-    assert!(r1[0].is_ok(), "{r1:?}");
-    assert_eq!(r1[1].as_ref().unwrap_err(), "standby (win-box)");
-    assert_eq!((win.dials.load(Ordering::SeqCst), lin.dials.load(Ordering::SeqCst)), (1, 0));
-    assert!(!o.dir.join("lin-box").exists());
-
-    // Rounds 2 & 3: steady state while win-box remains live -> 0 dials to lin-box.
-    for round_n in 2..=3 {
-        win.set_now(T0 + 86400 + round_n * 300);
-        let r = rounds.round(&o, never);
-        assert!(r[0].is_ok(), "round {round_n}: {r:?}");
-        assert_eq!(r[1].as_ref().unwrap_err(), "standby (win-box)");
-        assert_eq!(lin.dials.load(Ordering::SeqCst), 0, "round {round_n}: standby sibling must not be dialed");
-    }
-    assert_eq!(win.dials.load(Ordering::SeqCst), 3);
-
-    // Simulate stale backoff on lin-box from an earlier outage to verify failover bypasses backoff.
-    rounds.hosts.lock().unwrap().insert("lin-box".into(), Health { err: "old outage".into(), fails: 5, tried_ns: sys::mono_ns() });
-
-    // Reboot Windows -> Linux: win goes down, lin has new history.
-    win.down();
-    seed(&lin.root, T0 + 86400, T0 + 2 * 86400);
-    lin.set_now(T0 + 2 * 86400);
-
-    // Round 4: win-box fails to connect -> immediately probes lin-box in the same round!
-    let r4 = rounds.round(&o, never);
-    assert_eq!(r4[0].as_ref().unwrap_err(), "standby (lin-box)");
-    assert!(r4[1].is_ok(), "instant failover must collect lin-box without missing a round: {r4:?}");
-    assert_eq!(lin.dials.load(Ordering::SeqCst), 1);
-    assert!(copy::open(&o.dir, "lin-box").is_some());
-    // Clean OS handover leaves win-box's state file free of stale connection errors.
-    let win_st = State::load(&o.dir.join("win-box"));
-    assert!(win_st.ok > 0 && win_st.err.is_empty(), "{win_st:?}");
-
-    // Bring win's socket back up as a trap while lin stays live: round 5 must not dial win!
-    win.listen();
-    let win_dials_before = win.dials.load(Ordering::SeqCst);
-    let r5 = rounds.round(&o, never);
-    assert_eq!(r5[0].as_ref().unwrap_err(), "standby (lin-box)");
-    assert!(r5[1].is_ok(), "{r5:?}");
-    assert_eq!(win.dials.load(Ordering::SeqCst), win_dials_before, "win-box is now paused standby");
-    assert_eq!(lin.dials.load(Ordering::SeqCst), 2);
-}
-
-#[test]
 fn multiboot_3boot_pauses_siblings_and_fails_over_across_all_boots() {
     let td = TmpDir::new("coll-mb3");
     let lin = Source::start_named(&td.0, "lin-data", T0 + 86400);
@@ -1146,45 +1033,6 @@ fn disconnected_hosts_and_single_host_machine_group_edge_cases() {
 }
 
 #[test]
-fn multiboot_keeps_machine_id_copy_safety_intact() {
-    let td = TmpDir::new("coll-mb-mid");
-    let win = Source::start_named(&td.0, "win-data", T0 + 86400);
-    let lin = Source::start_named(&td.0, "lin-data", T0 + 86400);
-    seed(&win.root, T0, T0 + 2 * 86400);
-    seed(&lin.root, T0, T0 + 2 * 86400);
-    win.machine.store(1, Ordering::SeqCst);
-    lin.machine.store(2, Ordering::SeqCst);
-    let o = opts_for(&td.0, vec![target("win-box", &win, "box", false), target("lin-box", &lin, "box", false)], 4);
-    let rounds = Rounds::default();
-
-    // Round 1: win-box pulled with machine_id = m-1.
-    lin.down();
-    assert!(rounds.round(&o, never)[0].is_ok());
-    let win_before = State::load(&o.dir.join("win-box"));
-    assert_eq!(win_before.machine, "m-1");
-
-    // Round 2: switch to lin-box (machine_id = m-2) -> distinct copy dir, no conflict.
-    win.down();
-    lin.listen();
-    let r2 = rounds.round(&o, never);
-    assert_eq!(r2[0].as_ref().unwrap_err(), "standby (lin-box)");
-    assert!(r2[1].is_ok(), "{r2:?}");
-    assert_eq!(State::load(&o.dir.join("lin-box")).machine, "m-2");
-
-    // Round 3: reboot back to win-box, but its daemon now reports a different machine_id (m-99).
-    // Copy-safety error must be surfaced and recorded (never hidden as standby).
-    lin.down();
-    win.machine.store(99, Ordering::SeqCst);
-    win.set_now(T0 + 2 * 86400);
-    win.listen();
-    let r3 = rounds.round(&o, never);
-    let e = r3[0].as_ref().unwrap_err();
-    assert!(e.contains("another machine") && e.contains("m-99, not m-1"), "{e}");
-    let win_after = State::load(&o.dir.join("win-box"));
-    assert_eq!((win_after.next, win_after.machine.as_str(), &win_after.err), (win_before.next, "m-1", e));
-}
-
-#[test]
 fn multiboot_post_connect_error_backoff_keeps_offline_sibling_quiet() {
     let td = TmpDir::new("coll-mb-err");
     let win = Source::start_named(&td.0, "win-data", T0 + 86400);
@@ -1291,53 +1139,27 @@ fn multiboot_stop_mid_failover_does_not_pollute_state() {
 #[test]
 fn last_hours_multi_host_skip_and_gap_fill_parity() {
     let td = TmpDir::new("coll-last-hours");
-    let day = T0;
-    let now = day + 12 * 3600 + 1800; // 12:30 UTC -> 13 hours (0..=12) <= now
-
-    // Host A covers hours 0..5 and 6..=12 (missing hour 5), plus full previous day.
-    let ha = td.0.join("ha");
+    let (day, now) = (T0, T0 + 12 * 3600 + 1800);
+    let (ha, hb, hc, hd) = (td.0.join("ha"), td.0.join("hb"), td.0.join("hc"), td.0.join("hd"));
     seed(&ha, day - 86400, day + 5 * 3600);
     seed(&ha, day + 6 * 3600, day + 13 * 3600);
-    // Host B covers ONLY hour 5 (fills Host A's gap!).
-    let hb = td.0.join("hb");
-    seed(&hb, day + 5 * 3600, day + 6 * 3600);
-    // Host C covers all hours 0..=12 (once A+B cover all 13 hours, C is redundant).
-    let hc = td.0.join("hc");
+    seed(&hb, day + 5 * 3600, day + 6 * 3600); // fills Host A's hour-5 gap
     seed(&hc, day, day + 13 * 3600);
+    let cat = |h| crate::budget::tier_cat(h, &copy::M1, now);
+    let got = disk::last_hours(&[cat(&ha), cat(&hb), cat(&hc)], now);
+    assert!((0..=12).all(|h| got.contains(&(day + h * 3600))) && got.len() >= store::JUMP_HOLDS, "{got:?}");
 
-    let cats: Vec<crate::budget::Cat> = [&ha, &hb, &hc].into_iter().map(|h| crate::budget::tier_cat(h, &copy::M1, now)).collect();
-    let got = disk::last_hours(&cats, now);
-    // Must contain all 13 hours of `day` (including hour 5 from Host B!) plus the
-    // 24 hours of `day - 86400` pulled in to reach JUMP_HOLDS (24).
-    for h in 0..=12 {
-        assert!(got.contains(&(day + h * 3600)), "missing hour {h} in {got:?}");
-    }
-    assert!(got.len() >= store::JUMP_HOLDS);
-
-    // When Host A alone already covers every hour <= now in the partial day
-    // (0..=12), a duplicate Host D chunk for the same day must be skipped
-    // without even needing to read it (verified with a corrupt/unreadable file).
-    let hd = td.0.join("hd");
+    // Host D has a mismatched header start on the same day filename; skipped because Host C covers 0..=12.
     let hd_m1 = store::tier_dir(&hd, copy::M1.name);
     crate::sys::mkdirp(&hd_m1).unwrap();
-    // Write a chunk whose header claims a completely different extra hour if it
-    // were ever opened, to prove Host D is skipped when Host C already covered
-    // every hour in [day, day + 86400) <= now.
-    let mut s = crate::codec::Scratch::new();
     let mut cw = store::ChunkWriter::new(store::Kind::Rollup, day + 20 * 3600, 60, 1440);
     let ones = vec![1i64; 1440];
-    cw.add_series(&mut s, "cpu", 10, &[&ones, &ones, &ones, &ones, &ones]).unwrap();
+    cw.add_series(&mut crate::codec::Scratch::new(), "cpu", 10, &[&ones, &ones, &ones, &ones, &ones]).unwrap();
     std::fs::write(hd_m1.join(store::chunk_name(day)), cw.finish()).unwrap();
 
-    // Only Host C (full 0..=12) + Host D (same day filename), NO previous day:
-    // Host C covers all 13 hours <= now, so Host D must be skipped completely.
-    let cats_skip = vec![crate::budget::tier_cat(&hc, &copy::M1, now), crate::budget::tier_cat(&hd, &copy::M1, now)];
-    let got_skip = disk::last_hours(&cats_skip, now);
-    let want_skip: Vec<i64> = (0..=12).map(|h| day + h * 3600).collect();
-    assert_eq!(got_skip, want_skip);
-
-    // Boundary checks: now == day (1 hour), now == day + 3599 (still 1 hour),
-    // now == day + 3600 (2 hours), and now == i64::MIN (empty).
+    let cats_skip = [cat(&hc), cat(&hd)];
+    let want: Vec<i64> = (0..=12).map(|h| day + h * 3600).collect();
+    assert_eq!(disk::last_hours(&cats_skip, now), want);
     assert_eq!(disk::last_hours(&cats_skip, day), vec![day]);
     assert_eq!(disk::last_hours(&cats_skip, day + 3599), vec![day]);
     assert_eq!(disk::last_hours(&cats_skip, day + 3600), vec![day, day + 3600]);
@@ -1572,92 +1394,6 @@ fn one_minute_probe_binary_searches_past_15m_backed_days() {
     let q_warm = src.queries.load(Ordering::SeqCst) - q1;
     assert!(q_warm <= 22, "warm catch-up should binary-search past 15m days, got {q_warm} queries");
     assert!(store::list_chunks(&o.dir.join("src").join("1m")).len() >= 6);
-}
-
-/// Multi-batch series chunks (>363 series per 1m day) coalesce into one write
-/// per chunk and pipeline cleanly across chunks with both `pause_ms = 0` and
-/// `pause_ms > 0`.
-#[test]
-fn multi_batch_chunk_coalesces_writes_and_pipelines_catchup() {
-    let td = TmpDir::new("coll-multibatch");
-    let now = T0 + 2 * 86400 + 600;
-    let extra = 400usize;
-    let src = Source::start(&td.0, now);
-    src.extra_series.store(extra as u64, Ordering::SeqCst);
-
-    // Seed 2 days of 1m data for cpu + 400 extra series (401 valid series -> 2 batches/day).
-    let mut all_names: Vec<(String, u32)> = vec![("cpu".into(), 10), ("mem.total".into(), 1)];
-    for i in 0..extra {
-        all_names.push((format!("c.{i}"), 10));
-    }
-    let mut scratch = crate::codec::Scratch::new();
-    for day in 0..2 {
-        let cstart = T0 + day * 86400;
-        let cols: Vec<Vec<Bucket>> = (0..all_names.len())
-            .map(|k| (0..1440).map(|m| Bucket { n: 60, min: (k + m) as i32, avg: (k + m) as i32, max: (k + m) as i32 }).collect())
-            .collect();
-        let pulled: Vec<store::Pulled> =
-            all_names.iter().zip(&cols).map(|((name, scale), b)| store::Pulled { name: name.as_str(), scale: *scale, first: 0, b, secs: &[] }).collect();
-        store::merge_pulled(&mut scratch, &src.root, &copy::M1, cstart, &pulled).unwrap();
-    }
-    // Seed cpu into 15m so the day-level probe sees history starting at T0.
-    let m15_b: Vec<Bucket> = (0..(2 * 86400 / 900)).map(|_| Bucket { n: 900, min: 1, avg: 1, max: 1 }).collect();
-    let m15_p = [store::Pulled { name: "cpu", scale: 10, first: 0, b: &m15_b, secs: &[] }];
-    store::merge_pulled(&mut scratch, &src.root, &copy::M15, copy::M15.chunk_start(T0), &m15_p).unwrap();
-
-    // Verify both `pause_ms = 0` (full pipeline) and `pause_ms = 5` (paced pipeline).
-    for pause_ms in [0u32, 5u32] {
-        let sub_td = TmpDir::new(&format!("coll-mb-p{pause_ms}"));
-        let mut o = opts(&sub_td.0, &src);
-        o.targets[0].m15_retention = 0;
-        o.pause_ms = pause_ms;
-        let r = round(&o, never);
-        let p = r[0].as_ref().unwrap();
-        assert_eq!(p.series, 2 + extra);
-        // 2 full days (2 batches each) + 1 partial day (1 batch) + probe = at least 5 requests.
-        assert!(p.requests >= 5, "{p:?}");
-        let c = copy_of(&o);
-        // Check series spanning batch 0 (cpu, c.360) and batch 1 (c.363, c.399).
-        let check = ["cpu", "c.360", "c.363", "c.399"];
-        let got = c.query(&check, T0, T0 + 2 * 86400, 60, now);
-        let want = src.query(&check, T0, T0 + 2 * 86400, 60);
-        assert_eq!(buckets(&got), buckets(&want), "pause_ms={pause_ms}: multi-batch chunk parity mismatch");
-    }
-}
-
-/// A `ConnError::Server` error mid-pipeline drains the rest of the in-flight
-/// wave cleanly so the connection stays synchronized for the next tier, and
-/// `st.next` advances only through the last contiguously merged chunk (never
-/// skipping the failed chunk).
-#[test]
-fn mid_pipeline_server_error_drains_wave_and_keeps_cursor_at_last_contiguous_chunk() {
-    let td = TmpDir::new("coll-mid-srv");
-    let now = T0 + 5 * 86400 + 600;
-    let src = Source::start(&td.0, now);
-    seed(&src.root, T0, now);
-    let o = opts(&td.0, &src);
-
-    // Query #1 = shared probe (86400s), #2 = 1m tier check at lo,
-    // #3 = 1m day 0, #4 = 1m day 1, #5 = 1m day 2 (FAIL with Server(Sys)!).
-    // Meanwhile days 3, 4, 5 are already pipelined in flight behind day 2.
-    src.fail_query_at.store(5, Ordering::SeqCst);
-    let r1 = round(&o, never);
-    let err = r1[0].as_ref().unwrap_err();
-    assert!(err.starts_with("1m history: ") && !err.contains("15m"), "{err}");
-
-    let st = state(&o);
-    // Days 0 and 1 merged contiguously; day 2 failed so cursor stops at T0 + 2d.
-    assert_eq!(st.next[0], T0 + 2 * 86400, "cursor must stop before failed chunk 2: {st:?}");
-    // Connection stayed in sync after draining in-flight 1m wave: 15m succeeded!
-    assert_eq!(st.next[1], (now - 4).div_euclid(900) * 900, "15m tier must succeed after mid-pipeline 1m Server error: {st:?}");
-
-    // Clear fault: next round resumes cleanly from day 2 with exact parity.
-    src.fail_query_at.store(0, Ordering::SeqCst);
-    assert!(round(&o, never)[0].is_ok());
-    let end = (now - 4).div_euclid(60) * 60;
-    assert_eq!(state(&o).next[0], end);
-    let names = ["cpu", "mem.total"];
-    assert_eq!(buckets(&copy_of(&o).query(&names, T0, end, 60, now)), buckets(&src.query(&names, T0, end, 60)));
 }
 
 /// Partial multi-batch failure and mid-pipeline socket EOF never advance

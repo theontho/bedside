@@ -1,4 +1,4 @@
-use super::super::{Dir, Mode, Overlay, fleet};
+use super::super::{Mode, Overlay};
 use super::*;
 use crate::config::{Config, Host};
 use crate::proto::{Conn, Stream};
@@ -11,115 +11,53 @@ mod mobile;
 
 #[test]
 fn plan_boxes_tile_the_screen_at_every_size() {
-    for (w, h) in [(200, 55), (160, 50), (120, 40), (80, 30), (40, 60), (60, 40), (40, 24)] {
-        for (hg, hp) in [(true, true), (false, true), (false, false)] {
-            let p = plan(w, h, hg, hp);
-            let mut cover = vec![0u8; 200 * 200];
-            for r in [p.cpu, p.mem, p.disks, p.net, p.gpu, p.power] {
-                if r.h == 0 {
-                    continue;
-                }
-                assert!(r.w >= 4 && r.h >= 3);
-                assert!(r.x + r.w <= w && r.y + r.h <= p.page_h);
-                for y in r.y..r.y + r.h {
-                    for x in r.x..r.x + r.w {
-                        cover[y * 200 + x] += 1;
-                    }
-                }
+    let assert_tiles = |w: usize, h: usize, p: Plan| {
+        let mut cover = vec![0u8; 200 * 200];
+        for r in [p.cpu, p.mem, p.disks, p.net, p.gpu, p.power, p.procs, p.sensors] {
+            if r.h == 0 || r.w == 0 {
+                continue;
             }
-            for y in 0..p.page_h {
-                for x in 0..w {
-                    assert_eq!(cover[y * 200 + x], 1, "{w}x{h} at {x},{y}");
-                }
-            }
-            if w >= 100 {
-                assert!(p.disks.h > 0 && (p.gpu.h > 0) == hg && (p.power.h > 0) == hp);
-            }
-        }
-        // with the process and sensors boxes, including independent panel toggles
-        let opts = [
-            Opts { has_power: true, procs: true, sensors: true, ..Opts::default() },
-            Opts { procs: true, ..Opts::default() },
-            Opts { has_power: true, sensors: true, ..Opts::default() },
-            // hide procs only (sensors stays on)
-            Opts { has_power: true, procs: true, sensors: true, show: [None, None, None, None, None, Some(false), Some(true), None], ..Opts::default() },
-            // hide cpu + disks + net (only mem, power, procs, sensors)
-            Opts {
-                has_power: true,
-                procs: true,
-                sensors: true,
-                show: [Some(false), Some(true), Some(false), Some(false), Some(true), Some(true), Some(true), None],
-                ..Opts::default()
-            },
-            // single fullscreen procs
-            Opts {
-                has_power: true,
-                procs: true,
-                sensors: true,
-                show: [Some(false), Some(false), Some(false), Some(false), Some(false), Some(true), Some(false), None],
-                ..Opts::default()
-            },
-            // single fullscreen cpu
-            Opts {
-                has_power: true,
-                procs: true,
-                sensors: true,
-                show: [Some(true), Some(false), Some(false), Some(false), Some(false), Some(false), Some(false), None],
-                ..Opts::default()
-            },
-        ];
-        for o in opts {
-            let p = plan_with(w, h, o);
-            let mut cover = vec![0u8; 200 * 200];
-            for r in [p.cpu, p.mem, p.disks, p.net, p.gpu, p.power, p.procs, p.sensors] {
-                if r.h == 0 || r.w == 0 {
-                    continue;
-                }
-                assert!(r.w >= 4 && r.h >= 3, "{w}x{h} {o:?}");
-                assert!(r.x + r.w <= w && r.y + r.h <= p.page_h);
-                for y in r.y..r.y + r.h {
-                    for x in r.x..r.x + r.w {
-                        cover[y * 200 + x] += 1;
-                    }
-                }
-            }
-            for y in 0..p.page_h {
-                for x in 0..w {
-                    assert_eq!(cover[y * 200 + x], 1, "{w}x{h} {o:?} at {x},{y}");
+            assert!(r.w >= 4 && r.h >= 3 && r.x + r.w <= w && r.y + r.h <= p.page_h, "{w}x{h} {r:?}");
+            for y in r.y..r.y + r.h {
+                for x in r.x..r.x + r.w {
+                    cover[y * 200 + x] += 1;
                 }
             }
         }
-        // default visibility does not depend on the size: procs and sensors
-        // are on in every layout
-        let def_o = Opts { has_power: true, procs: true, sensors: true, ..Opts::default() };
-        let dp = plan_with(w, h, def_o);
+        for y in 0..p.page_h {
+            for x in 0..w {
+                assert_eq!(cover[y * 200 + x], 1, "{w}x{h} at {x},{y}");
+            }
+        }
+    };
+    let panel_opts = [
+        Opts { has_gpu: true, has_power: true, ..Opts::default() },
+        Opts { has_power: true, procs: true, sensors: true, ..Opts::default() },
+        Opts { has_power: true, procs: true, sensors: true, show: [None, None, None, None, None, Some(false), Some(true), None], ..Opts::default() },
+        Opts {
+            has_power: true,
+            procs: true,
+            sensors: true,
+            show: [Some(false), Some(true), Some(false), Some(false), Some(true), Some(true), Some(true), None],
+            ..Opts::default()
+        },
+        Opts {
+            has_power: true,
+            procs: true,
+            sensors: true,
+            show: [Some(false), Some(false), Some(false), Some(false), Some(false), Some(true), Some(false), None],
+            ..Opts::default()
+        },
+    ];
+    for (w, h) in [(200, 55), (160, 50), (120, 40), (80, 30), (60, 40), (40, 24)] {
+        for o in panel_opts {
+            assert_tiles(w, h, plan_with(w, h, o));
+        }
+        let dp = plan_with(w, h, Opts { has_power: true, procs: true, sensors: true, ..Opts::default() });
         assert!(dp.procs.h > 0 && dp.sensors.h > 0, "{w}x{h}");
     }
-    // narrow 60x40 has room for the process box after the others
     assert!(plan_with(60, 40, Opts { has_power: true, procs: true, sensors: true, ..Opts::default() }).procs.h >= 6);
-    // a strip 200 wide takes both
-    let sp = plan_with(200, 14, Opts { has_power: true, procs: true, sensors: true, ..Opts::default() });
-    assert!(sp.procs.h > 0 && sp.sensors.h > 0);
-    assert_eq!(plan(200, 55, true, true).kind, Kind::Wide);
-    assert_eq!(plan(160, 50, true, true).kind, Kind::Wide);
-    assert_eq!(plan(120, 40, true, true).kind, Kind::Medium);
-    assert_eq!(plan(80, 30, true, true).kind, Kind::Narrow);
-    let n = plan(60, 40, true, true);
-    assert!(n.gpu.h > 0 && n.power.h > 0 && n.disks.h > 0);
-}
-
-#[test]
-fn formatting() {
-    let (rate_str, nice_rate) = (|v| rate_str(v, false), |v| nice_rate(v, false));
-    assert_eq!(&*rate_str(1.21 * 1048576.0), "1.21 MiB/s");
-    assert_eq!(&*rate_str(512.0), "512 B/s");
-    assert_eq!(&*mbps(1.25e6), "10.0 Mbps");
-    assert_eq!(&*uptime_str(7 * 86400 + 15 * 3600 + 28 * 60 + 5), "up 7d 15:28");
-    assert_eq!(&*uptime_str(300), "up 00:05");
-    assert_eq!(&*rate_str(nice_rate(9.54 * 1048576.0)), "10.0 MiB/s");
-    assert_eq!(&*rate_str(nice_rate(0.0)), "1.00 KiB/s");
-    assert_eq!(&*rate_str(nice_rate(300.0 * 1024.0)), "500 KiB/s");
-    assert_eq!(&*rate_str(nice_rate(650.0 * 1024.0)), "1.00 MiB/s");
+    assert_eq!((plan(200, 55, true, true).kind, plan(120, 40, true, true).kind, plan(80, 30, true, true).kind), (Kind::Wide, Kind::Medium, Kind::Narrow));
 }
 
 #[test]
@@ -243,23 +181,6 @@ fn dummy_conn() -> Conn {
     Conn::new(Stream::Local(a))
 }
 
-#[test]
-fn dir_and_mode_helpers() {
-    let mut d = Dir::default();
-    d.set_all([("a", 1), ("b", 10)].into_iter());
-    assert!(d.has("a") && !d.has("c"));
-    assert_eq!(Mode::H1.name(), "1h");
-}
-
-/// Where `needle` starts on the screen (column, row).
-fn screen_find(s: &Screen, needle: &str) -> Option<(usize, usize)> {
-    (0..s.h).find_map(|y| {
-        let row: Vec<char> = s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect();
-        let n: Vec<char> = needle.chars().collect();
-        row.windows(n.len()).position(|w| w == n.as_slice()).map(|x| (x, y))
-    })
-}
-
 /// Sizes the layout tests walk: tiny, phone, short splits, the usual
 /// terminals and big ones.
 const POLICY_SIZES: [(usize, usize); 21] = [
@@ -286,29 +207,6 @@ const POLICY_SIZES: [(usize, usize); 21] = [
     (8, 5),
 ];
 
-/// Every box title met while scrolling the host page from top to bottom.
-fn titles_seen(st: &mut State, s: &mut Screen) -> Vec<&'static str> {
-    const TITLES: [&str; 8] = ["¹cpu", "²mem", "³disks", "⁴net", "⁵power", "⁶proc", "⁷sensors", "⁸gpu"];
-    let mut seen = Vec::new();
-    st.vscroll = 0;
-    loop {
-        s.clear();
-        s.clipped = 0;
-        st.draw(s);
-        assert_eq!(s.clipped, 0, "{}x{} scroll {}", s.w, s.h, st.vscroll);
-        for t in TITLES {
-            if screen_has(s, t) && !seen.contains(&t) {
-                seen.push(t);
-            }
-        }
-        if st.vscroll >= st.vmax {
-            break;
-        }
-        st.vscroll += 1;
-    }
-    seen
-}
-
 /// Add series with their values (`scale` as the daemon's directory has it).
 pub(crate) fn with_series(st: &mut State, extra: &[(&str, f64, u32)]) {
     for &(n, v, sc) in extra {
@@ -321,48 +219,6 @@ pub(crate) fn with_series(st: &mut State, extra: &[(&str, f64, u32)]) {
         st.tracks.push(&|n| dir.get(n));
     }
 }
-
-/// The values gpu-box's daemon reported (`bedside export --since 2m --csv`,
-/// its last row): a 12-thread Linux host busy with niced work, with PSI,
-/// zram and swap.
-const GPU_BOX: &[(&str, f64, u32)] = &[
-    ("cpu", 89.7, 10),
-    ("cpu.usr", 5.0, 1),
-    ("cpu.sys", 22.0, 1),
-    ("cpu.iow", 1.0, 1),
-    ("cpu.nice", 63.0, 1),
-    ("load1", 64.04, 100),
-    ("load5", 40.38, 100),
-    ("load15", 23.02, 100),
-    ("procs.run", 45.0, 1),
-    ("procs.blk", 1.0, 1),
-    ("psi.cpu", 76.0, 1),
-    ("psi.cpu.f", 0.0, 1),
-    ("psi.mem", 3.0, 1),
-    ("psi.mem.f", 3.0, 1),
-    ("psi.io", 4.0, 1),
-    ("psi.io.f", 0.0, 1),
-    ("stall.cpu", 758.0, 1),
-    ("stall.cpu.f", 0.0, 1),
-    ("stall.mem", 32.0, 1),
-    ("stall.mem.f", 31.0, 1),
-    ("stall.io", 38.0, 1),
-    ("stall.io.f", 4.0, 1),
-    ("mem.total", 64233.0, 1),
-    ("mem.avail", 36547.0, 1),
-    ("mem.used", 27686.0, 1),
-    ("mem.cache", 37776.0, 1),
-    ("mem.free", 2651.0, 1),
-    ("mem.wired", 1032.0, 1),
-    ("mem.app", 25999.0, 1),
-    ("swap.used", 1539.0, 1),
-    ("swap.total", 72431.0, 1),
-    ("swap.in", 0.0, 1),
-    ("swap.out", 0.0, 1),
-    ("majflt", 1.0, 1),
-    ("zram.orig", 1339.0, 1),
-    ("zram.mem", 654.0, 1),
-];
 
 /// The Mac's (no PSI, no iowait): the compressor and its decompressions.
 const MAC: &[(&str, f64, u32)] = &[

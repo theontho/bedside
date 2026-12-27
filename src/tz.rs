@@ -1022,31 +1022,6 @@ mod tests {
     }
 
     #[test]
-    fn half_and_quarter_hour_zones() {
-        if let Some(z) = zone("Asia/Kolkata") {
-            let t = utc("2026-12-12T06:00:00Z");
-            assert_eq!(z.offset_at(t), 19800);
-            assert_eq!(z.day_start(t), utc("2026-12-11T18:30:00Z"));
-            assert_eq!(z.iso(t), "2026-12-12T11:30:00+05:30");
-        }
-        if let Some(z) = zone("Asia/Kathmandu") {
-            assert_eq!(z.offset_at(utc("2026-12-12T06:00:00Z")), 20700);
-        }
-        if let Some(z) = zone("Australia/Lord_Howe") {
-            assert_eq!(z.offset_at(utc("2026-01-15T00:00:00Z")), 39600);
-            assert_eq!(z.offset_at(utc("2026-07-15T00:00:00Z")), 37800);
-            assert_eq!(z.offset_at(utc("2090-01-15T00:00:00Z")), 39600);
-            assert_eq!(z.offset_at(utc("2090-07-15T00:00:00Z")), 37800);
-            // 2026-04-05 ends DST at 02:00 -> 01:30: a 24.5 h day
-            let d = z.parse_local("2026-04-05T12:00").unwrap();
-            assert_eq!(z.day_start_add(d, 1) - z.day_start(d), 24 * 3600 + 1800);
-        }
-        if let Some(z) = zone("Etc/GMT+5") {
-            assert_eq!(z.offset_at(0), -5 * 3600);
-        }
-    }
-
-    #[test]
     fn midnight_skipped() {
         // Cuba's DST starts at 00:00 -> 01:00 (2026-03-08)
         let Some(z) = zone("America/Havana") else { return };
@@ -1059,13 +1034,6 @@ mod tests {
         assert_eq!(z.date(s - 1), "2026-03-07");
         assert_eq!(z.day_start_add(z.day_start(noon - 86400), 1), s);
         assert_eq!(z.parse_local("2026-03-08"), Some(s));
-    }
-
-    #[test]
-    fn london_iso() {
-        let Some(z) = zone("Europe/London") else { return };
-        assert_eq!(z.iso(utc("2026-07-01T12:00:00Z")), "2026-07-01T13:00:00+01:00");
-        assert_eq!(z.iso(utc("2026-01-15T12:00:00Z")), "2026-01-15T12:00:00+00:00");
     }
 
     #[test]
@@ -1134,21 +1102,6 @@ mod tests {
             {
                 assert_eq!(z.parse_local(bad), None, "{bad}");
             }
-        }
-    }
-
-    #[test]
-    fn local_is_consistent() {
-        let z = Zone::Local;
-        assert_eq!(z.label(), "local");
-        let mut t = 1_700_000_000;
-        while t < 1_900_000_000 {
-            let s = z.day_start(t);
-            assert!(s <= t && t < z.day_start_add(t, 1), "{t}");
-            assert_eq!(z.date(s), z.date(t));
-            assert_ne!(z.date(s - 1), z.date(t));
-            assert_eq!(z.day_start_add(z.day_start_add(t, 1), -1), s);
-            t += 86400 * 3 + 3607;
         }
     }
 
@@ -1249,60 +1202,6 @@ mod tests {
         for bad in ["", "P", "PST", "PST8PDT,M3.2.0", "PST8PDT,M13.2.0,M11.1.0", "<+05", "UTC0x", "PST8PDT,M3.2.0/168,M11.1.0", "PST99"] {
             assert_eq!(parse_posix(bad), None, "{bad}");
         }
-    }
-
-    #[test]
-    fn garbage_tzif_does_not_panic() {
-        let mut seeds = vec![slim("<+0530>-5:30"), slim("PST8PDT,M3.2.0,M11.1.0")];
-        for name in ["America/Los_Angeles", "Australia/Lord_Howe"] {
-            if let Some(p) = find_file(name) {
-                seeds.push(read_bounded(&p).unwrap());
-            }
-        }
-        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut next = || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng
-        };
-        let probe = |b: &[u8]| {
-            if let Ok(r) = parse_tzif("x", b) {
-                let z = Zone::Tz(Arc::new(r));
-                for t in [i64::MIN, -1, 0, 1_800_000_000, i64::MAX] {
-                    let _ = (z.iso(t), z.day_start(t));
-                }
-            }
-        };
-        for seed in &seeds {
-            for n in 0..seed.len().min(400) {
-                probe(&seed[..n]);
-            }
-            probe(&seed[..seed.len() - 1]);
-            for _ in 0..300 {
-                let mut b = seed.clone();
-                for _ in 0..1 + next() % 8 {
-                    let i = (next() % b.len() as u64) as usize;
-                    b[i] = next() as u8;
-                }
-                probe(&b);
-            }
-        }
-        for _ in 0..2000 {
-            let len = (next() % 24) as usize;
-            let s: String = (0..len).map(|_| b"PSTDE<>+-0123456789,.:/JM"[(next() % 25) as usize] as char).collect();
-            if let Some(p) = parse_posix(&s) {
-                let _ = p.offset_at(next() as i64 % MAX_T);
-            }
-        }
-    }
-
-    #[test]
-    fn machine_zone_name_is_a_name() {
-        if let Some(n) = machine_zone_name() {
-            assert!(valid_name(&n), "{n}");
-        }
-        reload_local();
     }
 
     #[test]

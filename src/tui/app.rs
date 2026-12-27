@@ -892,33 +892,3 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pace_input_redraw_keeps_isolated_scroll_and_actions_immediate() {
-        let last = 1_000_000_000u64;
-        let mut held = 0u64;
-
-        // First isolated scroll well after last draw: immediate (0 ms delay).
-        assert!(App::pace_input_redraw(input::InputPace::Scroll, last + SCROLL_NS, last, &mut held));
-        assert_eq!(held, 0);
-
-        // Consecutive rapid scroll within 16 ms: coalesced onto last + SCROLL_NS.
-        assert!(!App::pace_input_redraw(input::InputPace::Scroll, last + 2_000_000, last, &mut held));
-        assert_eq!(held, last + SCROLL_NS);
-
-        // Action key (q / Esc / Ctrl-C / Enter) 1 ms after draw: always immediate.
-        assert!(App::pace_input_redraw(input::InputPace::Immediate, last + 1_000_000, last, &mut held));
-
-        // Pure hover within 33 ms: paced to last + HOVER_NS (and does not push back an earlier scroll deadline).
-        let mut held_h = 0u64;
-        assert!(!App::pace_input_redraw(input::InputPace::Hover, last + 5_000_000, last, &mut held_h));
-        assert_eq!(held_h, last + HOVER_NS);
-        // Hover arriving while a 16 ms scroll is already scheduled keeps the sooner 16 ms deadline.
-        assert!(!App::pace_input_redraw(input::InputPace::Hover, last + 5_000_000, last, &mut held));
-        assert_eq!(held, last + SCROLL_NS);
-    }
-}

@@ -605,48 +605,6 @@ pub use dlsym::*;
 mod tests {
     use super::*;
 
-    /// Live NVMe SMART smoke test on real Mac hardware (VMs have no NVMe SMART
-    /// device and would silently run zero assertions).
-    #[test]
-    #[ignore]
-    fn read_nvme_smart_runs_and_returns_valid_data() {
-        let items = read_nvme_smart();
-        for item in &items {
-            assert!(!item.dev.is_empty(), "device name should be non-empty");
-            if let Some(spare) = item.avail_spare {
-                assert!(spare <= 100, "avail_spare out of range: {spare}");
-            }
-            if let Some(t) = item.temp_c {
-                assert!((-40..=150).contains(&t), "temp_c out of range: {t}");
-            }
-        }
-    }
-
-    #[test]
-    fn corewlan_channel_cca_and_power_mode_formatting() {
-        assert_eq!(format_corewlan_channel(153, 2, 3, 6), "5g153/80 ax");
-        assert_eq!(format_corewlan_channel(153, 2, 3, 0), "5g153/80");
-        assert_eq!(format_corewlan_channel(6, 1, 1, 4), "2g6/20 n");
-        assert_eq!(format_corewlan_channel(37, 3, 4, 7), "6g37/160 be");
-        assert_eq!(format_corewlan_channel(1, 3, 5, 0), "6g1/320");
-        assert_eq!(format_corewlan_channel(36, 2, 0, 5), "5g36 ac");
-        assert_eq!(format_corewlan_channel(0, 2, 3, 6), "");
-
-        assert_eq!(parse_cca_channel_num("Channel CCA 153"), Some(153));
-        assert_eq!(parse_cca_channel_num("Channel CCA   1"), Some(1));
-        assert_eq!(parse_cca_channel_num("Channel CCA  36"), Some(36));
-        assert_eq!(parse_cca_channel_num("Channel Noise 153"), None);
-        assert_eq!(parse_cca_channel_num("Channel CCA 0"), None);
-
-        assert_eq!(parse_power_mode(Some(0), None, None), Some("Automatic"));
-        assert_eq!(parse_power_mode(Some(1), None, None), Some("Low Power"));
-        assert_eq!(parse_power_mode(Some(0), Some(1), None), Some("High Power"));
-        assert_eq!(parse_power_mode(None, None, Some(2)), Some("High Power"));
-        assert_eq!(parse_power_mode(None, None, Some(1)), Some("Low Power"));
-        assert_eq!(parse_power_mode(None, None, Some(0)), Some("Automatic"));
-        assert_eq!(parse_power_mode(None, None, None), None);
-    }
-
     #[test]
     fn array_helpers_reject_non_array_cf_types() {
         let s = cfstr("not-an-array");

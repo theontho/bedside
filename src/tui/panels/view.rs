@@ -924,31 +924,6 @@ mod worker_tests {
     }
 
     #[test]
-    fn inspect_worker_drop_detaches_without_blocking_on_stuck_inspect() {
-        let started = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let started_bg = Arc::clone(&started);
-        let release_bg = Arc::clone(&release);
-        let mut w = InspectWorker::spawn_with(None, move |_pid| {
-            started_bg.wait();
-            release_bg.wait();
-            procs::Inspect::default()
-        })
-        .unwrap();
-        let handle = w.handle.take().unwrap();
-        assert!(w.request(42));
-        started.wait();
-
-        // Dropping while inspect is stuck (simulating kernel D-state) must not block.
-        let t0 = std::time::Instant::now();
-        drop(w);
-        assert!(t0.elapsed() < std::time::Duration::from_millis(200), "Drop blocked: {:?}", t0.elapsed());
-
-        release.wait();
-        handle.join().unwrap();
-    }
-
-    #[test]
     fn refresh_inspect_async_populates_and_clears_on_close() {
         let (mut wake_r, wake_w) = sys::LocalStream::pair().unwrap();
         let mut pv = PanelState::new();

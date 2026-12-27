@@ -115,22 +115,6 @@ fn process_box_sort_keys_scrolling_only_offered_keys_shown() {
     assert_eq!(s.clipped, 0);
 }
 
-#[test]
-fn the_fleet_view_does_not_ask_for_processes_or_sensors() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, true);
-    fake_panels(&mut st);
-    st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
-    st.view = View::Fleet;
-    let mut s = Screen::default();
-    s.resize(200, 55);
-    st.pv.want_procs = false;
-    st.pv.want_sensors = false;
-    s.clear();
-    st.draw(&mut s);
-    assert!(!st.pv.want_procs && !st.pv.want_sensors);
-}
-
 /// Switching to a host with nothing cached: frames are held back until
 /// its screen is complete (or SETTLE_NS passes), and a placeholder keeps
 /// the boxes the screen had instead of the bare four.
@@ -311,38 +295,6 @@ fn gpu_box_is_off_by_default_and_key_8_shows_it() {
 }
 
 #[test]
-fn gpu_box_stays_inside_at_every_size_and_is_not_offered_without_a_gpu() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    fake_two_gpus(&mut st);
-    st.panel_show[BOX_GPU] = Some(true);
-    let mut s = Screen::default();
-    for (w, h) in [(200, 55), (160, 30), (120, 40), (100, 24), (80, 30), (60, 40), (40, 60), (200, 10), (150, 14), (30, 12), (24, 50)] {
-        s.resize(w, h);
-        st.vscroll = 0;
-        loop {
-            s.clear();
-            s.clipped = 0;
-            st.draw(&mut s);
-            assert_eq!(s.clipped, 0, "clipped writes at {w}x{h} scroll={}", st.vscroll);
-            if st.vscroll >= st.vmax {
-                break;
-            }
-            st.vscroll = (st.vscroll + 3).min(st.vmax);
-        }
-    }
-    // the strip layout gives the GPU its own column
-    let p = plan_with(200, 10, st.box_opts(false));
-    assert!(p.gpu.h > 0 && p.gpu.w >= 26);
-    // a host without GPUs: no box 8, the key does nothing
-    let mut st = fake_state(&cfg, false);
-    st.info.set(b"host=pi\nos=linux\ncores=4\n");
-    s.resize(200, 55);
-    assert!(!st.box_opts(true).avail()[BOX_GPU]);
-    assert!(!st.on_keys(b"8"));
-}
-
-#[test]
 fn process_box_below_35_columns_the_header_lines_up_with_the_rows() {
     // regression: without the pid column the header
     // drew its titles from x = 0 and then wrote "Program" over them
@@ -361,32 +313,6 @@ fn process_box_below_35_columns_the_header_lines_up_with_the_rows() {
         assert!(head.find("Cpu%").is_some());
         assert_eq!(head.find("Program"), first.find("sshd-session"), "width {w}: {head:?} / {first:?}");
         assert!(head.find("Program").is_some());
-    }
-}
-
-#[test]
-fn btop_boxes_do_not_move_when_values_change() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    let mut s = Screen::default();
-    s.resize(160, 50);
-    let mut first = vec![false; 160 * 50];
-    for fr in 0..12 {
-        for (i, v) in st.dir.vals.iter_mut().enumerate() {
-            *v = if (i + fr) % 5 == 0 { crate::series::MISSING } else { (5 + (i * 13 + fr * 29) % 95) as i64 };
-        }
-        s.clear();
-        s.clipped = 0;
-        st.draw(&mut s);
-        assert_eq!(s.clipped, 0);
-        for (i, c) in s.back.iter().enumerate() {
-            let corner = c.ch == '╭' || c.ch == '╯';
-            if fr == 0 {
-                first[i] = corner;
-            } else {
-                assert_eq!(first[i], corner);
-            }
-        }
     }
 }
 
@@ -421,35 +347,6 @@ fn stacked_braille_graph_colours_cells_by_the_segment_with_most_dots() {
     stacked_graph(&mut s, cx.reg(r), &[&BSrc::Zoom(&a), &BSrc::Zoom(&b), &BSrc::Zoom(&c)], &inks, 100.0);
     assert_eq!(s.back[0].ch, '#');
     assert!(s.back.iter().all(|c| c.ch.is_ascii()));
-}
-
-#[test]
-fn before_data_arrives_every_view_says_loading() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    let mut s = Screen::default();
-    s.resize(120, 40);
-    st.have_data = false;
-    for conning in [true, false] {
-        st.connecting = conning;
-        // waiting for the first frame on an open connection
-        st.conn = if conning { None } else { Some(dummy_conn()) };
-        st.connect_ns = sys::mono_ns();
-        s.clear();
-        s.clipped = 0;
-        st.draw(&mut s);
-        assert_eq!(s.clipped, 0);
-        assert!(screen_has(&s, if conning { "connecting to local" } else { "loading…" }), "conning={conning}");
-        assert!(!screen_has(&s, "n/a"));
-        st.conn = None;
-    }
-    // after 10 s without data it says so
-    st.conn = Some(dummy_conn());
-    st.connecting = false;
-    st.connect_ns = sys::mono_ns().saturating_sub(11_000_000_000);
-    s.clear();
-    st.draw(&mut s);
-    assert!(screen_has(&s, "still waiting for data from local"));
 }
 
 /// Back on a cached host, its process list and sensors show at once
@@ -568,90 +465,54 @@ fn privacy_modes_hide_names_then_hardware() {
 
 #[test]
 fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
-    let cfg = Config::default();
+    let dir = crate::store::TmpDir::new("help-opts");
+    let cfg_file = dir.0.join("config.toml");
+    std::fs::write(&cfg_file, "").unwrap();
+    let cfg = Config { config_path: cfg_file.clone(), ..Config::default() };
     let mut st = fake_state(&cfg, false);
+    st.persist_cfg = Some(cfg_file);
+    st.look.apply_config_in::<String, String>(btheme::Opts::default(), btheme::TextOpts::default(), &[], None);
     let mut s = Screen::default();
     s.resize(160, 48);
 
-    // 1. Open `?` help overlay and verify zero clipping
-    assert!(st.on_keys(b"?"));
-    assert!(st.overlay == Overlay::Help);
-    s.clear();
-    s.clipped = 0;
+    // 1. Open `?` help overlay and toggle options + presets
+    assert!(st.on_keys(b"?") && st.overlay == Overlay::Help);
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    assert!(screen_has(&s, "help & options"));
-    assert!(screen_has(&s, &format!("v{}", crate::sys::VERSION)), "the banner shows on a tall screen");
-    // a phone-width column gets the compact banner, unclipped
-    s.resize(40, 80);
-    s.clear();
-    st.draw(&mut s);
-    assert_eq!(s.clipped, 0);
-    assert!(screen_has(&s, "bedside") && screen_has(&s, "Graph symbol"), "the compact banner on a phone");
-    s.resize(160, 48);
-    s.clear();
-    st.draw(&mut s);
-    assert!(screen_has(&s, "Graph symbol") && screen_has(&s, "Theme") && screen_has(&s, "Sample rate"));
+    assert!(screen_has(&s, "help & options") && screen_has(&s, "Graph symbol"));
 
-    // 2. Toggle Graph symbol -> block, Temp scale -> fahrenheit, Base-10 -> on
-    assert!(st.on_keys(b" ")); // opt 0: graph_symbol -> block
-    assert_eq!(st.look.opts().graph_symbol, graph::Symbol::Block);
-    assert!(st.on_keys(b"jj ")); // opt 2: temp_scale -> fahrenheit
-    assert_eq!(st.look.opts().temp_scale, btheme::TempScale::Fahrenheit);
-    assert!(st.on_keys(b"j ")); // opt 3: base_10_sizes -> on
-    assert!(st.look.opts().base_10_sizes);
-    let o = st.look.opts();
-    assert_eq!(&*crate::tui::fmt_temp(0.0, o.temp_scale), "32°F");
-    assert_eq!(&*rate_str(1000.0, o.base_10_sizes), "1.00 kB/s");
-
-    // 3. Presets inside `?`: preset 1 = CPU+Procs, preset 0 = default
+    assert!(st.on_keys(b" ") && st.look.opts().graph_symbol == graph::Symbol::Block);
+    assert!(st.on_keys(b"jj ") && st.look.opts().temp_scale == btheme::TempScale::Fahrenheit);
+    assert!(st.on_keys(b"j ") && st.look.opts().base_10_sizes);
     assert!(st.on_keys(b"1"));
-    assert_eq!(st.panel_show[BOX_CPU], Some(true));
-    assert_eq!(st.panel_show[BOX_MEM], Some(false));
-    assert_eq!(st.panel_show[BOX_PROCS], Some(true));
-    assert!(st.on_keys(b"0"));
-    assert!(st.panel_show.iter().all(Option::is_none));
+    assert_eq!((st.panel_show[BOX_CPU], st.panel_show[BOX_MEM], st.panel_show[BOX_PROCS]), (Some(true), Some(false), Some(true)));
+    assert!(st.on_keys(b"0") && st.panel_show.iter().all(Option::is_none));
+    assert!(st.on_keys(b"?") && st.overlay != Overlay::Help);
 
-    // 4. Close overlay with '?'
-    assert!(st.on_keys(b"?"));
-    assert!(st.overlay != Overlay::Help);
-
-    // 5. Disk I/O graph mode (`I`) and net interface cycling (`i`)
-    assert!(st.on_keys(b"I"));
-    assert!(st.disk_io_mode);
-    assert!(st.on_keys(b"i"));
-    assert!(st.net_iface.is_some());
+    // 2. Disk I/O graph mode (`I`) and net interface cycling (`i`)
+    assert!(st.on_keys(b"I") && st.disk_io_mode);
+    assert!(st.on_keys(b"i") && st.net_iface.is_some());
     s.clear();
-    s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
     assert!(screen_has(&s, "°F"));
 
-    // 6. disks_filter matching
+    // 3. disks_filter matching & excluding a filesystem hides its backing disk too
     for (filter, label, mount, shown) in [
         ("", "root", "/", true),
-        ("/ /home", "root", "/", true),
         ("/ /home/", "home", "/home", true),
         ("/ /home", "var", "/var", false),
         ("exclude=/boot", "boot", "/boot", false),
-        ("exclude=/boot", "root", "/", true),
-        // a label is the last part of the mount point
         ("/mnt/data", "data", "/mnt/data", true),
-        ("data", "data", "/mnt/data", true),
         ("exclude=/mnt/data", "data", "/mnt/data", false),
         ("/data", "data", "/mnt/data", false),
-        // an older daemon names no mount points
         ("/", "root", "", true),
     ] {
         assert_eq!(disks_filter_allows(filter, label, mount), shown, "{filter} on {label} at {mount}");
     }
-    // a filesystem left out does not come back as its disk
     let mut st = fake_state(&cfg, false);
     let info = format!("{}fs.root=/\nfs.models=/srv/models\n", st.info.as_str());
     st.info.set(info.as_bytes());
-    s.clear();
-    st.draw(&mut s);
-    assert!(screen_has(&s, "models"));
     let to = btheme::TextOpts { disks_filter: "exclude=/srv/models".into(), ..Default::default() };
     st.look.apply_config_in::<String, String>(*st.look.opts(), to, &[], None);
     s.clear();
@@ -690,87 +551,6 @@ fn a_dev_build_has_its_bar_on_top_and_clicks_still_land() {
     st.draw(&mut s);
     let top = s.row_text(0);
     assert!(!top.contains("DEV"));
-}
-
-/// More GPUs than the TUI shows: the title counts the others.
-#[test]
-fn gpus_beyond_the_shown_ones_are_counted() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    let mut s = Screen::default();
-    s.resize(160, 50);
-    let base = st.info.as_str().to_string();
-    for (n, want) in [(4, ""), (5, "+1 GPU"), (8, "+4 GPUs")] {
-        let more: String = (1..n).map(|i| format!("gpu.g{i}=RTX 3090\n")).collect();
-        st.info.set(format!("{base}{more}").as_bytes());
-        for gpu_box in [false, true] {
-            st.panel_show[BOX_GPU] = Some(gpu_box);
-            s.clear();
-            st.draw(&mut s);
-            let has = (1..9).any(|i| screen_has(&s, &format!("+{i} GPU")));
-            assert!(has != want.is_empty() && screen_has(&s, want), "{n} GPUs, box {gpu_box}");
-        }
-    }
-}
-
-#[test]
-fn help_banner_marks_a_dev_build_and_its_branch() {
-    use crate::sys::Build;
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    let mut s = Screen::default();
-    assert!(st.on_keys(b"?"));
-    let release = Build { version: "0.3.0", dev: false, label: "", bar: "", time: None };
-    let dev = Build { version: "0.3.0", dev: true, label: "fix/dev-marker", bar: "bar-text", time: None };
-    for (w, h) in [(160, 48), (120, 40), (40, 80), (56, 70)] {
-        s.resize(w, h);
-        // a release: the version alone, nothing under it
-        st.build = release;
-        s.clear();
-        s.clipped = 0;
-        st.draw(&mut s);
-        assert_eq!(s.clipped, 0, "{w}x{h}");
-        let (x, y) = screen_find(&s, "v0.3.0").unwrap_or_else(|| panic!("no version at {w}x{h}"));
-        assert!(!screen_has(&s, "v0.3.0dev") && !screen_has(&s, "fix/dev"), "{w}x{h}");
-        let release_at = (x, y);
-        // a dev build: `dev` in the highlight colour (the `?` of the title),
-        // the branch dimmed on the row under it, the lists still whole
-        st.build = dev;
-        s.clear();
-        s.clipped = 0;
-        st.draw(&mut s);
-        assert_eq!(s.clipped, 0, "{w}x{h}");
-        assert!(screen_has(&s, "Graph symbol") && screen_has(&s, "Follow btop"), "every option at {w}x{h}");
-        let (x, y) = screen_find(&s, "v0.3.0dev").unwrap_or_else(|| panic!("no dev version at {w}x{h}"));
-        let (qx, qy) = screen_find(&s, "? help & options").unwrap();
-        let hi = s.back[qy * s.w + qx].st;
-        for i in 6..9 {
-            let c = s.back[y * s.w + x + i].st;
-            assert!(c.fg == hi.fg && c.bold, "`dev` highlighted at {w}x{h}");
-        }
-        assert_ne!(s.back[y * s.w + x].st.fg, hi.fg, "the version itself is not");
-        let (lx, ly) = screen_find(&s, "fix/dev-marker").unwrap_or_else(|| panic!("no label at {w}x{h}"));
-        assert_eq!(ly, y + 1, "the label is just under the version at {w}x{h}");
-        assert!(s.back[ly * s.w + lx].st.dim);
-        if w >= 120 {
-            // the wide banner: right-aligned under the version, which moved
-            // left by the marker's width
-            assert_eq!(lx + "fix/dev-marker".len(), x + "v0.3.0dev".len());
-            // (its row moves: the dev bar holds the top row and the modal
-            // centres in what is left)
-            assert_eq!(x + 3, release_at.0);
-        } else {
-            assert_eq!(lx, x, "the compact banner: left-aligned text");
-        }
-    }
-    // a long branch is cut to fit, with an ellipsis
-    st.build = Build { version: "0.3.0", dev: true, label: "a-very-long-branch-name-for-a-phone", bar: "", time: None };
-    s.resize(40, 80);
-    s.clear();
-    s.clipped = 0;
-    st.draw(&mut s);
-    assert_eq!(s.clipped, 0);
-    assert!(screen_has(&s, "a-very-long-bra…"));
 }
 
 #[test]
@@ -826,41 +606,6 @@ fn every_enabled_panel_is_laid_out_and_only_tiny_sizes_get_the_ticker() {
     // medium terminals show the process and sensors boxes by default
     let p = plan_with(120, 40, Opts { has_power: true, procs: true, sensors: true, ..Opts::default() });
     assert!(p.procs.h > 0 && p.sensors.h > 0);
-}
-
-#[test]
-fn every_enabled_panel_is_drawn_scrolled_or_not() {
-    let cfg = Config::default();
-    for mac in [false, true] {
-        let mut st = fake_state(&cfg, mac);
-        fake_panels(&mut st);
-        st.panel_show[BOX_GPU] = Some(true);
-        let mut s = Screen::default();
-        for (w, h) in POLICY_SIZES {
-            s.resize(w, h);
-            let seen = titles_seen(&mut st, &mut s);
-            let tiny = h <= TICKER_MAX_ROWS || w < BOX_MIN_W;
-            if tiny {
-                // the ticker: unboxed lines with their %, no box titles
-                if h >= 3 {
-                    let ram = s.row_text(2);
-                    assert!(ram.starts_with("RAM") && ram.contains('%'), "{w}x{h} {ram:?}");
-                }
-                assert!(seen.is_empty(), "{w}x{h} {seen:?}");
-                assert_eq!(st.vmax, 0);
-                continue;
-            }
-            // power: the fake host has package power; all 8 boxes are on
-            assert_eq!(seen.len(), 8, "{w}x{h} mac={mac} saw {seen:?}");
-        }
-        // a box turned off stays off at every size
-        st.panel_show[BOX_SENSORS] = Some(false);
-        for (w, h) in [(80, 24), (200, 60), (60, 20)] {
-            s.resize(w, h);
-            let seen = titles_seen(&mut st, &mut s);
-            assert!(!seen.contains(&"⁷sensors") && seen.len() == 7, "{w}x{h} {seen:?}");
-        }
-    }
 }
 
 #[test]

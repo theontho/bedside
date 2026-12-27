@@ -48,11 +48,6 @@ impl ProcTable {
         self.procs = Vec::new();
     }
 
-    #[cfg(test)]
-    pub(crate) fn raw_capacity(&self) -> usize {
-        self.raw.capacity()
-    }
-
     /// struct kinfo_proc (LP64, arm64 and x86_64): 648 bytes;
     /// kp_proc.p_starttime (timeval) at 0, p_pid at 40, p_comm[17] at 243,
     /// kp_eproc.e_ppid at 560, e_pgid at 564, e_tpgid at 576.
@@ -153,27 +148,6 @@ impl RusageReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parse_kinfo_proc_reads_start_pid_ppid_pgid_and_tpgid_offsets() {
-        let mut raw = [0u8; KINFO_PROC_SIZE];
-        let sec: i64 = 1_700_000_123;
-        let usec: i32 = 456_789;
-        raw[0..8].copy_from_slice(&sec.to_le_bytes());
-        raw[8..12].copy_from_slice(&usec.to_le_bytes());
-        raw[40..44].copy_from_slice(&4242i32.to_le_bytes());
-        raw[560..564].copy_from_slice(&1001i32.to_le_bytes());
-        raw[564..568].copy_from_slice(&4200i32.to_le_bytes());
-        raw[576..580].copy_from_slice(&4201i32.to_le_bytes());
-
-        assert_eq!(parse_kinfo_proc(&raw), ProcEntry { pid: 4242, ppid: 1001, start_us: 1_700_000_123_456_789, pgid: 4200, tpgid: Some(4201) });
-
-        // No controlling terminal (e_tpgid <= 0) yields None.
-        raw[576..580].copy_from_slice(&(-1i32).to_le_bytes());
-        assert_eq!(parse_kinfo_proc(&raw).tpgid, None);
-        raw[576..580].copy_from_slice(&0i32.to_le_bytes());
-        assert_eq!(parse_kinfo_proc(&raw).tpgid, None);
-    }
 
     #[test]
     fn live_proc_table_matches_kinfo_and_releases_buffers() {

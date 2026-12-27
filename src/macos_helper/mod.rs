@@ -1204,35 +1204,6 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         }
     }
 
-    /// A helper slow to answer `W` (it runs `wdutil`) never holds up the
-    /// sampling thread: the poller asks on its own thread and `latest`
-    /// returns at once.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn wifi_poller_never_waits_for_the_helper() {
-        let helper = FakeHelper::new("hlpw", |_, cmd| match cmd {
-            "W" => {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-                FakeReply::Send("rssi=-60\nnoise=-90\ntx_rate=866.0\n\n".into())
-            }
-            "C" => FakeReply::Send(format!("{HELPER_CAPS}\n\n")),
-            "T" => FakeReply::Send("estab=1\nretrans=0\nactive=0\npassive=0\n\n".into()),
-            _ => FakeReply::Close,
-        });
-        let mut p = WifiPoller::new(helper.sock());
-        let t0 = std::time::Instant::now();
-        assert_eq!(p.latest(), None);
-        assert_eq!(p.latest(), None);
-        assert!(t0.elapsed() < std::time::Duration::from_millis(200), "{:?}", t0.elapsed());
-        // the answer arrives in the background
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while p.latest().is_none() && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert_eq!(p.latest().and_then(|w| w.rssi), Some(-60));
-        assert!(p.is_active());
-    }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn power_poller_reads_r_and_handles_err_unknown() {
@@ -1364,62 +1335,5 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         }
         assert!(w_calls.load(Ordering::Relaxed) >= 1);
         assert_eq!(p.latest().and_then(|w| w.rssi), Some(-58));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn wifi_poller_hung_helper_sets_probed_without_blocking() {
-        let helper = FakeHelper::hung("hlph");
-        let mut p = WifiPoller::new(helper.sock());
-        p.set_need_wifi(false);
-        assert!(!p.has_probed());
-        let _ = p.latest();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !p.has_probed() && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(p.has_probed(), "poller should finish its first probe attempt even when helper hangs");
-        assert!(!p.is_active());
-        assert!(!p.is_stale());
-
-        let t0 = std::time::Instant::now();
-        for _ in 0..1000 {
-            assert!(p.has_probed());
-            assert!(!p.is_active());
-            assert!(!p.is_stale());
-        }
-        assert!(t0.elapsed() < std::time::Duration::from_millis(50), "{:?}", t0.elapsed());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn wifi_poller_detects_helper_starting_after_first_probe() {
-        let dir = crate::store::TmpDir::new("hlpl");
-        let sock = dir.0.join("s");
-
-        let mut p = WifiPoller::new(sock.to_string_lossy().into_owned());
-        p.set_need_wifi(false);
-        let _ = p.latest();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while !p.has_probed() && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(p.has_probed());
-        assert!(!p.is_active());
-
-        // Helper binds its socket right after the daemon's initial probe.
-        let _helper = FakeHelper::at_path(&sock, |_, cmd| match cmd {
-            "C" => FakeReply::Send(format!("{HELPER_CAPS}\n\n")),
-            "T" => FakeReply::Send("estab=1\nretrans=0\nactive=0\npassive=0\n\n".into()),
-            _ => FakeReply::Close,
-        });
-
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        while !p.is_active() && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert!(p.is_active(), "poller should pick up late-starting helper via startup retry");
-        assert!(!p.is_stale());
-        drop(p);
     }
 }

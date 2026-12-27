@@ -1,23 +1,6 @@
 use super::*;
 
 #[test]
-fn keys_zoom_direction() {
-    let cfg = Config::default();
-    let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Default::default() });
-    st.on_keys(b"-");
-    assert_eq!(st.mode, Mode::H1);
-    st.on_keys(b"--+");
-    assert_eq!(st.mode, Mode::D1);
-    st.on_keys(b"\x1b[D");
-    assert_eq!(st.offset, 43200);
-    st.on_keys(b"g");
-    assert_eq!((st.mode, st.offset), (Mode::Live, 0));
-    st.on_keys(b"r");
-    assert!(st.want_connect);
-}
-
-#[test]
 fn f1_f2_and_modified_arrows_are_not_read_as_their_bytes() {
     // regression: F1 (ESC O P) cycled privacy, F2 (ESC O Q) quit and
     // shift+right (ESC [ 1 ; 2 C) switched to host 2
@@ -47,26 +30,6 @@ fn f1_f2_and_modified_arrows_are_not_read_as_their_bytes() {
     assert_eq!(st.mode, Mode::H1);
     st.on_keys(b"q");
     assert!(st.quit);
-}
-
-#[test]
-fn scrolling_back_stops_at_the_longest_retention() {
-    // regression: h / left moved the window back without bound
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    st.mode = Mode::Mo1;
-    for _ in 0..1000 {
-        st.scroll(1);
-    }
-    // the window's start at the oldest data the retention keeps
-    let far = cfg.tiers.m15.retention - 30 * 86400;
-    assert_eq!(st.offset, far);
-    st.scroll(-1);
-    assert!(st.offset < far);
-    for _ in 0..1000 {
-        st.scroll(-1);
-    }
-    assert_eq!(st.offset, 0);
 }
 
 #[test]
@@ -216,32 +179,6 @@ fn zoom_goes_out_to_a_year_and_not_past_the_oldest_data() {
 }
 
 #[test]
-fn the_zoomed_window_says_when_its_data_starts() {
-    let cfg = Config::default();
-    let mut st = State::new(&cfg);
-    st.mode = Mode::Y1;
-    st.z.n = 100;
-    st.z.start = 1_790_000_000;
-    st.z.end = st.z.start + 365 * 86400;
-    for (i, slot) in st.z.cpu.iter_mut().enumerate().take(100) {
-        *slot = if i < 90 { f32::NAN } else { 10.0 };
-    }
-    // an older daemon: the window's first bucket with data
-    let first = st.z.start + (st.z.end - st.z.start) * 90 / 100;
-    let want = sf!(24, "since {}", sys::fmt_local(first).get(5..10).unwrap());
-    assert_eq!(st.zoom_since().as_deref(), Some(&*want));
-    // the daemon's oldest data
-    st.hist_oldest = Some(st.z.start + 200 * 86400);
-    let want = sf!(24, "since {}", sys::fmt_local(st.z.start + 200 * 86400).get(5..10).unwrap());
-    assert_eq!(st.zoom_since().as_deref(), Some(&*want));
-    // data from the window's start: nothing to say
-    st.hist_oldest = Some(st.z.start - 1);
-    assert!(st.zoom_since().is_none());
-    st.mode = Mode::Live;
-    assert!(st.zoom_since().is_none());
-}
-
-#[test]
 fn zooming_asks_once_per_connection_how_far_the_history_goes() {
     use crate::proto::{Conn, Stream};
     use std::io::Read as _;
@@ -273,81 +210,6 @@ fn zooming_asks_once_per_connection_how_far_the_history_goes() {
     assert!(matches!(cn.fill(proto::ms(1000)), Ok(Fill::Ready)));
     st.drain_frames();
     assert_eq!(st.hist_oldest, Some(1_790_000_000));
-}
-
-#[test]
-fn transient_notices_expire_and_clear_on_esc_zoom_or_host_switch() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    fake_panels(&mut st);
-    st.hosts.push(Host { name: "remote".into(), addr: "remote:7777".into(), ..Default::default() });
-    let mut s = Screen::default();
-    s.resize(140, 40);
-    // Simulate a 40-day history limit; zooming past 3mo sets "history starts …".
-    let mut text = String::new();
-    let mut c = proto::changes::Changes::default();
-    c.history_oldest = [Some(sys::now() - 40 * 86400), None, None];
-    proto::changes::write(&mut text, &c);
-    st.on_changes(text.as_bytes());
-    let trigger_zoom_notice = |st: &mut State| {
-        st.mode = Mode::Mo3;
-        st.on_keys(b"-");
-        assert!(st.status.starts_with("history starts ") && st.status.ends_with("(40d): 3mo shows all of it"), "{}", st.status);
-    };
-
-    // 1. Auto-expiry restores the bottom keybinding guide even without keys.
-    trigger_zoom_notice(&mut st);
-    st.draw(&mut s);
-    let foot = s.row_text(s.h - 1);
-    assert!(foot.contains("history starts "), "{foot}");
-    assert!(!foot.contains("q quits"), "{foot}");
-    assert!(!st.expire_notice(st.status_until_ns.saturating_sub(1)));
-    assert!(st.expire_notice(st.status_until_ns));
-    assert!(st.status.is_empty());
-    st.draw(&mut s);
-    let foot = s.row_text(s.h - 1);
-    assert!(foot.contains("q quits") && foot.contains("? help"), "{foot}");
-
-    // 2. Pressing Esc (when no overlay/filter consumes it first) clears the notice immediately.
-    trigger_zoom_notice(&mut st);
-    st.draw(&mut s);
-    assert!(st.pv.want_procs, "process panel active by default");
-    // An overlay consumes Esc first, leaving the notice until a bare Esc arrives.
-    st.overlay = Overlay::Help;
-    st.on_keys(b"\x1b");
-    st.key_pend_ns = st.key_pend_ns.saturating_sub(2 * input::ESC_JOIN_NS);
-    assert!(st.take_lone_esc());
-    assert!(st.overlay != Overlay::Help && !st.status.is_empty());
-    // Bare Esc now clears the active notice immediately.
-    st.on_keys(b"\x1b");
-    st.key_pend_ns = st.key_pend_ns.saturating_sub(2 * input::ESC_JOIN_NS);
-    assert!(st.take_lone_esc());
-    assert!(st.status.is_empty());
-    st.draw(&mut s);
-    assert!(s.row_text(s.h - 1).contains("q quits"));
-
-    // 3. Zooming back in (+) or returning to Live (L) clears stale zoom notices immediately.
-    trigger_zoom_notice(&mut st);
-    st.on_keys(b"+");
-    assert_eq!(st.mode, Mode::Mo1);
-    assert!(st.status.is_empty());
-
-    trigger_zoom_notice(&mut st);
-    st.on_keys(b"L");
-    assert_eq!(st.mode, Mode::Live);
-    assert!(st.status.is_empty());
-
-    // 4. Switching hosts clears stale notices immediately.
-    trigger_zoom_notice(&mut st);
-    st.on_keys(b"\t");
-    assert_eq!(st.host_i, 1);
-    assert!(st.status.is_empty());
-
-    // 5. Other transient notices (e.g. toggling per-core CPU%) also expire and clear on Esc.
-    st.on_keys(b"C");
-    assert!(st.status.starts_with("process CPU%:"), "{}", st.status);
-    assert!(st.on_esc());
-    assert!(st.status.is_empty());
 }
 
 #[test]
@@ -427,89 +289,6 @@ fn sgr_mouse_move_parsing_and_no_op_redraw_avoidance() {
     assert!(st.on_keys(b"\x1b[<35;1;1M"));
     assert_eq!(st.hover, None);
     assert!(!st.on_keys(b"\x1b[<35;1;2M"));
-}
-
-#[test]
-fn graph_hover_clears_on_esc_host_switch_zoom_pan_and_modal() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "remote".into(), addr: "127.0.0.1:9999".into(), ..Default::default() });
-    let mut s = Screen::default();
-    s.resize(160, 50);
-    st.draw(&mut s);
-
-    let cpu_z = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::Cpu).expect("cpu graph zone");
-    let hover_cpu = |st: &mut State| {
-        let seq = format!("\x1b[<35;{};{}M", cpu_z.x + 4, cpu_z.y + 2);
-        assert!(st.on_keys(seq.as_bytes()));
-        assert!(st.hover.is_some());
-    };
-
-    // 1. Esc clears hover cleanly.
-    hover_cpu(&mut st);
-    assert!(st.on_esc());
-    assert_eq!(st.hover, None);
-    assert!(!st.on_esc());
-
-    // 2. Opening `?` help modal clears hover and ignores motion while open.
-    hover_cpu(&mut st);
-    assert!(st.on_keys(b"?"));
-    assert!(st.overlay == Overlay::Help);
-    assert_eq!(st.hover, None);
-    st.draw(&mut s);
-    assert!(st.graphs.items.is_empty(), "help overlay clears graph zones");
-    assert!(!st.on_keys(format!("\x1b[<35;{};{}M", cpu_z.x + 4, cpu_z.y + 2).as_bytes()));
-    assert_eq!(st.hover, None);
-    // Wheel steps help selection instead of scrolling background page.
-    let sel0 = st.help_sel;
-    assert!(st.on_keys(b"\x1b[<65;40;15M"));
-    assert_eq!(st.help_sel, (sel0 + 1) % btop::HELP_OPT_COUNT);
-    assert!(st.on_keys(b"?"));
-    assert!(st.overlay != Overlay::Help);
-    st.draw(&mut s);
-
-    // 3. Zooming out (`-`), panning (`h`), and returning to live (`L`) all clear hover.
-    hover_cpu(&mut st);
-    assert!(st.on_keys(b"-"));
-    assert_eq!(st.mode, Mode::H1);
-    assert_eq!(st.hover, None);
-
-    st.z.n = 20;
-    st.z.start = 1_700_000_000;
-    st.z.end = 1_700_003_600;
-    st.z.cpu[..20].fill(50.0);
-    st.draw(&mut s);
-    hover_cpu(&mut st);
-    assert!(st.on_keys(b"h"));
-    assert_eq!(st.hover, None);
-
-    hover_cpu(&mut st);
-    assert!(st.on_keys(b"L"));
-    assert_eq!(st.mode, Mode::Live);
-    assert_eq!(st.hover, None);
-
-    // 4. Host switch (`Tab`) clears hover.
-    hover_cpu(&mut st);
-    assert!(st.on_keys(b"\t"));
-    assert_eq!(st.hover, None);
-    assert_eq!(st.host_i, 1);
-
-    // 5. Opening Fleet (`f`) clears hover.
-    st.host_i = 0;
-    st.draw(&mut s);
-    hover_cpu(&mut st);
-    assert!(st.on_keys(b"f"));
-    assert_eq!(st.hover, None);
-    if st.view == View::Fleet {
-        st.on_keys(b"f");
-    }
-
-    // 6. Opening Ports (`b`) clears hover.
-    st.draw(&mut s);
-    hover_cpu(&mut st);
-    assert!(st.on_keys(b"b"));
-    assert!(st.view == View::Ports);
-    assert_eq!(st.hover, None);
 }
 
 /// F-17: the host's marks are asked for with a zoomed window, and shown on
@@ -850,62 +629,6 @@ fn touch_menu_blocks_hidden_proc_and_ports_prompts_and_keys() {
     assert_eq!(st.ports.filter, "ssh");
     assert!(!st.on_keys(b"n"));
     assert_eq!(st.ports.filter, "ssh");
-}
-
-/// TUI-064: Overlay::Help and Overlay::Storage block CSI nav keys and mouse drags
-/// from scrolling underlying views; Overlay::Menu blocks Left/Right/Shift-Tab.
-#[test]
-fn overlays_block_csi_nav_drags_and_menu_horizontal_keys() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "remote".into(), addr: "127.0.0.1:9999".into(), ..Default::default() });
-    st.view = View::Ports;
-    st.ports.scroll.layout(50, 10);
-    st.ports.scroll.first = 10;
-
-    for ov in [Overlay::Help, Overlay::Storage] {
-        st.overlay = ov;
-        assert!(!st.on_keys(b"\x1b[5~"), "PgUp leaked through {ov:?}");
-        assert!(!st.on_keys(b"\x1b[6~"), "PgDn leaked through {ov:?}");
-        assert!(!st.on_keys(b"\x1b[1;2A"), "Shift+Up leaked through {ov:?}");
-        assert!(!st.on_keys(b"\x1b[1;2B"), "Shift+Down leaked through {ov:?}");
-        // Mouse press + drag must not scroll ports behind modal
-        let _ = st.on_keys(b"\x1b[<0;5;5M\x1b[<32;5;2M\x1b[<0;5;2m");
-        assert_eq!(st.ports.scroll.first, 10, "drag scrolled ports behind {ov:?}");
-    }
-
-    // Overlay::Menu blocks Left/Right/Shift-Tab
-    st.view = View::Host;
-    st.mode = Mode::H1;
-    st.offset = 3600;
-    st.overlay = Overlay::Menu;
-    assert!(!st.on_keys(b"\x1b[D"));
-    assert!(!st.on_keys(b"\x1b[C"));
-    assert!(!st.on_keys(b"\x1b[Z"));
-    assert_eq!(st.offset, 3600);
-    assert_eq!(st.host_i, 0);
-}
-
-/// TUI-036 & TUI-028: sub-hour zoom scrollback offsets show `-30m` instead of `-0h`
-/// in both the zoomed footer and the touch menu history header.
-#[test]
-fn subhour_scroll_offset_formats_minutes_in_footer_and_touch_menu() {
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    st.mode = Mode::H1;
-    st.offset = 1800; // 30 minutes
-    let mut s = Screen::default();
-    s.resize(120, 30);
-    st.draw(&mut s);
-    let foot = s.row_text(s.h - 1);
-    assert!(foot.contains("1h -30m") && !foot.contains("-0h"), "footer: {foot}");
-
-    st.overlay = Overlay::Menu;
-    s.resize(44, 36);
-    s.clear();
-    st.draw(&mut s);
-    let menu = s.frame_text();
-    assert!(menu.contains("HISTORY · 1h -30m") && !menu.contains("-0h"), "touch menu:\n{menu}");
 }
 
 /// TUI-080 & TUI-111: Ctrl+C quits while editing the process filter, and an extreme

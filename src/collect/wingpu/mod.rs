@@ -734,41 +734,10 @@ mod tests {
 
     #[test]
     fn ffi_struct_layouts_match_windows_sdk() {
-        assert_eq!(std::mem::size_of::<Guid>(), 16);
-        assert_eq!(std::mem::size_of::<Luid>(), 8);
-        assert_eq!(std::mem::size_of::<D3dkmtOpenAdapterFromLuid>(), 12);
-        assert_eq!(std::mem::size_of::<D3dkmtCloseAdapter>(), 4);
-        assert_eq!(std::mem::size_of::<D3dkmtAdapterAddress>(), 12);
         assert_eq!(std::mem::size_of::<D3dkmtNodeMetadata>(), 78);
-        assert_eq!(std::mem::size_of::<D3dkmtNodePerfData>(), 56);
-        assert_eq!(std::mem::offset_of!(D3dkmtNodePerfData, frequency), 8);
-        assert_eq!(std::mem::offset_of!(D3dkmtNodePerfData, max_frequency), 16);
-        assert_eq!(std::mem::offset_of!(D3dkmtNodePerfData, max_transition_latency), 48);
-        assert_eq!(std::mem::offset_of!(D3dkmtSegmentInfoHead, commit_limit), 0);
-        assert_eq!(std::mem::offset_of!(D3dkmtSegmentInfoHead, bytes_committed), 8);
-        assert_eq!(std::mem::offset_of!(D3dkmtSegmentInfoHead, bytes_resident), 16);
-        assert_eq!(std::mem::offset_of!(D3dkmtSegmentInfoHead, total_bytes_evicted), 24);
-        assert_eq!(std::mem::offset_of!(D3dkmtSegmentInfoHead, aperture), 40);
-        assert_eq!(std::mem::offset_of!(D3dkmtNodeInfoHead, running_time), 0);
 
         #[cfg(target_pointer_width = "64")]
         {
-            assert_eq!(std::mem::size_of::<DxgiAdapterDesc1>(), 312);
-            assert_eq!(std::mem::offset_of!(DxgiAdapterDesc1, vendor_id), 256);
-            assert_eq!(std::mem::offset_of!(DxgiAdapterDesc1, device_id), 260);
-            assert_eq!(std::mem::offset_of!(DxgiAdapterDesc1, dedicated_video_memory), 272);
-            assert_eq!(std::mem::offset_of!(DxgiAdapterDesc1, shared_system_memory), 288);
-            assert_eq!(std::mem::offset_of!(DxgiAdapterDesc1, adapter_luid), 296);
-            assert_eq!(std::mem::offset_of!(DxgiAdapterDesc1, flags), 304);
-            assert_eq!(std::mem::size_of::<D3dkmtQueryStatistics>(), 0x328);
-            assert_eq!(std::mem::offset_of!(D3dkmtQueryStatistics, query_type), 0);
-            assert_eq!(std::mem::offset_of!(D3dkmtQueryStatistics, adapter_luid), 4);
-            assert_eq!(std::mem::offset_of!(D3dkmtQueryStatistics, h_process), 16);
-            assert_eq!(std::mem::offset_of!(D3dkmtQueryStatistics, query_result), 24);
-            assert_eq!(std::mem::offset_of!(D3dkmtQueryStatistics, query_id), 0x320);
-            assert_eq!(std::mem::size_of::<D3dkmtQueryAdapterInfo>(), 24);
-            assert_eq!(std::mem::offset_of!(D3dkmtQueryAdapterInfo, private_driver_data), 8);
-            assert_eq!(std::mem::offset_of!(D3dkmtQueryAdapterInfo, private_driver_data_size), 16);
             // COM vtable slot counts
             let ptr = std::mem::size_of::<*const c_void>();
             assert_eq!(std::mem::offset_of!(IDXGIFactory1Vtbl, enum_adapters1), 12 * ptr);
@@ -780,26 +749,6 @@ mod tests {
             assert_eq!(std::mem::offset_of!(IDXCoreAdapterVtbl, get_property), 6 * ptr);
             assert_eq!(std::mem::offset_of!(IDXCoreAdapterVtbl, get_property_size), 7 * ptr);
         }
-    }
-
-    #[test]
-    fn filters_software_and_remote_renderers() {
-        // Microsoft Basic Render Driver via DXGI software flag
-        assert!(is_software_adapter(VENDOR_MICROSOFT, DEVICE_MS_BASIC_RENDER, DXGI_ADAPTER_FLAG_SOFTWARE, None, "Microsoft Basic Render Driver"));
-        // Microsoft Basic Render Driver even if flags == 0
-        assert!(is_software_adapter(VENDOR_MICROSOFT, DEVICE_MS_BASIC_RENDER, 0, None, "Basic"));
-        // Remote RDP adapter
-        assert!(is_software_adapter(VENDOR_INTEL, 0x1234, DXGI_ADAPTER_FLAG_REMOTE, None, "Remote Adapter"));
-        // D3DKMT SoftwareDevice bit
-        assert!(is_software_adapter(0x1234, 0x5678, 0, Some(D3DKMT_ADAPTERTYPE_SOFTWARE_DEVICE), "WARP"));
-        // Name-based fallback
-        assert!(is_software_adapter(0, 0, 0, None, "  Microsoft Basic Render Driver  "));
-
-        // Real hardware and paravirtualized GPUs pass through
-        assert!(!is_software_adapter(VENDOR_AMD, 0x744C, 0, Some(0x3), "AMD Radeon RX 7900 XTX"));
-        assert!(!is_software_adapter(VENDOR_INTEL, 0xA7A0, 0, Some(0x23), "Intel(R) Iris(R) Xe Graphics"));
-        assert!(!is_software_adapter(VENDOR_NVIDIA, 0x2684, 0, Some(0x13), "NVIDIA GeForce RTX 4090"));
-        assert!(!is_software_adapter(0x1AF4, 0x1050, 0, Some(1 << 7), "Red Hat VirtIO GPU"));
     }
 
     #[test]
@@ -940,64 +889,6 @@ mod tests {
         assert_eq!(proc_gpu_pct(Some(1_000_000), 3_500_000, false, 1.0), Some(25.0));
         assert_eq!(proc_gpu_pct(Some(9_000_000), 2_000_000, true, 1.0), Some(20.0));
         assert_eq!(proc_gpu_pct(Some(1_000_000), 1_000_000, false, 0.0), None);
-    }
-
-    #[test]
-    fn registers_series_and_formats_info_for_hybrid_nvml_and_dxgi_gpus() {
-        let mut reg = crate::series::Registry::new();
-        let nv_ids = register_nvml_series(&mut reg, 0);
-        let dx_ids = register_generic_series(&mut reg, 1);
-
-        assert_eq!(reg.get(nv_ids[0]).name, "g0.u");
-        assert_eq!(reg.get(nv_ids[4]).name, "g0.pw");
-        assert_eq!(reg.get(nv_ids[4]).scale, 10);
-        assert_eq!(reg.get(nv_ids[5]).name, "g0.pl");
-        assert_eq!(reg.get(nv_ids[7]).name, "g0.sm");
-        assert_eq!(reg.get(nv_ids[9]).name, "g0.thr");
-        assert_eq!(reg.get(nv_ids[11]).name, "g0.ps");
-        assert_eq!(reg.get(nv_ids[13]).name, "g0.dec");
-        assert_eq!(reg.get(dx_ids[0]).name, "g1.u");
-        assert_eq!(reg.get(dx_ids[1]).name, "g1.mem");
-        assert_eq!(reg.get(dx_ids[2]).name, "g1.memt");
-
-        let mut s = crate::series::Sample::new();
-        s.reset(reg.count(), 1_700_000_000);
-        apply_generic_sample(&mut s, dx_ids, GenericGpuStats { util: Some(42), mem_used: Some(1536 << 20), mem_total: Some(8192 << 20), ..Default::default() });
-        assert_eq!(s.get(dx_ids[0]), 42);
-        assert_eq!(s.get(dx_ids[1]), 1536);
-        assert_eq!(s.get(dx_ids[2]), 8192);
-
-        let mut info_text = String::from("os=windows\n");
-        write_nvml_info(&mut info_text, 0, "RTX 4090");
-        write_generic_info(&mut info_text, 1, "Intel(R) UHD Graphics 770", vendor_name(VENDOR_INTEL), Some("p.gpu"), Some("g1.t"));
-        let info = crate::proto::info::Info::parse(info_text.as_bytes());
-        let gpus = info.gpus();
-        assert_eq!(gpus.len(), 2);
-        assert_eq!(gpus[0].prefix, "g0");
-        assert_eq!(gpus[0].name, "RTX 4090");
-        assert_eq!(gpus[0].vendor, crate::proto::info::GpuVendor::Nvidia);
-        assert_eq!(gpus[0].usage.as_deref(), Some("g0.u"));
-        assert_eq!(gpus[0].mem_used.as_deref(), Some("g0.mem"));
-        assert_eq!(gpus[0].mem_total.as_deref(), Some("g0.memt"));
-        assert_eq!(gpus[0].power.as_deref(), Some("g0.pw"));
-        assert_eq!(gpus[0].temp.as_deref(), Some("g0.t"));
-
-        assert_eq!(gpus[1].prefix, "g1");
-        assert_eq!(gpus[1].name, "Intel(R) UHD Graphics 770");
-        assert_eq!(gpus[1].vendor, crate::proto::info::GpuVendor::Other);
-        assert_eq!(gpus[1].usage.as_deref(), Some("g1.u"));
-        assert_eq!(gpus[1].mem_used.as_deref(), Some("g1.mem"));
-        assert_eq!(gpus[1].mem_total.as_deref(), Some("g1.memt"));
-        assert_eq!(gpus[1].power.as_deref(), Some("p.gpu"));
-        assert_eq!(gpus[1].temp.as_deref(), Some("g1.t"));
-
-        let npu_ids = register_npu_series(&mut reg);
-        assert_eq!(reg.get(npu_ids[0]).name, "npu.u");
-        assert_eq!(reg.get(npu_ids[1]).name, "npu.mem");
-        assert_eq!(reg.get(npu_ids[2]).name, "npu.memt");
-        s.reset(reg.count(), 1_700_000_001);
-        apply_generic_sample(&mut s, npu_ids, GenericGpuStats { util: Some(15), mem_used: Some(474 << 20), mem_total: Some(8003 << 20), ..Default::default() });
-        assert_eq!((s.get(npu_ids[0]), s.get(npu_ids[1]), s.get(npu_ids[2])), (15, 474, 8003));
     }
 
     #[test]

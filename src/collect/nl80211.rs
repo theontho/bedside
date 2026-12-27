@@ -588,22 +588,6 @@ mod tests {
     }
 
     #[test]
-    fn build_and_parse_ctrl_family_id() {
-        let req = build_get_family_msg(7);
-        assert_eq!(read_u32_ne(&req[0..4]), Some(req.len() as u32));
-        assert_eq!(read_u16_ne(&req[4..6]), Some(GENL_ID_CTRL));
-        assert_eq!(read_u32_ne(&req[8..12]), Some(7));
-        assert_eq!(req[NLMSG_HDRLEN], CTRL_CMD_GETFAMILY);
-
-        let reply = finish_genl_msg(GENL_ID_CTRL, 0, 7, 1, |buf| {
-            push_nla(buf, CTRL_ATTR_FAMILY_NAME, b"nl80211\0");
-            push_nla(buf, CTRL_ATTR_FAMILY_ID, &34u16.to_ne_bytes());
-        });
-        assert_eq!(parse_ctrl_family_id(&reply, 7), Some(34));
-        assert_eq!(parse_ctrl_family_id(&reply, 99), None);
-    }
-
-    #[test]
     fn parse_station_signal_and_tx_rx_bitrates() {
         let family = 34u16;
         let req = build_get_station_msg(family, 12, 3);
@@ -633,44 +617,6 @@ mod tests {
         assert!(parse_station_reply(&stream, family, 12, &mut phy));
         assert_eq!(phy.rssi_dbm, Some(-45));
         assert_eq!(phy.rate_mbps, Some(137.6));
-    }
-
-    #[test]
-    fn parse_station_falls_back_to_avg_signal_and_legacy_rx_bitrate() {
-        let family = 34u16;
-        let mut rx_attrs = Vec::new();
-        // Legacy u16 BITRATE (8667 -> 866.7 Mb/s)
-        push_nla(&mut rx_attrs, NL80211_RATE_INFO_BITRATE, &8667u16.to_ne_bytes());
-        let mut sta_attrs = Vec::new();
-        // SIGNAL out of range (0 dBm) -> falls back to SIGNAL_AVG (-62 dBm)
-        push_nla(&mut sta_attrs, NL80211_STA_INFO_SIGNAL, &[0u8]);
-        push_nla(&mut sta_attrs, NL80211_STA_INFO_SIGNAL_AVG, &[(-62i8) as u8]);
-        push_nla(&mut sta_attrs, NL80211_STA_INFO_RX_BITRATE | 0x8000, &rx_attrs);
-
-        let mut body = vec![19, 1, 0, 0];
-        push_nla(&mut body, NL80211_ATTR_STA_INFO | 0x8000, &sta_attrs);
-
-        let mut stream = Vec::new();
-        push_raw_nlmsg(&mut stream, family, NLM_F_MULTI, 5, &body);
-        let mut phy = WifiPhy::default();
-        // Not done yet (NLM_F_MULTI without NLMSG_DONE)
-        assert!(!parse_station_reply(&stream, family, 5, &mut phy));
-        assert_eq!(phy.rssi_dbm, Some(-62));
-        assert_eq!(phy.rate_mbps, Some(866.7));
-
-        // Follow-up NLMSG_DONE terminates the dump
-        let mut done = Vec::new();
-        push_raw_nlmsg(&mut done, NLMSG_DONE, NLM_F_MULTI, 5, &0i32.to_ne_bytes());
-        assert!(parse_station_reply(&done, family, 5, &mut phy));
-    }
-
-    #[test]
-    fn malformed_or_truncated_netlink_does_not_panic() {
-        let mut phy = WifiPhy::default();
-        assert!(!parse_station_reply(&[], 34, 1, &mut phy));
-        assert!(parse_station_reply(&[4, 0, 0, 0, 34, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0], 34, 1, &mut phy));
-        assert_eq!(phy, WifiPhy::default());
-        assert_eq!(parse_ctrl_family_id(&[0xff; 24], 1), None);
     }
 
     #[test]

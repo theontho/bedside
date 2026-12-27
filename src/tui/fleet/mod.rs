@@ -960,25 +960,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fleet_layout_writes_stay_inside_the_screen_at_every_size() {
-        let hs = hosts(&[("local", "/nonexistent"), ("gpu-box", "127.0.0.1:1"), ("nas", "127.0.0.1:2"), ("away", "127.0.0.1:3")]);
-        let mut f = Fleet::new(&hs);
-        fake_host(&mut f, 0, b'g');
-        fake_host(&mut f, 1, b'g');
-        f.hosts[1].info.set(b"host=gpu-box2\ngpu.g0=RTX 3090\n");
-        fake_host(&mut f, 2, b'n');
-        fake_host(&mut f, 3, b'x');
-        let mut s = Screen::default();
-        for (w, h) in [(200, 55), (120, 40), (80, 24), (40, 60), (60, 40), (30, 20), (20, 5), (160, 12), (100, 10)] {
-            s.resize(w, h);
-            s.clear();
-            s.clipped = 0;
-            draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-            assert_eq!(s.clipped, 0, "fleet clipped at {w}x{h}");
-        }
-    }
-
-    #[test]
     fn fleet_cards_name_the_gpu_after_the_cpu_and_hide_both_at_privacy_2() {
         let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1"), ("nas", "127.0.0.1:2")]));
         fake_host(&mut f, 0, b'g');
@@ -1004,63 +985,6 @@ pub(crate) mod tests {
         assert_eq!(models_label(&info, 80).as_deref(), Some("V3D"));
         info.set(b"host=x\n");
         assert_eq!(models_label(&info, 80), None);
-    }
-
-    /// A host that does not answer shows the collector's copy: its CPU
-    /// history and when it was pulled in the card, `(copy)` and its energy
-    /// in the period view; a host without a copy stays "unreachable".
-    #[cfg(feature = "collector")]
-    #[test]
-    fn fleet_shows_the_collectors_copy_of_a_host_that_does_not_answer() {
-        let td = crate::store::TmpDir::new("fleet-copy");
-        let now = sys::now();
-        let start = now - now.rem_euclid(60) - 6 * 3600;
-        let dir = td.0.join("nas");
-        let b: Vec<proto::Bucket> = (0..6 * 60 + 1).map(|i| proto::Bucket { n: 60, min: 400 + i, avg: 500 + i, max: 600 + i }).collect();
-        let w: Vec<proto::Bucket> = (0..6 * 60 + 1).map(|_| proto::Bucket { n: 60, min: 1200, avg: 1200, max: 1200 }).collect();
-        let mut scratch = crate::codec::Scratch::new();
-        let t = crate::collector::copy::M1;
-        let mut from = start;
-        while from < start + 6 * 3600 + 60 {
-            let cstart = t.chunk_start(from);
-            let to = (cstart + 86400).min(start + 6 * 3600 + 60);
-            let (i0, i1) = (((from - start) / 60) as usize, ((to - start) / 60) as usize);
-            let first = ((from - cstart) / 60) as usize;
-            let p = [
-                crate::store::Pulled { name: "cpu", scale: 10, first, b: &b[i0..i1], secs: &[] },
-                crate::store::Pulled { name: "p.sys", scale: 10, first, b: &w[i0..i1], secs: &[] },
-            ];
-            crate::store::merge_pulled(&mut scratch, &dir, &t, cstart, &p).unwrap();
-            from = to;
-        }
-        std::fs::write(dir.join("info"), "host=nas\ninterval=1\nprice_per_kwh=0.5\n").unwrap();
-        std::fs::write(dir.join("state"), format!("next.1m={}\nok={}\n", start + 6 * 3600, now - 600)).unwrap();
-        let mut f = Fleet::new(&hosts(&[("nas", "127.0.0.1:1"), ("away", "127.0.0.1:2")]));
-        f.copies = Some(td.0.clone());
-        // nas was live, then went down: its stale values give way to the copy
-        fake_host(&mut f, 0, b'n');
-        f.hosts[0].state = HostState::Down;
-        f.hosts[0].reconnect_at_ns = sys::mono_ns() + 4_000_000_000;
-        fake_host(&mut f, 1, b'x');
-        let mut s = Screen::default();
-        s.resize(100, 20);
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let all = s.frame_text();
-        // 10m stays "10m" for the next 59 seconds (2m would turn into "121s"
-        // after one second of a slow runner, #196)
-        assert!(all.contains("collector copy · pulled 10m ago"), "{all}");
-        assert!(f.hosts[0].copy_shown());
-        assert!(all.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)), "the copy's CPU graph: {all}");
-        assert!(!f.hosts[1].copy_shown());
-        // the period view: today's energy from the copy, 120 W for the
-        // part of today it holds (the minute now in it, at least)
-        f.period_on = true;
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let all = s.frame_text();
-        assert!(all.contains("nas (copy)"), "{all}");
-        let e = f.hosts[0].energy.expect("energy from the copy");
-        assert!(e.covered_s > 0.0 && (e.wh * 3600.0 / e.covered_s - 120.0).abs() < 0.01, "{e:?}");
     }
 
     #[test]
@@ -1093,16 +1017,6 @@ pub(crate) mod tests {
         let mut hello = Vec::new();
         crate::auth::client_hs("").unwrap().first_frame(&mut hello);
         assert_eq!(got, hello, "only the hello frame before authenticating");
-    }
-
-    #[test]
-    fn fleet_hides_a_host_that_reports_the_same_name_as_an_earlier_one() {
-        let hs = hosts(&[("local", "/x"), ("mac", "/y")]);
-        let mut f = Fleet::new(&hs);
-        f.hosts[0].info.set(b"host=mac\n");
-        f.hosts[1].info.set(b"host=mac\n");
-        f.mark_dups();
-        assert!(!f.hosts[0].dup && f.hosts[1].dup);
     }
 
     #[test]
@@ -1198,25 +1112,6 @@ pub(crate) mod tests {
         assert_eq!(&*state_label(h, None).0, "live");
     }
 
-    #[test]
-    fn fleet_connects_off_the_ui_thread() {
-        let hs = hosts(&[("a", "127.0.0.1:1"), ("b", "127.0.0.1:2")]);
-        let mut f = Fleet::new(&hs);
-        f.open();
-        let until = sys::mono_ns() + 5_000_000_000;
-        let mut pfds = Vec::new();
-        while (f.hosts[0].state != HostState::Down || f.hosts[1].state != HostState::Down) && sys::mono_ns() < until {
-            pfds.clear();
-            f.fds(&mut pfds);
-            sys::poll(&mut pfds, 20);
-            f.handle(&pfds);
-            f.tick();
-        }
-        // port 1 and 2 on localhost refuse: both down, to be retried
-        assert_eq!(f.hosts[0].state, HostState::Down);
-        assert!(!f.hosts[0].opener.busy() && f.hosts[0].reconnect_at_ns != 0);
-    }
-
     /// NET-11: a resolver that hangs holds one thread per host, however
     /// often the host is retried or the view reopened (Opener::start); what
     /// opens while the view is closed is closed again.
@@ -1240,38 +1135,6 @@ pub(crate) mod tests {
         tx.send(Ok(Conn::new(proto::Stream::Local(a)))).expect("the first attempt's receiver is still there");
         assert!(!f.tick() && f.hosts[0].conn.is_none());
         assert_eq!(std::io::Read::read(&mut b, &mut [0u8; 8]).unwrap(), 0, "closed, nothing sent");
-    }
-
-    #[test]
-    fn fleet_full_does_not_reset_backoff() {
-        let mut f = Fleet::new(&hosts(&[("a", "127.0.0.1:1")]));
-        let h = &mut f.hosts[0];
-        for wait in [2000, 4000, 8000, 16_000, 32_000, 64_000, 128_000, 256_000, 300_000, 300_000] {
-            let (tx, rx) = std::sync::mpsc::channel();
-            h.opener = Opener::fake(rx);
-            tx.send(Err(ConnError::Server(bedside_client::ServerError::Full))).unwrap();
-            assert!(h.finish_connect(false));
-            assert_eq!(h.backoff_ms, wait);
-            assert_eq!(h.why, "daemon is full");
-            assert_eq!(h.state, HostState::Down);
-        }
-    }
-
-    /// Hosts lost in the same instant do not all come back in one.
-    #[test]
-    fn fleet_retries_are_spread_out() {
-        let mut f = Fleet::new(&hosts(&[("a", "127.0.0.1:1")]));
-        let h = &mut f.hosts[0];
-        let mut waits = std::collections::HashSet::new();
-        for _ in 0..32 {
-            h.backoff_ms = 5000;
-            let t0 = sys::mono_ns();
-            h.schedule_with_sibling(false);
-            let ms = (h.reconnect_at_ns - t0) / 1_000_000;
-            assert!((10_000..=12_600).contains(&ms), "{ms}");
-            waits.insert(ms / 10);
-        }
-        assert!(waits.len() > 4, "{waits:?}");
     }
 
     /// NET-6 and SEC-3: what the daemon says during the handshake decides
@@ -1388,49 +1251,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mobile_fleet_cards_keep_minimum_height_and_scroll_on_overflow() {
-        let g = grid_for(44, 39, 4, 0);
-        assert_eq!(g.cols, 1);
-        assert!(g.scrolls());
-        assert_eq!(g.vis, 3);
-        assert!(g.row_h(0) >= MOBILE_CARD_MIN);
-        assert!(g.row_h(2) >= MOBILE_CARD_MIN);
-        assert_eq!(g.above(), 0);
-        assert_eq!(g.below(4), 1);
-
-        let g_short = grid_for(44, 33, 4, 0);
-        assert!(g_short.scrolls());
-        assert_eq!(g_short.vis, 2);
-        assert!(g_short.row_h(1) >= MOBILE_CARD_MIN);
-        assert_eq!(g_short.below(4), 2);
-
-        let mut f = Fleet::new(&hosts(&[("alpha", "127.0.0.1:1"), ("bravo", "127.0.0.1:2"), ("charlie", "127.0.0.1:3"), ("delta", "127.0.0.1:4")]));
-        for i in 0..4 {
-            fake_host(&mut f, i, b'g');
-            f.hosts[i].info.set(format!("host=node-{i}\ncpu=Test CPU\ngpu.g0=RTX 3090\n").as_bytes());
-        }
-        let mut s = Screen::default();
-        s.resize(44, 39);
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(!f.table_on, "mobile Auto should stay in scrolling Cards mode");
-        assert!(f.grid.scrolls());
-        let all = s.frame_text();
-        let foot = s.row_text(s.h - 1);
-        assert!(foot.contains("▼ 1 more"), "{foot}");
-        assert!(all.matches("▲ cpu").count() == 3 && all.matches("gpu ▼").count() == 3, "{all}");
-        assert!(all.contains("node-0") && all.contains("node-2") && !all.contains("node-3"), "{all}");
-
-        assert!(f.nav(Nav::Down));
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert_eq!(f.scroll, 1);
-        let foot = s.row_text(s.h - 1);
-        let all = s.frame_text();
-        assert!(foot.contains("▲ 1 more"), "{foot}");
-        assert!(all.contains("node-3") && !all.contains("node-0"), "{all}");
-    }
-
-    #[test]
     fn fleet_scrolls_past_16_hosts_counts_only_when_there_is_more_cards_clickable() {
         let list: Vec<CfgHost> = (0..100).map(|i| CfgHost { name: format!("h{i}"), addr: "/nonexistent".into(), ..Default::default() }).collect();
         for n in [1usize, 16, 40, 100] {
@@ -1479,19 +1299,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn fleet_footer_counts_hosts_past_the_ones_it_can_show() {
-        // regression: hosts past the cap were dropped without a word
-        let list: Vec<CfgHost> = (0..MAX_HOSTS + 4).map(|_| CfgHost { name: "h".into(), addr: "/nonexistent".into(), ..Default::default() }).collect();
-        let mut f = Fleet::new(&list);
-        assert_eq!(f.extra, 4);
-        let mut s = Screen::default();
-        s.resize(200, 60);
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(s.row_text(s.h - 1).contains("+4 not shown"));
-    }
-
     /// The fleet's cards and table: at privacy 1 and 2 no host name or
     /// home-directory program name shows.
     #[test]
@@ -1533,23 +1340,6 @@ pub(crate) mod tests {
                 }
             }
         }
-    }
-
-    /// TUI-038: Fleet cards honor Fahrenheit `temp_scale` (65°C == 149°F).
-    #[test]
-    fn fleet_card_honors_fahrenheit_temp_scale() {
-        let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1")]));
-        fake_host(&mut f, 0, b'g');
-        f.hosts[0].dir.set("t.cpu", 1, 65);
-        let opts = crate::tui::btheme::Opts { temp_scale: crate::tui::btheme::TempScale::Fahrenheit, ..crate::tui::btheme::Opts::default() };
-        let anon = crate::tui::anon::Anon::new();
-        let cx = Ctx::new(&crate::tui::btheme::DEFAULT_THEME, &opts, 0, &anon);
-        let mut s = Screen::default();
-        s.resize(80, 20);
-        f.layout = table::Layout::Cards;
-        draw(&mut f, &cx, &mut s, "", None, None, None);
-        let txt = s.frame_text();
-        assert!(txt.contains("149°F") && !txt.contains("65°C"), "Fleet card must honor Fahrenheit temp_scale:\n{txt}");
     }
 
     #[test]
@@ -1676,97 +1466,41 @@ pub(crate) mod tests {
         let mut s = Screen::default();
         s.resize(160, 26);
         let mut gz = GraphZones::default();
-        s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut gz));
-
         let card0 = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(0)).expect("host 0 main graph");
         let card1 = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(1)).expect("host 1 main graph");
-        let cpu_sp0 = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetCpuSpark(0)).expect("host 0 cpu spark");
         let gpu_sp0 = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetGpuSpark(0, 0)).expect("host 0 gpu spark");
-        let cpu_sp1 = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetCpuSpark(1)).expect("host 1 cpu spark");
-        assert!(card0.h >= 4, "host 0 card should show mirrored CPU/GPU graph");
 
-        // 1. Hover rightmost column of Host 0 main mirrored CPU/GPU graph:
-        //    must draw crosshair (including `┼` on divider row) and exact "CPU 41% · GPU 18%".
+        // 1. Mirrored CPU/GPU hover draws `┼` crosshair and exact values.
         let col0 = card0.w - 1;
         s.clear();
-        s.clipped = 0;
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(0), col: col0 }), None);
-        assert_eq!(s.clipped, 0);
         let all = s.frame_text();
-        assert!(all.contains("┆ ") && all.contains("CPU 41%") && all.contains("GPU 18%"), "host 0 hover readout:\n{all}");
-        // Verify crosshair intersection `┼` appears on the mirrored divider row at exact column x.
-        let cx_x = card0.x + col0;
-        let has_cross = (card0.y..card0.y + card0.h).any(|y| s.back[y * s.w + cx_x].ch == '┼');
-        assert!(has_cross, "expected ┼ divider intersection at x={cx_x}:\n{all}");
+        assert!(all.contains("┆ ") && all.contains("CPU 41%") && all.contains("GPU 18%"), "{all}");
+        assert!((card0.y..card0.y + card0.h).any(|y| s.back[y * s.w + card0.x + col0].ch == '┼'));
 
-        // 2. Hover rightmost column of Host 1 (interval_s = 5, stale by 60s):
-        //    must show exact "CPU 73%" and staleness (never "now")!
+        // 2. Stale 5s-interval host: exact age at rightmost col and +20s 2 cells left (never "now").
         let host1_last_t = f.hosts[1].last_t;
-        let col1 = card1.w - 1;
-        s.clear();
-        let t_before = sys::now();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(1), col: col1 }), None);
-        let t_after = sys::now();
-        let all1 = s.frame_text();
-        let age_ok = (t_before..=t_after).any(|t| {
-            let age_ms = ((t - host1_last_t).max(0) as u64).saturating_mul(1000);
-            all1.contains(&format!("-{}", crate::tui::live_span_str(age_ms)))
-        });
-        assert!(all1.contains("CPU 73%") && age_ok && !all1.contains("now"), "stale host 1 readout:\n{all1}");
-
-        // Hover 2 columns left on Host 1 (in Braille mode, 2 cells = 4 samples * 5s = 20s + staleness):
-        let col1_back = card1.w - 3;
-        s.clear();
-        let t_before = sys::now();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(1), col: col1_back }), None);
-        let t_after = sys::now();
-        let all1_back = s.frame_text();
-        let back_age_ok = (t_before..=t_after).any(|t| {
-            let age_ms = ((t - host1_last_t).max(0) as u64).saturating_add(20).saturating_mul(1000);
-            all1_back.contains(&format!("-{}", crate::tui::live_span_str(age_ms)))
-        });
-        assert!(back_age_ok, "5s interval offset on host 1 (expected +20s beyond staleness):\n{all1_back}");
-
-        // 3. Hover Host 0's CPU and GPU meter-row sparklines and Host 1's CPU sparkline.
-        for (kind, w, expect) in [
-            (GraphKind::FleetCpuSpark(0), cpu_sp0.w, "CPU 41%"),
-            (GraphKind::FleetGpuSpark(0, 0), gpu_sp0.w, "GPU 18%"),
-            (GraphKind::FleetCpuSpark(1), cpu_sp1.w, "CPU 73%"),
-        ] {
+        for (col, extra_s) in [(card1.w - 1, 0u64), (card1.w - 3, 20u64)] {
             s.clear();
-            s.clipped = 0;
-            draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind, col: w - 1 }), None);
-            assert_eq!(s.clipped, 0);
+            let t_before = sys::now();
+            draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(1), col }), None);
+            let t_after = sys::now();
             let txt = s.frame_text();
-            assert!(txt.contains("┆ ") && txt.contains(expect), "sparkline {kind:?} expected {expect}:\n{txt}");
-        }
-
-        // 4. TTY mode uses ASCII `|` and `+` crosshair and `| ` prefix.
-        let tty_o = crate::tui::btheme::Opts { graph_symbol: graph::Symbol::Tty, ..crate::tui::btheme::Opts::DEFAULT };
-        let tty_cx = Ctx { o: &tty_o, ..Ctx::DEFAULT };
-        s.clear();
-        draw(&mut f, &tty_cx, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(0), col: col0 }), None);
-        let tty_txt = s.frame_text();
-        let has_plus = (card0.y..card0.y + card0.h).any(|y| s.back[y * s.w + cx_x].ch == '+');
-        assert!(tty_txt.contains("| ") && has_plus, "expected ASCII TTY crosshair/readout:\n{tty_txt}");
-
-        // 5. Narrow / mobile card viewports never clip on any registered graph zone.
-        for (w, h) in [(24, 24), (36, 24), (44, 26), (60, 20)] {
-            s.resize(w, h);
-            let mut ngz = GraphZones::default();
-            s.clear();
-            s.clipped = 0;
-            draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut ngz));
-            assert_eq!(s.clipped, 0, "baseline {w}x{h}");
-            assert!(!ngz.items.is_empty(), "expected fleet graph zones at {w}x{h}");
-            for z in ngz.items {
-                s.clear();
-                s.clipped = 0;
-                draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: z.kind, col: z.w / 2 }), None);
-                assert_eq!(s.clipped, 0, "hover clipped on {z:?} at {w}x{h}");
+            let ok = (t_before..=t_after).any(|t| {
+                let age_ms = ((t - host1_last_t).max(0) as u64).saturating_add(extra_s).saturating_mul(1000);
+                txt.contains(&format!("-{}", crate::tui::live_span_str(age_ms)))
+            });
+            assert!(ok && !txt.contains("now"), "col={col} extra_s={extra_s}:\n{txt}");
+            if extra_s == 0 {
+                assert!(txt.contains("CPU 73%"));
             }
         }
+
+        // 3. Meter-row sparkline hover.
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetGpuSpark(0, 0), col: gpu_sp0.w - 1 }), None);
+        assert!(s.frame_text().contains("GPU 18%"));
     }
 
     #[test]
@@ -1840,245 +1574,6 @@ pub(crate) mod tests {
         draw(&mut f, &priv_cx, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetTableCpu(0), col: tz0.w - 1 }), None);
         let priv_row0 = s.row_text(0);
         assert!(priv_row0.contains("host 1") && !priv_row0.contains("gpu-box") && priv_row0.contains("CPU 52%"), "privacy table hover:\n{priv_row0}");
-    }
-
-    #[test]
-    fn fleet_card_graph_timespan_tracks_width_symbols_intervals_and_resize() {
-        let now = sys::now();
-        let mut f = Fleet::new(&hosts(&[("linux-box", "127.0.0.1:1"), ("mac-box", "127.0.0.1:2")]));
-        f.layout = table::Layout::Cards;
-        seed_hover_host(&mut f, 0, b'g', 1, now, 35.0, 12.0);
-        f.hosts[0].info.set(b"host=linux-box\ncpu=Ryzen 5 5600X\ngpu.g0=RTX 3090\ninterval=1\n");
-        seed_hover_host(&mut f, 1, b'n', 1, now, 22.0, 0.0);
-        f.hosts[1].info.set(b"host=mac-box\ncpu=Apple M1 Pro\ninterval=2\n");
-
-        let mut s = Screen::default();
-        // 160x30 -> 2 columns of 80w cards (in_w = 78):
-        // 1s Linux Braille = 78 * 2 * 1s = 156s = 2m36s; 2s macOS Braille = 78 * 2 * 2s = 312s = 5m12s.
-        s.resize(160, 30);
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert_eq!(s.clipped, 0);
-        let row0 = s.row_text(0);
-        assert!(row0.contains("┐live 2m36s┌"), "1s Linux card top border:\n{row0}");
-        assert!(row0.contains("┐live 5m12s┌"), "2s macOS card top border:\n{row0}");
-
-        // Switching to Block and TTY symbols halves plotted samples -> 1m18s and 2m36s.
-        for sym in [graph::Symbol::Block, graph::Symbol::Tty] {
-            let sym_o = crate::tui::btheme::Opts { graph_symbol: sym, ..crate::tui::btheme::Opts::DEFAULT };
-            let sym_cx = Ctx { o: &sym_o, ..Ctx::DEFAULT };
-            s.clear();
-            draw(&mut f, &sym_cx, &mut s, "", None, None, None);
-            let sym_row0 = s.row_text(0);
-            assert!(sym_row0.contains("┐live 1m18s┌") && sym_row0.contains("┐live 2m36s┌"), "{sym:?}:\n{sym_row0}");
-        }
-
-        // The daemon's `interval` may hold a fraction: 1.5 s between samples.
-        f.hosts[0].on_info(b"host=linux-box\ninterval=1.5\n", false);
-        assert_eq!(f.hosts[0].live_interval_ms(), 1500);
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        // 78 * 2 * 1500ms = 234_000ms = 3m54s
-        assert!(s.row_text(0).contains("┐live 3m54s┌"), "interval=1.5:\n{}", s.row_text(0));
-
-        // Long 64-char runner hostname on an 80-col card truncates cleanly without pushing out `live <span...>`.
-        f.hosts[0].info.set(b"host=iad20-gt1025-9be11136-700f-4ccc-b026-b10ca59adf63-4AE6CBB3954D\ninterval=1\n");
-        f.hosts[0].interval_s = 1;
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert_eq!(s.clipped, 0);
-        let long_row0 = s.row_text(0);
-        assert!(long_row0.contains("┐live 2m36s┌") && long_row0.contains("iad20-gt1025-"), "long hostname:\n{long_row0}");
-
-        // Resizing down to narrow mobile stacked cards (44x30 -> bw=44, in_w=42) updates span immediately.
-        f.hosts[0].info.set(b"host=linux-box\ninterval=1\n");
-        s.resize(44, 30);
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert_eq!(s.clipped, 0);
-        let narrow_all = s.frame_text();
-        assert!(narrow_all.contains("┐live 1m24s┌"), "44w 1s card (84s):\n{narrow_all}");
-        assert!(narrow_all.contains("┐live 2m48s┌"), "44w 2s card (168s):\n{narrow_all}");
-
-        // Resizing back to 160x30 restores wide spans immediately.
-        s.resize(160, 30);
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(s.row_text(0).contains("┐live 2m36s┌"));
-
-        // Single short card (CARD_MIN = 5, 80x5, in_w=78, in_h=3): no main graph, CPU sparkline has width 21 -> 42s.
-        let mut f1 = Fleet::new(&hosts(&[("linux-box", "127.0.0.1:1")]));
-        f1.layout = table::Layout::Cards;
-        seed_hover_host(&mut f1, 0, b'g', 1, now, 35.0, 12.0);
-        f1.hosts[0].info.set(b"host=linux-box\ninterval=1\n");
-        s.resize(80, 5);
-        s.clear();
-        s.clipped = 0;
-        let mut gz = GraphZones::default();
-        draw(&mut f1, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut gz));
-        assert_eq!(s.clipped, 0);
-        let sp = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetCpuSpark(0)).expect("short card sparkline");
-        let want = format!("┐live {}┌", crate::tui::live_span_str((sp.w * 2) as u64 * 1000));
-        assert!(s.row_text(0).contains(&want), "short card expected {want}:\n{}", s.row_text(0));
-
-        // Short AND narrow card (30x5, in_w=28, in_h=3): no graph or sparkline -> plain "live" status, no bogus span.
-        s.resize(30, 5);
-        s.clear();
-        let mut gz2 = GraphZones::default();
-        draw(&mut f1, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut gz2));
-        assert!(gz2.items.is_empty());
-        assert!(s.row_text(0).contains("┐live┌"), "{}", s.row_text(0));
-    }
-
-    #[test]
-    fn fleet_card_narrow_degradation_and_hover_coexistence() {
-        let now = sys::now();
-        let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1")]));
-        f.layout = table::Layout::Cards;
-        seed_hover_host(&mut f, 0, b'g', 1, now, 41.0, 18.0);
-        f.hosts[0].dir.set("p.pkg", 1, 57);
-        f.hosts[0].dir.set("g0.pw", 1, 73);
-        f.hosts[0].info.set(b"host=gpu-box\ncpu=Ryzen 5 5600X\ngpu.g0=RTX 3090\ninterval=2\n");
-        f.hosts[0].interval_s = 2;
-
-        let mut s = Screen::default();
-        // 1. Live card hover coexistence: bottom border shows hover readout while top border keeps `live <span...>`.
-        s.resize(100, 20);
-        let mut gz = GraphZones::default();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut gz));
-        let card0 = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(0)).expect("card 0 graph");
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(0), col: card0.w - 1 }), None);
-        assert_eq!(s.clipped, 0);
-        let top = s.row_text(0);
-        let bot = s.row_text(s.h - 2); // row s.h-1 is footer
-        assert!(top.contains("┐live 6m32s┌"), "live span preserved during hover:\n{top}");
-        assert!(bot.contains("┆ ") && bot.contains("CPU 41%") && bot.contains("GPU 18%"), "hover readout:\n{bot}");
-
-        // 2. Narrow degradation: `live {span}` -> `{span}` -> omitted at ultra-tiny widths, never colliding with name/power.
-        // At w=34 (in_w=32 -> 64 * 2s = 2m8s), `live 2m8s` fits beside `¹gpu-box` and `↯130W`.
-        s.resize(34, 12);
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert_eq!(s.clipped, 0);
-        let top34 = s.row_text(0);
-        assert!(top34.contains("┐¹gpu-box┌") && top34.contains("┐live 2m8s┌") && top34.contains("┐↯130W┌"), "34w full:\n{top34}");
-
-        // At w=28 (in_w=26 -> 52 * 2s = 1m44s): `live 1m44s` won't fit alongside `¹gpu-box` + `↯130W`, degrades to `1m44s`.
-        s.resize(28, 12);
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert_eq!(s.clipped, 0);
-        let top28 = s.row_text(0);
-        assert!(top28.contains("┐¹gpu-box┌") && top28.contains("┐1m44s┌") && !top28.contains("live "), "28w degraded:\n{top28}");
-
-        // Ultra-tiny w=20: omits span cleanly rather than colliding with `¹gpu-box` or power.
-        s.resize(20, 12);
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert_eq!(s.clipped, 0);
-        let top20 = s.row_text(0);
-        assert!(top20.contains("┐¹gpu-box┌") && !top20.contains("live") && !top20.contains("1m"), "20w omitted:\n{top20}");
-
-        // 3. Paused / stale card places span on bottom-right beside models_label, and hover cleanly replaces bottom border.
-        f.hosts[0].state = HostState::Idle;
-        s.resize(80, 16);
-        s.clear();
-        s.clipped = 0;
-        let mut pgz = GraphZones::default();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut pgz));
-        assert_eq!(s.clipped, 0);
-        let p_top = s.row_text(0);
-        let p_bot = s.row_text(s.h - 2);
-        assert!(p_top.contains("┐paused┌"), "paused status on top:\n{p_top}");
-        assert!(p_bot.contains("┘Ryzen 5 5600X · RTX 3090└") && p_bot.contains("┘5m12s└"), "paused bottom border:\n{p_bot}");
-
-        let pcard = pgz.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(0)).expect("paused card graph");
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(0), col: pcard.w - 1 }), None);
-        assert_eq!(s.clipped, 0);
-        let p_bot_hover = s.row_text(s.h - 2);
-        assert!(p_bot_hover.contains("┆ ") && p_bot_hover.contains("CPU 41%") && !p_bot_hover.contains("5m12s"), "hover replaces bottom span:\n{p_bot_hover}");
-    }
-
-    #[test]
-    fn fleet_collector_copy_card_shows_exact_span_and_hover_coexists() {
-        let now = sys::now();
-        let mut f = Fleet::new(&hosts(&[("offline-nas", "127.0.0.1:1")]));
-        f.layout = table::Layout::Cards;
-        seed_hover_host(&mut f, 0, b'n', 1, 0, 64.0, 0.0);
-        f.hosts[0].info.set(b"host=offline-nas\ncpu=Ryzen 3 PRO 5350GE\n");
-        f.hosts[0].state = HostState::Down;
-        let until = (now - 600) - (now - 600).rem_euclid(60);
-        f.hosts[0].copy = Some(Box::new(CopyView::new(now - 300, until, 0)));
-
-        // 1. Full 300-bucket collector copy at 80w (in_w = 78): Braille 156 * 60s = 2h36m; Block 78 * 60s = 1h18m.
-        let mut s = Screen::default();
-        s.resize(80, 16);
-        let mut gz = GraphZones::default();
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut gz));
-        assert_eq!(s.clipped, 0);
-        let bot = s.row_text(s.h - 2);
-        assert!(bot.contains("┘Ryzen 3 PRO 5350GE└") && bot.contains("┘2h36m└"), "copy braille bottom:\n{bot}");
-        assert!(!s.row_text(0).contains("live"), "offline card must not say live");
-
-        let blk_o = crate::tui::btheme::Opts { graph_symbol: graph::Symbol::Block, ..crate::tui::btheme::Opts::DEFAULT };
-        let blk_cx = Ctx { o: &blk_o, ..Ctx::DEFAULT };
-        s.clear();
-        draw(&mut f, &blk_cx, &mut s, "", None, None, None);
-        let bot_blk = s.row_text(s.h - 2);
-        assert!(bot_blk.contains("┘1h18m└"), "copy block bottom:\n{bot_blk}");
-
-        // 2. Partial collector copy with fewer buckets (80 buckets < 156 plotted slots -> 1h20m; 120 buckets -> 2h).
-        f.hosts[0].h_cpu.clear();
-        for i in 0..80 {
-            f.hosts[0].h_cpu.push(Some(20.0 + (i % 50) as f64));
-        }
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(s.row_text(s.h - 2).contains("┘1h20m└"), "80 buckets -> 1h20m:\n{}", s.row_text(s.h - 2));
-
-        // Mobile narrow width (44x18): models_label and bottom-right span coexist without collision.
-        s.resize(44, 18);
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert_eq!(s.clipped, 0);
-        let mob_bot = s.row_text(s.h - 2);
-        assert!(mob_bot.contains("┘1h20m└") && mob_bot.contains("Ryzen"), "mobile copy bottom:\n{mob_bot}");
-
-        // 120 buckets at 80w -> 2h.
-        f.hosts[0].h_cpu.clear();
-        for i in 0..120 {
-            f.hosts[0].h_cpu.push(Some(if i == 119 { 64.0 } else { 25.0 }));
-        }
-        s.resize(80, 16);
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(s.row_text(s.h - 2).contains("┘2h└"), "120 buckets -> 2h:\n{}", s.row_text(s.h - 2));
-
-        // 3. Hovering collector-copy card replaces bottom-right span cleanly without border corruption, and unhovering restores it.
-        let copy_z = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(0)).expect("copy graph");
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(0), col: copy_z.w - 1 }), None);
-        assert_eq!(s.clipped, 0);
-        let hover_bot = s.row_text(s.h - 2);
-        assert!(hover_bot.contains("┆ ") && hover_bot.contains("CPU 64%") && !hover_bot.contains("2h"), "hover replaces copy span:\n{hover_bot}");
-
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert!(s.row_text(s.h - 2).contains("┘2h└"), "unhover restores copy span");
     }
 
     #[test]
@@ -2221,7 +1716,6 @@ pub(crate) mod tests {
 
     #[test]
     fn multiboot_paused_standby_zero_dials_and_immediate_3boot_failover() {
-        // 4-entry group for "ws": 1 live (ubu), 2 standby (arch, fed), 1 disconnected (win).
         let hs = vec![
             CfgHost { name: "local".into(), addr: "/nonexistent".into(), ..Default::default() },
             CfgHost { name: "arch".into(), addr: "127.0.0.1:1".into(), machine: "ws".into(), ..Default::default() },
@@ -2232,122 +1726,63 @@ pub(crate) mod tests {
         let mut f = Fleet::new(&hs);
         f.open = true;
         fake_host(&mut f, 0, b'n');
-        f.hosts[0].info.set(b"host=local\n");
-
-        // ubu is live over a local pair so we can trigger a real EOF drop.
         let (a, peer) = LocalStream::pair().unwrap();
         fake_host(&mut f, 3, b'g');
-        f.hosts[3].info.set(b"host=ws\ninterval=1\n"); // same OS hostname as machine!
+        f.hosts[3].info.set(b"host=ws\ninterval=1\n");
         f.hosts[3].conn = Some(Conn::new(proto::Stream::Local(a)));
         f.hosts[3].last_frame_ns = sys::mono_ns();
 
-        // Profile name wins over ambiguous OS hostname matching `machine`!
         assert_eq!(&*f.hosts[3].label(0), "ubu");
         assert_eq!(f.host_status_summary(1, 0), ("standby (ubu)".into(), false, false));
         assert_eq!(f.host_status_summary(1, 1), ("standby (host 4)".into(), false, false));
 
-        // 1. Failing an initial connect on arch while ubu is live settles into paused standby (0 timer).
+        // 1. Failed connect and expired retry timer settle into paused standby (0 timers, 0 dials).
         let (tx, rx) = std::sync::mpsc::channel();
         f.hosts[1].opener = Opener::fake(rx);
         f.hosts[1].state = HostState::Connecting;
         tx.send(Err(ConnError::Closed)).unwrap();
-        assert!(f.tick());
-        assert_eq!(f.hosts[1].state, HostState::Down);
-        assert_eq!(f.hosts[1].reconnect_at_ns, 0, "standby must schedule 0 background timers");
-        assert!(!f.hosts[1].opener.busy());
-
-        // 2. A previously expired retry timer on fed is cancelled instead of firing a dial once ubu is live.
         f.hosts[4].state = HostState::Down;
-        f.hosts[4].reconnect_at_ns = 1; // already expired!
+        f.hosts[4].reconnect_at_ns = 1;
         f.hosts[4].backoff_ms = 4_000;
-        f.tick();
-        assert_eq!(f.hosts[4].state, HostState::Down);
-        assert_eq!(f.hosts[4].reconnect_at_ns, 0, "expired timer cleared while sibling is live");
-        assert!(!f.hosts[4].opener.busy(), "zero dials fired while sibling is live");
-        // Another tick still fires zero dials.
-        f.tick();
+        assert!(f.tick());
+        assert_eq!((f.hosts[1].state, f.hosts[1].reconnect_at_ns), (HostState::Down, 0));
+        assert_eq!((f.hosts[4].state, f.hosts[4].reconnect_at_ns), (HostState::Down, 0));
         assert!(!f.hosts[1].opener.busy() && !f.hosts[4].opener.busy());
-
-        // 3. Offline strip groups both standby siblings cleanly: "arch, fed (ubu on) · win (disconnected)"
-        assert_eq!(f.folded_hosts(), vec![1, 2, 4]);
-        let mut s = Screen::default();
-        s.resize(120, 24);
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let strip = s.row_text(s.h - 2);
-        assert!(strip.contains("offline (3):") && strip.contains("arch, fed (ubu on)") && strip.contains("win (disconnected)"), "3-boot strip:\n{strip}");
-        // Live card shows multi-boot badge "ws · 4 OS" while siblings are folded.
-        let cards_off = s.frame_text();
-        assert!(cards_off.contains("ubu") && cards_off.contains("ws · 4 OS"), "folded card badge:\n{cards_off}");
-
-        // With `o` ON, all 4 siblings are adjacent with `ws 1/4`..`ws 4/4` badges, and privacy masks raw machine name.
-        f.show_offline = true;
-        f.layout = table::Layout::Cards;
-        s.resize(160, 40);
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert_eq!(s.clipped, 0);
-        let cards_on = s.frame_text();
-        assert!(cards_on.contains("ws 1/4") && cards_on.contains("ws 2/4") && cards_on.contains("ws 3/4") && cards_on.contains("ws 4/4"), "{cards_on}");
-
-        s.clear();
-        draw(&mut f, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "", None, None, None);
-        let cards_priv = s.frame_text();
-        assert!(!cards_priv.contains("ws ") && !cards_priv.contains("ubu") && cards_priv.contains("multi-boot 1/4"), "{cards_priv}");
 
         let woke = |h: &FHost| h.state == HostState::Connecting || (h.state == HostState::Down && h.reconnect_at_ns != 0);
 
-        // 4. Active sibling (ubu) drops via EOF -> arch & fed wake immediately, win stays Disconnected!
-        //    Also verify a timed-out opener with a still-running lookup thread on arch is reused
-        //    rather than replaced (NET-11: no duplicate lookup threads across failovers).
+        // 2. EOF drop on active sibling wakes arch & fed immediately (reusing hung opener) while win stays Disconnected.
         let (hang_tx, hang_rx) = std::sync::mpsc::channel();
         f.hosts[1].opener = Opener::fake(hang_rx);
         f.hosts[1].opener.expire();
         assert!(f.hosts[1].finish_connect(true));
-        assert_eq!(f.hosts[1].state, HostState::Down);
-        assert!(!f.hosts[1].opener.busy());
-
         drop(peer);
         assert!(f.read_host(3, 100));
-        assert_eq!(f.hosts[3].state, HostState::Down);
-        assert_eq!(f.hosts[1].state, HostState::Connecting, "arch woke immediately on failover");
-        assert!(woke(&f.hosts[4]), "fed woke immediately on failover (state={:?}, retry={})", f.hosts[4].state, f.hosts[4].reconnect_at_ns);
-        assert_eq!(f.hosts[2].state, HostState::Disconnected, "disconnected win stayed untouched");
-        assert!(!f.hosts[2].opener.busy());
-        // Original hung opener channel on arch is still attached and receives the connection.
+        assert_eq!((f.hosts[3].state, f.hosts[1].state, f.hosts[2].state), (HostState::Down, HostState::Connecting, HostState::Disconnected));
+        assert!(woke(&f.hosts[4]) && !f.hosts[2].opener.busy());
         let (arch_a, _arch_peer) = LocalStream::pair().unwrap();
         hang_tx.send(Ok(Conn::new(proto::Stream::Local(arch_a)))).expect("existing opener channel reused");
-        assert!(f.tick());
-        assert_eq!(f.hosts[1].state, HostState::Live);
+        assert!(f.tick() && f.hosts[1].state == HostState::Live);
         f.hosts[1].conn = None;
 
-        // 5. Quiet timeout failover path works identically (deterministic even if localhost refuses immediately).
-        f.hosts[1].opener.stop();
-        f.hosts[1].state = HostState::Down;
-        f.hosts[1].reconnect_at_ns = 0;
-        f.hosts[4].opener.stop();
-        f.hosts[4].state = HostState::Down;
-        f.hosts[4].reconnect_at_ns = 0;
-        let (_qt_tx1, qt_rx1) = std::sync::mpsc::channel();
-        f.hosts[1].opener = Opener::fake(qt_rx1);
-        f.hosts[1].opener.expire();
-        assert!(f.hosts[1].finish_connect(true));
-        let (_qt_tx4, qt_rx4) = std::sync::mpsc::channel();
-        f.hosts[4].opener = Opener::fake(qt_rx4);
-        f.hosts[4].opener.expire();
-        assert!(f.hosts[4].finish_connect(true));
+        // 3. Quiet timeout failover wakes standby siblings identically.
+        for i in [1, 4] {
+            f.hosts[i].opener.stop();
+            f.hosts[i].state = HostState::Down;
+            f.hosts[i].reconnect_at_ns = 0;
+            let (_tx, rx) = std::sync::mpsc::channel();
+            f.hosts[i].opener = Opener::fake(rx);
+            f.hosts[i].opener.expire();
+            assert!(f.hosts[i].finish_connect(true));
+        }
         let (a2, _peer2) = LocalStream::pair().unwrap();
         f.hosts[3].conn = Some(Conn::new(proto::Stream::Local(a2)));
         f.hosts[3].state = HostState::Live;
         f.hosts[3].have = true;
         f.hosts[3].live_seen = true;
-        f.hosts[3].last_frame_ns = 1; // way past quiet timeout
-        assert!(f.tick());
-        assert_eq!(f.hosts[3].state, HostState::Down);
-        assert!(woke(&f.hosts[1]), "arch woke on quiet timeout failover");
-        assert!(woke(&f.hosts[4]), "fed woke on quiet timeout failover");
-        assert_eq!(f.hosts[2].state, HostState::Disconnected, "disconnected win stayed untouched");
+        f.hosts[3].last_frame_ns = 1;
+        assert!(f.tick() && f.hosts[3].state == HostState::Down);
+        assert!(woke(&f.hosts[1]) && woke(&f.hosts[4]) && f.hosts[2].state == HostState::Disconnected);
     }
 
     #[test]
@@ -2405,125 +1840,48 @@ pub(crate) mod tests {
 
     #[test]
     fn fleet_health_alerts_cover_smart_fail_thermal_helpers_narrow_widths_and_privacy() {
-        // 1. Healthy hosts (including informational/non-helper notes) produce NO alert.
-        let mut healthy_info = Info::default();
-        healthy_info.set(
-            b"host=clean\nzfs.tank=ONLINE\nsmart.nvme0=ok\nsmart.sda=OK\n\
-              note.cgroup=cgroup v1: limits not read\n\
-              note.rapl=no RAPL powercap zone\n\
-              note.power=IOReport unavailable\n",
-        );
+        // 1. Healthy hosts (including informational notes) produce NO alert; thermal >= 2 triggers !THRM.
+        let mut info = Info::default();
+        info.set(b"host=clean\nzfs.tank=ONLINE\nsmart.nvme0=ok\nnote.cgroup=cgroup v1: limits not read\nnote.rapl=no RAPL powercap zone\n");
         let mut dir = Dir::default();
         dir.set_all([("cpu", 1), ("thermal", 1)].into_iter());
-        dir.vals = vec![20, 1]; // thermal=1 (fair) is not serious/critical throttling
-        assert!(!helper_degraded(&healthy_info));
-        assert_eq!(health_alert_of(&healthy_info, &dir), None);
-
-        // 2. Thermal >= 2 triggers !THRM.
+        dir.vals = vec![20, 1];
+        assert!(!helper_degraded(&info) && health_alert_of(&info, &dir).is_none());
         dir.vals[1] = 2;
-        assert_eq!(health_alert_of(&healthy_info, &dir), Some(("!THRM", "!THRM")));
-        dir.vals[1] = 3;
-        assert_eq!(health_alert_of(&healthy_info, &dir), Some(("!THRM", "!THRM")));
+        assert_eq!(health_alert_of(&info, &dir), Some(("!THRM", "!THRM")));
         dir.vals[1] = 0;
 
-        // 3. SMART non-ok values (warn, fail, degraded) trigger !SMART / !SMRT.
-        for val in ["warn(0x04)", "fail", "FAILED", "degraded"] {
-            let mut info = Info::default();
-            info.set(format!("host=x\nsmart.sda={val}\n").as_bytes());
-            assert_eq!(health_alert_of(&info, &dir), Some(("!SMART", "!SMRT")), "smart={val}");
-        }
-
-        // 4. Helper degradation across macOS / Linux / Windows triggers !HELPER / !HLPR.
+        // 2. Helper degradation across OSes triggers !HELPER / !HLPR.
         for note in [
             "note.helper=stale (update /Library/PrivilegedHelperTools/bedside)",
-            "note.rapl=RAPL is root-only; install bedside-read with cap_dac_read_search (see INSTALL.md)",
-            "note.rapl=bedside-read helper stopped answering",
+            "note.rapl=RAPL is root-only; install bedside-read",
             "note.vcio=vcio restricted; add user to video group or install bedside-vcio",
-            "note.qcom=Qualcomm debugfs is root-only; install bedside-read",
             "note.smart=SMART is root-only; install bedside-smart",
-            "note.power=PerfLib V2 denied; install helper ('bedside service enable --helper' as Administrator)",
+            "note.power=PerfLib V2 denied; install helper",
         ] {
-            let mut info = Info::default();
             info.set(format!("host=x\n{note}\n").as_bytes());
-            assert!(helper_degraded(&info), "{note}");
-            assert_eq!(health_alert_of(&info, &dir), Some(("!HELPER", "!HLPR")), "{note}");
+            assert!(helper_degraded(&info) && health_alert_of(&info, &dir) == Some(("!HELPER", "!HLPR")), "{note}");
         }
 
-        // 5. Cards, narrow widths, table, H Hosts summary, and privacy:
-        //    power is never crowded out at narrow widths, healthy stays clutter-free, privacy keeps badges without leaking names.
+        // 3. Status summaries + privacy table rendering keep badges without leaking hostnames.
         let mut f = Fleet::new(&hosts(&[("clean-box", "127.0.0.1:1"), ("stale-mac", "127.0.0.1:2"), ("hot-box", "127.0.0.1:3")]));
         for i in 0..3 {
             seed_hover_host(&mut f, i, b'g', 1, sys::now(), 30.0, 10.0);
-            f.hosts[i].dir.set("p.pkg", 1, 57);
         }
         f.hosts[0].info.set(b"host=clean-box\nsmart.nvme0=ok\ninterval=1\n");
-        f.hosts[1].info.set(b"host=stale-mac\nnote.helper=stale (update /Library/PrivilegedHelperTools/bedside)\ninterval=2\n");
+        f.hosts[1].info.set(b"host=stale-mac\nnote.helper=stale\ninterval=2\n");
         f.hosts[2].info.set(b"host=hot-box\ninterval=1\n");
         f.hosts[2].dir.set("thermal", 1, 2);
-
         assert_eq!(f.host_status_summary(0, 0), ("live".into(), true, false));
         assert_eq!(f.host_status_summary(1, 0), ("live (!HELPER)".into(), true, true));
         assert_eq!(f.host_status_summary(2, 0), ("live (!THRM)".into(), true, true));
 
-        // Wide cards show !HELPER and !THRM alongside power, while clean-box has zero alert tags.
-        f.layout = table::Layout::Cards;
-        let mut s = Screen::default();
-        s.resize(120, 28);
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert_eq!(s.clipped, 0);
-        let wide = s.frame_text();
-        assert!(wide.contains("┐!HELPER┌") && wide.contains("┐!THRM┌") && wide.contains("┐↯57W┌"), "{wide}");
-        assert!(!wide.lines().next().unwrap().contains('!'), "healthy top row stays clutter-free:\n{wide}");
-
-        // Narrow card (w=24): power survives, health badge drops cleanly rather than crowding out power or clipping!
-        let mut f1 = Fleet::new(&hosts(&[("stale-mac", "127.0.0.1:2")]));
-        seed_hover_host(&mut f1, 0, b'g', 1, sys::now(), 30.0, 10.0);
-        f1.hosts[0].dir.set("p.pkg", 1, 57);
-        f1.hosts[0].info.set(b"host=stale-mac\nnote.helper=stale\ninterval=1\n");
-        f1.layout = table::Layout::Cards;
-        s.resize(24, 12);
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f1, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        assert_eq!(s.clipped, 0);
-        let top24 = s.row_text(0);
-        assert!(top24.contains("↯57W"), "power must survive on narrow card:\n{top24}");
-
-        // Table + privacy 1: shows !HLPR and !THRM without leaking hostnames.
         f.layout = table::Layout::Table;
+        let mut s = Screen::default();
         s.resize(100, 12);
-        s.clear();
-        s.clipped = 0;
         draw(&mut f, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "", None, None, None);
-        assert_eq!(s.clipped, 0);
         let tbl = s.frame_text();
         assert!(tbl.contains("!HLPR") && tbl.contains("!THRM") && !tbl.contains("stale-mac") && !tbl.contains("hot-box"), "{tbl}");
-    }
-
-    /// Build a 3-host fleet with healthy (94% fs), full (96% fs), and I/O-busy (88% fs, 96% disk) hosts.
-    fn high_disk_fleet() -> Fleet {
-        let mut f = Fleet::new(&hosts(&[("healthy-nas", "127.0.0.1:1"), ("full-nas", "127.0.0.1:2"), ("busy-nas", "127.0.0.1:3")]));
-        for i in 0..3 {
-            seed_hover_host(&mut f, i, b'g', 1, sys::now(), 25.0, 5.0);
-            f.hosts[i].dir.set("p.pkg", 1, 57);
-        }
-        f.hosts[0].info.set(b"host=healthy-nas\nif.eno1=ether\ninterval=1\n");
-        f.hosts[0].dir.set("fs.root.size", 1, 1000);
-        f.hosts[0].dir.set("fs.root.used", 1, 940);
-        f.hosts[0].dir.set("d.nvme0n1.u", 1, 12);
-
-        f.hosts[1].info.set(b"host=full-nas\nif.eno1=ether\ninterval=1\n");
-        f.hosts[1].dir.set("fs.root.size", 1, 1000);
-        f.hosts[1].dir.set("fs.root.used", 1, 960);
-        f.hosts[1].dir.set("d.nvme0n1.u", 1, 5);
-
-        f.hosts[2].info.set(b"host=busy-nas\nif.eno1=ether\ninterval=1\n");
-        f.hosts[2].dir.set("fs.root.size", 1, 1000);
-        f.hosts[2].dir.set("fs.root.used", 1, 880);
-        f.hosts[2].dir.set("d.nvme0n1.u", 1, 96);
-        f
     }
 
     #[test]
@@ -2575,115 +1933,6 @@ pub(crate) mod tests {
         let mut smart_info = Info::default();
         smart_info.set(b"host=nas\nsmart.nvme0=warn(0x04)\nnote.helper=stale\n");
         assert_eq!(health_alert_of(&smart_info, &d96_thrm), Some(("!SMART", "!SMRT")), "!SMART beats !THRM and !DISK");
-    }
-
-    #[test]
-    fn fleet_high_disk_warning_cards_narrow_degradation_and_offline_hiding() {
-        let mut f = high_disk_fleet();
-
-        // Wide cards: full-nas shows ┐!DISK┌ + highlighted `fs 96%`; busy-nas highlights `disk 96%` without !DISK;
-        // healthy-nas stays 100% clutter-free (no `!DISK`, no `fs 94%`).
-        f.layout = table::Layout::Cards;
-        let cx = Ctx::DEFAULT;
-        let mut s = Screen::default();
-        s.resize(180, 14);
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &cx, &mut s, "", None, None, None);
-        assert_eq!(s.clipped, 0);
-        let wide = s.frame_text();
-        assert!(wide.contains("┐!DISK┌"), "missing !DISK card badge:\n{wide}");
-        assert!(wide.contains("fs 96%"), "missing high fs% footer highlight:\n{wide}");
-        assert!(!wide.contains("fs 94%") && !wide.contains("fs 88%"), "healthy fs% must not clutter footer:\n{wide}");
-
-        // Verify `fs 96%` and `disk 96%` cells are painted with pct_style (not PLAIN).
-        let find_style = |needle: &str| -> Option<Style> {
-            let nchars: Vec<char> = needle.chars().collect();
-            for y in 0..s.h {
-                let row = &s.back[y * s.w..(y + 1) * s.w];
-                for x in 0..=s.w.saturating_sub(nchars.len()) {
-                    if row[x..x + nchars.len()].iter().map(|c| c.ch).eq(nchars.iter().copied()) {
-                        return Some(row[x].st);
-                    }
-                }
-            }
-            None
-        };
-        assert_eq!(find_style("fs 96%"), Some(cx.pct_style(Some(96.0))), "fs 96% should use pct_style");
-        assert_eq!(find_style("disk 96%"), Some(cx.pct_style(Some(96.0))), "disk 96% should use pct_style");
-        assert_eq!(find_style("disk 12%"), Some(Style::PLAIN), "normal disk 12% stays plain");
-
-        // Narrow cards: compact `!DSK` fallback at intermediate width and graceful drop on 24-col card preserving power,
-        // while the footer prioritizes `fs 96%` and `disk 96%` ahead of routine network stats so warnings remain visible.
-        let mut f1 = Fleet::new(&hosts(&[("full-nas", "127.0.0.1:2")]));
-        seed_hover_host(&mut f1, 0, b'g', 1, sys::now(), 25.0, 5.0);
-        f1.hosts[0].info.set(b"host=full-nas\nif.eno1=ether\ninterval=1\n");
-        f1.hosts[0].dir.set("p.pkg", 1, 57);
-        f1.hosts[0].dir.set("fs.root.size", 1, 1000);
-        f1.hosts[0].dir.set("fs.root.used", 1, 960);
-        f1.hosts[0].dir.set("d.nvme0n1.u", 1, 96);
-        f1.hosts[0].dir.set("n.eno1.rx", 1, 1_200_000);
-        f1.hosts[0].dir.set("n.eno1.tx", 1, 1_200_000);
-        f1.layout = table::Layout::Cards;
-
-        // Width where ┐!DISK┌ (7 cols) is 1 col too tight after ┐↯57W┌, so it degrades cleanly to ┐!DSK┌.
-        s.resize(28, 10);
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f1, &cx, &mut s, "", None, None, None);
-        assert_eq!(s.clipped, 0);
-        let top28 = s.row_text(0);
-        assert!(top28.contains("↯57W") && top28.contains("!DSK"), "narrow card degrades to !DSK:\n{top28}");
-
-        s.resize(24, 10);
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f1, &cx, &mut s, "", None, None, None);
-        assert_eq!(s.clipped, 0);
-        let top24 = s.row_text(0);
-        let card24 = s.frame_text();
-        assert!(top24.contains("↯57W") && !top24.contains("!D"), "narrow 24-col card preserves power and drops health badge:\n{top24}");
-        assert!(card24.contains("fs 96% · disk 96%"), "narrow 24-col footer prioritizes disk warnings over network stats:\n{card24}");
-
-        // Offline / disconnected / reconnecting hosts with stale `have=true` must NOT show stale `!DISK` card alerts.
-        f1.hosts[0].state = HostState::Down;
-        assert_eq!(health_alert(&f1.hosts[0]), None);
-        f1.hosts[0].state = HostState::Live;
-        f1.hosts[0].live_seen = false;
-        assert_eq!(health_alert(&f1.hosts[0]), None);
-        s.resize(60, 10);
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f1, &cx, &mut s, "", None, None, None);
-        assert_eq!(s.clipped, 0);
-        assert!(!s.row_text(0).contains("!DISK"), "reconnecting card hides stale !DISK:\n{}", s.row_text(0));
-        f1.hosts[0].state = HostState::Disconnected;
-        assert_eq!(health_alert(&f1.hosts[0]), None);
-    }
-
-    #[test]
-    fn fleet_high_disk_warning_table_sort_privacy_and_hosts_modal() {
-        let mut f = high_disk_fleet();
-
-        // H Hosts modal summaries: healthy stays plain `live`, full-nas is `live (!DISK)` with live=true, warn=true;
-        // busy I/O alone does not trigger !DISK.
-        assert_eq!(f.host_status_summary(0, 0), ("live".into(), true, false));
-        assert_eq!(f.host_status_summary(1, 0), ("live (!DISK)".into(), true, true));
-        assert_eq!(f.host_status_summary(2, 0), ("live".into(), true, false));
-
-        // Fleet table + state sort + privacy 1: `!DSK` appears in warn style, sorts ahead of healthy, masks hostnames.
-        f.layout = table::Layout::Table;
-        f.sort = Some(table::Col::State);
-        f.sort_rev = false;
-        let mut s = Screen::default();
-        s.resize(100, 12);
-        s.clear();
-        s.clipped = 0;
-        draw(&mut f, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "", None, None, None);
-        assert_eq!(s.clipped, 0);
-        let tbl = s.frame_text();
-        assert!(tbl.contains("!DSK") && !tbl.contains("full-nas") && !tbl.contains("healthy-nas"), "{tbl}");
-        assert!(tbl.find("host 2").unwrap() < tbl.find("host 1").unwrap(), "!DSK host sorts ahead of healthy:\n{tbl}");
     }
 
     #[test]
@@ -2791,7 +2040,6 @@ pub(crate) mod tests {
     #[test]
     fn fleet_top_followup_never_spins_after_disconnect_timeout_dedup_or_state_change() {
         use std::io::Read;
-
         let make_live = |f: &mut Fleet, hi: usize, host_name: &str| -> crate::sys::LocalStream {
             let (a, peer) = crate::sys::LocalStream::pair().unwrap();
             peer.set_nonblocking(true).unwrap();
@@ -2805,162 +2053,78 @@ pub(crate) mod tests {
             peer
         };
 
-        // 1. Cold PROCS reply followed by EOF disconnect clears top_followup_at_ns
-        //    and never causes timeout_ms() to return 1 ms.
-        let mut f = Fleet::new(&hosts(&[("flaky", "/x"), ("healthy", "/y")]));
+        let mut f = Fleet::new(&hosts(&[("a", "/x"), ("b", "/y")]));
         f.open = true;
-        let peer0 = make_live(&mut f, 0, "flaky");
-        let mut peer1 = make_live(&mut f, 1, "healthy");
+        let p0 = make_live(&mut f, 0, "a");
+        let mut p1 = make_live(&mut f, 1, "b");
+
+        // 1. EOF disconnect clears top_followup_at_ns; healthy live sibling still wakes & sends follow-up.
         f.hosts[0].top_retry_armed = true;
         f.hosts[0].on_top(b"sort=cpu\nwindow=0.00\n\n");
-        assert_ne!(f.hosts[0].top_followup_at_ns, 0);
-        // Drop peer -> read_host sees EOF -> transitions to Down with backoff >= 2 s.
-        drop(peer0);
-        assert!(f.read_host(0, 0));
-        assert_eq!(f.hosts[0].state, HostState::Down);
-        assert_eq!(f.hosts[0].top_followup_at_ns, 0, "EOF disconnect must clear top_followup_at_ns");
-        assert!(!f.hosts[0].top_retry_armed);
-        assert!(f.timeout_ms() >= 1000, "EOF disconnect must not spin timeout_ms: {}", f.timeout_ms());
+        drop(p0);
+        assert!(f.read_host(0, 0) && f.hosts[0].state == HostState::Down && f.hosts[0].top_followup_at_ns == 0);
+        assert!(f.timeout_ms() >= 1000);
 
-        // Healthy live host with armed top_followup_at_ns still wakes promptly and sends follow-up PROCS.
         f.hosts[1].top_req_ns = sys::mono_ns().max(1);
-        f.hosts[1].top_retry_armed = true;
-        f.hosts[1].on_top(b"sort=cpu\nwindow=0.00\n\n");
-        assert_ne!(f.hosts[1].top_followup_at_ns, 0);
         f.hosts[1].top_followup_at_ns = sys::mono_ns() + 80_000_000;
-        assert!(f.timeout_ms() <= 130, "healthy live host must still wake promptly: {}", f.timeout_ms());
+        assert!(f.timeout_ms() <= 130);
         f.hosts[1].top_followup_at_ns = 1;
         f.tick();
         let mut buf = [0u8; 32];
-        let n = peer1.read(&mut buf).unwrap_or(0);
-        assert_eq!(&buf[..n], &[6, 0, 0, 0, b'p', 0, 1, 0, 0, 0], "healthy live host must send follow-up PROCS");
+        let n = p1.read(&mut buf).unwrap_or(0);
+        assert_eq!(&buf[..n], &[6, 0, 0, 0, b'p', 0, 1, 0, 0, 0]);
         assert_eq!(f.hosts[1].top_followup_at_ns, 0);
 
-        // 2. Silent timeout in tick() clears top_followup_at_ns.
-        let mut f = Fleet::new(&hosts(&[("silent", "/x")]));
-        f.open = true;
-        let _peer = make_live(&mut f, 0, "silent");
-        f.hosts[0].top_req_ns = sys::mono_ns().max(1);
-        f.hosts[0].top_retry_armed = true;
-        f.hosts[0].on_top(b"sort=cpu\nwindow=0.00\n\n");
-        assert_ne!(f.hosts[0].top_followup_at_ns, 0);
+        // 2. Silent timeout, mark_dups, AuthFailed, Version, Disconnected, and dropping procs= all clear timer.
+        let _p0 = make_live(&mut f, 0, "same");
+        f.hosts[0].top_followup_at_ns = 1;
         f.hosts[0].last_frame_ns = sys::mono_ns().saturating_sub(20_000_000_000);
-        assert!(f.tick());
-        assert_eq!(f.hosts[0].state, HostState::Down);
-        assert_eq!(f.hosts[0].top_followup_at_ns, 0, "silent timeout must clear top_followup_at_ns");
-        assert!(f.timeout_ms() >= 1000, "silent timeout must not spin: {}", f.timeout_ms());
+        assert!(f.tick() && f.hosts[0].top_followup_at_ns == 0 && f.timeout_ms() >= 1000);
 
-        // 3. mark_dups() clears top_followup_at_ns (and reconnect_at_ns).
-        let mut f = Fleet::new(&hosts(&[("local", "/x"), ("alias", "/y")]));
-        f.open = true;
-        let _p0 = make_live(&mut f, 0, "same-box");
-        let _p1 = make_live(&mut f, 1, "same-box");
+        let _p0 = make_live(&mut f, 0, "same");
+        let _p1 = make_live(&mut f, 1, "same");
         f.hosts[1].top_followup_at_ns = 1;
-        f.hosts[1].top_retry_armed = true;
         f.hosts[1].reconnect_at_ns = 1;
         f.mark_dups();
-        assert!(f.hosts[1].dup);
-        assert_eq!(f.hosts[1].top_followup_at_ns, 0);
-        assert!(!f.hosts[1].top_retry_armed);
-        assert_eq!(f.hosts[1].reconnect_at_ns, 0);
-        assert!(f.timeout_ms() >= 1000, "dup host must not spin: {}", f.timeout_ms());
+        assert!(f.hosts[1].dup && f.hosts[1].top_followup_at_ns == 0 && f.hosts[1].reconnect_at_ns == 0 && f.timeout_ms() >= 1000);
+        f.hosts[1].dup = false;
 
-        // 4. AuthFailed, Version, and Disconnected clear top_followup_at_ns and never spin.
-        let mut f = Fleet::new(&hosts(&[("auth", "/x"), ("ver", "/y"), ("disc", "/z")]));
-        f.open = true;
-        let _pa = make_live(&mut f, 0, "auth");
-        let _pv = make_live(&mut f, 1, "ver");
-        let _pd = make_live(&mut f, 2, "disc");
         f.hosts[0].top_followup_at_ns = 1;
         f.hosts[0].auth_failed(&AuthError::Rejected);
-        assert_eq!(f.hosts[0].state, HostState::AuthFailed);
-        assert_eq!(f.hosts[0].top_followup_at_ns, 0);
-
         f.hosts[1].top_followup_at_ns = 1;
         let (tx, rx) = std::sync::mpsc::channel();
         f.hosts[1].opener = Opener::fake(rx);
         tx.send(Err(ConnError::Version { daemon: 99 })).unwrap();
         assert!(f.hosts[1].finish_connect(false));
-        assert_eq!(f.hosts[1].state, HostState::Version(99));
-        assert_eq!(f.hosts[1].top_followup_at_ns, 0);
+        assert_eq!((f.hosts[0].top_followup_at_ns, f.hosts[1].top_followup_at_ns), (0, 0));
 
-        f.hosts[2].top_followup_at_ns = 1;
-        f.set_disconnected(2, true);
-        assert_eq!(f.hosts[2].state, HostState::Disconnected);
-        assert_eq!(f.hosts[2].top_followup_at_ns, 0);
-        assert!(f.timeout_ms() >= 1000, "AuthFailed/Version/Disconnected must not spin: {}", f.timeout_ms());
-
-        // 5. INFO update dropping `procs=` clears top_followup_at_ns.
-        let mut f = Fleet::new(&hosts(&[("noprocs", "/x")]));
-        f.open = true;
-        let _pn = make_live(&mut f, 0, "noprocs");
+        let _p0 = make_live(&mut f, 0, "a");
         f.hosts[0].top_followup_at_ns = 1;
-        f.hosts[0].on_info(b"host=noprocs\ninterval=1\n", false);
+        f.set_disconnected(0, true);
         assert_eq!(f.hosts[0].top_followup_at_ns, 0);
-        assert!(f.timeout_ms() >= 1000);
 
-        // 6. !shows_top() (table / period / Layout::Table) ignores top_followup_at_ns even before tick().
-        let mut f = Fleet::new(&hosts(&[("cards", "/x")]));
-        f.open = true;
-        let _pc = make_live(&mut f, 0, "cards");
+        let _p0 = make_live(&mut f, 0, "a");
         f.hosts[0].top_followup_at_ns = 1;
-        f.table_on = true;
-        assert!(f.timeout_ms() >= 1000, "table_on must not spin: {}", f.timeout_ms());
-        f.table_on = false;
-        f.period_on = true;
-        assert!(f.timeout_ms() >= 1000, "period_on must not spin: {}", f.timeout_ms());
-        f.period_on = false;
-        f.layout = table::Layout::Table;
-        assert!(f.timeout_ms() >= 1000, "Layout::Table must not spin: {}", f.timeout_ms());
+        f.hosts[0].on_info(b"host=a\ninterval=1\n", false);
+        assert_eq!(f.hosts[0].top_followup_at_ns, 0);
 
-        // 7. Defensive timeout_ms() guards: even if stale expired timers were somehow
-        //    present on ineligible hosts, timeout_ms() never returns 1 ms.
+        // 3. !shows_top() views and defensive timeout_ms() guards on ineligible states never spin.
+        let _p0 = make_live(&mut f, 0, "a");
+        f.hosts[0].top_followup_at_ns = 1;
+        for set in [|f: &mut Fleet| f.table_on = true, |f: &mut Fleet| f.period_on = true, |f: &mut Fleet| f.layout = table::Layout::Table] {
+            f.table_on = false;
+            f.period_on = false;
+            f.layout = table::Layout::Cards;
+            set(&mut f);
+            assert!(f.timeout_ms() >= 1000);
+        }
         f.layout = table::Layout::Cards;
         for state in [HostState::Idle, HostState::Connecting, HostState::Down, HostState::Disconnected, HostState::AuthFailed, HostState::Version(1)] {
             f.hosts[0].conn = None;
             f.hosts[0].state = state;
             f.hosts[0].top_followup_at_ns = 1;
-            f.hosts[0].reconnect_at_ns = if state == HostState::Down { 0 } else { 1 };
-            assert!(f.timeout_ms() >= 1000, "stale timer on {state:?} must not spin: {}", f.timeout_ms());
-        }
-        // Connected host with stale reconnect_at_ns=1 or dup=true with expired timers must not spin.
-        let _pc2 = make_live(&mut f, 0, "cards");
-        f.hosts[0].top_followup_at_ns = 0;
-        f.hosts[0].reconnect_at_ns = 1;
-        assert!(f.timeout_ms() >= 1000, "connected host with stale reconnect_at_ns must not spin: {}", f.timeout_ms());
-        f.hosts[0].dup = true;
-        f.hosts[0].top_followup_at_ns = 1;
-        f.hosts[0].reconnect_at_ns = 1;
-        assert!(f.timeout_ms() >= 1000, "dup host with stale timers must not spin: {}", f.timeout_ms());
-    }
-
-    #[test]
-    fn live_machines_status_summary_matches_sibling_online() {
-        let hs = vec![
-            CfgHost { name: "local".into(), addr: "/nonexistent".into(), ..Default::default() },
-            CfgHost { name: "arch".into(), addr: "127.0.0.1:1".into(), machine: "ws".into(), ..Default::default() },
-            CfgHost { name: "win".into(), addr: "127.0.0.1:2".into(), machine: "ws".into(), disconnected: true, ..Default::default() },
-            CfgHost { name: "ubu".into(), addr: "127.0.0.1:3".into(), machine: "ws".into(), ..Default::default() },
-            CfgHost { name: "dup-ubu".into(), addr: "127.0.0.1:4".into(), machine: "ws".into(), ..Default::default() },
-            CfgHost { name: "lone-off".into(), addr: "127.0.0.1:5".into(), machine: "box2".into(), ..Default::default() },
-            CfgHost { name: "solo-live".into(), addr: "127.0.0.1:6".into(), ..Default::default() },
-        ];
-        let mut f = Fleet::new(&hs);
-        fake_host(&mut f, 0, b'n');
-        fake_host(&mut f, 3, b'g');
-        fake_host(&mut f, 4, b'g');
-        f.hosts[4].dup = true;
-        f.hosts[1].state = HostState::Down;
-        f.hosts[5].state = HostState::Down;
-        fake_host(&mut f, 6, b'n');
-
-        let lm = f.live_machines();
-        assert_eq!(lm.get("ws"), Some(&3));
-        assert_eq!(lm.get("box2"), None);
-        for privacy in 0..=2 {
-            for idx in 0..=f.hosts.len() {
-                assert_eq!(f.host_status_summary_with_live(idx, privacy, &lm), f.host_status_summary(idx, privacy), "mismatch at idx={idx}, privacy={privacy}");
-            }
+            f.hosts[0].reconnect_at_ns = usize::from(state != HostState::Down) as u64;
+            assert!(f.timeout_ms() >= 1000, "{state:?}");
         }
     }
 

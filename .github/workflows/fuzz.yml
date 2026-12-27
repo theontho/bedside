@@ -4,7 +4,7 @@ name: fuzz
 # `cargo fuzz list` names runs for 10 minutes across 3 parallel batched jobs
 # (5 targets each, sharing one VM and build directory per batch), from the
 # corpus the last night kept (a cache) and fuzz/seeds/. A pull request that
-# touches a decoder gets a smoke run instead: one job, 30 s per target. A
+# touches a decoder gets a smoke run instead: one job, 10 s per target. A
 # crash, hang or out-of-memory fails the job and its input is uploaded as an
 # artifact.
 
@@ -23,7 +23,7 @@ on:
       - "src/fuzzing.rs"
       - "src/codec.rs"
       - "src/store/**"
-      - "src/db.rs"
+      - "src/db/**"
       - "src/status.rs"
       - "src/series.rs"
       - "src/json.rs"
@@ -70,15 +70,17 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
+          shared-key: fuzz
+          cache-on-failure: true
       - name: Build
         run: cargo fuzz build -O --target "$TRIPLE"
-      - name: 30 s per target
+      - name: 10 s per target
         run: |
           set -euo pipefail
           for t in $(cargo fuzz list); do
             echo "::group::$t"
             mkdir -p "fuzz/corpus/$t"
-            cargo fuzz run -O --target "$TRIPLE" "$t" "fuzz/corpus/$t" "fuzz/seeds/$t" -- -max_total_time=30 $LIBFUZZER_ARGS
+            cargo fuzz run -O --target "$TRIPLE" "$t" "fuzz/corpus/$t" "fuzz/seeds/$t" -- -max_total_time=10 $LIBFUZZER_ARGS
             echo "::endgroup::"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

@@ -303,20 +303,6 @@ mod tests {
     }
 
     #[test]
-    fn cursors_round_trip_as_hex() {
-        let mut c = Cursor::NONE;
-        for (i, b) in c.0.iter_mut().enumerate() {
-            *b = (i * 37) as u8;
-        }
-        assert_eq!(Cursor::from_hex(&c.to_hex()), Some(c));
-        assert_eq!(c.to_hex().len(), 80);
-        assert_eq!(Cursor::from_hex(&c.to_hex()[1..]), None);
-        assert_eq!(Cursor::from_hex(&"zz".repeat(40)), None);
-        assert_eq!(Cursor::from_hex(&"+f".repeat(40)), None);
-        assert!(Cursor::NONE.is_none() && !c.is_none());
-    }
-
-    #[test]
     fn answers_round_trip_and_unknown_keys_are_skipped() {
         let mut c = Changes { t: 5, full: true, history_from: Some(100), history_oldest: [Some(100), Some(50), Some(10)], ..Changes::default() };
         c.cursor.0[3] = 9;

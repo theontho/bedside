@@ -27,9 +27,6 @@ unsafe extern "system" {
     pub fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *mut c_void, disp: u32, flags: u32, tmpl: HANDLE) -> HANDLE;
     pub fn ReadFile(h: HANDLE, buf: *mut u8, n: u32, read: *mut u32, ov: *mut c_void) -> BOOL;
     pub fn WriteFile(h: HANDLE, buf: *const u8, n: u32, written: *mut u32, ov: *mut c_void) -> BOOL;
-    /// FILETIMEs as [lo, hi] pairs
-    #[cfg(test)]
-    pub fn GetProcessTimes(h: HANDLE, c: *mut u32, e: *mut u32, k: *mut u32, u: *mut u32) -> BOOL;
 }
 
 #[link(name = "advapi32")]
