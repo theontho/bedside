@@ -1331,10 +1331,96 @@ mod tests {
         // Future chunk completely past `res.end()` must not set `scale`
         res.add_raw_slots(0, 2000, 1, [500].into_iter(), 100);
         assert_eq!(res.series[0].scale, 0);
+        // Past chunk completely before `res.start` must not set `scale` either
+        res.add_raw_slots(0, 900, 1, [1, 2, 3].into_iter(), 100);
+        assert_eq!(res.series[0].scale, 0);
         // Subsequent in-range chunk sets the true scale without rescaling
         res.add_raw_slots(0, 1000, 1, [42].into_iter(), 10);
         assert_eq!(res.series[0].scale, 10);
         assert_eq!(res.series[0].aggs[0].n, 1);
         assert_eq!(res.series[0].aggs[0].min, 42);
+    }
+
+    #[test]
+    fn add_raw_slots_matches_naive_across_steps_alignments_and_extremes() {
+        fn naive_add(res: &mut QueryResult, si: usize, start: i64, interval: u32, vals: &[i64], scale: u32) {
+            if res.nb == 0 || interval == 0 {
+                return;
+            }
+            let (rstart, step, nb) = (res.start, res.step.max(1) as i64, res.nb as i64);
+            let end = res.end();
+            let iv = interval as i64;
+            let mut touched = false;
+            for (i, &v) in vals.iter().enumerate() {
+                let t = start.saturating_add((i as i64).saturating_mul(iv));
+                if t >= end {
+                    break;
+                }
+                if t < rstart {
+                    continue;
+                }
+                let Some(off) = t.checked_sub(rstart) else { continue };
+                let b = off / step;
+                if b >= nb {
+                    break;
+                }
+                if !touched {
+                    if res.series[si].scale == 0 {
+                        res.series[si].scale = scale;
+                    }
+                    touched = true;
+                }
+                if v == codec::MISSING || v == i32::MIN as i64 {
+                    continue;
+                }
+                let to_scale = res.series[si].scale;
+                let a = &mut res.series[si].aggs[b as usize];
+                a.add_raw(if scale == to_scale { v } else { query::rescale(v, scale, to_scale) });
+                a.add_secs(iv);
+            }
+        }
+
+        for interval in [1u32, 2, 5] {
+            let slots = (3600 / interval) as usize;
+            let vals: Vec<i64> = (0..slots)
+                .map(|i| match i % 19 {
+                    0 => codec::MISSING,
+                    1 => i32::MIN as i64,
+                    2 => i32::MIN as i64 + 1,
+                    3 => i32::MAX as i64,
+                    _ => ((i as i64 * 37) % 2000) - 500,
+                })
+                .collect();
+            for chunk_start in [-7200i64, 1_800_000_000] {
+                let windows = [
+                    (chunk_start, chunk_start + 3600),
+                    (chunk_start + 3599, chunk_start + 3600),
+                    (chunk_start + 3570, chunk_start + 3600),
+                    (chunk_start - 17, chunk_start + 1234),
+                    (chunk_start + 13, chunk_start + 3587),
+                    (chunk_start + 4000, chunk_start + 4100),
+                    (chunk_start - 400, chunk_start - 10),
+                ];
+                for step in [1u32, 2, 3, 7, 13, 60, 3600] {
+                    for (q0, q1) in windows {
+                        let mut got = QueryResult::new(&["x"], q0, q1, step, "raw");
+                        let mut want = QueryResult::new(&["x"], q0, q1, step, "raw");
+                        got.add_raw_slots(0, chunk_start, interval, vals.iter().copied(), 10);
+                        naive_add(&mut want, 0, chunk_start, interval, &vals, 10);
+                        // Second overlapping call at a different scale exercises rescaling.
+                        got.add_raw_slots(0, chunk_start + 60, interval, vals[..60.min(slots)].iter().copied(), 100);
+                        naive_add(&mut want, 0, chunk_start + 60, interval, &vals[..60.min(slots)], 100);
+                        assert_eq!(got.series[0].scale, want.series[0].scale, "iv={interval} step={step} [{q0},{q1})");
+                        for (b, (g, w)) in got.series[0].aggs.iter().zip(&want.series[0].aggs).enumerate() {
+                            assert_eq!(
+                                (g.n, g.min, g.max, g.sum.to_bits(), g.secs),
+                                (w.n, w.min, w.max, w.sum.to_bits(), w.secs),
+                                "iv={interval} step={step} [{q0},{q1}) bucket={b}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

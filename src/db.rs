@@ -175,14 +175,22 @@ impl Db {
 
     /// Add this Db's open-hour slots into `res` if the open hour overlaps `res`.
     pub fn add_open_to_result(&self, reg: &Registry, res: &mut QueryResult) {
-        let end = res.end();
-        if self.open_start >= end || self.open_start.saturating_add(self.tiers.raw.chunk_secs as i64) <= res.start {
+        if res.nb == 0 || res.series.is_empty() || self.interval == 0 || self.cols.is_empty() {
             return;
         }
+        let Some(w) = store::slot_window(self.open_start, self.interval, self.slots as usize, res, res.start, res.end()) else {
+            return;
+        };
         for si in 0..res.series.len() {
             let Some(id) = reg.find(&res.series[si].name) else { continue };
             let Some(Some(c)) = self.cols.get(id as usize) else { continue };
-            res.add_raw_slots(si, self.open_start, self.interval, c.iter().map(|&v| v as i64), reg.get(id).scale);
+            let sr = &mut res.series[si];
+            let scale = reg.get(id).scale;
+            if sr.scale == 0 {
+                sr.scale = scale;
+            }
+            let to_scale = sr.scale;
+            store::fold_raw_i32(&w, c, &mut sr.aggs, scale, to_scale);
         }
     }
 
@@ -1840,5 +1848,115 @@ mod tests {
         }
         db.retention(now + 32 * 86400);
         assert_eq!(store::list_chunks(&raw).len(), 24);
+    }
+
+    /// Bit-identical parity of `Db::add_open_to_result` (window-clipped,
+    /// division-free `fold_raw::<i32>`) against a naive slot-by-slot reference
+    /// across intervals, steps, tail/misaligned windows, gaps, extremes, and rescaling.
+    #[test]
+    fn add_open_to_result_matches_naive_reference() {
+        fn naive_open(db: &Db, reg: &Registry, res: &mut QueryResult) {
+            if res.nb == 0 || db.interval == 0 {
+                return;
+            }
+            let (rstart, step, nb, end, iv) = (res.start, res.step.max(1) as i64, res.nb as i64, res.end(), db.interval as i64);
+            let slots = db.slots as usize;
+            let any_slot_in_range = (0..slots).any(|i| {
+                let t = db.open_start.saturating_add(i as i64 * iv);
+                t >= rstart && t < end && (t - rstart) / step < nb
+            });
+            if !any_slot_in_range {
+                return;
+            }
+            for si in 0..res.series.len() {
+                let Some(id) = reg.find(&res.series[si].name) else { continue };
+                let Some(Some(c)) = db.cols.get(id as usize) else { continue };
+                let scale = reg.get(id).scale;
+                let sr = &mut res.series[si];
+                if sr.scale == 0 {
+                    sr.scale = scale;
+                }
+                let to_scale = sr.scale;
+                for (i, &raw) in c.iter().enumerate() {
+                    let t = db.open_start.saturating_add(i as i64 * iv);
+                    if t >= end {
+                        break;
+                    }
+                    if t < rstart || raw == NONE32 {
+                        continue;
+                    }
+                    let b = (t - rstart) / step;
+                    if b >= nb {
+                        break;
+                    }
+                    let v = raw as i64;
+                    let a = &mut sr.aggs[b as usize];
+                    a.add_raw(if scale == to_scale { v } else { store::rescale(v, scale, to_scale) });
+                    a.add_secs(iv);
+                }
+            }
+        }
+
+        let hour = recent_hour();
+        for interval in [1u32, 2, 5] {
+            let mut tiers = Tiers::default();
+            tiers.raw.interval = interval;
+            let mut db = Db::detached(Path::new("/nonexistent"), tiers);
+            db.open_start = hour;
+            let mut reg = Registry::new();
+            let id_dense = reg.add("cpu", 10);
+            let id_gaps = reg.add("d.nvme0.u", 100);
+            let id_ext = reg.add("extreme", 1);
+            let _id_empty = reg.add("empty", 10);
+            let slots = db.slots as usize;
+            for s in 0..slots {
+                db.put(id_dense, s as u32, ((s as i64 * 17) % 1000) - 250);
+                if s % 7 != 0 && s % 11 != 3 {
+                    db.put(id_gaps, s as u32, (s as i64 * 31) % 5000);
+                }
+                match s % 5 {
+                    0 => db.put(id_ext, s as u32, i32::MIN as i64 + 1),
+                    1 => db.put(id_ext, s as u32, i32::MAX as i64),
+                    2 => db.put(id_ext, s as u32, 0),
+                    _ => {}
+                }
+            }
+            let names = ["cpu", "d.nvme0.u", "extreme", "empty", "missing_series"];
+            let windows = [
+                (hour + 3599, hour + 3600), // 1s tail
+                (hour + 3570, hour + 3600), // 30s tail
+                (hour, hour + 3600),        // full hour
+                (hour - 13, hour + 1807),   // misaligned across start
+                (hour + 7, hour + 3593),    // misaligned interior
+                (hour + 1800, hour + 5400), // overlapping end
+                (hour - 3600, hour),        // completely before
+                (hour + 3600, hour + 7200), // completely after
+                (hour + 100, hour + 100),   // empty query (nb == 0)
+            ];
+            for step in [1u32, 2, 13, 60, 3600] {
+                for (q0, q1) in windows {
+                    for preset_scale in [0u32, 1000] {
+                        let mut got = QueryResult::new(&names, q0, q1, step, "raw");
+                        let mut want = QueryResult::new(&names, q0, q1, step, "raw");
+                        if preset_scale != 0 {
+                            got.series[0].scale = preset_scale;
+                            want.series[0].scale = preset_scale;
+                        }
+                        db.add_open_to_result(&reg, &mut got);
+                        naive_open(&db, &reg, &mut want);
+                        for si in 0..names.len() {
+                            assert_eq!(got.series[si].scale, want.series[si].scale, "iv={interval} step={step} [{q0},{q1}) si={si} preset={preset_scale}");
+                            for (b, (g, w)) in got.series[si].aggs.iter().zip(&want.series[si].aggs).enumerate() {
+                                assert_eq!(
+                                    (g.n, g.min, g.max, g.sum.to_bits(), g.secs),
+                                    (w.n, w.min, w.max, w.sum.to_bits(), w.secs),
+                                    "iv={interval} step={step} [{q0},{q1}) si={si} b={b} preset={preset_scale}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

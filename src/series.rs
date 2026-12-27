@@ -1,5 +1,6 @@
 //! Series registry and naming conventions (units, display, thresholds).
 pub use crate::codec::MISSING;
+use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
 pub struct Series {
@@ -12,6 +13,8 @@ pub struct Series {
 #[derive(Default)]
 pub struct Registry {
     pub list: Vec<Series>,
+    /// Name -> dense id index kept in sync with `list` for O(1) lookups.
+    by_name: HashMap<Box<str>, u32, crate::sys::FastBuildHasher>,
     /// Bumped whenever a series is added (clients resend the directory).
     pub generation: u32,
 }
@@ -24,16 +27,18 @@ impl Registry {
         self.list.len()
     }
     pub fn find(&self, name: &str) -> Option<u32> {
-        self.list.iter().position(|s| s.name == name).map(|i| i as u32)
+        self.by_name.get(name).copied()
     }
     /// Return the id for `name`, adding it when new.
     pub fn add(&mut self, name: &str, scale: u32) -> u32 {
-        if let Some(id) = self.find(name) {
+        if let Some(&id) = self.by_name.get(name) {
             return id;
         }
+        let id = self.list.len() as u32;
         self.list.push(Series { name: name.to_string(), scale });
+        self.by_name.insert(Box::from(name), id);
         self.generation = self.generation.wrapping_add(1);
-        (self.list.len() - 1) as u32
+        id
     }
     pub fn get(&self, id: u32) -> &Series {
         &self.list[id as usize]
@@ -315,5 +320,34 @@ mod tests {
         assert_eq!(threshold_for("t.cpu", &cfg), Some(85.0), "built-in default");
         assert_eq!(threshold_for("cpu", &[]), Some(90.0));
         assert_eq!(threshold_for("stall.io", &[]), None);
+    }
+
+    #[test]
+    fn registry_o1_index_matches_list_at_scale() {
+        let mut r = Registry::new();
+        let n = 2500usize;
+        for i in 0..n {
+            let name = format!("d.dev{i:04}.u");
+            let scale = (i as u32 % 100) + 1;
+            let id = r.add(&name, scale);
+            assert_eq!(id, i as u32);
+        }
+        assert_eq!(r.count(), n);
+        assert_eq!(r.generation, n as u32);
+        // Re-adding existing names returns their original id and keeps scale + generation unchanged.
+        for i in (0..n).step_by(7) {
+            let name = format!("d.dev{i:04}.u");
+            let id = r.add(&name, 999);
+            assert_eq!(id, i as u32);
+            assert_eq!(r.get(id).scale, (i as u32 % 100) + 1);
+        }
+        assert_eq!(r.generation, n as u32);
+        for i in 0..n {
+            let name = format!("d.dev{i:04}.u");
+            assert_eq!(r.find(&name), Some(i as u32));
+            assert_eq!(r.get(i as u32).name, name);
+        }
+        assert_eq!(r.find("nonexistent"), None);
+        assert_eq!(r.find(""), None);
     }
 }
