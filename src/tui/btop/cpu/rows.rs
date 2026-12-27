@@ -307,16 +307,23 @@ pub(in crate::tui::btop) fn cpu_graph(
 /// and under the crosshair what it says.
 pub(in crate::tui::btop) fn draw_marks(st: &State, s: &mut Screen, g: Reg) {
     let (cx, w) = (g.cx, g.r.w);
-    if st.marks.is_empty() || !st.zoomed() || g.r.h < 3 {
+    if st.marks.is_empty() || !st.zoomed() || g.r.h < 3 || w == 0 {
+        return;
+    }
+    let winners = st.mark_columns(w);
+    if winners.is_empty() {
         return;
     }
     let tick = if cx.o.graph_symbol == graph::Symbol::Tty { 'v' } else { '▾' };
-    for col in 0..w {
-        if let Some(m) = st.mark_at(col, w) {
+    for (col, slot) in winners.iter().enumerate() {
+        if let Some(nz) = slot {
+            let m = &st.marks[nz.get() - 1];
             g.put(s, col, 0, tick, if m.kind == MarkKind::Note { cx.hi_st() } else { cx.gtext() });
         }
     }
-    let Some((col, m)) = st.hover_col(GraphKind::Cpu, w).and_then(|c| Some((c, st.mark_at(c, w)?))) else { return };
+    let Some((col, m)) = st.hover_col(GraphKind::Cpu, w).and_then(|c| winners.get(c).copied().flatten().map(|nz| (c, &st.marks[nz.get() - 1]))) else {
+        return;
+    };
     let mut text = match (&m.kind, &*m.text) {
         // the user's own words can name anything
         (MarkKind::Note, _) if st.privacy >= 1 => "note".into(),

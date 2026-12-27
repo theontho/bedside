@@ -1,5 +1,38 @@
 use super::*;
 
+#[derive(PartialEq, Eq)]
+struct FilterCacheKey {
+    rows_gen: u64,
+    rows_len: usize,
+    scope_mine: bool,
+    hide_kernel: bool,
+    privacy: u8,
+    anon_ptr: usize,
+    me: String,
+}
+
+/// Cached compiled filter pattern, reusable NFA workspace, and filtered row
+/// indices so redraws (`j`/`k`, mouse move, 1 Hz tick) avoid recompiling or
+/// re-scanning rows when neither the rows nor filter inputs changed.
+#[derive(Default)]
+pub(super) struct FilterCache {
+    pat_text: String,
+    pub(super) pat: Pattern,
+    scratch: RegexScratch,
+    key: Option<FilterCacheKey>,
+    pub(super) matched: Vec<usize>,
+    #[cfg(test)]
+    pub(super) pat_compiles: u64,
+    #[cfg(test)]
+    pub(super) filter_rebuilds: u64,
+}
+
+impl FilterCache {
+    pub(super) fn invalidate_rows(&mut self) {
+        self.key = None;
+    }
+}
+
 impl PanelState {
     /// A key for the boxes; true when handled. Sort keys the host does not
     /// offer do nothing (they are not shown either).
@@ -232,7 +265,8 @@ impl PanelState {
 
     /// Why the list is empty.
     pub(super) fn nothing_shown(&self) -> super::super::SBuf<64> {
-        if Pattern::new(&self.filter).is_bad() {
+        let bad = if self.filter_cache.pat_text == self.filter { self.filter_cache.pat.is_bad() } else { Pattern::new(&self.filter).is_bad() };
+        if bad {
             return sf!(64, "not a regular expression: {}", cut(&self.filter, 36));
         }
         match self.partial_total_procs() {
@@ -326,15 +360,79 @@ impl PanelState {
     /// Whether `r` is shown: the scope, `H` and the filter `pat`, which at
     /// privacy 1 and above sees only what the screen shows (else typing
     /// would tell what a hidden command line holds).
-    pub(super) fn shows(&self, r: &procs::Row, pat: &Pattern, cx: &btop::Ctx) -> bool {
-        if self.scope_mine && r.user != self.me || self.hide_kernel && is_kernel_thread(r) {
+    fn shows_with(r: &procs::Row, pat: &Pattern, sc: &mut RegexScratch, scope_mine: bool, me: &str, hide_kernel: bool, cx: &btop::Ctx) -> bool {
+        if scope_mine && r.user != me || hide_kernel && is_kernel_thread(r) {
             return false;
         }
-        pat.is_empty()
-            || pat.is_match(&cx.program(&r.name, &r.args))
-            || cx.privacy == 0 && (pat.is_match(&r.args) || pat.is_match(&r.user))
-            || !r.cgroup.is_empty() && pat.is_match(&cx.cgroup(&r.cgroup))
-            || pat.is_match(&sf!(16, "{}", r.pid))
+        if pat.is_empty() {
+            return true;
+        }
+        if pat.is_bad() {
+            return false;
+        }
+        pat.is_match_with(&cx.program(&r.name, &r.args), sc)
+            || cx.privacy == 0 && (pat.is_match_with(&r.args, sc) || pat.is_match_with(&r.user, sc))
+            || !r.cgroup.is_empty() && pat.is_match_with(&cx.cgroup(&r.cgroup), sc)
+            || pat.is_match_with(&sf!(16, "{}", r.pid), sc)
+    }
+
+    /// Ensure the cached compiled `Pattern` and filtered row index list are up
+    /// to date for the current rows, filter, scope, kernel-thread toggle, and
+    /// privacy context.
+    pub(super) fn ensure_filter_cache(&mut self, cx: &btop::Ctx) {
+        if self.filter_cache.pat_text != self.filter {
+            self.filter_cache.pat = Pattern::new(&self.filter);
+            self.filter_cache.pat_text.clear();
+            self.filter_cache.pat_text.push_str(&self.filter);
+            self.filter_cache.key = None;
+            #[cfg(test)]
+            {
+                self.filter_cache.pat_compiles += 1;
+            }
+        }
+        let me = if self.scope_mine { self.me.as_str() } else { "" };
+        let anon_ptr = std::ptr::from_ref(cx.anon) as usize;
+        if let Some(ref k) = self.filter_cache.key
+            && k.rows_gen == self.rows_gen
+            && k.rows_len == self.rows.len()
+            && k.scope_mine == self.scope_mine
+            && k.hide_kernel == self.hide_kernel
+            && k.privacy == cx.privacy
+            && k.anon_ptr == anon_ptr
+            && k.me == me
+        {
+            return;
+        }
+        self.filter_cache.matched.clear();
+        if !self.filter_cache.pat.is_bad() {
+            if self.filter_cache.pat.is_empty() && !self.scope_mine && !self.hide_kernel {
+                self.filter_cache.matched.extend(0..self.rows.len());
+            } else {
+                let pat = &self.filter_cache.pat;
+                let sc = &mut self.filter_cache.scratch;
+                let scope_mine = self.scope_mine;
+                let hide_kernel = self.hide_kernel;
+                let me_s = self.me.as_str();
+                for (i, r) in self.rows.iter().enumerate() {
+                    if Self::shows_with(r, pat, sc, scope_mine, me_s, hide_kernel, cx) {
+                        self.filter_cache.matched.push(i);
+                    }
+                }
+            }
+        }
+        self.filter_cache.key = Some(FilterCacheKey {
+            rows_gen: self.rows_gen,
+            rows_len: self.rows.len(),
+            scope_mine: self.scope_mine,
+            hide_kernel: self.hide_kernel,
+            privacy: cx.privacy,
+            anon_ptr,
+            me: me.to_string(),
+        });
+        #[cfg(test)]
+        {
+            self.filter_cache.filter_rebuilds += 1;
+        }
     }
 
     /// Roll up filtered processes by Linux cgroup/unit label when present,
@@ -342,17 +440,28 @@ impl PanelState {
     /// Linux processes. Aggregates CPU, memory, disk, net, watts, GPU %,
     /// VRAM, threads, time, and totals; sorts by `pv.key` (with `reverse`
     /// and `sticky`).
+    #[cfg(test)]
     pub(super) fn groups_of<'r>(rows: &'r [procs::Row], pv: &PanelState, cx: &btop::Ctx) -> Vec<GroupRollup<'r>> {
-        let pat = Pattern::new(&pv.filter);
+        let owned_pat;
+        let pat = if pv.filter_cache.pat_text == pv.filter {
+            &pv.filter_cache.pat
+        } else {
+            owned_pat = Pattern::new(&pv.filter);
+            &owned_pat
+        };
+        let mut sc = RegexScratch::default();
+        let matched: Vec<usize> = (0..rows.len()).filter(|&i| Self::shows_with(&rows[i], pat, &mut sc, pv.scope_mine, &pv.me, pv.hide_kernel, cx)).collect();
+        Self::groups_of_matched(rows, pv, &matched)
+    }
+
+    pub(super) fn groups_of_matched<'r>(rows: &'r [procs::Row], pv: &PanelState, matched: &[usize]) -> Vec<GroupRollup<'r>> {
         let mut by_key: HashMap<(bool, &str), usize, sys::FastBuildHasher> = HashMap::default();
         let mut groups: Vec<GroupRollup<'r>> = Vec::new();
         let mut e12_by_name: Vec<HashMap<&str, f64, sys::FastBuildHasher>> = Vec::new();
         let mut sleep_sets: Vec<Vec<&str>> = Vec::new();
 
-        for r in rows {
-            if !pv.shows(r, &pat, cx) {
-                continue;
-            }
+        for &i in matched {
+            let r = &rows[i];
             let (is_cgroup, key_str) = if !r.cgroup.is_empty() {
                 (true, r.cgroup.as_str())
             } else if !r.bundle.is_empty() {
@@ -372,7 +481,7 @@ impl PanelState {
                     agg: procs::Row {
                         name: key_str.to_string(),
                         cgroup: if is_cgroup { key_str.to_string() } else { String::new() },
-                        args: r.args.clone(),
+                        args: if is_cgroup { String::new() } else { r.args.clone() },
                         ..Default::default()
                     },
                     count: 0,
@@ -448,10 +557,22 @@ impl PanelState {
     /// borrows of the state) after the filter, the scope (`me()` looked up
     /// before), and the tree or the order. Rows are copied only to add a
     /// collapsed subtree's totals.
+    #[cfg(test)]
     pub(super) fn view_of<'r>(rows: &'r [procs::Row], pv: &PanelState, cx: &btop::Ctx) -> Vec<ViewRow<'r>> {
-        let pat = Pattern::new(&pv.filter);
-        // the rows shown, in order
-        let mut order: Vec<usize> = (0..rows.len()).filter(|&i| pv.shows(&rows[i], &pat, cx)).collect();
+        let owned_pat;
+        let pat = if pv.filter_cache.pat_text == pv.filter {
+            &pv.filter_cache.pat
+        } else {
+            owned_pat = Pattern::new(&pv.filter);
+            &owned_pat
+        };
+        let mut sc = RegexScratch::default();
+        let matched: Vec<usize> = (0..rows.len()).filter(|&i| Self::shows_with(&rows[i], pat, &mut sc, pv.scope_mine, &pv.me, pv.hide_kernel, cx)).collect();
+        Self::view_of_matched(rows, pv, &matched, pat.is_empty())
+    }
+
+    pub(super) fn view_of_matched<'r>(rows: &'r [procs::Row], pv: &PanelState, matched: &[usize], pat_empty: bool) -> Vec<ViewRow<'r>> {
+        let mut order: Vec<usize> = matched.to_vec();
         if pv.sticky && !pv.view_pids.is_empty() {
             let pos: HashMap<i32, usize, sys::FastBuildHasher> = pv.view_pids.iter().enumerate().map(|(i, &p)| (p, i)).collect();
             order.sort_by_key(|&i| pos.get(&rows[i].pid).copied().unwrap_or(usize::MAX));
@@ -461,7 +582,7 @@ impl PanelState {
         if pv.tree {
             // what a filter looks for is never inside a folded row
             let none = HashSet::new();
-            return Tree::view(rows, &order, if pat.is_empty() { &pv.collapsed } else { &none });
+            return Tree::view(rows, &order, if pat_empty { &pv.collapsed } else { &none });
         }
         order.into_iter().map(|i| ViewRow { row: Cow::Borrowed(&rows[i]), prefix: String::new(), collapsed_n: 0, has_children: false }).collect()
     }

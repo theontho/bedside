@@ -686,7 +686,7 @@ impl<'c> State<'c> {
                 proto::resp::PROCS => self.pv.on_procs(&p),
                 proto::resp::SENSORS => self.pv.on_sensors(&p),
                 proto::resp::CHANGES => self.on_changes(&p),
-                proto::resp::MARKS => self.marks = proto::marks::parse(&p).map(|m| m.marks).unwrap_or_default(),
+                proto::resp::MARKS => self.set_marks(proto::marks::parse(&p).map(|m| m.marks).unwrap_or_default()),
                 proto::resp::TOP_PROCS => self.top_hist = proto::top_procs::parse(&p).map(|h| h.snapshots).unwrap_or_default(),
                 _ => {}
             }

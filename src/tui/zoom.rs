@@ -180,15 +180,82 @@ impl<'c> State<'c> {
         self.mode != Mode::Live && self.z.n > 0
     }
 
-    /// The mark to show in column `col` of a zoomed graph `w` wide: a note
-    /// before the daemon's own, else the last one that starts there.
-    pub(super) fn mark_at(&self, col: usize, w: usize) -> Option<&proto::marks::Mark> {
-        let span = self.z.end.saturating_sub(self.z.start);
-        if !self.zoomed() || span <= 0 {
+    /// Store marks received from the daemon, stably sorted by timestamp so
+    /// [`Self::mark_at`] can narrow to a single column in O(log M + k).
+    pub(super) fn set_marks(&mut self, mut marks: Vec<proto::marks::Mark>) {
+        if !marks.is_sorted_by_key(|m| m.t) {
+            marks.sort_by_key(|m| m.t);
+        }
+        self.marks = marks;
+    }
+
+    /// Map a mark timestamp `t` to its column in `[0, w)` for `[start, start + span)`.
+    #[inline]
+    fn mark_col(t: i64, start: i64, span: i64, w: usize) -> Option<usize> {
+        let d = t.checked_sub(start)?;
+        if d < 0 || d >= span {
             return None;
         }
-        let col_of = |t: i64| t.checked_sub(self.z.start).filter(|d| (0..span).contains(d)).map(|d| (d as i128 * w as i128 / span as i128) as usize);
-        self.marks.iter().filter(|m| col_of(m.t) == Some(col)).max_by_key(|m| (m.kind == proto::marks::MarkKind::Note, m.t))
+        let col = match (d as u64).checked_mul(w as u64) {
+            Some(prod) => (prod / span as u64) as usize,
+            None => (d as u128 * w as u128 / span as u128) as usize,
+        };
+        Some(col)
+    }
+
+    /// Winning mark index (`1`-based via `NonZeroUsize`) for every column in
+    /// `0..w` of the zoomed window in a single O(M) pass, with the same
+    /// priority as [`Self::mark_at`]: notes beat daemon marks, and later
+    /// marks win ties.
+    pub(super) fn mark_columns(&self, w: usize) -> Vec<Option<std::num::NonZeroUsize>> {
+        let span = self.z.end.saturating_sub(self.z.start);
+        if !self.zoomed() || span <= 0 || w == 0 || self.marks.is_empty() {
+            return Vec::new();
+        }
+        let mut winners: Vec<Option<std::num::NonZeroUsize>> = vec![None; w];
+        let start = self.z.start;
+        for (i, m) in self.marks.iter().enumerate() {
+            let Some(col) = Self::mark_col(m.t, start, span, w) else { continue };
+            let key = (m.kind == proto::marks::MarkKind::Note, m.t);
+            let replace = match winners[col] {
+                None => true,
+                Some(prev_nz) => {
+                    let prev = &self.marks[prev_nz.get() - 1];
+                    key >= (prev.kind == proto::marks::MarkKind::Note, prev.t)
+                }
+            };
+            if replace {
+                winners[col] = std::num::NonZeroUsize::new(i + 1);
+            }
+        }
+        winners
+    }
+
+    /// The mark to show in column `col` of a zoomed graph `w` wide: a note
+    /// before the daemon's own, else the last one that starts there.
+    #[cfg(test)]
+    pub(super) fn mark_at(&self, col: usize, w: usize) -> Option<&proto::marks::Mark> {
+        let span = self.z.end.saturating_sub(self.z.start);
+        if !self.zoomed() || span <= 0 || w == 0 || col >= w || self.marks.is_empty() {
+            return None;
+        }
+        let span_u = span as u128;
+        let w_u = w as u128;
+        let d_lo = ((col as u128) * span_u).div_ceil(w_u);
+        if d_lo >= span_u {
+            return None;
+        }
+        let d_hi = (((col as u128) + 1) * span_u).div_ceil(w_u).min(span_u);
+        if d_lo >= d_hi {
+            return None;
+        }
+        let t_lo = self.z.start.checked_add(d_lo as i64)?;
+        let lo = self.marks.partition_point(|m| m.t < t_lo);
+        let hi = match self.z.start.checked_add(d_hi as i64) {
+            Some(t_hi) => lo + self.marks[lo..].partition_point(|m| m.t < t_hi),
+            None => self.marks.len(),
+        };
+        self.marks[lo..hi].iter().max_by_key(|m| (m.kind == proto::marks::MarkKind::Note, m.t))
     }
 
     /// The daemon's answer to the changes request: the first time its
@@ -437,4 +504,81 @@ fn the_go_to_prompt_reads_dates_times_and_ages() {
     for bad in ["", "x", "2026-13-01", "25:00", "12", "-3h", "12:00 pm", "2026-12-01 8", "99999999999999999999d"] {
         assert_eq!(parse_goto(bad, &z, now), None, "{bad}");
     }
+}
+
+#[test]
+fn mark_columns_and_mark_at_match_naive_across_4096_marks_and_edges() {
+    use crate::proto::marks::{Mark, MarkKind};
+
+    fn naive_mark_at<'a>(st: &'a State, col: usize, w: usize) -> Option<&'a proto::marks::Mark> {
+        let span = st.z.end.saturating_sub(st.z.start);
+        if !st.zoomed() || span <= 0 || w == 0 {
+            return None;
+        }
+        let col_of = |t: i64| t.checked_sub(st.z.start).filter(|d| (0..span).contains(d)).map(|d| (d as i128 * w as i128 / span as i128) as usize);
+        st.marks.iter().filter(|m| col_of(m.t) == Some(col)).max_by_key(|m| (m.kind == proto::marks::MarkKind::Note, m.t))
+    }
+
+    let cfg = crate::config::Config::default();
+    let mut st = State::new(&cfg);
+    st.mode = Mode::W1;
+    st.z.n = 100;
+    st.z.start = 1_700_000_000;
+    let span = 7 * 86400i64;
+    st.z.end = st.z.start + span;
+
+    // 4,096 marks including ties on identical timestamps, Notes vs Start/Stop,
+    // out-of-window boundaries (before start, at start, at end-1, at end), given unsorted.
+    let mut marks = Vec::with_capacity(4096);
+    marks.push(Mark::new(st.z.start - 10, MarkKind::Note).with_text("before"));
+    marks.push(Mark::new(st.z.end, MarkKind::Note).with_text("at_end"));
+    marks.push(Mark::new(st.z.start, MarkKind::Start).with_text("at_start_daemon"));
+    marks.push(Mark::new(st.z.start, MarkKind::Note).with_text("at_start_note_1"));
+    marks.push(Mark::new(st.z.start, MarkKind::Note).with_text("at_start_note_2"));
+    marks.push(Mark::new(st.z.end - 1, MarkKind::Start).with_text("last_sec"));
+    for i in 0..4090usize {
+        let idx = (i * 1009) % 4090; // scrambled arrival order
+        let t = st.z.start + (idx as i64 * span / 4090);
+        let kind = if idx % 17 == 0 { MarkKind::Note } else { MarkKind::Start };
+        marks.push(Mark::new(t, kind).with_text(&format!("m{idx}")));
+    }
+    st.set_marks(marks);
+    assert!(st.marks.is_sorted_by_key(|m| m.t));
+
+    for w in [1usize, 17, 80, 238, 400] {
+        let cols = st.mark_columns(w);
+        assert_eq!(cols.len(), w);
+        for (col, slot) in cols.iter().enumerate() {
+            let want = naive_mark_at(&st, col, w).map(|m| (&m.kind, m.t, m.text.as_str()));
+            let got_col = slot.map(|nz| &st.marks[nz.get() - 1]).map(|m| (&m.kind, m.t, m.text.as_str()));
+            let got_at = st.mark_at(col, w).map(|m| (&m.kind, m.t, m.text.as_str()));
+            assert_eq!(got_col, want, "mark_columns mismatch at w={w} col={col}");
+            assert_eq!(got_at, want, "mark_at mismatch at w={w} col={col}");
+        }
+        assert!(st.mark_at(w, w).is_none(), "out-of-bounds col must be None");
+    }
+    // Tie at z.start (at w=400, col 0 covers < 1512s so m17 falls in col 1):
+    // m0 (idx=0, Note at z.start pushed after at_start_note_2) wins the exact-timestamp tie.
+    assert_eq!(st.mark_at(0, 400).map(|m| m.text.as_str()), Some("m0"));
+
+    // Narrow span where w > span (many empty column buckets).
+    st.z.end = st.z.start + 10;
+    st.set_marks(vec![Mark::new(st.z.start + 2, MarkKind::Start).with_text("s2"), Mark::new(st.z.start + 7, MarkKind::Note).with_text("n7")]);
+    let cols = st.mark_columns(50);
+    for (col, slot) in cols.iter().enumerate() {
+        let want = naive_mark_at(&st, col, 50).map(|m| m.text.as_str());
+        assert_eq!(slot.map(|nz| st.marks[nz.get() - 1].text.as_str()), want, "w>span col={col}");
+        assert_eq!(st.mark_at(col, 50).map(|m| m.text.as_str()), want, "w>span mark_at col={col}");
+    }
+
+    // Zero span, zero width, empty marks, and Live mode all return empty/None.
+    assert!(st.mark_columns(0).is_empty());
+    assert!(st.mark_at(0, 0).is_none());
+    st.z.end = st.z.start;
+    assert!(st.mark_columns(80).is_empty());
+    assert!(st.mark_at(0, 80).is_none());
+    st.z.end = st.z.start + 100;
+    st.mode = Mode::Live;
+    assert!(st.mark_columns(80).is_empty());
+    assert!(st.mark_at(0, 80).is_none());
 }
