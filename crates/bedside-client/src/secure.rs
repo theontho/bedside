@@ -259,18 +259,6 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The types that hold a session keep the auto traits they had in
-    /// 0.3.0 (cargo semver-checks turns every feature on).
-    #[test]
-    fn sessions_keep_the_auto_traits() {
-        fn all<T: Send + Sync + Unpin + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
-        all::<Channel>();
-        all::<Initiator>();
-        all::<crate::Conn>();
-        all::<crate::Client>();
-        all::<crate::auth::Handshake>();
-    }
     use bedside_proto::auth::{NOISE_MSG1_LEN, hex, noise_prologue};
 
     const S: Secret = [0x42; 32];

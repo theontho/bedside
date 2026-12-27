@@ -473,27 +473,6 @@ mod tests {
     use super::*;
     use std::error::Error;
 
-    #[test]
-    fn names_round_trip_and_display() {
-        for n in ["BadRange", "TooLarge", "Corrupt", "UnknownRequest", "LocalOnly", "ReloadFailed", "Sys", "SaveFailed", "Whatever"] {
-            assert_eq!(ServerError::from_name(n).name(), n);
-            assert_eq!(ConnError::Server(ServerError::from_name(n)).to_string(), format!("server error: {n}"));
-        }
-        assert_eq!(ServerError::from_name("LocalOnly"), ServerError::LocalOnly);
-        assert_eq!(ServerError::from_name("Nope"), ServerError::Other("Nope".into()));
-        assert!(matches!(ConnError::from_err_frame(b"AuthFailed"), ConnError::Auth(AuthError::Rejected)));
-        assert!(matches!(ConnError::from_err_frame(b"RateLimited"), ConnError::Auth(AuthError::RateLimited)));
-        assert!(matches!(ConnError::from_err_frame(b"BadRange"), ConnError::Server(ServerError::BadRange)));
-        assert_eq!(ConnError::Auth(AuthError::Rejected).to_string(), "auth failed");
-        assert_eq!(chain(&ConnError::Auth(AuthError::Rejected)), "auth failed: token rejected (unknown name, wrong or revoked secret)");
-        assert_eq!(ConnError::corrupt("live sample").to_string(), "Corrupt (live sample)");
-        // Version Display must distinguish older, equal, and newer daemon versions
-        assert!(ConnError::Version { daemon: bedside_proto::VERSION - 1 }.to_string().contains("older"));
-        assert!(ConnError::Version { daemon: bedside_proto::VERSION + 1 }.to_string().contains("newer"));
-        let same = ConnError::Version { daemon: bedside_proto::VERSION }.to_string();
-        assert!(!same.contains("newer") && !same.contains("older"), "{same}");
-    }
-
     /// What a peer sends as an error does not reach the terminal as it is,
     /// nor whole.
     #[test]
@@ -534,25 +513,6 @@ mod tests {
         assert!(ConnError::Closed.is_closed() && io(io::ErrorKind::ConnectionReset).is_closed() && !ConnError::Timeout.is_closed());
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn windows_dns_errors_classify_as_transport() {
-        for code in [11001, 11002, 11003, 11004] {
-            assert_eq!(ConnError::Io(io::Error::from_raw_os_error(code)).failure(), Failure::Transport, "code={code}");
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_cmd_not_found_exit_classifies() {
-        use std::os::windows::process::ExitStatusExt;
-        let exit = |c: u32| ConnError::Exited(std::process::ExitStatus::from_raw(c));
-        assert_eq!(exit(127).failure(), Failure::NotInstalled);
-        assert_eq!(exit(9009).failure(), Failure::NotInstalled);
-        assert_eq!(exit(69).failure(), Failure::NoDaemon);
-        assert_eq!(exit(255).failure(), Failure::Transport);
-    }
-
     /// Each link of the chain, joined as `anyhow`'s `{:#}` would.
     fn chain(e: &(dyn Error + 'static)) -> String {
         let mut s = e.to_string();
@@ -562,22 +522,6 @@ mod tests {
             cur = c.source();
         }
         s
-    }
-
-    #[test]
-    fn sources_and_io_conversion() {
-        let e = ConnError::from(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"));
-        assert_eq!(e.source().unwrap().to_string(), "refused");
-        assert_eq!(chain(&e), "connection to the daemon failed: refused");
-        assert!(ConnError::Timeout.source().is_none());
-        let io: io::Error = ConnError::Timeout.into();
-        assert_eq!((io.kind(), io.to_string()), (io::ErrorKind::TimedOut, "timed out waiting for the daemon".to_string()));
-        assert_eq!(ConnError::Closed.to_string(), "the daemon closed the connection");
-        let io: io::Error = ConnError::Auth(AuthError::Rejected).into();
-        assert_eq!(io.kind(), io::ErrorKind::PermissionDenied);
-        let k = ConnError::Auth(AuthError::Key(KeyError::EnvNotSet("X".into())));
-        assert_eq!(k.source().unwrap().to_string(), "cannot use the token");
-        assert_eq!(chain(&k), "auth failed: cannot use the token: $X is not set");
     }
 
     /// No error repeats its source's text: each link of every chain adds

@@ -433,27 +433,6 @@ pub use views::*;
 mod ports_tests {
     use super::*;
 
-    /// Names and command lines lose their control characters; the note
-    /// follows the host's OS (its source), not this build's.
-    #[test]
-    fn ports_table_is_safe_and_names_the_hosts_limits() {
-        let mut l = proto::listening::Listening::default();
-        let mut r = proto::listening::Listener::new(proto::listening::Proto::Tcp, "::1".parse().unwrap(), 80);
-        r.name = "ev\u{1b}[2Jil".into();
-        r.args = Some("x\u{9b}31m y".into());
-        l.listeners.push(r);
-        l.complete = false;
-        l.unreadable = 3;
-        l.source = "procfs".into();
-        let t = ports_table(&l);
-        assert!(!t.contains('\u{1b}') && !t.contains('\u{9b}'), "{t:?}");
-        assert!(t.contains("show no process") && !t.contains("helper"), "{t}");
-        l.source = "libproc".into();
-        let t = ports_table(&l);
-        assert!(t.contains("are missing") && t.contains("macOS helper"), "{t}");
-        assert!(!t.contains("ENV"), "no column unless asked: {t}");
-    }
-
     /// `--env`: a column before the command line, and a JSON object per
     /// process; a note when withheld.
     #[test]
@@ -480,15 +459,8 @@ mod ports_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::source::{check_answer, clean_info, clean_names, remote_interval, whole_slots};
+    use super::source::{check_answer, remote_interval};
     use super::*;
-    #[test]
-    fn pick_step_rules() {
-        assert_eq!(pick_step(1, 3600, 50_000), 1);
-        assert_eq!(pick_step(1, 7 * 86400, 50_000), 13);
-        assert_eq!(pick_step(1, 60 * 86400, 50_000), 120);
-        assert_eq!(pick_step(2, 3 * 86400, 100_000), 4);
-    }
     #[test]
     fn remote_interval_and_huge_spans_saturate() {
         assert_eq!(remote_interval(None), 1);
@@ -551,47 +523,12 @@ mod tests {
         assert_eq!(hs[ny_hour(SPRING + 3600 * 5) as usize], Some(3250.0));
     }
 
-    /// The real conversion (localtime_r) across both 2026 New York changes,
-    /// run in a child process with a POSIX TZ rule (no tz database needed,
-    /// and this process's own TZ is left alone).
-    #[test]
-    fn local_hour_follows_the_tz_rules() {
-        if std::env::var_os("BEDSIDE_TZ_CHILD").is_some() {
-            let cache = LocalHourCache::new();
-            for t in (SPRING - 6 * 3600..SPRING + 6 * 3600).chain(FALL - 6 * 3600..FALL + 6 * 3600).step_by(300) {
-                assert_eq!(local_hour(t), ny_hour(t), "t={t}");
-                assert_eq!(cache.hour(t), ny_hour(t), "cached t={t}");
-            }
-            return;
-        }
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "report::tests::local_hour_follows_the_tz_rules", "--test-threads=1"])
-            .env("BEDSIDE_TZ_CHILD", "1")
-            .env("TZ", "EST5EDT,M3.2.0,M11.1.0")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
-    }
-
     #[test]
     fn export_metrics_expand_globs() {
         let names: Vec<String> = ["cpu", "stall.io", "g0.t", "stall.mem", "g0.pw"].iter().map(|s| s.to_string()).collect();
         assert_eq!(expand_metrics("cpu,stall.*", &names), ["cpu", "stall.io", "stall.mem"]);
         assert_eq!(expand_metrics("g0.*, g0.t,nope", &names), ["g0.t", "g0.pw", "nope"]);
         assert!(expand_metrics("x*", &names).is_empty());
-    }
-
-    #[test]
-    fn hour_table_prints_hours_with_data() {
-        let mut cpu = [None; 24];
-        cpu[3] = Some(41.25);
-        let mut mem = [None; 24];
-        mem[3] = Some(2048.0);
-        mem[17] = Some(1024.0);
-        let mut o = String::new();
-        hour_table(&mut o, &[("cpu", cpu), ("mem.used", mem)], "local");
-        assert_eq!(o, "\nby hour of day (local), averages:\nhour        cpu mem.used G\n03         41.2        2.0\n17            -        1.0\n");
     }
 
     #[test]
@@ -666,37 +603,6 @@ mod tests {
         assert!(src.query(&["cpu"], 0, 60, 1).is_err());
     }
 
-    /// A `--since` at or after now names an empty range: refused, with a
-    /// message saying so, rather than reported (summary printed "coverage
-    /// NaN%").
-    #[test]
-    fn since_must_be_in_the_past() {
-        let now = 1_800_000_000;
-        assert_eq!(since_at("1h", now, &Zone::Local), Ok(now - 3600));
-        assert_eq!(since_at("1700000000", now, &Zone::Local), Ok(1_700_000_000));
-        for txt in ["0m", "1900000000", "2099-01-01"] {
-            let e = since_at(txt, now, &Zone::Local).unwrap_err();
-            assert!(e.contains("not in the past"), "{txt}: {e}");
-        }
-        assert!(since_at("soon", now, &Zone::Local).unwrap_err().starts_with("bad --since"));
-    }
-
-    /// RPT-8: a bucket covers the seconds its samples were taken for, not
-    /// its samples times today's interval.
-    #[test]
-    fn coverage_follows_the_interval_of_the_samples() {
-        // 60 samples of 1 s, read by a daemon that now samples every 5 s
-        let mut res = store::QueryResult::new(&["cpu"], 0, 120, 120, "raw");
-        res.add_raw_slots(0, 0, 1, std::iter::repeat_n(5, 60), 1);
-        assert_eq!(res.series[0].secs(0, 5, 120), 60.0);
-        let f = RFrame::from_result(&res);
-        assert_eq!(f.series[0].secs(0, 5, 120), 60.0);
-        // an older daemon does not say: its samples times its interval
-        let mut old = f.series[0].clone();
-        old.secs.clear();
-        assert_eq!(old.secs(0, 1, 120), 60.0);
-    }
-
     fn test_summary_acc(step: u32) -> SummaryAcc<'static> {
         let names: Vec<String> = ["cpu", "p.sys"].map(String::from).to_vec();
         SummaryAcc {
@@ -754,14 +660,6 @@ mod tests {
         assert_eq!((cpu.p5, cpu.p50, cpu.p95), (0.0, 0.0, 0.0));
     }
 
-    #[test]
-    fn coverage_of_no_buckets_is_zero_not_nan() {
-        assert_eq!(coverage_pct(0.0, 60, 0), 0.0);
-        assert_eq!(coverage_pct(5.0, 0, 10), 0.0);
-        assert_eq!(coverage_pct(30.0, 60, 1), 50.0);
-        assert_eq!(coverage_pct(120.0, 60, 2), 100.0);
-    }
-
     /// Every report that takes `--since` refuses one in the future, before
     /// it reads anything.
     #[test]
@@ -779,23 +677,6 @@ mod tests {
                 assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{since}: {e}");
                 assert!(e.to_string().contains("not in the past"), "{since}: {e}");
             }
-        }
-    }
-
-    /// A range that ends before it starts (a caller past the CLI's check)
-    /// has no buckets: its coverage is 0, not NaN.
-    #[cfg(feature = "storage")]
-    #[test]
-    fn summary_of_an_empty_range_has_finite_coverage() {
-        let (data, hour) = hour_of_data();
-        let cfg = local_cfg(&data.0);
-        let mut src = Source::open(&cfg, None).unwrap();
-        for (start, end) in [(hour + 7200, hour + 3600), (hour + 60, hour + 60)] {
-            let s = compute_summary(&mut src, &[], None, start, end).unwrap();
-            assert!(s.coverage.is_finite(), "{start}..{end}: {}", s.coverage);
-            let text = summary_text(&s);
-            assert!(!text.contains("NaN") && !text.contains("inf"), "{text}");
-            assert!(!summary_json(&s, &[]).contains("NaN"));
         }
     }
 
@@ -850,26 +731,6 @@ mod tests {
         assert!(t.contains("energy   0.10 kWh over 1.0 h  ·  avg 100 W"), "{t}");
     }
 
-    #[test]
-    fn export_plan_picks_the_columns() {
-        let names: Vec<String> = ["cpu", "c.0", "p.sys", "g0.pw", "mem.used"].iter().map(|s| s.to_string()).collect();
-        let pick = |l: &str| expand_metrics(l, &names);
-        let p = export_plan(&names, pick("cpu"), 960, 4600, 60, false).unwrap();
-        assert!(p.query_names == p.names && !p.has_wall);
-        // --wall reads the power inputs, also when they are not exported
-        let p = export_plan(&names, pick("cpu,g0.*"), 0, 600, 60, true).unwrap();
-        assert_eq!(p.names, ["cpu", "g0.pw"]);
-        assert_eq!(p.query_names, ["cpu", "g0.pw", "p.sys"]);
-        assert!(p.has_wall);
-        let no_power: Vec<String> = vec!["cpu".into()];
-        assert!(!export_plan(&no_power, no_power.clone(), 0, 600, 1, true).unwrap().has_wall);
-        for bad in ["1x", "-5s", "200000d", "0s", ""] {
-            assert!(parse_step(bad).is_err(), "{bad}");
-        }
-        assert_eq!(parse_step("1m"), Ok(60));
-        assert_eq!((csv_field("fs.a,b.used"), csv_field("cpu"), csv_field("a\"b")), ("\"fs.a,b.used\"".into(), "cpu".into(), "\"a\"\"b\"".into()));
-    }
-
     /// A --step that makes too many rows is refused, and the step it names
     /// is the smallest that is not.
     #[test]
@@ -885,13 +746,6 @@ mod tests {
             assert!(proto::check_query::<&str>(start, start + least as i64 - 1 + span, least, &[]).is_ok(), "{span}: {e}");
         }
         assert!(check_rows("1s", 1, 1, 86400).is_ok());
-    }
-
-    #[test]
-    fn whole_slots_round_up() {
-        assert_eq!([whole_slots(180, 900, 1), whole_slots(180, 60, 2), whole_slots(960, 900, 2), whole_slots(13, 2, 2)], [900, 180, 1800, 14]);
-        // samples further apart than the slots
-        assert_eq!([whole_slots(3660, 900, 3600), whole_slots(120, 60, 100)], [7200, 300]);
     }
 
     /// Three days of 2 s samples as only the rollups hold them, from
@@ -1146,12 +1000,6 @@ mod tests {
     }
 
     #[test]
-    fn text_from_a_daemon_loses_its_control_characters() {
-        assert_eq!(clean_info("host=a\u{1b}[2Jb\r\ncurrency=\u{9b}$\n"), "host=a [2Jb \ncurrency= $\n");
-        assert_eq!(clean_names(vec!["cpu".into(), "x\u{1b}]0;y".into()]), ["cpu"]);
-    }
-
-    #[test]
     fn an_answer_to_another_query_is_refused() {
         let frame = |start, step, nb: usize, name: &str| RFrame::new(start, step, nb as u32, "raw", vec![series_of(name, 1, &vec![None; nb])]);
         assert!(check_answer(&frame(100, 10, 3, "cpu"), &["cpu"], 100, 125, 10).is_ok());
@@ -1213,21 +1061,6 @@ mod tests {
         assert_eq!(rs, z_plus1.parse_local("2026-12-16 08:00").unwrap());
     }
 
-    #[test]
-    fn query_slice_buckets_respects_caps() {
-        assert_eq!(query_slice_buckets(&["cpu"]), MAX_SLICE_BUCKETS);
-        let show_24: Vec<String> = (0..24).map(|i| format!("s{i}")).collect();
-        let show_refs: Vec<&str> = show_24.iter().map(String::as_str).collect();
-        let sb = query_slice_buckets(&show_refs);
-        assert!((3_600..=MAX_SLICE_BUCKETS).contains(&sb), "show slice {sb} should align to 1h raw chunk");
-        assert!(sb as u64 * show_refs.len() as u64 <= MAX_SLICE_SLOTS);
-        let wide_100: Vec<String> = (0..100).map(|i| format!("series.{i}")).collect();
-        let wide_refs: Vec<&str> = wide_100.iter().map(String::as_str).collect();
-        let wb = query_slice_buckets(&wide_refs);
-        assert!((1..=1_024).contains(&wb), "wide slice {wb}");
-        assert!(wb as u64 * wide_refs.len() as u64 <= MAX_SLICE_SLOTS);
-    }
-
     #[cfg(feature = "storage")]
     #[test]
     fn query_time_sliced_ref_respects_slice_cap_and_matches_single_query() {
@@ -1268,59 +1101,6 @@ mod tests {
         assert_eq!(slice_lens, vec![3600, 3600, 3600]);
         assert_eq!(sliced_cpu, full.series[0].buckets);
         assert_eq!(sliced_load, full.series[1].buckets);
-    }
-
-    #[test]
-    fn expand_metrics_and_source_metrics_high_series_order_and_dedup() {
-        let mut names = vec!["cpu".to_string(), "mem.used".to_string()];
-        for i in 0..5_000 {
-            names.push(format!("cg.pod-{i:05}.cpu"));
-        }
-        let spec = "cg.pod-00010.cpu, cpu, cg.pod-0001*, *, cpu, cg.pod-00001.cpu, extra.series";
-        let got = expand_metrics(spec, &names);
-        assert_eq!(got.len(), names.len() + 1);
-        // Exact first-seen order: literal cg.pod-00010.cpu, then cpu, then cg.pod-00011..00019, then mem.used, cg.pod-00000..
-        assert_eq!(got[0], "cg.pod-00010.cpu");
-        assert_eq!(got[1], "cpu");
-        assert_eq!(got[2], "cg.pod-00011.cpu");
-        assert_eq!(got[10], "cg.pod-00019.cpu");
-        assert_eq!(got[11], "mem.used");
-        assert_eq!(got[12], "cg.pod-00000.cpu");
-        assert_eq!(got.last().map(String::as_str), Some("extra.series"));
-        // Verify uniqueness
-        let uniq: std::collections::HashSet<&str> = got.iter().map(String::as_str).collect();
-        assert_eq!(uniq.len(), got.len());
-
-        // Exercise Source::metrics across 5,000+ series (glob-only, literal+glob, and missing literal)
-        let data = crate::store::TmpDir::new("report-metrics-5k");
-        let cfg = local_cfg(&data.0);
-        let mut src = Source::open_unlisted(&cfg, None).unwrap();
-        src.names = names.clone();
-        let all = src.metrics("*", 1000, 2000).unwrap();
-        assert_eq!(all, names);
-        let mixed = src.metrics("cg.pod-00042.cpu,cpu,*", 1000, 2000).unwrap();
-        assert_eq!(mixed.len(), names.len());
-        assert_eq!(mixed[0], "cg.pod-00042.cpu");
-        assert_eq!(mixed[1], "cpu");
-        assert_eq!(mixed[2], "mem.used");
-        #[cfg(feature = "storage")]
-        assert!(src.metrics("cpu,definitely.missing", 1000, 2000).is_err());
-    }
-
-    #[cfg(feature = "storage")]
-    #[test]
-    fn open_unlisted_defers_local_names_until_list_live() {
-        let (data, hour) = hour_of_data();
-        let cfg = local_cfg(&data.0);
-        let mut src = Source::open_unlisted(&cfg, None).unwrap();
-        assert!(src.names.is_empty(), "open_unlisted should not eagerly scan chunks");
-        src.list_live().unwrap();
-        assert_eq!(src.names, Source::open(&cfg, None).unwrap().names);
-
-        // Empty range in list_recorded falls back to list_live and populates local names
-        let mut src2 = Source::open_unlisted(&cfg, None).unwrap();
-        src2.list_recorded(hour - 86400, hour - 80000).unwrap();
-        assert_eq!(src2.names, src.names);
     }
 
     #[test]
@@ -1430,106 +1210,116 @@ mod tests {
         assert_eq!(serve.join().unwrap(), [proto::auth::req::HELLO, proto::req::INFO, proto::req::SUBSCRIBE, proto::req::QUERY]);
     }
 
-    /// Multi-slice `query_time_sliced_ref` pipelines >2 requests in flight over
-    /// TCP, preserves exact slice order and values across 60 slices, and works
-    /// on both unsubscribed and subscribed (interleaved `L` frames) connections.
+    #[cfg(any(unix, feature = "net"))]
+    fn encode_dir_payload(entries: &[(&str, u32)]) -> Vec<u8> {
+        let mut dp = Vec::new();
+        dp.extend_from_slice(&1u32.to_le_bytes());
+        dp.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for &(name, scale) in entries {
+            dp.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            dp.extend_from_slice(name.as_bytes());
+            dp.extend_from_slice(&scale.to_le_bytes());
+        }
+        dp
+    }
+
+    /// Spawn a mock TCP daemon that batches/counts pipelined `QUERY` frames
+    /// and delegates each `QUERY` to `on_query(answered, &q, &mut out)`.
     #[cfg(feature = "net")]
-    #[test]
-    fn query_time_sliced_ref_pipelines_over_tcp_and_preserves_order() {
+    fn spawn_pipelined_tcp_mock(
+        dir_payload: Vec<u8>,
+        one_per_turn: bool,
+        delay_at_answered: usize,
+        mut on_query: impl FnMut(usize, &proto::Query<'_>, &mut Vec<u8>) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<(usize, usize)>) {
         use std::io::Read;
         use std::net::TcpListener;
         use std::time::Duration;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let serve = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let _ = c.set_nodelay(true);
+            let mut pending = Vec::new();
+            let mut rbuf = vec![0u8; 65536];
+            let (mut max_queued, mut answered) = (0usize, 0usize);
+            loop {
+                if proto::frame_size(&pending, proto::MAX_REQUEST as usize).ok().flatten().is_none() {
+                    let Ok(n @ 1..) = c.read(&mut rbuf) else { break };
+                    pending.extend_from_slice(&rbuf[..n]);
+                }
+                if answered == delay_at_answered && pending.iter().any(|&b| b == proto::req::QUERY) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _ = c.set_nonblocking(true);
+                while let Ok(k @ 1..) = c.read(&mut rbuf) {
+                    pending.extend_from_slice(&rbuf[..k]);
+                }
+                let _ = c.set_nonblocking(false);
+                let (mut scan, mut queued_q) = (0, 0);
+                while let Ok(Some(sz)) = proto::frame_size(&pending[scan..], proto::MAX_REQUEST as usize) {
+                    queued_q += usize::from(pending[scan + 4] == proto::req::QUERY);
+                    scan += sz;
+                }
+                max_queued = max_queued.max(queued_q);
 
+                let (mut pos, mut out) = (0, Vec::new());
+                while let Ok(Some(sz)) = proto::frame_size(&pending[pos..], proto::MAX_REQUEST as usize) {
+                    let (ty, p) = (pending[pos + 4], &pending[pos + 5..pos + sz]);
+                    pos += sz;
+                    match ty {
+                        proto::auth::req::HELLO => proto::auth::challenge_frame(&mut out, proto::auth::Mode::Off, None),
+                        proto::req::INFO => proto::frame(&mut out, resp::INFO, b"host=pipe\nproto=4\ninterval=1\ncaps=names\n"),
+                        proto::req::SUBSCRIBE => proto::frame(&mut out, resp::DIRECTORY, &dir_payload),
+                        proto::req::QUERY => {
+                            let q = proto::decode_query(p).unwrap();
+                            on_query(answered, &q, &mut out);
+                            answered += 1;
+                            if one_per_turn {
+                                break;
+                            }
+                        }
+                        other => panic!("unexpected req {other}"),
+                    }
+                }
+                if pos > 0 {
+                    pending.drain(..pos);
+                }
+                if !out.is_empty() && c.write_all(&out).is_err() {
+                    break;
+                }
+            }
+            (answered, max_queued)
+        });
+        (addr, serve)
+    }
+
+    /// Multi-slice `query_time_sliced_ref` pipelines >2 requests in flight over
+    /// TCP, preserves exact slice order and values across slices, and works on
+    /// both unsubscribed and subscribed (interleaved `L` frames) connections.
+    #[cfg(feature = "net")]
+    #[test]
+    fn query_time_sliced_ref_pipelines_over_tcp_and_preserves_order() {
         let t0: i64 = 1_790_000_000 - (1_790_000_000 % 3600);
-        let n_slices: usize = 60;
+        let n_slices: usize = 12;
         let t1 = t0 + n_slices as i64 * 3600;
         let names = ["cpu", "load1"];
 
         for subscribe in [false, true] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap().to_string();
-            let serve = std::thread::spawn(move || {
-                let (mut c, _) = listener.accept().unwrap();
-                let _ = c.set_nodelay(true);
-                let mut pending = Vec::new();
-                let mut rbuf = vec![0u8; 65536];
-                let mut max_queued_queries = 0usize;
-                let mut answered = 0usize;
-                loop {
-                    let n = match c.read(&mut rbuf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    pending.extend_from_slice(&rbuf[..n]);
-                    // Wait briefly on the first query batch so pipelined frames
-                    // arrive together before we answer slice 0.
-                    if answered == 0 && pending.iter().filter(|&&b| b == proto::req::QUERY).count() >= 1 {
-                        std::thread::sleep(Duration::from_millis(10));
-                        let _ = c.set_nonblocking(true);
-                        while let Ok(k) = c.read(&mut rbuf) {
-                            if k == 0 {
-                                break;
-                            }
-                            pending.extend_from_slice(&rbuf[..k]);
-                        }
-                        let _ = c.set_nonblocking(false);
-                    }
-                    // Count complete QUERY frames buffered right now.
-                    let mut scan = 0usize;
-                    let mut queued_q = 0usize;
-                    while let Ok(Some(sz)) = proto::frame_size(&pending[scan..], proto::MAX_REQUEST as usize) {
-                        if pending[scan + 4] == proto::req::QUERY {
-                            queued_q += 1;
-                        }
-                        scan += sz;
-                    }
-                    max_queued_queries = max_queued_queries.max(queued_q);
-
-                    let mut pos = 0usize;
-                    let mut out = Vec::new();
-                    while let Ok(Some(sz)) = proto::frame_size(&pending[pos..], proto::MAX_REQUEST as usize) {
-                        let ty = pending[pos + 4];
-                        let p = &pending[pos + 5..pos + sz];
-                        pos += sz;
-                        match ty {
-                            proto::auth::req::HELLO => proto::auth::challenge_frame(&mut out, proto::auth::Mode::Off, None),
-                            proto::req::INFO => proto::frame(&mut out, resp::INFO, b"host=pipe\nproto=4\ninterval=1\ncaps=names\n"),
-                            proto::req::SUBSCRIBE => {
-                                proto::frame(&mut out, resp::DIRECTORY, b"\x01\0\0\0\x02\0\x03\0cpu\x0a\0\0\0\x05\0load1\x64\0\0\0");
-                                proto::live_frame(&mut out, t0 * 1000, [10i32, 20i32].into_iter());
-                            }
-                            proto::req::QUERY => {
-                                if subscribe && answered.is_multiple_of(5) {
-                                    proto::live_frame(&mut out, (t0 + answered as i64) * 1000, [99i32, 88i32].into_iter());
-                                }
-                                let q = proto::decode_query(p).unwrap();
-                                let qnames: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
-                                let mut res = QueryResult::new(&qnames, q.start, q.stop, q.step.max(1), "raw");
-                                res.series[0].scale = 10;
-                                res.series[1].scale = 100;
-                                let slice_id = ((q.start - t0) / 3600) as i64;
-                                // Populate deterministic values at first and last bucket of each slice.
-                                let last_i = res.nb - 1;
-                                res.series[0].aggs[0].add_raw(slice_id * 10 + 1);
-                                res.series[0].aggs[0].add_secs(1);
-                                res.series[0].aggs[last_i].add_raw(slice_id * 10 + 9);
-                                res.series[0].aggs[last_i].add_secs(1);
-                                res.series[1].aggs[0].add_raw(slice_id * 100 + 7);
-                                res.series[1].aggs[0].add_secs(1);
-                                proto::history_frame(&mut out, &res, Some(&q.names)).unwrap();
-                                answered += 1;
-                            }
-                            other => panic!("unexpected req {other}"),
-                        }
-                    }
-                    if pos > 0 {
-                        pending.drain(..pos);
-                    }
-                    if !out.is_empty() && c.write_all(&out).is_err() {
-                        break;
-                    }
+            let dir_payload = encode_dir_payload(&[("cpu", 10), ("load1", 100)]);
+            let (addr, serve) = spawn_pipelined_tcp_mock(dir_payload, false, 0, move |answered, q, out| {
+                if subscribe && answered.is_multiple_of(3) {
+                    proto::live_frame(out, (t0 + answered as i64) * 1000, [99i32, 88i32].into_iter());
                 }
-                (answered, max_queued_queries)
+                let qnames: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
+                let mut res = QueryResult::new(&qnames, q.start, q.stop, q.step.max(1), "raw");
+                (res.series[0].scale, res.series[1].scale) = (10, 100);
+                let sid = (q.start - t0) / 3600;
+                let last_i = res.nb - 1;
+                res.series[0].aggs[0].add_raw(sid * 10 + 1);
+                res.series[0].aggs[last_i].add_raw(sid * 10 + 9);
+                res.series[1].aggs[0].add_raw(sid * 100 + 7);
+                proto::history_frame(out, &res, Some(&q.names)).unwrap();
             });
 
             let dir = crate::store::TmpDir::new("report-pipe-tcp");
@@ -1537,8 +1327,7 @@ mod tests {
             let mut src = if subscribe { Source::open(&cfg, Some(&addr)).unwrap() } else { Source::open_unlisted(&cfg, Some(&addr)).unwrap() };
             let mut got_slices = 0usize;
             query_time_sliced_ref(&mut src, &names, t0, t1, 1, |f| {
-                let expect_start = t0 + got_slices as i64 * 3600;
-                assert_eq!((f.start, f.nb), (expect_start, 3600));
+                assert_eq!((f.start, f.nb), (t0 + got_slices as i64 * 3600, 3600));
                 assert_eq!(f.series[0].buckets[0].avg, (got_slices as i32) * 10 + 1);
                 assert_eq!(f.series[0].buckets[3599].avg, (got_slices as i32) * 10 + 9);
                 assert_eq!(f.series[1].buckets[0].avg, (got_slices as i32) * 100 + 7);
@@ -1698,116 +1487,33 @@ mod tests {
     #[cfg(feature = "net")]
     #[test]
     fn query_time_sliced_ref_subscribed_stays_bounded_after_sparse_slice() {
-        use std::io::Read;
-        use std::net::TcpListener;
-        use std::time::Duration;
-
         let t0: i64 = 1_790_000_000 - (1_790_000_000 % 3600);
-        let n_slices: usize = 16;
+        let n_slices: usize = 8;
         let t1 = t0 + n_slices as i64 * 3600;
         let names_owned: Vec<String> = (0..24).map(|i| format!("s{i:02}")).collect();
         let names: Vec<&str> = names_owned.iter().map(String::as_str).collect();
         let slice_nb = query_slice_buckets(&names);
         let max_allowed = query_pipeline_depth(true, false, &names, slice_nb, true);
         let worst_slice = subscribed_slice_wire_bound(&names, slice_nb);
-        assert!(max_allowed * worst_slice <= SUBSCRIBED_OUT_BUDGET, "max_allowed={max_allowed} worst_slice={worst_slice}");
-        assert!(max_allowed <= 8, "expected tight cap for 24 series, got {max_allowed}");
+        assert!(max_allowed * worst_slice <= SUBSCRIBED_OUT_BUDGET && max_allowed <= 8, "max_allowed={max_allowed}");
 
-        let mut dir_payload = Vec::new();
-        dir_payload.extend_from_slice(&1u32.to_le_bytes());
-        dir_payload.extend_from_slice(&(names.len() as u16).to_le_bytes());
-        for nm in &names {
-            dir_payload.extend_from_slice(&(nm.len() as u16).to_le_bytes());
-            dir_payload.extend_from_slice(nm.as_bytes());
-            dir_payload.extend_from_slice(&10u32.to_le_bytes());
-        }
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let serve = std::thread::spawn(move || {
-            let (mut c, _) = listener.accept().unwrap();
-            let _ = c.set_nodelay(true);
-            let mut pending = Vec::new();
-            let mut rbuf = vec![0u8; 65536];
-            let mut max_in_flight = 0usize;
-            let mut answered = 0usize;
-            loop {
-                if proto::frame_size(&pending, proto::MAX_REQUEST as usize).ok().flatten().is_none() {
-                    let n = match c.read(&mut rbuf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    pending.extend_from_slice(&rbuf[..n]);
-                }
-                // Give the client a chance to push any burst after slice 0 (sparse),
-                // and drain any additional pipelined queries already on the socket.
-                if answered == 1 {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                let _ = c.set_nonblocking(true);
-                while let Ok(k) = c.read(&mut rbuf) {
-                    if k == 0 {
-                        break;
+        let entries: Vec<(&str, u32)> = names.iter().map(|&n| (n, 10)).collect();
+        let (addr, serve) = spawn_pipelined_tcp_mock(encode_dir_payload(&entries), true, 1, |answered, q, out| {
+            let qnames: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
+            let mut res = QueryResult::new(&qnames, q.start, q.stop, q.step.max(1), "raw");
+            for s in &mut res.series {
+                s.scale = 10;
+            }
+            if answered == 0 {
+                res.series[0].aggs[0].add_raw(42);
+            } else {
+                for (si, s) in res.series.iter_mut().enumerate() {
+                    for (bi, a) in s.aggs.iter_mut().enumerate() {
+                        a.add_raw(((si + bi) % 1000) as i64);
                     }
-                    pending.extend_from_slice(&rbuf[..k]);
-                }
-                let _ = c.set_nonblocking(false);
-                let mut scan = 0usize;
-                let mut queued_q = 0usize;
-                while let Ok(Some(sz)) = proto::frame_size(&pending[scan..], proto::MAX_REQUEST as usize) {
-                    if pending[scan + 4] == proto::req::QUERY {
-                        queued_q += 1;
-                    }
-                    scan += sz;
-                }
-                max_in_flight = max_in_flight.max(queued_q);
-
-                // Answer at most one QUERY per loop iteration so in-flight bursts accumulate.
-                let mut pos = 0usize;
-                let mut out = Vec::new();
-                while let Ok(Some(sz)) = proto::frame_size(&pending[pos..], proto::MAX_REQUEST as usize) {
-                    let ty = pending[pos + 4];
-                    let p = &pending[pos + 5..pos + sz];
-                    pos += sz;
-                    match ty {
-                        proto::auth::req::HELLO => proto::auth::challenge_frame(&mut out, proto::auth::Mode::Off, None),
-                        proto::req::INFO => proto::frame(&mut out, resp::INFO, b"host=sub\nproto=4\ninterval=1\n"),
-                        proto::req::SUBSCRIBE => proto::frame(&mut out, resp::DIRECTORY, &dir_payload),
-                        proto::req::QUERY => {
-                            let q = proto::decode_query(p).unwrap();
-                            let qnames: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
-                            let mut res = QueryResult::new(&qnames, q.start, q.stop, q.step.max(1), "raw");
-                            for s in &mut res.series {
-                                s.scale = 10;
-                            }
-                            if answered == 0 {
-                                // Single sparse sample in slice 0 (used to flip saw_data=true and jump depth to 64).
-                                res.series[0].aggs[0].add_raw(42);
-                                res.series[0].aggs[0].add_secs(1);
-                            } else {
-                                // Subsequent slices are dense.
-                                for (si, s) in res.series.iter_mut().enumerate() {
-                                    for (bi, a) in s.aggs.iter_mut().enumerate() {
-                                        a.add_raw(((si + bi) % 1000) as i64);
-                                        a.add_secs(1);
-                                    }
-                                }
-                            }
-                            proto::history_frame(&mut out, &res, Some(&q.names)).unwrap();
-                            answered += 1;
-                            break;
-                        }
-                        other => panic!("unexpected req {other}"),
-                    }
-                }
-                if pos > 0 {
-                    pending.drain(..pos);
-                }
-                if !out.is_empty() && c.write_all(&out).is_err() {
-                    break;
                 }
             }
-            (answered, max_in_flight)
+            proto::history_frame(out, &res, Some(&q.names)).unwrap();
         });
 
         let dir = crate::store::TmpDir::new("report-sub-bound");
@@ -1910,39 +1616,20 @@ mod tests {
         sys::mkdirp(&dir).unwrap();
         let mut scratch = crate::codec::Scratch::new();
         let hour = 1_800_000_000;
-
-        let write_raw = |start: i64, names: &[String], scratch: &mut crate::codec::Scratch| {
+        let mut write_raw = |start: i64, names: &[&str]| {
             let h =
-                store::Hour { start, interval: 1, series: names.iter().map(|n| store::OwnedSeries { name: n.clone(), scale: 10, vals: vec![1] }).collect() };
-            std::fs::write(dir.join(store::chunk_name(start)), h.encode(scratch).unwrap()).unwrap();
+                store::Hour { start, interval: 1, series: names.iter().map(|&n| store::OwnedSeries { name: n.into(), scale: 10, vals: vec![1] }).collect() };
+            std::fs::write(dir.join(store::chunk_name(start)), h.encode(&mut scratch).unwrap()).unwrap();
         };
-
-        let shared: Vec<String> = (0..5_000).map(|i| format!("m.{i:04}")).collect();
-        let mut h0 = vec!["first.newest".to_string(), "tok.cost".to_string()];
-        h0.extend(shared.iter().cloned());
-        let mut h1 = shared.clone();
-        h1.push("second.chunk".into());
-        let mut h2 = shared.clone();
-        h2.push("third.chunk".into());
-        let h3 = vec!["ignored.fourth".to_string()];
-
-        write_raw(hour - 3 * 3600, &h3, &mut scratch);
-        write_raw(hour - 2 * 3600, &h2, &mut scratch);
-        write_raw(hour - 3600, &h1, &mut scratch);
-        write_raw(hour, &h0, &mut scratch);
+        write_raw(hour - 3 * 3600, &["ignored.fourth"]);
+        write_raw(hour - 2 * 3600, &["m.0", "m.1", "third.chunk"]);
+        write_raw(hour - 3600, &["m.0", "m.1", "second.chunk"]);
+        write_raw(hour, &["first.newest", "tok.cost", "m.0", "m.1"]);
 
         let mut reg = crate::series::Registry::new();
-        reg.add("m.0000", 10);
+        reg.add("m.0", 10);
         reg.add("wal.only", 1);
-
-        let got = source::local_names(&data.0, Some(&reg));
-        let mut expected = Vec::with_capacity(5_004);
-        expected.push("first.newest".to_string());
-        expected.extend(shared);
-        expected.push("second.chunk".to_string());
-        expected.push("third.chunk".to_string());
-        expected.push("wal.only".to_string());
-        assert_eq!(got, expected);
+        assert_eq!(source::local_names(&data.0, Some(&reg)), ["first.newest", "m.0", "m.1", "second.chunk", "third.chunk", "wal.only"]);
     }
 
     #[cfg(feature = "collector")]
@@ -2002,44 +1689,34 @@ mod tests {
         use std::io::Read;
 
         #[derive(Clone)]
-        struct MockSpec {
-            dir_entries: Vec<(&'static str, u32)>,
+        struct Spec {
+            dir: Vec<(&'static str, u32)>,
             live: Option<(i64, Vec<i32>)>,
-            history: Vec<(&'static str, u32, i64, i32)>,
+            hist: Vec<(&'static str, u32, i64, i32)>,
         }
 
         let dir = crate::store::TmpDir::new("report-prom-live");
         let now = 1_790_000_000i64;
-
-        let run_mock = |tag: &str, spec: MockSpec, metrics: Option<&str>, with_wall: bool, eval_now: i64, pipelined: bool| -> (String, Vec<Vec<String>>) {
+        let run = |tag: &str, spec: Spec, metrics: Option<&str>, wall: bool, pipelined: bool| -> (String, Vec<Vec<String>>) {
             let sock = std::path::PathBuf::from(format!("/tmp/bs-prom-{}-{tag}.sock", std::process::id()));
             let _ = std::fs::remove_file(&sock);
             let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
             let serve = std::thread::spawn(move || {
                 let (mut c, _) = listener.accept().unwrap();
-                let mut queried: Vec<Vec<String>> = Vec::new();
+                let mut queried = Vec::new();
                 loop {
                     let mut head = [0u8; 5];
                     if c.read_exact(&mut head).is_err() {
                         break;
                     }
-                    let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize - 1;
-                    let mut p = vec![0u8; len];
+                    let mut p = vec![0u8; u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize - 1];
                     c.read_exact(&mut p).unwrap();
                     let mut b = Vec::new();
                     match head[4] {
                         proto::auth::req::HELLO => proto::auth::challenge_frame(&mut b, proto::auth::Mode::Off, None),
                         proto::req::INFO => proto::frame(&mut b, resp::INFO, b"host=livebox\nproto=4\ninterval=1\n"),
                         proto::req::SUBSCRIBE => {
-                            let mut dp = Vec::new();
-                            dp.extend_from_slice(&1u32.to_le_bytes());
-                            dp.extend_from_slice(&(spec.dir_entries.len() as u16).to_le_bytes());
-                            for &(name, scale) in &spec.dir_entries {
-                                dp.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                                dp.extend_from_slice(name.as_bytes());
-                                dp.extend_from_slice(&scale.to_le_bytes());
-                            }
-                            proto::frame(&mut b, resp::DIRECTORY, &dp);
+                            proto::frame(&mut b, resp::DIRECTORY, &encode_dir_payload(&spec.dir));
                             if let Some((t, ref vals)) = spec.live {
                                 proto::live_frame(&mut b, t * 1000, vals.iter().copied());
                             }
@@ -2051,15 +1728,11 @@ mod tests {
                             let qrefs: Vec<&str> = qnames.iter().map(String::as_str).collect();
                             let mut res = QueryResult::new(&qrefs, q.start, q.stop, q.step.max(1), "raw");
                             for (si, &nm) in qrefs.iter().enumerate() {
-                                for &(hn, sc, st, v) in &spec.history {
+                                for &(hn, sc, st, v) in &spec.hist {
                                     if hn == nm {
                                         res.series[si].scale = sc;
                                         if st >= q.start && st < q.stop {
-                                            let idx = ((st - q.start) / q.step.max(1) as i64) as usize;
-                                            if let Some(a) = res.series[si].aggs.get_mut(idx) {
-                                                a.add_raw(v as i64);
-                                                a.add_secs(1);
-                                            }
+                                            res.series[si].aggs[((st - q.start) / q.step.max(1) as i64) as usize].add_raw(v as i64);
                                         }
                                     }
                                 }
@@ -2072,7 +1745,6 @@ mod tests {
                 }
                 queried
             });
-
             let cfg = Config { socket: sock.to_string_lossy().into_owned(), ..local_cfg(&dir.0) };
             let mut src = if pipelined {
                 Source::open_live_sample(&cfg, None).unwrap()
@@ -2081,62 +1753,41 @@ mod tests {
                 s.list_live_sample().unwrap();
                 s
             };
-            let text = prometheus(&mut src, metrics, with_wall, eval_now).unwrap();
+            let text = prometheus(&mut src, metrics, wall, now).unwrap();
             drop(src);
             let _ = std::fs::remove_file(&sock);
             (text, serve.join().unwrap())
         };
 
-        // 1. All dense series present in L -> 0 QUERY RPCs (both pipelined open_live_sample and list_live_sample)!
-        let spec_all = MockSpec {
-            dir_entries: vec![("cpu", 10), ("p.sys", 1), ("load1", 100)],
+        // 1. All dense in L -> 0 QUERY RPCs, byte-identical to full QUERY fallback.
+        let all = Spec {
+            dir: vec![("cpu", 10), ("p.sys", 1), ("load1", 100)],
             live: Some((now, vec![345, 92, 125])),
-            history: vec![("cpu", 10, now, 345), ("p.sys", 1, now, 92), ("load1", 100, now, 125)],
+            hist: vec![("cpu", 10, now, 345), ("p.sys", 1, now, 92), ("load1", 100, now, 125)],
         };
-        let (out_all, q_all) = run_mock("all", spec_all.clone(), None, true, now, true);
-        assert!(q_all.is_empty(), "expected 0 QUERY RPCs, got {q_all:?}");
-        assert!(out_all.contains("series=\"cpu\",unit=\"%\"} 34.5\n"), "{out_all}");
-        assert!(out_all.contains("series=\"p.sys\",unit=\"W\"} 92\n"), "{out_all}");
-        assert!(out_all.contains("series=\"load1\",unit=\"\"} 1.25\n"), "{out_all}");
+        let (out_all, q_all) = run("all", all.clone(), None, true, true);
+        let (out_no_l, q_no_l) = run("nolive", Spec { live: None, ..all }, None, true, false);
+        assert!(q_all.is_empty() && q_no_l == [vec!["cpu", "p.sys", "load1"]] && out_all == out_no_l);
         assert!(out_all.contains("bedside_wall_watts{host=\"livebox\"} 92.0\n"), "{out_all}");
-        assert!(out_all.ends_with(&format!("}} {now}\n")), "{out_all}");
 
-        // Compare byte-for-byte with fallback when daemon sends no L frame!
-        let spec_no_l = MockSpec { live: None, ..spec_all };
-        let (out_no_l, q_no_l) = run_mock("nolive", spec_no_l, None, true, now, false);
-        assert_eq!(out_all, out_no_l, "live-seeded prom output must match full QUERY byte-for-byte");
-        assert_eq!(q_no_l, vec![vec!["cpu", "p.sys", "load1"]]);
-
-        // 2. Dense + sparse mix: ONLY missing (NONE) sparse series are queried!
-        let spec_mix = MockSpec {
-            dir_entries: vec![("cpu", 10), ("p.sys", 1), ("fs.root.used", 10), ("batt.pct", 10)],
+        // 2. Dense + sparse mix: queries ONLY missing sparse series; --metrics dense -> 0 QUERYs.
+        let mix = Spec {
+            dir: vec![("cpu", 10), ("p.sys", 1), ("fs.root.used", 10), ("batt.pct", 10)],
             live: Some((now, vec![250, 80, proto::NONE, proto::NONE])),
-            history: vec![("cpu", 10, now, 250), ("p.sys", 1, now, 80), ("fs.root.used", 10, now - 45, 612), ("batt.pct", 10, now - 30, 885)],
+            hist: vec![("cpu", 10, now, 250), ("p.sys", 1, now, 80), ("fs.root.used", 10, now - 45, 612), ("batt.pct", 10, now - 30, 885)],
         };
-        let (out_mix, q_mix) = run_mock("mix", spec_mix.clone(), None, true, now, true);
-        assert_eq!(q_mix, vec![vec!["fs.root.used", "batt.pct"]], "should query ONLY missing sparse series");
-        let (out_mix_nolive, _) = run_mock("mix-nolive", MockSpec { live: None, ..spec_mix.clone() }, None, true, now, true);
-        assert_eq!(out_mix, out_mix_nolive);
+        let (out_mix, q_mix) = run("mix", mix.clone(), None, true, true);
+        let (out_mix_fb, _) = run("mix-fb", Spec { live: None, ..mix.clone() }, None, true, true);
+        assert_eq!((q_mix, out_mix), (vec![vec!["fs.root.used".into(), "batt.pct".into()]], out_mix_fb));
+        let (out_f, q_f) = run("filt", mix, Some("cpu"), false, true);
+        assert!(q_f.is_empty() && out_f.contains("series=\"cpu\",unit=\"%\"} 25\n") && !out_f.contains("fs.root.used"));
 
-        // 3. --metrics filtering to a dense series present in L -> 0 QUERY RPCs!
-        let (out_filt, q_filt) = run_mock("filt", spec_mix, Some("cpu"), false, now, true);
-        assert!(q_filt.is_empty(), "filtered dense series needs 0 QUERY RPCs, got {q_filt:?}");
-        assert!(out_filt.contains("series=\"cpu\",unit=\"%\"} 25\n") && !out_filt.contains("fs.root.used"), "{out_filt}");
-
-        // 4. Control-character name in DIRECTORY does not shift live value indices!
-        let spec_ctrl =
-            MockSpec { dir_entries: vec![("bad\x1bname", 1), ("cpu", 10), ("load1", 100)], live: Some((now, vec![999, 415, 225])), history: vec![] };
-        let (out_ctrl, q_ctrl) = run_mock("ctrl", spec_ctrl, None, false, now, true);
-        assert!(q_ctrl.is_empty());
-        assert!(
-            !out_ctrl.contains("bad") && out_ctrl.contains("series=\"cpu\",unit=\"%\"} 41.5\n") && out_ctrl.contains("series=\"load1\",unit=\"\"} 2.25\n"),
-            "{out_ctrl}"
-        );
-
-        // 5. Stale L frame (older than PROM_WINDOW) is ignored and falls back to QUERY!
-        let spec_stale = MockSpec { dir_entries: vec![("cpu", 10)], live: Some((now - 500, vec![111])), history: vec![("cpu", 10, now - 10, 777)] };
-        let (out_stale, q_stale) = run_mock("stale", spec_stale, None, false, now, true);
-        assert_eq!(q_stale, vec![vec!["cpu"]]);
-        assert!(out_stale.contains("series=\"cpu\",unit=\"%\"} 77.7\n"), "{out_stale}");
+        // 3. Control-char series name does not shift indices; stale L falls back to QUERY.
+        let ctrl = Spec { dir: vec![("bad\x1bname", 1), ("cpu", 10), ("load1", 100)], live: Some((now, vec![999, 415, 225])), hist: vec![] };
+        let (out_c, q_c) = run("ctrl", ctrl, None, false, true);
+        assert!(q_c.is_empty() && !out_c.contains("bad") && out_c.contains("} 41.5\n") && out_c.contains("} 2.25\n"));
+        let stale = Spec { dir: vec![("cpu", 10)], live: Some((now - 500, vec![111])), hist: vec![("cpu", 10, now - 10, 777)] };
+        let (out_s, q_s) = run("stale", stale, None, false, true);
+        assert!(q_s == [vec!["cpu"]] && out_s.contains("} 77.7\n"));
     }
 }

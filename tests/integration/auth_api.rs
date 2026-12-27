@@ -113,53 +113,49 @@ fn auth_required_daemon_over_tcp() {
     if !v6 {
         eprintln!("no IPv6 loopback: TUI checks skipped");
     }
-    // Run the read-only --dump checks (each waits for two live ticks) in
+    // Run all read-only --dump, export, summary, and auth-failure checks in
     // parallel so they share the same daemon ticks before token revocation.
     let sock_str = sock.to_str().unwrap();
-    let (dump_box6, dump_fleet, dump_sock) = std::thread::scope(|sc| {
+    let (dump_box6, dump_fleet, dump_bare6, dump_sock) = std::thread::scope(|sc| {
         let box6 = v6.then(|| sc.spawn(|| bedside(dir, &["--host", "box6", "--dump", "100x30"])));
         let fleet = v6.then(|| sc.spawn(|| bedside(dir, &["--fleet", "--dump", "160x50"])));
+        let bare6 = v6.then(|| sc.spawn(|| bedside(dir, &["--host", "bare6", "--dump", "100x30"])));
         let local = sc.spawn(|| bedside(dir, &["--socket", sock_str, "--dump", "100x30"]));
 
-        // export and summary with the token
+        let keyspec = format!("file:{}", dir.join("key").display());
+        let wrong = format!("file:{}", dir.join("wrong").display());
+        let auth_fail = sc.spawn(|| {
+            // without a token, or with the wrong one: a clear auth failure
+            for host in [vec!["--host", "bare"], vec!["--host", "box", "--token", &wrong]] {
+                let mut a = vec!["export"];
+                a.extend(&host);
+                a.extend(["--metrics", "cpu", "--csv", since[0], since[1]]);
+                let o = bedside(dir, &a);
+                assert!(!o.status.success(), "{}", text(&o));
+                assert!(String::from_utf8_lossy(&o.stderr).contains("auth failed"), "{}", text(&o));
+                let mut a = vec!["summary"];
+                a.extend(&host);
+                a.extend(since);
+                let o = bedside(dir, &a);
+                assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("auth failed"), "{}", text(&o));
+            }
+        });
+
+        // export and summary with the token, bare address, and local socket
         let o = bedside(dir, &["export", "--host", "box", "--metrics", "cpu,mem.used", "--csv", since[0], since[1]]);
         assert!(o.status.success(), "{}", text(&o));
         assert!(String::from_utf8_lossy(&o.stdout).lines().count() >= 3, "{}", text(&o));
         let o = bedside(dir, &["summary", "--host", "box", since[0], since[1]]);
         assert!(o.status.success(), "{}", text(&o));
-        // --token for a bare address
-        let keyspec = format!("file:{}", dir.join("key").display());
         let o = bedside(dir, &["export", "--host", &addr, "--token", &keyspec, "--metrics", "cpu", "--csv", since[0], since[1]]);
         assert!(o.status.success(), "{}", text(&o));
-
-        // without a token, or with the wrong one: a clear auth failure
-        let wrong = format!("file:{}", dir.join("wrong").display());
-        for host in [vec!["--host", "bare"], vec!["--host", "box", "--token", &wrong]] {
-            let mut a = vec!["export"];
-            a.extend(&host);
-            a.extend(["--metrics", "cpu", "--csv", since[0], since[1]]);
-            let o = bedside(dir, &a);
-            assert!(!o.status.success(), "{}", text(&o));
-            assert!(String::from_utf8_lossy(&o.stderr).contains("auth failed"), "{}", text(&o));
-            let mut a = vec!["summary"];
-            a.extend(&host);
-            a.extend(since);
-            let o = bedside(dir, &a);
-            assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("auth failed"), "{}", text(&o));
-        }
-        if v6 {
-            let o = bedside(dir, &["--host", "bare6", "--dump", "100x30"]);
-            let scr = String::from_utf8_lossy(&o.stdout);
-            assert!(scr.contains("auth failed"), "{}", text(&o));
-        }
-
-        // the Unix socket needs no token
         let o = bedside(dir, &["export", "--socket", sock_str, "--metrics", "cpu", "--csv", since[0], since[1]]);
         assert!(o.status.success(), "{}", text(&o));
 
-        (box6.map(|h| h.join().unwrap()), fleet.map(|h| h.join().unwrap()), local.join().unwrap())
+        auth_fail.join().unwrap();
+        (box6.map(|h| h.join().unwrap()), fleet.map(|h| h.join().unwrap()), bare6.map(|h| h.join().unwrap()), local.join().unwrap())
     });
-    if let (Some(o_box6), Some(o_fleet)) = (dump_box6, dump_fleet) {
+    if let (Some(o_box6), Some(o_fleet), Some(o_bare6)) = (dump_box6, dump_fleet, dump_bare6) {
         assert!(o_box6.status.success(), "{}", text(&o_box6));
         let scr = String::from_utf8_lossy(&o_box6.stdout);
         assert!(!scr.contains("auth failed") && !scr.contains("cannot connect") && !scr.contains("loading"), "{scr}");
@@ -167,6 +163,7 @@ fn auth_required_daemon_over_tcp() {
         let scr = String::from_utf8_lossy(&o_fleet.stdout);
         assert!(scr.contains("auth failed"), "{}", text(&o_fleet));
         assert!(scr.contains("live"), "{}", text(&o_fleet));
+        assert!(String::from_utf8_lossy(&o_bare6.stdout).contains("auth failed"), "{}", text(&o_bare6));
     }
     assert!(dump_sock.status.success() && !String::from_utf8_lossy(&dump_sock.stdout).contains("auth failed"), "{}", text(&dump_sock));
 

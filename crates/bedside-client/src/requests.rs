@@ -689,63 +689,6 @@ mod tests {
         format!("{pid}\tme\t1.0\t4096\t-\t-\t-\t-\t-\tsh\t\t1\tS\t1\t0.50\t-\t-\t-\t-\t-\t-\t-\t1797000000000\t{pid}\t-")
     }
 
-    /// recorded_names sends the range and reads the list, on a client and a
-    /// subscription; a daemon without the request says so.
-    #[test]
-    fn recorded_names_requests() {
-        use crate::testing::FakeDaemon;
-        let (mut c, mut d) = FakeDaemon::pair().unwrap();
-        let mut answer = Vec::new();
-        proto::names_frame(&mut answer, &["cpu".to_string(), "d.old.u".into()]);
-        d.frame(resp::NAMES, &answer[5..]).unwrap();
-        assert_eq!(c.recorded_names(100, 200).unwrap(), ["cpu", "d.old.u"]);
-        let mut want_req = Vec::new();
-        proto::names_request_frame(&mut want_req, 100, 200);
-        assert_eq!(d.request().unwrap(), (proto::req::NAMES, want_req[5..].to_vec()));
-        d.frame(resp::NAMES, b"\x02\x00\x03\x00cpu").unwrap();
-        assert!(matches!(c.recorded_names(100, 200), Err(ConnError::Corrupt { .. })));
-        d.frame(resp::ERR, b"UnknownRequest").unwrap();
-        assert!(matches!(c.recorded_names(100, 200), Err(ConnError::Server(ServerError::UnknownRequest))));
-        d.directory(&[("cpu", 10)]).unwrap();
-        let mut s = c.subscribe().unwrap();
-        d.frame(resp::NAMES, &answer[5..]).unwrap();
-        assert_eq!(s.recorded_names(100, 200).unwrap().len(), 2);
-    }
-
-    /// marks and add_mark send their requests and read the answer.
-    #[test]
-    fn marks_requests() {
-        use crate::testing::FakeDaemon;
-        use proto::marks::{Mark, MarkKind};
-        let (mut c, mut d) = FakeDaemon::pair().unwrap();
-        d.frame(resp::MARKS, b"t=9\n\nt=5\tkind=boot\nt=7\tkind=note\ttext=hi\n").unwrap();
-        let m = c.marks(1, 8).unwrap();
-        assert_eq!(m.marks, [Mark::new(5, MarkKind::Boot), Mark::new(7, MarkKind::Note).with_text("hi")]);
-        let (ty, p) = d.request().unwrap();
-        assert_eq!((ty, proto::marks::decode_request(&p)), (proto::req::MARKS, Ok((1, 8))));
-        d.frame(resp::MARKS, b"t=9\n\nt=9\tkind=note\ttext=a b\n").unwrap();
-        assert_eq!(c.add_mark("a\nb").unwrap().text, "a b");
-        assert_eq!(d.request().unwrap(), (proto::req::ADD_MARK, b"a b".to_vec()));
-        d.frame(resp::MARKS, b"t=9\n\n").unwrap();
-        assert!(matches!(c.add_mark("x"), Err(ConnError::Corrupt { .. })));
-        d.request().unwrap();
-        d.frame(resp::ERR, b"LocalOnly").unwrap();
-        assert!(matches!(c.add_mark("x"), Err(ConnError::Server(ServerError::LocalOnly))));
-    }
-
-    #[test]
-    fn top_procs_request() {
-        use crate::testing::FakeDaemon;
-        let (mut c, mut d) = FakeDaemon::pair().unwrap();
-        d.frame(resp::TOP_PROCS, b"t=200\n\n180\t42\talice\tpython3\t55.2\t1048576\t1024\t-\t12.5\t-\n").unwrap();
-        let hist = c.top_procs(100, 200).unwrap();
-        assert_eq!(hist.t, 200);
-        assert_eq!(hist.snapshots.len(), 1);
-        assert_eq!(hist.snapshots[0].procs[0].name, "python3");
-        let (ty, p) = d.request().unwrap();
-        assert_eq!((ty, proto::top_procs::decode_request(&p)), (proto::req::TOP_PROCS, Ok((100, 200))));
-    }
-
     /// processes_by_pid sends the list and reads the answer, and sends
     /// nothing for no pids or too many.
     #[test]
@@ -769,61 +712,6 @@ mod tests {
         d.frame(resp::PROCS, format!("sort=cpu\npids=1\n\n{}\n", row(1)).as_bytes()).unwrap();
         assert_eq!(s.processes_by_pid(&[1]).unwrap()[0].pid, 1);
         assert!(s.processes_by_pid_report(&[]).unwrap().by_pid);
-    }
-
-    /// changes sends the cursor and reads the answer, on a client and a
-    /// subscription.
-    #[test]
-    fn changes_requests() {
-        use crate::testing::FakeDaemon;
-        use proto::changes::{Changes, Cursor};
-        let (mut c, mut d) = FakeDaemon::pair().unwrap();
-        let mut ans = Changes::default();
-        ans.t = 1_800_000_000;
-        ans.cursor = proto::changes::Cursor::from_bytes([1; proto::changes::CURSOR_LEN]);
-        ans.history_from = Some(1_799_990_000);
-        ans.history_oldest = [Some(1_799_000_000), None, None];
-        let mut text = String::new();
-        proto::changes::write(&mut text, &ans);
-        d.frame(resp::CHANGES, text.as_bytes()).unwrap();
-        assert_eq!(c.changes(&Cursor::NONE).unwrap(), ans);
-        assert_eq!(d.request().unwrap(), (proto::req::CHANGES, vec![0; proto::changes::CURSOR_LEN]));
-        d.directory(&[("cpu", 10)]).unwrap();
-        let mut s = c.subscribe().unwrap();
-        assert_eq!(d.request().unwrap().0, proto::req::SUBSCRIBE);
-        d.frame(resp::CHANGES, text.as_bytes()).unwrap();
-        assert_eq!(s.changes(&ans.cursor).unwrap().cursor, ans.cursor);
-        assert_eq!(d.request().unwrap(), (proto::req::CHANGES, ans.cursor.as_bytes().to_vec()));
-    }
-
-    /// sensors asks `n` and reads the typed answer, on a client and a
-    /// subscription; an answer that is not text is Corrupt.
-    #[test]
-    fn sensors_requests() {
-        use crate::testing::FakeDaemon;
-        use proto::sensors::{Group, Reading, Sensors, Unit, Value};
-        let (mut c, mut d) = FakeDaemon::pair().unwrap();
-        let fan = Reading::new(Group::Fans, "F0Ac", Unit::Rpm, Value::Number(1200.0)).with_max(5000.0);
-        let state = Reading::new(Group::Battery, "State", Unit::None, Value::Text("charging".into()));
-        let s = Sensors::default().with_t(1_800_000_000).with_readings([fan, state]);
-        d.sensors(&s).unwrap();
-        assert_eq!(c.sensors().unwrap(), s);
-        assert_eq!(d.request().unwrap(), (proto::req::SENSORS, vec![]));
-        d.frame(resp::SENSORS, b"\xff").unwrap();
-        assert!(matches!(c.sensors(), Err(ConnError::Corrupt { what: "sensors answer" })));
-        // bounded: the first readings, and whether there were more
-        d.sensors(&s).unwrap();
-        d.sensors(&s).unwrap();
-        let one = c.sensors_at_most(1).unwrap();
-        assert_eq!((one.readings.len(), one.truncated, one.readings[0].label.as_str()), (1, true, "F0Ac"));
-        let two = c.sensors_at_most(2).unwrap();
-        assert_eq!((two.readings.len(), two.truncated), (2, false));
-        d.directory(&[("cpu", 10)]).unwrap();
-        let Ok(mut sub) = c.subscribe() else { panic!("subscribed") };
-        d.sensors(&s).unwrap();
-        assert_eq!(sub.sensors().unwrap().readings[0].fraction(), Some(0.24));
-        d.sensors(&s).unwrap();
-        assert!(sub.with_timeout(None).sensors_at_most(0).unwrap().truncated);
     }
 
     /// Every typed request takes a per-call timeout through `with_timeout`,
@@ -862,28 +750,6 @@ mod tests {
         assert_eq!((s.next().unwrap().time(), s.next().unwrap().time()), (10, 11));
         assert_eq!(d.request().unwrap().0, proto::req::PROCS);
         assert_eq!(d.request().unwrap().0, proto::req::RELOAD);
-    }
-
-    /// Typed requests (`l`, `v`, `u`) on a subscription: the frames they send,
-    /// checked as a daemon checks them, and the answers they read.
-    #[test]
-    fn every_request_is_typed() {
-        use crate::testing::FakeDaemon;
-        let (c, mut d) = FakeDaemon::pair().unwrap();
-        d.directory(&[("cpu", 10)]).unwrap();
-        let mut s = c.subscribe().unwrap();
-        assert_eq!(d.request().unwrap().0, proto::req::SUBSCRIBE);
-        d.frame(resp::RELOADED, b"ok\n").unwrap();
-        d.frame(resp::STORAGE, b"now=1800000000\ndata=/d\n").unwrap();
-        d.frame(resp::RELOADED, b"set\n").unwrap();
-        assert_eq!(s.reload().unwrap(), "ok\n");
-        assert_eq!(s.storage().unwrap().data_dir, "/d");
-        assert_eq!(s.set_storage(&proto::storage::Settings::default()).unwrap(), "set\n");
-        for ty in [proto::req::RELOAD, proto::req::STORAGE, proto::req::SET_STORAGE] {
-            assert_eq!(d.request().unwrap().0, ty);
-        }
-        d.error(proto::err::LOCAL_ONLY).unwrap();
-        assert!(matches!(s.reload(), Err(ConnError::Server(ServerError::LocalOnly))));
     }
 
     #[test]

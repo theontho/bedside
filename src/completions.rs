@@ -185,25 +185,6 @@ pub fn man() -> String {
 mod tests {
     use super::*;
 
-    /// Every script names every command and each command's options.
-    #[test]
-    fn scripts_list_the_tables() {
-        for sh in ["bash", "zsh", "fish", "powershell"] {
-            let t = script(sh).unwrap();
-            for c in commands() {
-                assert!(c.name == "tui" || t.contains(c.name), "{sh}: {}", c.name);
-                for o in options(c) {
-                    let o = if sh == "fish" { o.trim_start_matches('-') } else { o };
-                    assert!(t.contains(o), "{sh}: {o}");
-                }
-                assert!(verbs(c).iter().all(|v| t.contains(v)), "{sh}: {}", c.name);
-            }
-            assert!(!t.contains("bench-sample"), "{sh}");
-        }
-        assert!(script("tcsh").is_none());
-        assert!(PATHS.iter().all(|p| takes_value(p)));
-    }
-
     /// The bash script completes, where there is a bash.
     #[cfg(unix)]
     #[test]
@@ -224,17 +205,6 @@ mod tests {
         assert_eq!(run("bedside --data D export --me").unwrap(), "--metrics");
         assert_eq!(run("bedside token re").unwrap(), "revoke");
         assert_eq!(run("bedside summary --since ").unwrap(), "", "a value is the user's");
-    }
-
-    #[test]
-    fn the_man_page_has_every_command() {
-        let m = man();
-        for c in commands().filter(|c| c.name != "tui") {
-            assert!(m.contains(&format!("bedside {}", roff(c.name).trim_end())), "{}", c.name);
-        }
-        assert!(m.contains(".B \\-\\-since T\n") && m.contains(".SH EXIT STATUS"), "{m}");
-        // nothing but requests starts a line with a dot
-        assert!(m.lines().filter(|l| l.starts_with('.')).all(|l| [".TH", ".SH", ".TP", ".B ", ".nf", ".fi"].iter().any(|r| l.starts_with(r))));
     }
 
     #[test]

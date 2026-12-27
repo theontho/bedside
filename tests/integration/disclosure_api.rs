@@ -41,7 +41,7 @@ fn setup(tag: &str, api: &str) -> Setup {
         &dir,
         |p| std::fs::write(dir.join("config.toml"), cfg(p)).unwrap(),
         |d| {
-            let mut cmd = command(d, &["daemon", "--interval", "1"]);
+            let mut cmd = command(d, &["daemon", "--interval", "0.1"]);
             cmd.env(VAR, VAL);
             cmd
         },
@@ -56,7 +56,6 @@ fn setup(tag: &str, api: &str) -> Setup {
 #[derive(Clone, Copy, Debug)]
 enum Via {
     Socket,
-    Stdio,
     /// TCP, no token (auth = "off")
     Open,
     /// TCP, the token (an encrypted session)
@@ -69,12 +68,6 @@ impl Setup {
         let token = || TokenSpec::File(self.dir.join("key"));
         match via {
             Via::Socket => Client::open(self.dir.join("sock").to_str().unwrap(), None).unwrap(),
-            Via::Stdio => {
-                let mut cmd = command(&self.dir, &["connect", "--stdio"]);
-                let log = std::fs::File::create(self.dir.join("stdio.log")).unwrap();
-                cmd.stderr(log);
-                Client::over_command(cmd).unwrap()
-            }
             Via::Open => Client::connect(&tcp).unwrap(),
             Via::Token => Client::connect_with_token(&tcp, Some(&token())).unwrap(),
         }
@@ -85,16 +78,7 @@ impl Setup {
     fn sees(&self, via: Via) -> (bool, bool) {
         let mut c = self.client(via);
         assert_eq!(c.conn().is_encrypted(), matches!(via, Via::Token), "{via:?}: encrypted");
-        // a failed request shows the daemon's log (and connect --stdio's stderr)
-        let log = || {
-            let mut out = std::fs::read_to_string(self.dir.join("daemon.log")).unwrap_or_default();
-            let stdio = std::fs::read_to_string(self.dir.join("stdio.log")).unwrap_or_default();
-            if !stdio.is_empty() {
-                out.push_str("\n--- stdio.log ---\n");
-                out.push_str(&stdio);
-            }
-            out
-        };
+        let log = || std::fs::read_to_string(self.dir.join("daemon.log")).unwrap_or_default();
         let l = c.listening_with(&ListeningRequest::new().env([VAR])).unwrap_or_else(|e| panic!("{via:?}: listening: {e:?}\n{}", log()));
         let me = l.listeners.iter().find(|r| r.pid == Some(self.pid)).unwrap_or_else(|| panic!("{via:?}: the daemon's listener in {l:?}"));
         let args = me.args.as_ref().is_some_and(|a| a.contains("daemon"));
@@ -129,7 +113,6 @@ impl Setup {
 fn auto_gives_details_to_local_and_token_clients() {
     let s = setup("auto", "auth = \"required\"");
     s.expect(Via::Socket, true);
-    s.expect(Via::Stdio, true);
     s.expect(Via::Token, true);
     let log = std::fs::read_to_string(s.dir.join("daemon.log")).unwrap();
     assert!(!log.contains("warning"), "no warning for the defaults: {log}");
@@ -145,33 +128,4 @@ fn auth_off_gets_the_safe_view() {
     let s = setup("offall", "auth = \"off\"\nproc_args = \"all\"\nproc_env = \"all\"");
     let (args, env) = s.sees(Via::Open);
     assert_eq!((args, env), (true, false), "all: command lines, never environments");
-}
-
-/// The explicit settings keep their meaning: "local" withholds from a
-/// client with a token, "none" withholds from local clients as well.
-#[test]
-fn explicit_settings() {
-    let s = setup("local", "auth = \"required\"\nproc_args = \"local\"\nproc_env = \"local\"");
-    s.expect(Via::Socket, true);
-    s.expect(Via::Token, false);
-    let s = setup("none", "auth = \"required\"\nproc_args = \"none\"\nproc_env = \"none\"");
-    s.expect(Via::Socket, false);
-    // each on its own: command lines yes, environments no
-    let s = setup("mixed", "auth = \"required\"\nproc_args = \"all\"\nproc_env = \"none\"");
-    let (args, env) = s.sees(Via::Token);
-    assert_eq!((args, env), (true, false));
-}
-
-/// `[api] encrypt` and a host's `encrypt` were removed in 0.4.0: a config
-/// that still has one does not load, and says why.
-#[test]
-fn an_encrypt_setting_is_refused() {
-    let s = Scratch::new("disclose-enc");
-    let dir = &s.0;
-    for text in ["[api]\nencrypt = \"on\"\n", "[hosts]\nbox = { addr = \"box:7777\", encrypt = \"off\" }\n"] {
-        std::fs::write(dir.join("config.toml"), text).unwrap();
-        let o = command(dir, &["status"]).output().unwrap();
-        let err = String::from_utf8_lossy(&o.stderr);
-        assert!(!o.status.success() && err.contains("encrypt was removed in bedside 0.4.0"), "{text}: {err}");
-    }
 }

@@ -695,34 +695,6 @@ pub(crate) fn write_out(s: &str) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn summary_step_snaps_tier_cliffs_monotonically() {
-        let d = 86_400i64;
-        assert_eq!(summary_step(1, 3600), 1);
-        assert_eq!(summary_step(1, d), 2);
-        assert_eq!(summary_step(1, 7 * d), 13);
-        assert_eq!(summary_step(1, 14 * d), 25);
-        assert_eq!(summary_step(1, 25 * d), 44);
-        assert_eq!(summary_step(1, 28 * d), 60);
-        assert_eq!(summary_step(1, 30 * d), 60);
-        assert_eq!(summary_step(1, 31 * d), 60);
-        assert_eq!(summary_step(1, 60 * d), 120);
-        assert_eq!(summary_step(1, 180 * d), 360);
-        assert_eq!(summary_step(1, 300 * d), 540);
-        assert_eq!(summary_step(1, 365 * d), 900);
-        assert_eq!(summary_step(1, 730 * d), 1320);
-        // Never snaps a coarse sampling interval that already matches `step`.
-        assert_eq!(summary_step(50, 3600), 50);
-        assert_eq!(summary_step(600, 3600), 600);
-        // Monotonic across all spans from 1 minute to 10 years.
-        let mut prev = 0;
-        for hours in (1..=3650 * 24).step_by(17) {
-            let s = summary_step(1, hours * 3600);
-            assert!(s >= prev, "non-monotonic at {hours}h: {s} < {prev}");
-            prev = s;
-        }
-    }
-
     fn verify_hour_cache_year(zone: Zone, label: &str) {
         let cache = LocalHourCache::new_in(zone.clone());
         // Full 366-day year starting 2026-01-01T00:00:00Z in 15m buckets

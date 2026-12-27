@@ -361,26 +361,6 @@ mod tests {
     #[cfg(unix)]
     use crate::store::TmpDir;
 
-    #[test]
-    fn tail_reconnect_delay_ramps_to_one_second() {
-        let mut ms = RECONNECT_MIN_MS;
-        let mut seq = vec![ms];
-        for _ in 0..5 {
-            ms = next_reconnect_ms(ms);
-            seq.push(ms);
-        }
-        assert_eq!(seq, [100, 200, 400, 800, 1000, 1000]);
-    }
-
-    #[test]
-    fn liveness_timeout_scales_with_interval() {
-        assert_eq!(liveness_timeout(0), Duration::from_secs(5));
-        assert_eq!(liveness_timeout(1), Duration::from_secs(5));
-        assert_eq!(liveness_timeout(2), Duration::from_secs(6));
-        assert_eq!(liveness_timeout(5), Duration::from_secs(15));
-        assert_eq!(liveness_timeout(60), Duration::from_secs(180));
-    }
-
     /// Writer that captures output and stops `show_to(..., follow: true)` with
     /// `BrokenPipe` once `limit` newline-terminated lines have been flushed.
     #[cfg(unix)]

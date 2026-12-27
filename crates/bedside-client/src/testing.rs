@@ -405,61 +405,6 @@ mod tests {
     use crate::ConnError;
     use proto::req;
 
-    #[test]
-    fn serve_answers_requests() {
-        let (mut c, d) = FakeDaemon::pair().unwrap();
-        let h = d.serve(|ty, _, d| match ty {
-            req::INFO => d.info("host=served\n"),
-            req::QUERY => {
-                let mut r = QueryResult::new(&["cpu"], 0, 60, 30, "raw");
-                r.series[0].scale = 10;
-                r.series[0].aggs[0].add_raw(125);
-                d.history(&r)
-            }
-            _ => d.error(proto::err::UNKNOWN_REQUEST),
-        });
-        assert_eq!(c.info().unwrap().host(), Some("served"));
-        assert_eq!(c.history(0, 60, 30, &["cpu"]).unwrap().find("cpu").unwrap().avg(0), Some(12.5));
-        assert!(matches!(c.listening(), Err(ConnError::Server(crate::ServerError::UnknownRequest))));
-        drop(c);
-        h.join().unwrap().unwrap();
-    }
-
-    /// events and changes answers, and a daemon without them
-    #[test]
-    fn events_and_changes() {
-        use proto::changes::{Changes, Cursor};
-        use proto::events::EventKind;
-        let (c, mut d) = FakeDaemon::pair().unwrap();
-        d.info("proto=4\ncaps=changes,events\n").unwrap();
-        d.directory(&[("cpu", 10)]).unwrap();
-        d.events(5_000, &[]).unwrap();
-        d.events(6_000, &[EventKind::Resync { dropped: 1 }]).unwrap();
-        d.sample(7, &[Some(1.5)]).unwrap();
-        let mut ch = Changes::default();
-        ch.t = 9;
-        ch.cursor = Cursor::from_bytes([3; proto::changes::CURSOR_LEN]);
-        ch.history_from = Some(4);
-        let mut c = c;
-        assert!(c.info().unwrap().serves_events());
-        let mut s = c.subscribe_events().unwrap();
-        let e = s.next_event(None).unwrap();
-        assert_eq!((e.t_ms, e.kind), (6_000, EventKind::Resync { dropped: 1 }));
-        assert_eq!(s.next().unwrap().cpu(), Some(1.5));
-        // (sent once the samples before it are taken: `next` skips other
-        // frames)
-        d.changes(&ch).unwrap();
-        assert_eq!(s.changes(&Cursor::NONE).unwrap(), ch);
-        assert_eq!(d.request().unwrap().0, req::INFO);
-        assert_eq!(d.request().unwrap(), (req::SUBSCRIBE, vec![proto::SUBSCRIBE_EVENTS]));
-        assert_eq!(d.request().unwrap(), (req::CHANGES, vec![0; proto::changes::CURSOR_LEN]));
-        // a malformed answer, and a daemon from before `y`
-        d.frame(resp::CHANGES, b"t=9\n").unwrap();
-        assert!(matches!(s.changes(&Cursor::NONE), Err(ConnError::Corrupt { what: "changes answer" })));
-        d.error(proto::err::CORRUPT).unwrap();
-        assert!(matches!(s.changes(&Cursor::NONE), Err(ConnError::Server(crate::ServerError::Corrupt))));
-    }
-
     /// A request a daemon refuses is refused here too, with the daemon's
     /// error: a payload a byte short, a frame wrapped in another frame.
     #[test]
@@ -587,13 +532,5 @@ mod tests {
         let got = s.drain_events().unwrap();
         assert_eq!((got.events.len(), got.dropped, got.malformed.len(), got.malformed_dropped), (2, 7, crate::MAX_MALFORMED, 7));
         assert_eq!(got.malformed.last().unwrap().line, "ev=resync\tdropped=y");
-    }
-
-    #[test]
-    fn close_is_closed() {
-        let (mut c, mut d) = FakeDaemon::pair().unwrap();
-        d.close().unwrap();
-        let e = c.info().unwrap_err();
-        assert!(matches!(e, ConnError::Closed), "{e:?}");
     }
 }

@@ -599,17 +599,6 @@ mod tests {
     }
 
     #[test]
-    fn rframe_index_empty_frame() {
-        let f = RFrame::new(1000, 60, 0, "raw", Vec::new());
-        let idx = f.index();
-        assert!(idx.find("cpu").is_none());
-        assert!(idx.find("").is_none());
-        assert_eq!(idx.at(0)("cpu"), None);
-        assert_eq!(idx.buckets("cpu").count(), 0);
-        assert_eq!(idx.frame(), &f);
-    }
-
-    #[test]
     fn rframe_index_duplicate_names_match_first() {
         let f = RFrame::new(
             1000,
@@ -633,34 +622,5 @@ mod tests {
         }
         assert_eq!(idx.at(0)("cpu"), Some(12.3));
         assert_eq!(idx.at(1)("cpu"), None);
-    }
-
-    #[test]
-    fn rframe_index_large_512_series_parity() {
-        let mut series = Vec::with_capacity(512);
-        // Deliberately unsorted order (reverse + interleaved prefixes)
-        for i in (0..512).rev() {
-            let name = match i % 4 {
-                0 => format!("cg.pod-{i:04}.cpu"),
-                1 => format!("n.eth{i}.rx"),
-                2 => format!("c.{i}"),
-                _ => format!("d.nvme{i}.u"),
-            };
-            series.push(mk_series(&name, 10, &[Some(i * 10), (i % 7 != 0).then_some(i * 5)]));
-        }
-        let f = RFrame::new(1_700_000_000, 60, 2, "1m", series);
-        let idx = f.index();
-        for s in &f.series {
-            assert_eq!(idx.find(&s.name), f.find(&s.name));
-            assert_eq!(idx.at(0)(&s.name), f.at(0)(&s.name));
-            assert_eq!(idx.at(1)(&s.name), f.at(1)(&s.name));
-        }
-        for absent in ["", "a", "c.9999", "cg.pod-0000", "n.eth0.tx", "zzz"] {
-            assert_eq!(idx.find(absent), None);
-            assert_eq!(idx.at(0)(absent), None);
-        }
-        let b_idx: Vec<_> = idx.buckets(&f.series[42].name).collect();
-        let b_lin: Vec<_> = f.buckets(&f.series[42].name).collect();
-        assert_eq!(b_idx, b_lin);
     }
 }

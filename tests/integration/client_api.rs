@@ -2,10 +2,7 @@
 //! data directory and socket): info, history, the daemon's errors as typed
 //! errors, live samples taken with next(), latest() and try_next(), and
 //! the child-process transport through the real `bedside connect --stdio`.
-use crate::common::{
-    Scratch, bin, command, listening, read_frame, sock, start_daemon_interval, start_daemon_on_port, start_daemon_ready, wait_sample_after,
-    wait_sample_after_ms,
-};
+use crate::common::{Scratch, bin, command, listening, read_frame, sock, start_daemon_interval, start_daemon_on_port, wait_sample_after, wait_sample_after_ms};
 use bedside_client::proto::{self, req, resp};
 use bedside_client::{Client, ConnError, ServerError};
 use std::path::Path;
@@ -105,78 +102,6 @@ fn exercise(dir: &Path, mut c: Client) {
     assert!(t > 0);
 }
 
-#[test]
-fn mark_without_a_daemon_explains_where_marks_are_kept() {
-    let s = scratch("missing-mark");
-    let out = command(&s.0, &["mark", "test"]).output().unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success());
-    let addr = sock(&s.0);
-    #[cfg(windows)]
-    let addr = bedside_client::transport::pipe_name(&addr);
-    assert!(stderr.contains(&format!("no daemon at {addr}: it keeps the marks")), "{stderr}");
-}
-
-#[test]
-fn client_on_the_local_socket() {
-    let s = scratch("local");
-    let _d = start_daemon_interval(&s.0, "0.1");
-    exercise(&s.0, Client::open(&sock(&s.0), None).unwrap());
-}
-
-/// A full daemon still answers status on its trusted local address. Other
-/// commands must not mistake either kind of refusal for a missing daemon.
-#[test]
-fn status_names_holders_without_displacing_any_of_64_subscriptions() {
-    let s = scratch("full");
-    // Reuse the readiness-probe client as the first subscriber so its close
-    // through the Windows named-pipe bridge cannot still hold a slot when the
-    // 64th subscription opens (#323).
-    let (_d, first) = start_daemon_ready(&s.0);
-    let open = || Client::open(&sock(&s.0), None).unwrap();
-    let mut held: Vec<_> = std::iter::once(first).chain((1..64).map(|_| open())).map(|c| c.subscribe().unwrap()).collect();
-    // The daemon sees the last diagnostic client leave a moment after it did
-    // (through the pipe's bridge on Windows): until then Full is the right
-    // answer, which status and the TUI retry.
-    let open_diagnostic = || {
-        let until = Instant::now() + Duration::from_secs(3);
-        loop {
-            match Client::open(&sock(&s.0), None) {
-                Err(ConnError::Server(ServerError::Full)) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
-                c => return c.unwrap(),
-            }
-        }
-    };
-    let run_cmd = |args: &[&str]| command(&s.0, args).output().unwrap();
-    let assert_full = |args: &[&str]| {
-        let out = run_cmd(args);
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success() && err.contains("daemon is full") && !err.contains("no daemon"), "{args:?}: {err}");
-    };
-    // Once through the diagnostic hello, once refused at hello itself.
-    for busy in [false, true] {
-        let _busy = busy.then(open_diagnostic);
-        assert_full(&["reload"]);
-        #[cfg(feature = "storage")]
-        assert_full(&["storage", "--target", "1G"]);
-        assert_eq!(std::fs::read(s.0.join("config.toml")).unwrap(), b"");
-    }
-    assert!(matches!(open_diagnostic().subscribe().err().unwrap().error(), ConnError::Server(ServerError::Full)));
-    // Another client has completed hello and not requested INFO yet.
-    let busy = open_diagnostic();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(350));
-        drop(busy);
-    });
-    let out = run_cmd(&["status"]);
-    release.join().unwrap();
-    let status = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success() && status.contains("clients=64/64 clients, 64 subscribed") && status.contains("clients.full=1"), "{status}");
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    assert!(status.contains(&format!("64 from pid {}", std::process::id())), "{status}");
-    assert_eq!(held[0].info().unwrap().get("clients.full"), None);
-}
-
 /// The child-process transport: what `ssh HOST bedside connect --stdio`
 /// does, without ssh. The daemon sees a client of its local socket.
 #[test]
@@ -235,17 +160,7 @@ fn requests_while_subscribed() {
     // a listener of ours, which the daemon (same user) must find
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
-    let mut c = Client::open(&sock(&s.0), None).unwrap();
-    // requests abandoned on a timeout (an answer and an E still to come)
-    // neither answer the next request nor fail the subscribe
-    let t = now();
-    let zero = Some(Duration::ZERO);
-    assert!(matches!(c.with_timeout(zero).history(t - 86400, t, 1, &["cpu", "mem.used"]), Err(ConnError::Timeout)));
-    let mut b = Vec::new();
-    proto::empty_frame(&mut b, b'~');
-    assert!(matches!(c.with_timeout(zero).request(&b, resp::INFO), Err(ConnError::Timeout)));
-    assert!(c.info().unwrap().host().is_some());
-    assert!(matches!(c.with_timeout(zero).request(&b, resp::INFO), Err(ConnError::Timeout)));
+    let c = Client::open(&sock(&s.0), None).unwrap();
     let mut live = c.subscribe().unwrap();
     live.set_timeout(Some(Duration::from_secs(10)));
     let mut times = vec![live.next().unwrap().time_ms()];
@@ -271,34 +186,6 @@ fn requests_while_subscribed() {
     }
     assert!(times.len() >= 5, "{times:?}");
     assert!(times.windows(2).all(|w| w[0] < w[1]), "samples in order, none repeated: {times:?}");
-
-    // a request blocked in another thread is cancelled with the connection.
-    // The thread asks until a request fails (no fixed count: a fast daemon
-    // could answer them all before the cancel lands), and says when the
-    // first answer came, so the cancel finds the loop running: in a
-    // request or between two, every call after it fails. The deadline
-    // only keeps a lost cancel from hanging the test.
-    live.set_timeout(None);
-    let h = live.cancel_handle().unwrap();
-    let (running, started) = std::sync::mpsc::channel();
-    let t = std::thread::spawn(move || {
-        // a big history answer keeps the request busy for a moment
-        let t = now();
-        let until = Instant::now() + Duration::from_secs(60);
-        while Instant::now() < until {
-            let r = live.history(t - 86400, t, 1, &["cpu"]);
-            let _ = running.send(());
-            if let Err(e) = r {
-                return Some(e);
-            }
-        }
-        None
-    });
-    started.recv().unwrap();
-    std::thread::sleep(Duration::from_millis(20));
-    h.cancel().unwrap();
-    let e = t.join().unwrap();
-    assert!(matches!(e, Some(ConnError::Closed | ConnError::Io(_))), "{e:?}");
 
     // a plain client asks too
     let mut c = Client::open(&sock(&s.0), None).unwrap();

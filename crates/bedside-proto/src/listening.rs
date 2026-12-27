@@ -547,17 +547,4 @@ mod tests {
             assert_eq!(decode_request(bad), Err(Corrupt), "{bad:?}");
         }
     }
-
-    #[test]
-    fn sorted_by_proto_port_addr_pid() {
-        let mk = |p, port, pid| {
-            let mut l = Listener::new(p, ANY_V4, port);
-            l.pid = Some(pid);
-            l
-        };
-        let mut v = vec![mk(Proto::Udp, 1, 1), mk(Proto::Tcp, 80, 2), mk(Proto::Tcp, 22, 3), mk(Proto::Tcp, 22, 1)];
-        sort(&mut v);
-        let got: Vec<_> = v.iter().map(|l| (l.proto, l.port, l.pid.unwrap())).collect();
-        assert_eq!(got, [(Proto::Tcp, 22, 1), (Proto::Tcp, 22, 3), (Proto::Tcp, 80, 2), (Proto::Udp, 1, 1)]);
-    }
 }

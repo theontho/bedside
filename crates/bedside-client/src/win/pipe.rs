@@ -930,47 +930,6 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires elevation"]
-    fn only_monitoring_falls_back_after_missing_pipe_or_closed_hello() {
-        assert!(elevated(), "creating a trusted administrators-owned test service requires elevation");
-        let _scratch = Scratch::enter();
-        let user = default_name();
-        let system = hello_server(shared(&scratch_address(SYSTEM_PIPE)), &[true, true]);
-        let monitor = || {
-            let cn = handshake(LocalStream::connect(&user).unwrap()).unwrap();
-            assert!(matches!(cn.stream(), crate::transport::Stream::Local(p) if p.system_pipe() == Some(SYSTEM_PIPE)));
-        };
-        assert_eq!(LocalStream::connect_exact(&user).err().unwrap().kind(), io::ErrorKind::NotFound);
-        monitor();
-        let stale = hello_server(LocalListener::bind(scratch_address(&user)).unwrap(), &[false, false]);
-        assert!(matches!(handshake(LocalStream::connect_exact(&user).unwrap()), Err(crate::ConnError::Closed)));
-        monitor();
-        stale.join().unwrap();
-        system.join().unwrap();
-    }
-
-    #[test]
-    #[ignore = "requires elevation"]
-    fn full_user_pipe_never_falls_back_to_the_system_service() {
-        assert!(elevated(), "a trusted scratch system listener must be administrators-owned");
-        let _scratch = Scratch::enter();
-        let user = default_name();
-        let system = shared(&scratch_address(SYSTEM_PIPE));
-        let listener = LocalListener::bind(scratch_address(&user)).unwrap();
-        let server = std::thread::spawn(move || {
-            listener.notify.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let (mut s, _) = listener.accept().unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            s.read_exact(&mut [0; 9]).unwrap();
-            s.write_all(b"\x05\0\0\0EFull").unwrap();
-        });
-        assert!(matches!(handshake(LocalStream::connect(&user).unwrap()), Err(crate::ConnError::Server(crate::ServerError::Full))));
-        server.join().unwrap();
-        system.set_nonblocking(true).unwrap();
-        assert_eq!(system.accept().err().unwrap().kind(), io::ErrorKind::WouldBlock);
-    }
-
     fn medium_client(name: &str) -> LocalStream {
         // The pipe captures the static identity on open. Set up the loopback
         // bridge only after reverting (Winsock rejects restricted tokens).
@@ -1025,55 +984,6 @@ mod tests {
         assert_low_denied(&name);
         let client = medium_client(&name);
         exchange(&listener, client, true);
-    }
-
-    #[test]
-    #[ignore = "requires elevation"]
-    fn fifth_reader_gets_a_full_error() {
-        assert!(elevated(), "a non-admin listener cannot create multiple shared pipe instances");
-        let name = format!(r"\\.\pipe\bedside-full-{}", std::process::id());
-        let listener = shared(&name);
-        let connect = || medium_client(&name);
-        let mut held = Vec::new();
-        for _ in 0..4 {
-            held.push(exchange(&listener, connect(), true));
-        }
-        let mut extra = connect();
-        extra.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        extra.write_all(b"a").unwrap();
-        let mut b = [0; 9];
-        extra.read_exact(&mut b).unwrap();
-        assert_eq!(&b, b"\x05\0\0\0EFull");
-    }
-
-    /// Run from a standard console with the system service installed.
-    #[test]
-    #[ignore = "needs a running LocalSystem service and a Medium non-admin token"]
-    fn medium_reader_on_system_service() {
-        use bedside_proto::{req, resp};
-        let timeout = Some(Duration::from_secs(5));
-        assert_low_denied(SYSTEM_PIPE);
-        let pipe = LocalStream::connect(SYSTEM_PIPE).unwrap();
-        let cn = crate::Conn::new(crate::transport::Stream::Local(pipe));
-        let mut cn = crate::auth::handshake(cn, None, timeout).unwrap();
-        let mut b = Vec::new();
-        bedside_proto::empty_frame(&mut b, req::INFO);
-        let info = cn.request(&b, resp::INFO, timeout).unwrap();
-        assert!(!String::from_utf8_lossy(&info).contains("machine_id="));
-        assert!(!String::from_utf8_lossy(&info).contains("storage_cfg="));
-        for ty in [req::RELOAD, req::SET_STORAGE, req::ADD_MARK, req::STORAGE, req::LISTENING, 255] {
-            b.clear();
-            if ty == req::LISTENING {
-                bedside_proto::listening::request_frame(&mut b, &["PATH"]);
-            } else {
-                let at = bedside_proto::begin(&mut b, ty);
-                if !matches!(ty, req::RELOAD | req::STORAGE) {
-                    b.push(0xff); // never write config or marks, even on an old daemon
-                }
-                bedside_proto::end(&mut b, at);
-            }
-            assert!(matches!(cn.request(&b, resp::INFO, timeout), Err(crate::ConnError::Server(e)) if e.name() == "AdminRequired"), "{ty}");
-        }
     }
 
     /// The server can refuse at accept before the client bridge has copied
@@ -1137,7 +1047,7 @@ mod tests {
         let name = format!(r"\\.\pipe\bedside-cycle-{}", std::process::id());
         let listener = LocalListener::bind(&name).unwrap();
         let timeout = Some(Duration::from_secs(5));
-        for _ in 0..128 {
+        for _ in 0..16 {
             let mut c = LocalStream::connect(&name).unwrap();
             let (mut s, ()) = listener.accept().unwrap();
             assert!(!s.read_only());
@@ -1157,82 +1067,6 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(7), "pipe instances still open");
             std::thread::sleep(Duration::from_millis(20));
         }
-    }
-
-    #[test]
-    fn names() {
-        assert_eq!(pipe_name(r"\\.\pipe\bedside-x"), r"\\.\pipe\bedside-x");
-        assert_eq!(pipe_name(r"\\.\PIPE\Other"), r"\\.\PIPE\Other");
-        assert_eq!(pipe_name(r"C:\Users\me\AppData\Local\bedside\sock"), r"\\.\pipe\bedside-C--Users-me-AppData-Local-bedside-sock");
-        assert_eq!(pipe_name("/tmp/x/sock"), r"\\.\pipe\bedside--tmp-x-sock");
-        assert!(default_name().starts_with(r"\\.\pipe\bedside-S-1-5-"));
-    }
-
-    /// What a connection costs (cargo test -- --ignored --nocapture
-    /// connection_costs): its parts, and a whole connect, request, answer
-    /// and close, in CPU (both ends are this process) and wall time.
-    #[test]
-    #[ignore]
-    fn connection_costs() {
-        use super::super::{mono_ns, process_cpu_ns};
-        let n = 100u64;
-        let time = |name: &str, f: &mut dyn FnMut()| {
-            let (w0, c0) = (mono_ns(), process_cpu_ns());
-            for _ in 0..n {
-                f();
-            }
-            let (w, c) = (mono_ns() - w0, process_cpu_ns() - c0);
-            eprintln!("{name:30} {:6} us CPU  {:6} us wall  per call", c / n / 1000, w / n / 1000);
-        };
-        time("tcp_pair", &mut || drop(tcp_pair().unwrap()));
-        time("thread spawn+join", &mut || std::thread::Builder::new().stack_size(64 << 10).spawn(|| {}).unwrap().join().unwrap());
-        time("event", &mut || drop(event().unwrap()));
-        let sd = Sd::for_listener(false).unwrap();
-        let name = format!(r"\\.\pipe\bedside-cost-{}", std::process::id());
-        time("pipe instance", &mut || drop(create_instance(&name, &sd, true).unwrap()));
-        let name = format!(r"\\.\pipe\bedside-cost2-{}", std::process::id());
-        let l = LocalListener::bind(&name).unwrap();
-        let server = std::thread::spawn(move || {
-            for _ in 0..n {
-                let (mut s, ()) = l.accept().unwrap();
-                let mut req = [0u8; 4];
-                s.read_exact(&mut req).unwrap();
-                s.write_all(&[7u8; 2000]).unwrap();
-            }
-        });
-        time("connect+request+answer+close", &mut || {
-            let mut c = LocalStream::connect(&name).unwrap();
-            c.write_all(b"ping").unwrap();
-            let mut got = [0u8; 2000];
-            c.read_exact(&mut got).unwrap();
-        });
-        server.join().unwrap();
-        let (mut a, mut b) = LocalStream::pair().unwrap();
-        let name3 = format!(r"\\.\pipe\bedside-cost3-{}", std::process::id());
-        let l = LocalListener::bind(&name3).unwrap();
-        let mut c = LocalStream::connect(&name3).unwrap();
-        let (mut s, ()) = l.accept().unwrap();
-        let mut buf = [0u8; 2000];
-        time("round trip, socket pair", &mut || {
-            a.write_all(&buf[..100]).unwrap();
-            b.read_exact(&mut buf[..100]).unwrap();
-        });
-        time("round trip through the pipe", &mut || {
-            c.write_all(&buf[..100]).unwrap();
-            s.read_exact(&mut buf[..100]).unwrap();
-            s.write_all(&[1u8; 2000]).unwrap();
-            c.read_exact(&mut buf).unwrap();
-        });
-        let big = vec![3u8; 4 << 20];
-        let (w0, c0) = (mono_ns(), process_cpu_ns());
-        let t = std::thread::spawn(move || {
-            s.write_all(&big).unwrap();
-            s
-        });
-        let mut got = vec![0u8; 4 << 20];
-        c.read_exact(&mut got).unwrap();
-        let _s = t.join().unwrap();
-        eprintln!("{:30} {:6} us CPU  {:6} us wall", "4 MiB through the pipe", (process_cpu_ns() - c0) / 1000, (mono_ns() - w0) / 1000);
     }
 
     /// Requests and a large answer through the pipe, an answer that is

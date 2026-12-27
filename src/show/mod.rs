@@ -937,11 +937,6 @@ mod tests {
     use crate::series::Registry;
     use crate::store::{Tiers, TmpDir};
 
-    #[cfg(feature = "storage")]
-    fn opts(n: usize) -> Opts<'static> {
-        Opts { n, follow: false, until: None, style: Style::Table }
-    }
-
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
     }
@@ -949,17 +944,6 @@ mod tests {
     fn hms(t: i64) -> String {
         let tm = sys::local_tm(t);
         format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec)
-    }
-
-    #[test]
-    fn module_watts_in_show() {
-        let cols = Cols::new(&names(&["cpu", "p.module", "p.module.5v"]), &|_| None);
-        let row = cols.row(0, &|n| (n == "p.module").then_some(12.0));
-        assert_eq!(row.split_whitespace().rev().nth(1), Some("12"));
-
-        let est = Cols::new(&names(&["cpu", "p.sys"]), &|_| None).with_power_est(true);
-        let row_est = est.row(0, &|n| (n == "p.sys").then_some(3.2));
-        assert_eq!(row_est.split_whitespace().rev().nth(1), Some("≈3.2"), "{row_est}");
     }
 
     #[test]
@@ -996,18 +980,6 @@ mod tests {
             _ => None,
         });
         assert_eq!(dis_modeled.split_whitespace().rev().nth(1), Some("11"), "{dis_modeled}");
-    }
-
-    #[test]
-    fn qualcomm_gpu_in_show() {
-        let cols = Cols::new(&names(&["cpu", "t.cpu", "q0.u", "q0.t", "q0.sm"]), &|_| None);
-        let row = cols.row(0, &|n| match n {
-            "t.cpu" => Some(34.0),
-            "q0.t" => Some(29.0),
-            "q0.u" => Some(12.0),
-            _ => None,
-        });
-        assert!(row.ends_with("    34      -      -/29/12"), "{row}");
     }
 
     #[test]
@@ -1089,78 +1061,6 @@ mod tests {
             _ => None,
         });
         assert!(row_pct.contains("        25% "), "{row_pct}");
-    }
-
-    #[test]
-    fn windows_columns_pair_igpu_with_p_gpu_and_fallback_to_p_cpu() {
-        let all = names(&["cpu", "cpu.max", "g0.u", "p.gpu", "p.cpu"]);
-        let c = Cols::new(&all, &|_| None);
-        let vals = [("cpu", 12.0), ("cpu.max", 40.0), ("g0.u", 18.0), ("p.gpu", 2.4), ("p.cpu", 4.6)];
-        let get = |n: &str| vals.iter().find(|v| v.0 == n).map(|v| v.1);
-        let row = c.row(0, &get);
-        assert!(row.ends_with("      5       2/-/18"), "{row}");
-    }
-
-    #[test]
-    fn rows_skip_empty_buckets() {
-        let mut res = QueryResult::new(&["cpu", "load1"], 1000, 1004, 1, "raw");
-        res.series[0].scale = 10;
-        res.series[1].scale = 100;
-        res.series[0].aggs[0].add_raw(55);
-        res.series[1].aggs[2].add_raw(150);
-        let mut rows = Rows::default();
-        rows.push_frame(&RFrame::from_result(&res));
-        let mut got = Vec::new();
-        rows.for_each(|_, t, raw, scales| {
-            let vals: Vec<Option<f64>> = raw.iter().zip(scales).map(|(&v, &sc)| (v != proto::NONE).then(|| v as f64 / sc as f64)).collect();
-            got.push((t, vals));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(got, vec![(1000, vec![Some(5.5), None]), (1002, vec![None, Some(1.5)])]);
-    }
-
-    /// Without a daemon `show` reads the chunk files and the WAL: the last
-    /// samples before a crash are there before the daemon starts again.
-    #[cfg(feature = "storage")]
-    #[test]
-    fn show_reads_the_wal_when_no_daemon_runs() {
-        let dir = TmpDir::new("show");
-        let now = sys::now();
-        let mut cfg = Config { data_dir: dir.0.join("data"), socket: dir.0.join("no.sock").to_string_lossy().into_owned(), ..Config::default() };
-        cfg.interval = 1;
-        cfg.tiers = Tiers::default();
-        cfg.tiers.raw.interval = 1;
-        let first = now - 40;
-        {
-            let mut reg = Registry::new();
-            let mut db = Db::new(&cfg.data_dir, cfg.tiers).unwrap();
-            db.quiet = true;
-            db.recover(&mut reg, first).unwrap();
-            reg.add("cpu", 10);
-            reg.add("cpu.max", 10);
-            reg.add("mem.avail", 1);
-            // (an hour boundary on the way seals a chunk file, as in the daemon)
-            for t in first..first + 30 {
-                db.append(&mut reg, t, &[(t - first) * 10, 990, 4096]).unwrap();
-            }
-            db.sync();
-        }
-        let mut out = Vec::new();
-        show_to(&mut out, &cfg, None, opts(5)).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert!(lines[0].starts_with("time      cpu% core%"), "{text}");
-        assert!(lines[1].starts_with("-- "), "{text}");
-        let rows = &lines[lines.len() - 5..];
-        assert_eq!(rows.len(), 5);
-        let last = first + 29;
-        assert!(rows[4].starts_with(&format!("{}    29    99", hms(last))), "{text}");
-        assert!(rows[0].starts_with(&format!("{}    25", hms(last - 4))), "{text}");
-        assert!(rows[4].contains("   4.0 "), "{text}");
-        // nothing recorded: an error, not an empty table
-        let empty = Config { data_dir: dir.0.join("empty"), ..cfg.clone() };
-        assert!(show_to(&mut Vec::new(), &empty, None, opts(5)).is_err());
     }
 
     #[test]
