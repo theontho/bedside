@@ -91,6 +91,23 @@ pub(crate) struct CopyView {
     pub(super) energies: Vec<table::Energy>,
 }
 
+impl CopyView {
+    #[cfg(test)]
+    pub(super) fn new(pulled: i64, until: i64, period: i64) -> Self {
+        Self {
+            pulled,
+            until,
+            period,
+            #[cfg(feature = "collector")]
+            stamp: None,
+            #[cfg(feature = "collector")]
+            power_inputs: None,
+            #[cfg(feature = "collector")]
+            energies: Vec::new(),
+        }
+    }
+}
+
 #[cfg(feature = "collector")]
 impl CopyView {
     pub(super) fn energy_for(&self, start: i64) -> Option<table::Energy> {
@@ -628,10 +645,18 @@ pub(super) fn apply_copy_resp(h: &mut FHost, resp: CopyResp) -> bool {
     if h.dup || !matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_)) {
         return false;
     }
+    let is_current = h.copy_loading.is_none();
     let Some(loaded) = resp.data else {
+        if !is_current {
+            return false;
+        }
         let had = h.copy.take().is_some();
         return had;
     };
+    let same_stamp = h.copy.as_ref().is_some_and(|cv| resp.stamp.is_some() && cv.stamp == resp.stamp);
+    if !is_current && !same_stamp && h.copy.is_some() {
+        return false;
+    }
     if let Some(ref r) = loaded.cards {
         fill_hists(&mut h.h_cpu, &mut h.h_gpu, &mut h.h_ram, &mut h.h_watts, &loaded.info, r);
     }
@@ -640,7 +665,6 @@ pub(super) fn apply_copy_resp(h: &mut FHost, resp: CopyResp) -> bool {
         h.info = loaded.info;
         h.find_zone(matches!(crate::tz::view(), crate::tz::View::Host));
     }
-    let same_stamp = h.copy.as_ref().is_some_and(|cv| resp.stamp.is_some() && cv.stamp == resp.stamp);
     let cv = if same_stamp {
         let cv = h.copy.as_mut().unwrap();
         cv.pulled = loaded.pulled;
@@ -653,11 +677,15 @@ pub(super) fn apply_copy_resp(h: &mut FHost, resp: CopyResp) -> bool {
         cv.power_inputs = Some(pi);
     }
     if let Some(e) = loaded.energy {
-        cv.cache_energy(e);
-        cv.period = e.start;
-        h.energy = Some(e);
+        if same_stamp || is_current || h.copy_loading.is_some_and(|inf| inf.stamp == resp.stamp) {
+            cv.cache_energy(e);
+        }
+        if is_current {
+            cv.period = e.start;
+            h.energy = Some(e);
+        }
     }
-    true
+    is_current || loaded.cards.is_some()
 }
 
 #[cfg(feature = "collector")]

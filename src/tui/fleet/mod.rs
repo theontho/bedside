@@ -1887,7 +1887,7 @@ pub(crate) mod tests {
         seed_hover_host(&mut f, 1, b'n', 1, 0, 64.0, 0.0);
         f.hosts[1].state = HostState::Down;
         let until = (now - 600) - (now - 600).rem_euclid(60);
-        f.hosts[1].copy = Some(Box::new(CopyView { pulled: now - 300, until, period: 0, ..CopyView::default() }));
+        f.hosts[1].copy = Some(Box::new(CopyView::new(now - 300, until, 0)));
 
         // 1. Collector copy card graph hover uses 60s buckets anchored to `until`.
         let mut s = Screen::default();
@@ -2127,7 +2127,7 @@ pub(crate) mod tests {
         f.hosts[0].info.set(b"host=offline-nas\ncpu=Ryzen 3 PRO 5350GE\n");
         f.hosts[0].state = HostState::Down;
         let until = (now - 600) - (now - 600).rem_euclid(60);
-        f.hosts[0].copy = Some(Box::new(CopyView { pulled: now - 300, until, period: 0, ..CopyView::default() }));
+        f.hosts[0].copy = Some(Box::new(CopyView::new(now - 300, until, 0)));
 
         // 1. Full 300-bucket collector copy at 80w (in_w = 78): Braille 156 * 60s = 2h36m; Block 78 * 60s = 1h18m.
         let mut s = Screen::default();
@@ -3224,5 +3224,54 @@ pub(crate) mod tests {
         f.close();
         assert!(f.copy_loader.is_none());
         drop(f);
+    }
+
+    #[cfg(feature = "collector")]
+    #[test]
+    fn superseded_copy_resp_caches_same_stamp_without_overwriting_active_period() {
+        let mut f = Fleet::new(&hosts(&[("nas", "127.0.0.1:1")]));
+        f.hosts[0].state = HostState::Down;
+        let stamp = Some(host::CopyStamp {
+            mtime_ns: 123,
+            size: 456,
+            #[cfg(unix)]
+            ino: 789,
+        });
+        let e_prev = table::Energy { start: 1000, wh: 10.0, covered_s: 3600.0, estimated: false, gpu_only: false };
+        let e_1d = table::Energy { start: 2000, wh: 24.0, covered_s: 86400.0, estimated: false, gpu_only: false };
+        let e_7d = table::Energy { start: 3000, wh: 168.0, covered_s: 604800.0, estimated: false, gpu_only: false };
+        f.hosts[0].copy = Some(Box::new(CopyView { pulled: 5000, until: 5000, period: e_prev.start, stamp, power_inputs: None, energies: vec![e_prev] }));
+        f.hosts[0].energy = Some(e_prev);
+        // Simulate rapid 1d (req_id=1) -> 7d (req_id=2) toggle: req_id=2 is now in flight.
+        f.hosts[0].copy_loading = Some(host::CopyInFlight { req_id: 2, stamp, need_cards: false, period_days: Some(7), period_start: Some(e_7d.start) });
+
+        // Stale 1d reply arrives while 7d is still in flight: must cache 1d, NOT overwrite active energy/period.
+        let stale_1d = CopyResp {
+            hi: 0,
+            req_id: 1,
+            stamp,
+            data: Some(CopyLoaded { pulled: 5000, until: 5000, info: Info::default(), cards: None, power_inputs: None, energy: Some(e_1d) }),
+        };
+        assert!(!apply_copy_resp(&mut f.hosts[0], stale_1d));
+        assert!(f.hosts[0].copy_loading.is_some_and(|inf| inf.req_id == 2), "in-flight 7d request must stay active");
+        assert_eq!(f.hosts[0].energy, Some(e_prev), "stale 1d reply must not overwrite h.energy");
+        let cv = f.hosts[0].copy.as_ref().unwrap();
+        assert_eq!(cv.period, e_prev.start, "stale 1d reply must not overwrite cv.period");
+        assert_eq!(cv.energy_for(e_1d.start), Some(e_1d), "stale 1d reply with same stamp should still populate cache");
+
+        // Current 7d reply arrives: clears copy_loading and updates cv.period + h.energy.
+        let cur_7d = CopyResp {
+            hi: 0,
+            req_id: 2,
+            stamp,
+            data: Some(CopyLoaded { pulled: 5000, until: 5000, info: Info::default(), cards: None, power_inputs: None, energy: Some(e_7d) }),
+        };
+        assert!(apply_copy_resp(&mut f.hosts[0], cur_7d));
+        assert!(f.hosts[0].copy_loading.is_none());
+        assert_eq!(f.hosts[0].energy, Some(e_7d));
+        let cv = f.hosts[0].copy.as_ref().unwrap();
+        assert_eq!(cv.period, e_7d.start);
+        assert_eq!(cv.energy_for(e_1d.start), Some(e_1d));
+        assert_eq!(cv.energy_for(e_7d.start), Some(e_7d));
     }
 }
