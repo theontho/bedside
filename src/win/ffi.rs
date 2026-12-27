@@ -565,7 +565,6 @@ unsafe extern "system" {
     pub fn QueryProcessCycleTime(h: HANDLE, cycles: *mut u64) -> BOOL;
     pub fn GetCurrentProcess() -> HANDLE;
     pub fn LocalFree(p: *mut c_void) -> *mut c_void;
-    pub fn GetThreadTimes(h: HANDLE, c: *mut FILETIME, e: *mut FILETIME, k: *mut FILETIME, u: *mut FILETIME) -> BOOL;
     pub fn GetProcessTimes(h: HANDLE, c: *mut FILETIME, e: *mut FILETIME, k: *mut FILETIME, u: *mut FILETIME) -> BOOL;
     pub fn GlobalMemoryStatusEx(m: *mut MEMORYSTATUSEX) -> BOOL;
     pub fn K32GetPerformanceInfo(p: *mut PERFORMANCE_INFORMATION, cb: u32) -> BOOL;

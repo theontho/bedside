@@ -116,6 +116,7 @@ fn auth_required_daemon_over_tcp() {
     // Run all read-only --dump, export, summary, and auth-failure checks in
     // parallel so they share the same daemon ticks before token revocation.
     let sock_str = sock.to_str().unwrap();
+    let wrong = format!("file:{}", dir.join("wrong").display());
     let (dump_box6, dump_fleet, dump_bare6, dump_sock) = std::thread::scope(|sc| {
         let box6 = v6.then(|| sc.spawn(|| bedside(dir, &["--host", "box6", "--dump", "100x30"])));
         let fleet = v6.then(|| sc.spawn(|| bedside(dir, &["--fleet", "--dump", "160x50"])));
@@ -123,7 +124,6 @@ fn auth_required_daemon_over_tcp() {
         let local = sc.spawn(|| bedside(dir, &["--socket", sock_str, "--dump", "100x30"]));
 
         let keyspec = format!("file:{}", dir.join("key").display());
-        let wrong = format!("file:{}", dir.join("wrong").display());
         let auth_fail = sc.spawn(|| {
             // without a token, or with the wrong one: a clear auth failure
             for host in [vec!["--host", "bare"], vec!["--host", "box", "--token", &wrong]] {

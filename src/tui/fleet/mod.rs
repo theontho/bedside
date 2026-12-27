@@ -2071,7 +2071,8 @@ pub(crate) mod tests {
         f.hosts[1].top_followup_at_ns = 1;
         f.tick();
         let mut buf = [0u8; 32];
-        assert_eq!(&buf[..p1.read(&mut buf).unwrap_or(0)], &[6, 0, 0, 0, b'p', 0, 1, 0, 0, 0]);
+        let n = p1.read(&mut buf).unwrap_or(0);
+        assert_eq!(&buf[..n], &[6, 0, 0, 0, b'p', 0, 1, 0, 0, 0]);
         assert_eq!(f.hosts[1].top_followup_at_ns, 0);
 
         // 2. Silent timeout, mark_dups, AuthFailed, Version, Disconnected, and dropping procs= all clear timer.

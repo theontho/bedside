@@ -147,12 +147,6 @@ impl Cols {
     }
 
     #[cfg(test)]
-    pub fn with_power_est(mut self, est: bool) -> Self {
-        self.power_est = est;
-        self
-    }
-
-    #[cfg(test)]
     pub fn with_batt_model(mut self, model: Option<(f64, f64)>, gpu_slope: f64) -> Self {
         self.batt_model = model.map(|(base, slope)| (base, slope, gpu_slope));
         self

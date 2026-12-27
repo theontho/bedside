@@ -204,8 +204,6 @@ pub struct ChunkCache {
     #[cfg(test)]
     pub(super) tier_list_misses: u64,
     #[cfg(test)]
-    pub(super) chunk_stats: u64,
-    #[cfg(test)]
     pub(crate) name_catalog_hits: u64,
     #[cfg(test)]
     pub(crate) name_catalog_misses: u64,
@@ -350,8 +348,6 @@ impl ChunkCache {
             tier_list_hits: 0,
             #[cfg(test)]
             tier_list_misses: 0,
-            #[cfg(test)]
-            chunk_stats: 0,
             #[cfg(test)]
             name_catalog_hits: 0,
             #[cfg(test)]

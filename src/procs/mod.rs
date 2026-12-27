@@ -395,7 +395,7 @@ pub fn next_period(cur: u64, procs: usize) -> u64 {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn split_cpu_watts(list: &mut [Proc], watts: f64) {
     let total: f32 = list.iter().filter_map(|p| p.cpu).sum();
     if total > 0.0 {

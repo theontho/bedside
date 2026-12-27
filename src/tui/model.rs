@@ -888,12 +888,12 @@ mod tests {
         assert!(est.estimated && (est.total.unwrap() - 8.6).abs() < 1e-6 && power_badge(&est).as_deref() == Some("↯≈8.6W"));
         let cfg = crate::config::Config::default();
         let mut st = State::new(&cfg);
-        st.info = info_est;
+        st.info = info_est.clone();
         assert!(st.cost_line(&est).unwrap().contains("at ≈8.6W") && st.cost_line(&chg).is_none());
 
         // Zoomed windows exclude uncalibrated charging-only buckets from energy accumulation.
         let mut zst = State::new(&cfg);
-        zst.info = info;
+        zst.info = info.clone();
         zst.mode = Mode::H1;
         let enc = |vals: &[i64]| {
             let aggs = vals.iter().map(|&v| crate::proto::Agg { n: 1800, sum: (v * 1800) as f64, min: v, max: v, secs: 1800 }).collect();

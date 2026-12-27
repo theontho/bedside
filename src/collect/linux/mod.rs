@@ -1421,6 +1421,7 @@ mod tests {
         let root = &tmp.0;
         let pm = root.join("devfreq/3d00000.gpu/device/power");
         std::fs::create_dir_all(root.join("drivers/adreno")).unwrap();
+        std::fs::create_dir_all(&pm).unwrap();
         put(root, "devfreq/3d00000.gpu/cur_freq", "680000000\n");
         std::os::unix::fs::symlink(root.join("drivers/adreno"), root.join("devfreq/3d00000.gpu/device/driver")).unwrap();
         let set_pm = |status: &str, act: u64, susp: u64| {

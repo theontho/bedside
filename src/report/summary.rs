@@ -151,11 +151,6 @@ impl LocalHourCache {
     };
     const EMPTY: (i64, i64, i32) = (i64::MAX, i64::MIN, 0);
 
-    #[cfg(test)]
-    pub(super) fn new() -> Self {
-        Self::new_in(Zone::Local)
-    }
-
     pub(super) fn new_in(z: Zone) -> Self {
         Self { slots: std::cell::Cell::new([Self::EMPTY, Self::EMPTY]), zone: z }
     }

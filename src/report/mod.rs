@@ -1248,7 +1248,7 @@ mod tests {
                     let Ok(n @ 1..) = c.read(&mut rbuf) else { break };
                     pending.extend_from_slice(&rbuf[..n]);
                 }
-                if answered == delay_at_answered && pending.iter().any(|&b| b == proto::req::QUERY) {
+                if answered == delay_at_answered && pending.contains(&proto::req::QUERY) {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 let _ = c.set_nonblocking(true);

@@ -544,7 +544,7 @@ mod tests {
             (M6_P_CORE_KEYS.to_vec(), "Performance Core"),
         ] {
             for k in keys {
-                assert_eq!(smc_describe_for(&k, M6), Some(("cpu", Named(name))));
+                assert_eq!(smc_describe_for(k, M6), Some(("cpu", Named(name))));
                 assert!(seen_m6.insert(k));
             }
         }

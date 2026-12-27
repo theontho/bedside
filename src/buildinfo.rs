@@ -45,6 +45,7 @@ pub fn label(git: Option<&GitState>, epoch: i64) -> String {
 /// leaving out what is unknown or redundant (the label already is the commit
 /// when there is no branch, or already is the UTC timestamp when `time` is
 /// supplied for dynamic local-time rendering).
+#[cfg_attr(test, allow(dead_code))]
 pub fn bar_text(label: &str, sha: Option<&str>, time: Option<i64>) -> String {
     let clean_label = clean(label);
     let mut parts = Vec::new();

@@ -439,7 +439,7 @@ pub fn release_heap() {
 }
 
 /// CPU time of the calling thread in ns (for per-phase profiles).
-#[cfg(all(unix, any(target_os = "macos", test)))]
+#[cfg(target_os = "macos")]
 pub fn thread_cpu_ns() -> u64 {
     clock_ns(libc::CLOCK_THREAD_CPUTIME_ID)
 }

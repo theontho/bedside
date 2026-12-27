@@ -1220,7 +1220,8 @@ nas = "100.64.0.2:7777"  # simple
         assert!(!hit4 && t4 == t3);
 
         // Sanitization rejects quotes, escapes, newlines, TOML delimiters, and overlong names.
-        for bad in ["bad\"q", "bad's", "bad\\x", "bad\n", "bad\r", "bad\t", "bad{b}", "bad[b]", "bad#c", "bad=a", "bad,c", &"x".repeat(MACHINE_MAX_LEN + 1)] {
+        for bad in ["bad\"q", "bad's", "bad\\x", "bad\nx", "bad\rx", "bad\tx", "bad{b}", "bad[b]", "bad#c", "bad=a", "bad,c", &"x".repeat(MACHINE_MAX_LEN + 1)]
+        {
             assert!(set_host_machine_text(raw, "nas", bad).is_err(), "{bad:?}");
         }
 

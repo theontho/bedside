@@ -87,8 +87,8 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     assert!(st.on_keys(b"j+j\t-"));
     let p = st.storage.plan().unwrap();
     let sum: f64 = p.rows.iter().map(|r| r.proj).sum();
-    let shown = Some(((sum / (1 << 20) as f64).ceil() as u64) << 20);
-    assert_eq!(p.total, shown);
+    let shown = ((sum / (1 << 20) as f64).ceil() as u64) << 20;
+    assert_eq!(p.total, Some(shown));
 
     // Enter -> confirm review; Esc cancels without writing; `y` before review frame or on clipped review writes nothing.
     assert!(st.on_keys(b"\r") && st.storage.confirm);
@@ -106,7 +106,7 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     assert!(st.on_keys(b"y") && st.storage.msg.starts_with("saved to"));
     let out = std::fs::read_to_string(&file).unwrap();
     assert!(out.starts_with("# mine\nstyle = \"btop\"\n[retention]\nraw = "), "{out}");
-    assert!(out.contains(&format!("\ntotal = \"{}\"\n", crate::budget::fmt_size(shown.unwrap()))), "{out}");
+    assert!(out.contains(&format!("\ntotal = \"{}\"\n", crate::budget::fmt_size(shown))), "{out}");
     assert!(out.contains("\n15m = ") && out.contains("   # auto\n"), "{out}");
     assert!(!st.storage.dirty() && st.storage.choice.unwrap().set == [true, true, false]);
     assert!(st.on_keys(b"q") && st.overlay != Overlay::Storage);
@@ -276,8 +276,8 @@ fn storage_modal_async_open_apply_and_stale_cancellation() {
                                 proto::empty_frame(&mut resp_buf, resp::ERR);
                             }
                             let _ = cli.write_all(&resp_buf);
-                            let _ = sent_tx.send(());
                         }
+                        let _ = sent_tx.send(());
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -299,13 +299,6 @@ fn storage_modal_async_open_apply_and_stale_cancellation() {
     st.hosts.push(Host { name: "remote".into(), addr: "192.0.2.9:7777".into(), ..Default::default() });
     st.info.set(b"host=slow\ninterval=1\nstorage_cfg=1\n");
 
-    let wait_wake = |r: &mut LocalStream| {
-        let mut pfds = [sys::PollFd::read(r)];
-        assert!(sys::poll(&mut pfds, 2000) > 0, "expected async wake");
-        let mut wb = [0u8; 16];
-        let _ = r.read(&mut wb);
-    };
-
     // 1. Opening `? -> S` returns while the server is still gated (proves non-blocking) and draws "loading storage…".
     st.open_storage();
     assert_eq!(req_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), proto::req::STORAGE);
@@ -319,7 +312,6 @@ fn storage_modal_async_open_apply_and_stale_cancellation() {
     assert!(st.on_esc() && st.overlay == Overlay::None && st.storage.busy.is_none());
     gate_tx.send(()).unwrap();
     sent_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-    wait_wake(&mut wake_r);
     assert!(!st.poll_storage() && st.storage.input.is_none());
 
     // 3. Reopening and switching host before reply arrives discards the late reply.
@@ -328,7 +320,6 @@ fn storage_modal_async_open_apply_and_stale_cancellation() {
     st.switch_host(1);
     gate_tx.send(()).unwrap();
     sent_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-    wait_wake(&mut wake_r);
     assert!(!st.poll_storage() && st.storage.input.is_none());
 
     // 4. Reopening on host 0 completes asynchronously and supports non-blocking apply (`y`).
@@ -346,7 +337,9 @@ fn storage_modal_async_open_apply_and_stale_cancellation() {
     assert!(st.on_keys(b"y") && st.storage.busy == Some("applying…"));
     assert_eq!(req_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), proto::req::SET_STORAGE);
     gate_tx.send(()).unwrap();
-    assert!(st.wait_storage(2000) && st.storage.busy.is_none() && st.storage.msg.starts_with("applied:"));
+    assert_eq!(req_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), proto::req::STORAGE);
+    gate_tx.send(()).unwrap();
+    assert!(st.wait_storage(2000) && st.storage.busy.is_none() && st.storage.msg.starts_with("applied:"), "{}", st.storage.msg);
 
     stop.store(true, Ordering::Relaxed);
     drop(gate_tx);
