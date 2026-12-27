@@ -182,8 +182,13 @@ Always validate on the real target hardware before opening a PR:
    python3 tools/check-features.py
    cargo test --locked --workspace
    ```
-3. **Build release and deploy locally** (replacing the running daemon and
-   helper on the dev machine so the owner can test immediately).
+3. **Build and deploy locally** (replacing the running daemon and helper on the
+   dev machine so the owner can test immediately): use
+   `./install.sh --fast --service` (or `.\install.ps1 -FromSource -Fast -Service`
+   on Windows) for fast iterative dev deploys, reserving fat-LTO `--release`
+   (`./install.sh --service`) for final verification and `bench-sample`
+   baselines. Keep `cargo test --locked --workspace` in the default `test`
+   profile (avoid fat-LTO `--release` for test runs).
 4. **Verify live numbers under both idle and real load:**
    - Run `bedside bench-sample -n 5` and confirm sample cost stays low and free
      of one-time calibration skew.

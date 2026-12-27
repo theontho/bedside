@@ -1,14 +1,17 @@
 #!/bin/sh
-# Build bedside once per architecture and install it on your machines.
+# Build bedside once per needed architecture and install it on your machines.
 #
-#   tools/deploy.sh [--no-build] HOST...
+#   tools/deploy.sh [--fast] [--no-build] HOST...
 #
 # HOST is an ssh destination (user@host), or `local` for this machine (which
-# runs ./install.sh --service). Linux binaries for x86_64 and aarch64 are
-# built in one Docker container here (Debian bookworm, glibc 2.36, so they
-# run on any distribution with glibc 2.36 or newer); a macOS host other than
-# this one is built for on this Mac. Each host gets ~/.local/bin/bedside (and
-# bedside-read, bedside-smart, bedside-vcio on Linux) and its user service restarted. An
+# runs ./install.sh --service, plus --fast when given). With --fast, builds use
+# Cargo's `release-fast` thin-LTO profile (~3x faster for dev deploys; default
+# is fat-LTO --release). Target hosts are probed with `uname -sm` first so only
+# the needed Linux architecture(s) (x86_64 and/or aarch64) are built in one
+# Docker container here (Debian bookworm, glibc 2.36, so they run on any
+# distribution with glibc 2.36 or newer); a macOS host other than this one is
+# built for on this Mac. Each host gets ~/.local/bin/bedside (and bedside-read,
+# bedside-smart, bedside-vcio on Linux) and its user service restarted. An
 # unchanged helper is left in place, keeping its file capabilities (the
 # capability belongs to the file); a changed one that had it gets it back
 # through `sudo -n` or an active sudo-session there, else the command to run
@@ -16,23 +19,76 @@
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 build=1
-if [ "${1:-}" = --no-build ]; then
-  build=
+fast=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --no-build) build= ;;
+    --fast) fast=1 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    --) shift; break ;;
+    -*) echo "deploy.sh: unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
   shift
+done
+if [ $# -eq 0 ]; then
+  sed -n '2,18p' "$0" >&2
+  exit 2
 fi
-case ${1:-} in
-  -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
-  '') sed -n '2,15p' "$0" >&2; exit 2 ;;
-esac
+
+if [ -n "$fast" ]; then
+  profile_dir=release-fast
+  cargo_profile_args="--profile release-fast"
+else
+  profile_dir=release
+  cargo_profile_args="--release"
+fi
 
 image=bedside-build:bookworm
 out=$here/target/docker
-linux_bin() { echo "$out/$1/release"; }
+linux_bin() { echo "$out/$1/$profile_dir"; }
+
+tab=$(printf '\t')
+nl='
+'
+need_linux_x86_64=
+need_linux_aarch64=
+host_sys_map=
+for h in "$@"; do
+  [ "$h" = local ] && continue
+  sys=$(ssh -o BatchMode=yes "$h" 'uname -sm')
+  host_sys_map="${host_sys_map}${h}${tab}${sys}${nl}"
+  case $sys in
+    "Linux x86_64") need_linux_x86_64=1 ;;
+    "Linux aarch64") need_linux_aarch64=1 ;;
+  esac
+done
+
+lookup_sys() {
+  target_h=$1
+  printf '%s' "$host_sys_map" | while IFS="$tab" read -r mh msys; do
+    if [ "$mh" = "$target_h" ]; then
+      printf '%s\n' "$msys"
+      break
+    fi
+  done
+}
 
 built_linux=
 built_mac=
 build_linux() {
   [ -n "$build" ] && [ -z "$built_linux" ] || return 0
+  targets=
+  arches=
+  if [ -n "$need_linux_x86_64" ]; then
+    targets="$targets --target x86_64-unknown-linux-gnu"
+    arches="x86_64"
+  fi
+  if [ -n "$need_linux_aarch64" ]; then
+    targets="$targets --target aarch64-unknown-linux-gnu"
+    arches="${arches:+$arches and }aarch64"
+  fi
+  [ -n "$targets" ] || return 0
   built_linux=1
   if ! docker image inspect "$image" > /dev/null 2>&1; then
     echo "building the $image image (once)"
@@ -45,7 +101,7 @@ ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
 EOF
   fi
-  echo "building Linux x86_64 and aarch64"
+  echo "building Linux $arches ($profile_dir)"
   # the container has no git: tell its build script what this checkout is
   # (a dev build, and its branch or commit) unless HEAD is the release tag
   version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$here/Cargo.toml" | head -1)
@@ -60,25 +116,34 @@ EOF
   # shellcheck disable=SC2086 # $buildenv is several words on purpose
   docker run --rm -v "$here:/src" -v "$(cd "$out" && pwd -P):/out" -v bedside-cargo-registry:/usr/local/cargo/registry $buildenv \
     -w /src -e CARGO_TARGET_DIR=/out -e CARGO_BUILD_BUILD_DIR=/out/build "$image" \
-    sh -c 'cargo build -q --locked --release --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu'
+    sh -c "cargo build -q --locked $cargo_profile_args$targets"
 }
 
 for h in "$@"; do
   echo "== $h"
   if [ "$h" = local ]; then
-    "$here/install.sh" --service
+    if [ -n "$fast" ]; then
+      "$here/install.sh" --fast --service
+    else
+      "$here/install.sh" --service
+    fi
     continue
   fi
-  sys=$(ssh -o BatchMode=yes "$h" 'uname -sm')
+  sys=$(lookup_sys "$h")
   case $sys in
     "Linux x86_64") build_linux; dir=$(linux_bin x86_64-unknown-linux-gnu); files="bedside bedside-read bedside-smart bedside-vcio" ;;
     "Linux aarch64") build_linux; dir=$(linux_bin aarch64-unknown-linux-gnu); files="bedside bedside-read bedside-smart bedside-vcio" ;;
     Darwin*)
       if [ -n "$build" ] && [ -z "$built_mac" ]; then
         built_mac=1
-        (cd "$here" && cargo build -q --locked --release)
+        # shellcheck disable=SC2086 # $cargo_profile_args is 1 or 2 words
+        (cd "$here" && cargo build -q --locked $cargo_profile_args)
       fi
-      dir=$here/target/release
+      case ${CARGO_TARGET_DIR:-} in
+        "") dir=$here/target/$profile_dir ;;
+        /*) dir=$CARGO_TARGET_DIR/$profile_dir ;;
+        *) dir=$here/$CARGO_TARGET_DIR/$profile_dir ;;
+      esac
       files=bedside ;;
     *) echo "  skipped: no build for $sys"; continue ;;
   esac

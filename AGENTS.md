@@ -28,9 +28,15 @@ shootout pages in `site/`.
 ## Local dev deploys by default
 
 After finishing code changes (features, fixes, or UI updates), build and deploy
-the updated release binary locally on this machine by default so the owner can
-test immediately without asking.
+the updated binary locally on this machine by default so the owner can test
+immediately without asking.
 
+- Prefer `./install.sh --fast --service` (or `.\install.ps1 -FromSource -Fast -Service`
+  on Windows, or `tools/deploy.sh --fast ...` for remote dev hosts) for routine
+  iterative dev deploys. It builds with Cargo's `release-fast` thin-LTO profile
+  (~3x faster than fat-LTO `--release`, with a slightly larger binary and
+  identical collector cost). Reserve fat-LTO `--release` (`./install.sh --service`
+  / `.\install.ps1 -FromSource -Service`) for benchmarks or final verification.
 - Atomically install the built binary to the active install path (e.g.,
   `~/.local/bin/bedside` on macOS/Linux or `C:\Program Files\bedside\bin\bedside.exe`
   on Windows), update any privileged helper binary when privileges are already
@@ -39,6 +45,36 @@ test immediately without asking.
   restart the local daemon/service so the running `bedside` matches the new
   build.
 - Skip only for docs-only changes or when explicitly asked not to deploy.
+
+## Build & test compute hygiene
+
+Keep local builds, tests, and multi-worktree sessions fast and lean:
+
+- **Use the `test` profile for tests, not `--release`.** Run
+  `cargo test --locked --workspace` in the default `test` profile (matching CI).
+  When an optimized test run is genuinely needed (e.g., stress or timing
+  checks), use `--profile release-fast` instead of `--release` (fat LTO with
+  `codegen-units = 1` serializes codegen across every test binary).
+- **Keep Cargo fingerprints stable.** Leave `RUSTFLAGS` unset locally — do not
+  toggle `RUSTFLAGS="-D warnings"` between commands, which invalidates
+  fingerprints across every dependency and workspace crate and bloats
+  `target/debug/incremental/`. Use
+  `cargo clippy --locked --workspace --all-targets -- -D warnings` instead. Do
+  not pass redundant `--all-features` on `bedside` (its `default` features
+  already enable all four features; workspace `--all-features` also flips
+  `bedside-client/testing`, fragmenting build caches).
+- **Keep `CARGO_TARGET_DIR` off RAM-backed `/tmp`.** On Linux hosts where `/tmp`
+  is a RAM-backed `tmpfs`, pointing `CARGO_TARGET_DIR` at `/tmp` consumes
+  physical RAM and can trigger ENOSPC or swap thrashing. Keep target directories
+  on persistent SSD/NVMe storage (or share compilation results across git
+  worktrees via disk-backed `sccache`), and avoid running multiple `cargo`
+  commands concurrently against the same `target/` directory.
+- **Optional user-level linker / cache acceleration.** Contributors who want
+  faster local links or warm multi-worktree builds can configure `ld.lld`
+  (e.g., `rustflags = ["-C", "link-arg=-fuse-ld=lld"]` for their Linux target)
+  or `RUSTC_WRAPPER = "sccache"` in their personal `~/.cargo/config.toml`.
+  Keep linker overrides out of the repository's `.cargo/config.toml` so
+  external `cargo install` users without `lld` are unaffected.
 
 ## Adding new hardware or OS support
 

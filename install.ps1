@@ -10,7 +10,9 @@
     unless -NoPath is set.
 
     With -FromSource, builds from a local git checkout with
-    `cargo build --release --locked` (matching ./install.sh).
+    `cargo build --release --locked` (matching ./install.sh). Add -Fast to use
+    Cargo's `release-fast` thin-LTO profile (~3x faster for local dev deploys,
+    installing from target\release-fast\).
 
     With -Service, installs and starts the daemon via `bedside.exe service enable`
     (per-user Task Scheduler task by default, or add -System from an elevated
@@ -28,6 +30,10 @@
 
 .PARAMETER FromSource
     Build from the local source checkout via cargo instead of downloading a release zip.
+
+.PARAMETER Fast
+    With -FromSource, build with `cargo build --profile release-fast --locked`
+    instead of fat-LTO `--release` (~3x faster for local dev deploys).
 
 .PARAMETER Service
     After installing, run `bedside.exe service enable` (or `--system` with -System).
@@ -57,6 +63,7 @@
     .\install.ps1 -Service
     .\install.ps1 -Version 0.4.0 -Lite -Service -System
     .\install.ps1 -FromSource -Service
+    .\install.ps1 -FromSource -Fast -Service
 #>
 [CmdletBinding()]
 param(
@@ -64,6 +71,7 @@ param(
     [string]$Prefix = "",
     [switch]$Lite,
     [switch]$FromSource,
+    [switch]$Fast,
     [switch]$Service,
     [switch]$System,
     [switch]$Helper,
@@ -79,9 +87,13 @@ if ($Help) {
     if ($MyInvocation.MyCommand.Path) {
         Get-Help $MyInvocation.MyCommand.Path -Detailed
     } else {
-        Write-Host "usage: install.ps1 [-Version VERSION] [-Prefix DIR] [-Lite] [-FromSource] [-Service [-System]] [-Helper [-PawnIO]] [-NoPath] [-Help]"
+        Write-Host "usage: install.ps1 [-Version VERSION] [-Prefix DIR] [-Lite] [-FromSource [-Fast]] [-Service [-System]] [-Helper [-PawnIO]] [-NoPath] [-Help]"
     }
     exit 0
+}
+
+if ($Fast -and -not $FromSource) {
+    throw "-Fast requires -FromSource (use: .\install.ps1 -FromSource -Fast)"
 }
 
 if ($System -and -not $Service) {
@@ -320,7 +332,13 @@ try {
         if (-not (Test-Path (Join-Path $repoRoot "Cargo.toml"))) {
             throw "-FromSource requires running from a bedside checkout containing Cargo.toml"
         }
-        $cargoArgs = @("build", "--release", "--locked")
+        if ($Fast) {
+            $cargoArgs = @("build", "--profile", "release-fast", "--locked")
+            $profileDir = "release-fast"
+        } else {
+            $cargoArgs = @("build", "--release", "--locked")
+            $profileDir = "release"
+        }
         if ($Lite) {
             $cargoArgs += @("--no-default-features", "--features", "storage,net")
         }
@@ -335,11 +353,11 @@ try {
         }
         $targetDir = $env:CARGO_TARGET_DIR
         if (-not $targetDir) {
-            $outDir = Join-Path $repoRoot "target\release"
+            $outDir = Join-Path (Join-Path $repoRoot "target") $profileDir
         } elseif ([System.IO.Path]::IsPathRooted($targetDir)) {
-            $outDir = Join-Path $targetDir "release"
+            $outDir = Join-Path $targetDir $profileDir
         } else {
-            $outDir = Join-Path (Join-Path $repoRoot $targetDir) "release"
+            $outDir = Join-Path (Join-Path $repoRoot $targetDir) $profileDir
         }
         $SourceExe = Join-Path $outDir "bedside.exe"
         if (-not (Test-Path $SourceExe)) {
