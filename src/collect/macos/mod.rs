@@ -1382,39 +1382,39 @@ mod tests {
         }
         unsafe extern "C" fn get_group(p: CFTypeRef) -> CFTypeRef {
             // SAFETY: `p` points to a live `FakeChan` created in this test.
-            unsafe { (*(p as *const FakeChan)).group.ptr() }
+            unsafe { &*(p as *const FakeChan) }.group.ptr()
         }
         unsafe extern "C" fn get_sub_group(p: CFTypeRef) -> CFTypeRef {
             // SAFETY: `p` points to a live `FakeChan` created in this test.
-            unsafe { (*(p as *const FakeChan)).sub_group.ptr() }
+            unsafe { &*(p as *const FakeChan) }.sub_group.ptr()
         }
         unsafe extern "C" fn get_name(p: CFTypeRef) -> CFTypeRef {
             // SAFETY: `p` points to a live `FakeChan` created in this test.
-            unsafe { (*(p as *const FakeChan)).name.ptr() }
+            unsafe { &*(p as *const FakeChan) }.name.ptr()
         }
         unsafe extern "C" fn get_unit(p: CFTypeRef) -> CFTypeRef {
             // SAFETY: `p` points to a live `FakeChan` created in this test.
-            unsafe { (*(p as *const FakeChan)).unit.ptr() }
+            unsafe { &*(p as *const FakeChan) }.unit.ptr()
         }
         unsafe extern "C" fn get_format(p: CFTypeRef) -> i32 {
             // SAFETY: `p` points to a live `FakeChan` created in this test.
-            unsafe { (*(p as *const FakeChan)).format }
+            unsafe { &*(p as *const FakeChan) }.format
         }
         unsafe extern "C" fn get_simple(p: CFTypeRef, _: i32) -> i64 {
             // SAFETY: `p` points to a live `FakeChan` created in this test.
-            unsafe { (*(p as *const FakeChan)).simple_val }
+            unsafe { &*(p as *const FakeChan) }.simple_val
         }
         unsafe extern "C" fn get_state_count(p: CFTypeRef) -> i32 {
             // SAFETY: `p` points to a live `FakeChan` created in this test.
-            unsafe { (*(p as *const FakeChan)).states.len() as i32 }
+            unsafe { &*(p as *const FakeChan) }.states.len() as i32
         }
         unsafe extern "C" fn get_state_name(p: CFTypeRef, idx: i32) -> CFTypeRef {
             // SAFETY: `p` points to a live `FakeChan` created in this test.
-            unsafe { (*(p as *const FakeChan)).states[idx as usize].0.ptr() }
+            unsafe { &*(p as *const FakeChan) }.states[idx as usize].0.ptr()
         }
         unsafe extern "C" fn get_state_res(p: CFTypeRef, idx: i32) -> i64 {
             // SAFETY: `p` points to a live `FakeChan` created in this test.
-            unsafe { (*(p as *const FakeChan)).states[idx as usize].1 }
+            unsafe { &*(p as *const FakeChan) }.states[idx as usize].1
         }
 
         let r = d::IOReport {
