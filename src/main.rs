@@ -240,6 +240,7 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--from", Val::Text("PATH")),
     ("--theme", Val::Text("NAME")),
     ("--sleep-ms", Val::Num("MS", 0, 3_600_000)),
+    ("--burst", Val::Flag),
     ("--uid", Val::Num("UID", 0, U32)),
     ("--gid", Val::Num("GID", 0, U32)),
     ("--allow-env", Val::Flag),
@@ -293,8 +294,8 @@ const COMMANDS: &[Cmd] = &[
     Cmd { name: "completions", common: false, host: false, own: &[], args: 1 },
     Cmd { name: "man", common: false, host: false, own: &[], args: 0 },
     // development
-    cmd("bench-sample", false, &["-n", "--sleep-ms"], 0),
-    cmd("chunk-stats", false, &[], 1),
+    cmd("bench-sample", false, &["-n", "--sleep-ms", "--burst"], 0),
+    cmd("chunk-stats", false, &[], usize::MAX),
 ];
 
 /// The commands left out of the help, the man page and the completions.
@@ -332,6 +333,15 @@ impl Cmd {
     /// The command's entry in [`USAGE`] (its usage lines, and their
     /// continuations), without the indentation of the list.
     fn usage(&self) -> String {
+        match self.name {
+            "bench-sample" => {
+                return "usage: bedside bench-sample [-n 20] [--sleep-ms 100 | --burst]\n       per-sample collection cost; --burst (shorthand for --sleep-ms 0)\n       skips inter-sample sleeps for hot-loop CPU profiling\n".into();
+            }
+            "chunk-stats" => {
+                return "usage: bedside chunk-stats PATH...\n       per-series encoded size of one or more .vch chunk files or directories\n".into();
+            }
+            _ => {}
+        }
         let start = if self.name == "tui" { "bedside [".to_string() } else { format!("bedside {}", self.name) };
         let mut out = String::new();
         let mut inside = false;
@@ -459,10 +469,13 @@ pub(crate) fn parse_args(list: &[String]) -> Result<Args, String> {
     if let [one, two, ..] = formats[..] {
         return Err(format!("{}: {one} and {two} exclude each other", cmd.label()));
     }
+    if a.flag("--burst") && a.flag("--sleep-ms") {
+        return Err(format!("{}: --burst and --sleep-ms exclude each other", cmd.label()));
+    }
     // (an unknown verb is the command's to report)
     let verb = VERBS.iter().find(|(c, _)| *c == name).and_then(|(_, v)| v.iter().find(|(v, _)| Some(*v) == a.pos.get(1).map(String::as_str)));
     let most = verb.map_or(cmd.args, |(_, more)| 1 + more);
-    if let Some(extra) = a.pos.get(1 + most) {
+    if let Some(extra) = a.pos.get(most.saturating_add(1)) {
         return Err(format!("{}: unexpected argument '{extra}'", cmd.label()));
     }
     Ok(a)
@@ -766,7 +779,13 @@ fn main() {
             report::export(&cfg, host, a)
         }
         #[cfg(feature = "storage")]
-        "chunk-stats" => status::chunk_stats(pos.get(1).map(String::as_str).unwrap_or("")),
+        "chunk-stats" => {
+            if pos.len() < 2 {
+                eprintln!("bedside chunk-stats: need one or more chunk file or directory paths\n(bedside chunk-stats --help for usage)");
+                exit(2);
+            }
+            status::chunk_stats(&pos[1..])
+        }
         "bench-sample" => status::bench_sample(&args),
         "status" => match status::status(&cfg, args.flag("--json")) {
             Ok(true) => Ok(()),
@@ -869,9 +888,13 @@ mod tests {
         let h = cmd("export").help();
         assert!(h.contains("--csv | --json | --ndjson") && h.contains("bedside export --prom"), "{h}");
         assert!(cmd("tui").help().contains("--dump-ansi WxH") && !cmd("tui").help().contains("bedside daemon"));
-        for c in COMMANDS.iter().filter(|c| !super::DEV.contains(&c.name)) {
+        for c in COMMANDS {
             assert!(c.usage().starts_with("usage: bedside"), "{}: {}", c.name, c.usage());
         }
+        let bh = cmd("bench-sample").help();
+        assert!(bh.contains("--burst") && bh.contains("--sleep-ms 0"), "{bh}");
+        let ch = cmd("chunk-stats").help();
+        assert!(ch.contains("PATH...") && ch.contains(".vch"), "{ch}");
     }
 
     /// Every command line the docs, CI, tools, tests and the service files
@@ -951,7 +974,10 @@ mod tests {
             "service helper-plist --allow-env",
             "bench-sample -n 3",
             "bench-sample -n 20 --sleep-ms 100",
+            "bench-sample -n 50 --burst",
+            "bench-sample --burst",
             "chunk-stats F",
+            "chunk-stats A B C",
         ];
         for line in ok {
             if let Err(e) = parse(line) {
@@ -1033,7 +1059,9 @@ mod tests {
             ("bogus-cmd", "unknown command 'bogus-cmd'"),
             ("status extra", "bedside status: unexpected argument 'extra'"),
             ("service enable now", "unexpected argument 'now'"),
-            ("chunk-stats A B", "unexpected argument 'B'"),
+            ("bench-sample --burst --sleep-ms 100", "bedside bench-sample: --burst and --sleep-ms exclude each other"),
+            ("bench-sample --burst=1", "--burst takes no value"),
+            ("status --burst", "--burst does not apply"),
             ("--fleet=1", "--fleet takes no value"),
         ];
         for (line, want) in bad {
