@@ -356,14 +356,17 @@ impl PowerEst {
     }
 }
 
-/// [`bucket_secs`] of bucket `i` of an answer's power series: that of the
-/// most covered one.
+/// Power series inside an [`RFrame`] whose bucket coverage feeds [`answer_secs_of`].
 #[cfg(feature = "tui")]
-pub fn answer_secs(r: &crate::proto::RFrame, i: usize, interval: u32) -> f64 {
-    let power = |n: &str| is_gpu_power(n) || FIXED.contains(&n);
-    (r.series.iter().filter(|s| power(&s.name)))
-        .filter_map(|s| Some(bucket_secs(s.covered(i).map(f64::from), s.buckets.get(i)?.n as i64, interval, r.step)))
-        .fold(0.0, f64::max)
+pub fn power_series(r: &crate::proto::RFrame) -> Vec<&crate::proto::RSeries> {
+    r.series.iter().filter(|s| is_gpu_power(&s.name) || FIXED.contains(&s.name.as_str())).collect()
+}
+
+/// [`bucket_secs`] of bucket `i` across pre-filtered [`power_series`]: that of
+/// the most covered one.
+#[cfg(feature = "tui")]
+pub fn answer_secs_of(series: &[&crate::proto::RSeries], i: usize, interval: u32, step: u32) -> f64 {
+    series.iter().filter_map(|s| Some(bucket_secs(s.covered(i).map(f64::from), s.buckets.get(i)?.n as i64, interval, step))).fold(0.0, f64::max)
 }
 
 #[cfg(test)]

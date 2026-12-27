@@ -386,18 +386,25 @@ pub(super) fn on_result(h: &mut FHost, r: &proto::RFrame) {
 
 /// Replace the history rings with a history answer's buckets.
 pub(super) fn fill_hists(h_cpu: &mut Hist, h_gpu: &mut [Hist; MAX_GPU_ROWS], h_ram: &mut Hist, h_watts: &mut Hist, info: &Info, r: &proto::RFrame) {
-    let gpu_u: Vec<String> = gpus_of(info).map(|g| format!("{}.u", g.prefix)).collect();
+    let idx = r.index();
+    let s_cpu = idx.find("cpu");
+    let s_mem_u = idx.find("mem.used");
+    let s_mem_t = idx.find("mem.total");
+    let gpu_u: Vec<Option<&proto::RSeries>> = gpus_of(info).map(|g| idx.find(&sf!(32, "{}.u", g.prefix))).collect();
     h_cpu.clear();
     h_ram.clear();
     h_watts.clear();
     h_gpu.iter_mut().for_each(Hist::clear);
     for i in 0..r.nb as usize {
-        let lk = r.at(i);
-        h_cpu.push(lk("cpu"));
+        let lk = idx.at(i);
+        h_cpu.push(s_cpu.and_then(|s| s.avg(i)));
         for (gi, hg) in h_gpu.iter_mut().enumerate() {
-            hg.push(gpu_u.get(gi).and_then(|n| lk(n)));
+            hg.push(gpu_u.get(gi).copied().flatten().and_then(|s| s.avg(i)));
         }
-        h_ram.push(ram_pct(&lk));
+        h_ram.push(match (s_mem_u.and_then(|s| s.avg(i)), s_mem_t.and_then(|s| s.avg(i))) {
+            (Some(u), Some(t)) if t > 0.0 => Some(100.0 * u / t),
+            _ => None,
+        });
         h_watts.push(power_of(info, &lk).total);
     }
 }

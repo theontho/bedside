@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::energy::{self, Params};
 use crate::proto::{self, Conn, RFrame, RSeries, resp};
 use crate::series::{Threshold, threshold_for, unit_suffix};
-use crate::store::{self, ChunkReader, QueryResult};
+use crate::store::{self, QueryResult};
 use crate::tz::{MinuteClock, Zone};
 use crate::{elog, json, sys};
 use std::fmt::Write as _;
@@ -94,9 +94,15 @@ impl<'a> Source<'a> {
     }
 
     /// Make `names` the series the daemon has now, its directory (without
-    /// a daemon they are those of the newest files already).
+    /// a daemon they are those of the newest files).
     fn list_live(&mut self) -> io::Result<()> {
-        let Some(mut cn) = self.conn.take() else { return Ok(()) };
+        let Some(mut cn) = self.conn.take() else {
+            #[cfg(feature = "storage")]
+            if self.names.is_empty() {
+                self.names = local_names(&self.root, self.wal.as_ref().map(|(_, r)| r));
+            }
+            return Ok(());
+        };
         self.req_buf.clear();
         proto::empty_frame(&mut self.req_buf, proto::req::SUBSCRIBE);
         cn.send(&self.req_buf)?;
@@ -168,7 +174,7 @@ impl<'a> Source<'a> {
         Ok(s)
     }
 
-    /// [`Source::open`], leaving a daemon's `names` to
+    /// [`Source::open`], leaving `names` to [`Source::list_live`] or
     /// [`Source::list_recorded`].
     fn open_unlisted(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
         let (addr, token) = host_of(cfg, host);
@@ -194,18 +200,13 @@ impl<'a> Source<'a> {
                 }
                 #[cfg(feature = "storage")]
                 let wal = crate::db::Db::read_wal(&cfg.data_dir, cfg.tiers);
-                #[cfg(feature = "storage")]
-                let names = local_names(&cfg.data_dir, wal.as_ref().map(|(_, r)| r));
-                // no files to read
-                #[cfg(not(feature = "storage"))]
-                let names = Vec::new();
                 Ok(Source {
                     cfg,
                     conn: None,
                     #[cfg(feature = "storage")]
                     wal,
                     info,
-                    names,
+                    names: Vec::new(),
                     interval: cfg.interval,
                     label: format!("{} (files, no daemon)", sys::hostname()),
                     root: cfg.data_dir.clone(),
@@ -392,7 +393,13 @@ impl<'a> Source<'a> {
         if names.is_empty() {
             return Err(bad_args(format!("--metrics '{list}' names no series")));
         }
-        let unknown: Vec<&str> = names.iter().filter(|n| !self.names.contains(n)).map(String::as_str).collect();
+        let has_literal = list.split(',').map(str::trim).any(|n| !n.is_empty() && !crate::series::is_glob(n));
+        let unknown: Vec<&str> = if has_literal {
+            let known: std::collections::HashSet<&str, sys::FastBuildHasher> = self.names.iter().map(String::as_str).collect();
+            names.iter().filter(|n| !known.contains(n.as_str())).map(String::as_str).collect()
+        } else {
+            Vec::new()
+        };
         if !unknown.is_empty() && start < end {
             let mut seen = vec![false; unknown.len()];
             let (from, step) = self.grid(start, pick_step(self.interval, end - start, 1000))?;
@@ -477,21 +484,26 @@ pub(crate) enum HistoryFloor {
 }
 
 /// Series names from the WAL and the newest raw chunks (no daemon running).
+#[cfg(feature = "storage")]
 fn local_names(root: &std::path::Path, wal_reg: Option<&crate::series::Registry>) -> Vec<String> {
     let dir = store::tier_dir(root, "raw");
     let mut list: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String, sys::FastBuildHasher> = std::collections::HashSet::default();
     for &start in store::list_chunks(&dir).iter().rev().take(3) {
         let Ok(data) = store::read_chunk(&dir, start) else { continue };
-        let Ok(mut cr) = ChunkReader::open(&data) else { continue };
+        let Ok(mut cr) = store::ChunkReader::open(&data) else { continue };
         while let Ok(Some(e)) = cr.next_entry() {
-            if !crate::series::removed(&e.name) && !list.iter().any(|n| *n == e.name) {
-                list.push(e.name.to_string());
+            if !crate::series::removed(&e.name) && !seen.contains(e.name.as_ref()) {
+                let name = e.name.into_owned();
+                seen.insert(name.clone());
+                list.push(name);
             }
         }
     }
     // after those of whole hours: the WAL lacks a series without a value yet
     for s in wal_reg.iter().flat_map(|r| &r.list) {
-        if !list.contains(&s.name) {
+        if !seen.contains(s.name.as_str()) {
+            seen.insert(s.name.clone());
             list.push(s.name.clone());
         }
     }
@@ -1713,5 +1725,58 @@ mod tests {
         assert_eq!(slice_lens, vec![3600, 3600, 3600]);
         assert_eq!(sliced_cpu, full.series[0].buckets);
         assert_eq!(sliced_load, full.series[1].buckets);
+    }
+
+    #[test]
+    fn expand_metrics_and_source_metrics_high_series_order_and_dedup() {
+        let mut names = vec!["cpu".to_string(), "mem.used".to_string()];
+        for i in 0..5_000 {
+            names.push(format!("cg.pod-{i:05}.cpu"));
+        }
+        let spec = "cg.pod-00010.cpu, cpu, cg.pod-0001*, *, cpu, cg.pod-00001.cpu, extra.series";
+        let got = expand_metrics(spec, &names);
+        assert_eq!(got.len(), names.len() + 1);
+        // Exact first-seen order: literal cg.pod-00010.cpu, then cpu, then cg.pod-00011..00019, then mem.used, cg.pod-00000..
+        assert_eq!(got[0], "cg.pod-00010.cpu");
+        assert_eq!(got[1], "cpu");
+        assert_eq!(got[2], "cg.pod-00011.cpu");
+        assert_eq!(got[10], "cg.pod-00019.cpu");
+        assert_eq!(got[11], "mem.used");
+        assert_eq!(got[12], "cg.pod-00000.cpu");
+        assert_eq!(got.last().map(String::as_str), Some("extra.series"));
+        // Verify uniqueness
+        let uniq: std::collections::HashSet<&str> = got.iter().map(String::as_str).collect();
+        assert_eq!(uniq.len(), got.len());
+
+        // Exercise Source::metrics across 5,000+ series (glob-only, literal+glob, and missing literal)
+        let data = crate::store::TmpDir::new("report-metrics-5k");
+        let cfg = local_cfg(&data.0);
+        let mut src = Source::open_unlisted(&cfg, None).unwrap();
+        src.names = names.clone();
+        let all = src.metrics("*", 1000, 2000).unwrap();
+        assert_eq!(all, names);
+        let mixed = src.metrics("cg.pod-00042.cpu,cpu,*", 1000, 2000).unwrap();
+        assert_eq!(mixed.len(), names.len());
+        assert_eq!(mixed[0], "cg.pod-00042.cpu");
+        assert_eq!(mixed[1], "cpu");
+        assert_eq!(mixed[2], "mem.used");
+        #[cfg(feature = "storage")]
+        assert!(src.metrics("cpu,definitely.missing", 1000, 2000).is_err());
+    }
+
+    #[cfg(feature = "storage")]
+    #[test]
+    fn open_unlisted_defers_local_names_until_list_live() {
+        let (data, hour) = hour_of_data();
+        let cfg = local_cfg(&data.0);
+        let mut src = Source::open_unlisted(&cfg, None).unwrap();
+        assert!(src.names.is_empty(), "open_unlisted should not eagerly scan chunks");
+        src.list_live().unwrap();
+        assert_eq!(src.names, Source::open(&cfg, None).unwrap().names);
+
+        // Empty range in list_recorded falls back to list_live and populates local names
+        let mut src2 = Source::open_unlisted(&cfg, None).unwrap();
+        src2.list_recorded(hour - 86400, hour - 80000).unwrap();
+        assert_eq!(src2.names, src.names);
     }
 }

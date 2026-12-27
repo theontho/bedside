@@ -122,10 +122,11 @@ pub(super) fn energy_of(info: &super::Info, interval_s: u32, r: &proto::RFrame, 
     };
     let names: Vec<String> = r.series.iter().map(|s| s.name.clone()).collect();
     let plan = crate::energy::WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), params);
+    let pwr_series = crate::energy::power_series(r);
     let (mut host_j, mut host_cov, mut estimated) = (0.0, 0.0, false);
     let (mut gpu_j, mut gpu_cov) = (0.0, 0.0);
     for i in 0..r.nb as usize {
-        let c = crate::energy::answer_secs(r, i, interval_s);
+        let c = crate::energy::answer_secs_of(&pwr_series, i, interval_s, r.step);
         if c <= 0.0 {
             continue;
         }
