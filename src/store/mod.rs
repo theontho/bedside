@@ -320,10 +320,15 @@ pub fn preserve_corrupt(dir: &Path, start: i64) {
 }
 
 mod cache;
+mod fold;
 mod query;
 mod rollup;
 
 pub use cache::*;
+#[cfg(feature = "storage")]
+pub(crate) use fold::fold_raw_i32;
+use fold::*;
+pub(crate) use fold::{SlotWindow, slot_window};
 pub use query::*;
 pub use rollup::*;
 
@@ -403,20 +408,36 @@ pub fn names_in_cached<'a>(
     let now_ns = sys::mono_ns();
     let span = end.saturating_sub(start);
     let fits = |t: &Tier| span <= 64 * t.chunk_secs as i64 && start >= now.saturating_sub(t.retention);
-    let mut result_ids: Vec<u32> = Vec::new();
+    let mut list: Vec<String> = Vec::new();
     let mut seen_ids: Vec<bool> = Vec::new();
     let mut seen_lists: std::collections::HashSet<usize, sys::FastBuildHasher> = Default::default();
+    // Hold strong `Arc<NameList>` clones for every pointer in `seen_lists` so
+    // `enforce_catalog_cap` cannot free and reuse an `Arc` address mid-loop (ABA).
+    let mut kept_lists: Vec<std::sync::Arc<cache::NameList>> = Vec::new();
+    let mut names_epoch = cache.names.epoch();
+    let mut seen_names: Option<std::collections::HashSet<String, sys::FastBuildHasher>> = None;
     for tier in [tiers.raw, tiers.m1].into_iter().filter(fits).chain([tiers.m15]) {
         let dir = tier_dir(root, tier.name);
         let dir_id = cache.dir_id(&dir);
         let chunks = cache.tier_chunks(&dir);
         let chunk_secs = tier.chunk_secs as i64;
         let first = chunks.partition_point(|&s| s.saturating_add(chunk_secs) <= start);
+        let mut found_in_tier = false;
         for &s in &chunks[first..] {
             if s >= end {
                 break;
             }
             let Some(nl) = cache.chunk_names(&dir, dir_id, s, now_ns, &mut scratch.path_buf, &mut scratch.file_buf) else { continue };
+            if cache.names.epoch() != names_epoch {
+                // `enforce_catalog_cap` reset `cache.names` mid-scan: fall back
+                // to string-based deduplication seeded from `list` so we never
+                // conflate old and new `sid`s.
+                names_epoch = cache.names.epoch();
+                seen_lists.clear();
+                kept_lists.clear();
+                seen_ids.clear();
+                seen_names.get_or_insert_with(|| list.iter().cloned().collect());
+            }
             let ptr = std::sync::Arc::as_ptr(&nl) as usize;
             if !seen_lists.insert(ptr) {
                 continue;
@@ -428,25 +449,30 @@ pub fn names_in_cached<'a>(
                 let idx = sid as usize;
                 if !seen_ids[idx] {
                     seen_ids[idx] = true;
-                    result_ids.push(sid);
+                    found_in_tier = true;
+                    let name = cache.names.name(sid);
+                    if !crate::series::removed(name) {
+                        if let Some(have) = seen_names.as_mut() {
+                            if !have.contains(name) {
+                                let owned = name.to_string();
+                                have.insert(owned.clone());
+                                list.push(owned);
+                            }
+                        } else {
+                            list.push(name.to_string());
+                        }
+                    }
                 }
             }
+            kept_lists.push(nl);
         }
-        if !result_ids.is_empty() {
+        if found_in_tier {
             break;
-        }
-    }
-    let mut list: Vec<String> = Vec::with_capacity(result_ids.len());
-    let mut seen_extra: Option<std::collections::HashSet<String, sys::FastBuildHasher>> = None;
-    for sid in result_ids {
-        let name = cache.names.name(sid);
-        if !crate::series::removed(name) {
-            list.push(name.to_string());
         }
     }
     for d in more {
         let Ok(mut cr) = ChunkReader::open(d) else { continue };
-        let have = seen_extra.get_or_insert_with(|| list.iter().cloned().collect());
+        let have = seen_names.get_or_insert_with(|| list.iter().cloned().collect());
         while let Ok(Some(e)) = cr.next_entry() {
             if !crate::series::removed(&e.name) && !have.contains(e.name.as_ref()) {
                 let owned = e.name.into_owned();
@@ -2146,5 +2172,101 @@ mod tests {
         let mut rb = QueryResult::new(&["b"], day + 600, day + 1200, 60, "raw");
         reuse_sess.fill(&mut rb);
         assert_eq!(rb.series[0].aggs[0].max, 22);
+    }
+
+    #[test]
+    fn names_in_cached_survives_catalog_cap_reset_and_evict_idle_cleans_name_pool() {
+        let root = TmpDir::new("qcatcap");
+        let root = &root.0;
+        let tiers = Tiers::default();
+        let raw_dir = tier_dir(root, "raw");
+        sys::mkdirp(&raw_dir).unwrap();
+        let day: i64 = 1_796_515_200;
+        let mut s = Scratch::new();
+
+        // Write 8 hourly raw chunks, each introducing distinct series names so
+        // `enforce_catalog_cap` triggers repeatedly mid-`names_in_cached`.
+        for h in 0..8i64 {
+            let start = day + h * 3600;
+            let mut w = ChunkWriter::new(Kind::Raw, start, 1, 3600);
+            for k in 0..6 {
+                let name = format!("ephemeral.h{h}.s{k}");
+                w.add_series(&mut s, &name, 1, &[&vec![h * 10 + k; 3600]]).unwrap();
+            }
+            std::fs::write(raw_dir.join(chunk_name(start)), w.finish()).unwrap();
+        }
+        bump_generation(root).unwrap();
+
+        let now = day + 8 * 3600;
+        let want = names_in(root, &tiers, day, now, now, std::iter::empty());
+        assert_eq!(want.len(), 48);
+
+        // Tiny catalog cap forces repeated resets mid-loop: must not panic,
+        // must not lose names to Arc::as_ptr ABA reuse, and must bound NamePool
+        // even when chunks are cached.
+        let mut cache = ChunkCache::new(CACHE_BYTES);
+        cache.catalog_cap = 512;
+        let mut qscratch = QueryScratch::default();
+        let got = names_in_cached(root, &tiers, day, now, now, std::iter::empty(), &mut cache, &mut qscratch);
+        assert_eq!(got, want);
+
+        // Now populate `cache.chunks` with a data query, then churn `names_in_cached`
+        // again: `NamePool` must remain bounded even when `!chunks.is_empty()`.
+        let mut res = QueryResult::new(&["ephemeral.h0.s0"], day, day + 3600, 60, "raw");
+        let mut sess = FileQuerySession::with_scratch(root, tiers.raw, &["ephemeral.h0.s0"], qscratch);
+        sess.fill_cached(&mut res, &mut cache);
+        let mut qscratch = sess.into_scratch();
+        assert!(!cache.is_empty());
+        let got2 = names_in_cached(root, &tiers, day, now, now, std::iter::empty(), &mut cache, &mut qscratch);
+        assert_eq!(got2, want);
+        assert!(cache.catalog_bytes() <= 4096, "NamePool/catalog must stay bounded, got {}", cache.catalog_bytes());
+
+        // `evict_idle` must clean `NamePool` and `dirs` even when `name_catalog`
+        // is already empty (e.g., after a data-only query or catalog clear).
+        cache.name_catalog.clear();
+        let future = sys::mono_ns().saturating_add(CACHE_IDLE_TTL_NS * 4);
+        cache.evict_idle(future, CACHE_IDLE_TTL_NS);
+        assert!(cache.is_empty());
+        assert!(cache.names.is_empty(), "evict_idle must clear NamePool even when name_catalog is empty");
+    }
+
+    #[test]
+    fn active_chunk_cap_bounds_rss_and_preserves_exact_results() {
+        let root = TmpDir::new("qactivecap");
+        let root = &root.0;
+        let tiers = Tiers::default();
+        let raw_dir = tier_dir(root, "raw");
+        sys::mkdirp(&raw_dir).unwrap();
+        let day: i64 = 1_796_515_200;
+        let mut s = Scratch::new();
+
+        let mut w = ChunkWriter::new(Kind::Raw, day, 1, 3600);
+        for k in 0..8 {
+            let vals: Vec<i64> = (0..3600).map(|i| (k * 100 + (i % 50)) as i64).collect();
+            w.add_series(&mut s, &format!("s{k}"), 1, &[&vals]).unwrap();
+        }
+        std::fs::write(raw_dir.join(chunk_name(day)), w.finish()).unwrap();
+
+        let names: Vec<String> = (0..8).map(|k| format!("s{k}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+
+        // With a tiny active_cap (smaller than 8 * 3600 * 4 B = 115 KiB),
+        // FileQuerySession must refuse to retain ActiveChunk and fall back to
+        // streaming while producing bit-identical results across slices.
+        let mut capped = FileQuerySession::new(root, tiers.raw, &refs);
+        capped.active_cap = 16 * 1024;
+        let mut uncapped = FileQuerySession::new(root, tiers.raw, &refs);
+
+        for slice in 0..4 {
+            let t0 = day + slice * 600;
+            let t1 = t0 + 600;
+            let mut r_cap = QueryResult::new(&refs, t0, t1, 60, "raw");
+            let mut r_uncap = QueryResult::new(&refs, t0, t1, 60, "raw");
+            capped.fill(&mut r_cap);
+            uncapped.fill(&mut r_uncap);
+            assert_same(&r_cap, &r_uncap, &format!("slice {slice}"));
+        }
+        assert_eq!(uncapped.chunk_opens, 1, "uncapped session should reuse ActiveChunk");
+        assert_eq!(capped.chunk_opens, 4, "capped session must not retain oversized ActiveChunk");
     }
 }

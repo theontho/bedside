@@ -73,6 +73,7 @@ pub(super) struct NamePool {
     names: Vec<std::sync::Arc<str>>,
     index: std::collections::HashMap<std::sync::Arc<str>, u32, sys::FastBuildHasher>,
     bytes: usize,
+    epoch: u64,
 }
 
 impl NamePool {
@@ -100,20 +101,30 @@ impl NamePool {
         self.names.len()
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
     pub(super) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub(super) fn clear(&mut self) {
         self.names.clear();
         self.index.clear();
         self.bytes = 0;
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
     pub(super) fn clear_and_shrink(&mut self) {
         self.names = Vec::new();
         self.index = Default::default();
         self.bytes = 0;
+        self.epoch = self.epoch.wrapping_add(1);
     }
 }
 
@@ -198,6 +209,8 @@ pub struct ChunkCache {
     pub(crate) name_catalog_hits: u64,
     #[cfg(test)]
     pub(crate) name_catalog_misses: u64,
+    #[cfg(test)]
+    pub(super) catalog_cap: usize,
 }
 
 pub(super) struct CachedDecoded {
@@ -343,6 +356,8 @@ impl ChunkCache {
             name_catalog_hits: 0,
             #[cfg(test)]
             name_catalog_misses: 0,
+            #[cfg(test)]
+            catalog_cap: CATALOG_CAP,
         }
     }
 
@@ -370,18 +385,40 @@ impl ChunkCache {
         self.names.bytes() + self.name_lists_bytes + self.name_catalog.len() * std::mem::size_of::<(ChunkKey, ChunkNames)>()
     }
 
-    /// Enforce `CATALOG_CAP` on the per-chunk name catalog so ephemeral series
-    /// churn can never grow metadata memory without bound.
-    fn enforce_catalog_cap(&mut self) {
-        if self.catalog_bytes() <= CATALOG_CAP {
-            return;
+    fn catalog_cap(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.catalog_cap
+        }
+        #[cfg(not(test))]
+        {
+            CATALOG_CAP
+        }
+    }
+
+    /// Enforce `CATALOG_CAP` BEFORE interning new series names so ephemeral
+    /// series churn can never grow metadata memory without bound or cause
+    /// perpetual catalog thrash when `!chunks.is_empty()`.
+    ///
+    /// Returns `true` when `self.names` (along with any `chunks`/`last_raw`
+    /// referencing its IDs) was reset, signalling callers holding `sid`s to
+    /// re-resolve them.
+    pub(super) fn enforce_catalog_cap(&mut self) -> bool {
+        let cap = self.catalog_cap();
+        if self.catalog_bytes() <= cap {
+            return false;
         }
         self.name_catalog.clear();
         self.name_lists.clear();
         self.name_lists_bytes = 0;
-        if self.chunks.is_empty() && self.last_raw.is_none() {
+        if self.names.bytes() > cap / 2 || (self.chunks.is_empty() && self.last_raw.is_none()) {
+            self.chunks.clear();
+            self.last_raw = None;
+            self.bytes = 0;
             self.names.clear();
+            return true;
         }
+        false
     }
 
     /// Debug-only byte-accounting invariant check: `self.bytes` must equal the
@@ -447,7 +484,6 @@ impl ChunkCache {
     }
 
     pub(super) fn put_name_catalog(&mut self, key: ChunkKey, stamp: FileStamp, list: std::sync::Arc<NameList>, now_ns: u64) {
-        self.enforce_catalog_cap();
         self.last_catalog_used_ns = now_ns;
         self.name_catalog.insert(key, ChunkNames { stamp, list });
     }
@@ -461,6 +497,7 @@ impl ChunkCache {
         let mut path = PathBuf::with_capacity(dir.as_os_str().len() + 32);
         chunk_path_into(dir, start, &mut path);
         let Some(stamp) = FileStamp::stat(&path) else { return };
+        self.enforce_catalog_cap();
         let sids: Vec<u32> = names.map(|n| self.names.intern(n)).collect();
         let list = self.intern_name_list(&sids);
         let key = (self.dir_id(dir), start);
@@ -499,11 +536,13 @@ impl ChunkCache {
             if self.chunks.capacity() > 0 {
                 self.chunks.shrink_to_fit();
             }
-            if before > 0 && !self.tier_chunks.is_empty() {
+            let catalog_idle = now_ns.saturating_sub(self.last_catalog_used_ns) >= ttl_ns;
+            if (before > 0 || catalog_idle) && !self.tier_chunks.is_empty() {
                 self.tier_chunks.clear();
                 self.tier_chunks.shrink_to_fit();
             }
-            if !self.name_catalog.is_empty() && now_ns.saturating_sub(self.last_catalog_used_ns) >= ttl_ns {
+            let has_meta = !self.name_catalog.is_empty() || !self.name_lists.is_empty() || !self.names.is_empty() || !self.dirs.is_empty();
+            if has_meta && catalog_idle {
                 self.name_catalog = Default::default();
                 self.name_lists = Default::default();
                 self.name_lists_bytes = 0;
@@ -673,6 +712,7 @@ impl ChunkCache {
         chunk_path_into(dir, s, path_buf);
         let stamp = read_chunk_path_stamped(path_buf, buf).ok()?;
         let mut cr = ChunkReader::open(buf).ok()?;
+        self.enforce_catalog_cap();
         let mut sids = Vec::with_capacity(cr.nseries.min(4096) as usize);
         while let Ok(Some(e)) = cr.next_entry() {
             sids.push(self.names.intern(&e.name));
