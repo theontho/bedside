@@ -30,6 +30,7 @@ mod draw;
 mod fixtures;
 mod fmt;
 mod hostsview;
+mod info;
 mod keys;
 mod model;
 mod opener;
@@ -54,6 +55,7 @@ pub use app::{ZOOM_LEVELS, dump_size, main};
 use conn::*;
 use draw::*;
 use fmt::*;
+use info::*;
 use keys::*;
 use model::*;
 use opener::*;
@@ -161,7 +163,7 @@ pub(crate) struct State<'c> {
     cfg: &'c Config,
     dir: Dir,
     info: Info,
-    phys_net_cache: std::cell::RefCell<model::PhysNetCache>,
+    phys_net_cache: std::cell::RefCell<PhysNetCache>,
     local: Option<Box<Local>>,
     conn: Option<Conn>,
     /// the current host's connection being opened, whether it is a retry,
@@ -382,7 +384,7 @@ impl<'c> State<'c> {
             cfg,
             dir: Dir::default(),
             info: Info::default(),
-            phys_net_cache: std::cell::RefCell::new(model::PhysNetCache::default()),
+            phys_net_cache: std::cell::RefCell::new(PhysNetCache::default()),
             local: None,
             conn: None,
             opener: Opener::default(),

@@ -538,7 +538,7 @@ impl<'c> State<'c> {
         let nb = f.nb as usize;
         for i in 0..nb {
             let look = idx.at(i);
-            let d = self.derive_with_net(&look, model::phys_net_at(&net_series, i));
+            let d = self.derive_with_net(&look, phys_net_at(&net_series, i));
             self.push_derived(d);
         }
         self.tracks.push_frame(&idx, nb);

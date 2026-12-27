@@ -147,7 +147,7 @@ impl<'c> State<'c> {
         let mut kwh = 0.0;
         let (mut any_draw, mut any_charging, mut any_est) = (false, false, false);
         for i in 0..n {
-            let d = self.derive_with_net(&idx.at(i), model::phys_net_at(&net_series, i));
+            let d = self.derive_with_net(&idx.at(i), phys_net_at(&net_series, i));
             z.cpu[i] = to(d.cpu);
             for g in 0..MAX_GPUS {
                 z.gpu[g][i] = to(d.gpu[g]);

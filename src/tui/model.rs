@@ -281,13 +281,6 @@ impl Tracks {
     }
 }
 
-static MODEL_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-#[inline]
-fn next_rev() -> u64 {
-    MODEL_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
 /// The current series directory with the latest value of each.
 #[derive(Default)]
 pub(crate) struct Dir {
@@ -299,6 +292,10 @@ pub(crate) struct Dir {
 }
 
 impl Dir {
+    #[inline]
+    pub(super) fn rev(&self) -> u64 {
+        self.rev
+    }
     /// "batt 80%", "batt 60% AC": the battery's charge, if it has one.
     pub(super) fn batt_label(&self) -> Option<SBuf<32>> {
         let b = self.get("batt")?;
@@ -394,120 +391,6 @@ impl Dir {
     }
 }
 
-/// Compare `stored` lexicographically against the concatenation `prefix + key`
-/// without allocating.
-#[inline]
-fn cmp_key2(stored: &str, prefix: &str, key: &str) -> std::cmp::Ordering {
-    let sb = stored.as_bytes();
-    let pb = prefix.as_bytes();
-    let p_len = sb.len().min(pb.len());
-    match sb[..p_len].cmp(&pb[..p_len]) {
-        std::cmp::Ordering::Equal => {
-            if sb.len() < pb.len() {
-                std::cmp::Ordering::Less
-            } else {
-                sb[pb.len()..].cmp(key.as_bytes())
-            }
-        }
-        ord => ord,
-    }
-}
-
-/// Info text (key=value lines) from the daemon or the local collector.
-/// Pre-indexes `(line_start, eq_pos, line_end)` offsets and a stably sorted
-/// `by_key` table on `set()` so `get` / `get2` run in `O(log K)` time while
-/// keeping first-match semantics on duplicate keys and original line order in
-/// `iter()` / `gpus_of()`.
-#[derive(Default, Clone)]
-pub(crate) struct Info {
-    text: String,
-    kv: Vec<(u16, u16, u16)>,
-    /// Positions in `kv`, stably sorted by key (`text[s..eq]`).
-    by_key: Vec<u32>,
-    /// Positions in `kv` for up to `MAX_GPUS` valid `gpu.<prefix>=<name>` lines, in line order.
-    gpus: Vec<u32>,
-    linux: bool,
-    rev: u64,
-}
-
-impl Info {
-    pub(crate) fn as_str(&self) -> &str {
-        &self.text
-    }
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.kv.iter().map(|&(s, eq, le)| (&self.text[s as usize..eq as usize], &self.text[eq as usize + 1..le as usize]))
-    }
-    pub(crate) fn serves_top_procs(&self) -> bool {
-        self.get("caps").is_some_and(|c| c.split(',').any(|k| k.trim() == crate::proto::info::CAP_TOP_PROCS))
-    }
-    pub(super) fn set(&mut self, text: &[u8]) {
-        self.text.clear();
-        self.text.push_str(&String::from_utf8_lossy(&text[..text.len().min(16384)]));
-        self.kv.clear();
-        self.by_key.clear();
-        self.gpus.clear();
-        self.linux = false;
-        let b = self.text.as_bytes();
-        let mut pos = 0usize;
-        while pos < b.len() {
-            let end = b[pos..].iter().position(|&c| c == b'\n').map_or(b.len(), |i| pos + i);
-            let line_end = if end > pos && b[end - 1] == b'\r' { end - 1 } else { end };
-            if let Some(rel) = b[pos..line_end].iter().position(|&c| c == b'=') {
-                let eq = pos + rel;
-                if let (Ok(s), Ok(e), Ok(le)) = (u16::try_from(pos), u16::try_from(eq), u16::try_from(line_end)) {
-                    let idx = self.kv.len() as u32;
-                    self.kv.push((s, e, le));
-                    let k = &b[pos..eq];
-                    if k == b"os" && &b[eq + 1..line_end] == b"linux" {
-                        self.linux = true;
-                    }
-                    if self.gpus.len() < MAX_GPUS && k.starts_with(b"gpu.") && k.len() > 4 {
-                        self.gpus.push(idx);
-                    }
-                }
-            }
-            pos = if end < b.len() { end + 1 } else { b.len() };
-        }
-        self.by_key.extend(0..self.kv.len() as u32);
-        // stable: duplicate keys keep their earliest occurrence first
-        let text_ref = self.text.as_str();
-        let kv_ref = &self.kv;
-        self.by_key.sort_by(|&a, &b| {
-            let (sa, eqa, _) = kv_ref[a as usize];
-            let (sb, eqb, _) = kv_ref[b as usize];
-            text_ref[sa as usize..eqa as usize].cmp(&text_ref[sb as usize..eqb as usize])
-        });
-        self.rev = next_rev();
-    }
-    /// Value of `{prefix}{key}`, in `O(log K)` time.
-    #[inline]
-    pub(super) fn get2(&self, prefix: &str, key: &str) -> Option<&str> {
-        let at = self.by_key.partition_point(|&i| {
-            let (s, eq, _) = self.kv[i as usize];
-            cmp_key2(&self.text[s as usize..eq as usize], prefix, key).is_lt()
-        });
-        let &(s, eq, le) = self.kv.get(*self.by_key.get(at)? as usize)?;
-        cmp_key2(&self.text[s as usize..eq as usize], prefix, key).is_eq().then_some(&self.text[eq as usize + 1..le as usize])
-    }
-    #[inline]
-    pub(super) fn get(&self, key: &str) -> Option<&str> {
-        let at = self.by_key.partition_point(|&i| {
-            let (s, eq, _) = self.kv[i as usize];
-            &self.text[s as usize..eq as usize] < key
-        });
-        let &(s, eq, le) = self.kv.get(*self.by_key.get(at)? as usize)?;
-        (&self.text[s as usize..eq as usize] == key).then_some(&self.text[eq as usize + 1..le as usize])
-    }
-    pub(super) fn num(&self, key: &str) -> Option<f64> {
-        // remote text: non-finite values are treated as absent
-        self.get(key)?.trim().parse().ok().filter(|v: &f64| v.is_finite())
-    }
-    #[inline]
-    pub(super) fn is_linux(&self) -> bool {
-        self.linux
-    }
-}
-
 /// Values used by panels and graphs, from any name lookup.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Derived {
@@ -553,144 +436,7 @@ impl Power<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GpuKind {
-    Nvidia,
-    Amd,
-    Apple,
-    /// Any other GPU (e.g. Raspberry Pi V3D, `gpu.v0`): utilization only,
-    /// plus whatever generic `.mem`/`.memt`/`.t`/`.pw` series it has.
-    Other,
-}
-
-impl GpuKind {
-    /// The memory a GPU of this kind reports: (label, used series, total
-    /// series), suffixes of its prefix (AMD's shared GTT comes on top).
-    pub(super) fn mem_keys(self) -> (&'static str, &'static str, &'static str) {
-        match self {
-            GpuKind::Amd => ("VRAM", "vram", "vramt"),
-            GpuKind::Apple => ("GMEM", "mem", "memt"),
-            GpuKind::Nvidia => ("VRAM", "mem", "memt"),
-            GpuKind::Other => ("MEM", "mem", "memt"),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Gpu<'a> {
-    pub(super) prefix: &'a str,
-    pub(super) kind: GpuKind,
-    pub(super) name: &'a str,
-}
-
 pub(crate) type Look<'a> = &'a dyn Fn(&str) -> Option<f64>;
-
-/// Cached physical NIC (`ether` / `wifi`) series indices in `Dir.names`,
-/// automatically invalidated whenever `Info` or `Dir` changes.
-#[derive(Default)]
-pub(crate) struct PhysNetCache {
-    info_rev: u64,
-    dir_rev: u64,
-    valid: bool,
-    /// `(dir_idx, is_rx)` in ascending `Dir.names` order.
-    entries: Vec<(usize, bool)>,
-}
-
-impl PhysNetCache {
-    fn refresh(&mut self, info: &Info, dir: &Dir) {
-        if self.valid && self.info_rev == info.rev && self.dir_rev == dir.rev {
-            return;
-        }
-        self.entries.clear();
-        for (idx, name) in dir.names.iter().enumerate() {
-            let Some(rest) = name.strip_prefix("n.") else { continue };
-            let (ifname, is_rx) = match (rest.strip_suffix(".rx"), rest.strip_suffix(".tx")) {
-                (Some(i), _) => (i, true),
-                (_, Some(i)) => (i, false),
-                _ => continue,
-            };
-            if matches!(info.get2("if.", ifname).unwrap_or(""), "ether" | "wifi") {
-                self.entries.push((idx, is_rx));
-            }
-        }
-        self.info_rev = info.rev;
-        self.dir_rev = dir.rev;
-        self.valid = true;
-    }
-}
-
-/// Download and upload in B/s summed over pre-resolved physical interface
-/// history series at bucket `i`, or None when none of them has a value.
-pub(super) fn phys_net_at(series: &[(&proto::RSeries, bool)], i: usize) -> Option<(f64, f64)> {
-    let (mut rx, mut tx, mut any) = (0.0, 0.0, false);
-    for &(sr, is_rx) in series {
-        let Some(v) = sr.avg(i) else { continue };
-        any = true;
-        if is_rx {
-            rx += v * 1024.0;
-        } else {
-            tx += v * 1024.0;
-        }
-    }
-    any.then_some((rx, tx))
-}
-
-/// Download and upload in B/s summed over the physical interfaces (ether,
-/// wifi) among `names`, or None when none of them has a value.
-pub(crate) fn phys_net(info: &Info, names: &[String], look: Look) -> Option<(f64, f64)> {
-    let (mut rx, mut tx, mut any) = (0.0, 0.0, false);
-    for name in names {
-        let Some(rest) = name.strip_prefix("n.") else { continue };
-        let (ifname, is_rx) = match (rest.strip_suffix(".rx"), rest.strip_suffix(".tx")) {
-            (Some(i), _) => (i, true),
-            (_, Some(i)) => (i, false),
-            _ => continue,
-        };
-        if !matches!(info.get2("if.", ifname).unwrap_or(""), "ether" | "wifi") {
-            continue;
-        }
-        let Some(v) = look(name) else { continue };
-        any = true;
-        if is_rx {
-            rx += v * 1024.0;
-        } else {
-            tx += v * 1024.0;
-        }
-    }
-    any.then_some((rx, tx))
-}
-
-/// A GPU name without its vendor words, for tight places: "NVIDIA GeForce
-/// RTX 3090" → "RTX 3090", "Apple M1 Pro GPU" → "M1 Pro GPU", "AMD Radeon
-/// RX 7900 XTX" → "RX 7900 XTX". A word stays when what follows it would
-/// not name the GPU ("Radeon (integrated)", "Radeon").
-pub(crate) fn short_gpu_name(name: &str) -> &str {
-    const VENDOR: [&str; 9] = ["NVIDIA ", "GeForce ", "AMD ", "Radeon ", "Apple ", "Intel(R) ", "Intel ", "Qualcomm(R) ", "Qualcomm "];
-    let mut s = name.trim();
-    while let Some(rest) = VENDOR.iter().find_map(|v| s.strip_prefix(v)).map(str::trim_start) {
-        if rest.is_empty() || rest.starts_with('(') {
-            break;
-        }
-        s = rest;
-    }
-    s
-}
-
-/// GPUs from the info `gpu.PREFIX=name` lines (at most MAX_GPUS), in line order.
-pub(crate) fn gpus_of(info: &Info) -> impl Iterator<Item = Gpu<'_>> {
-    info.gpus.iter().map(|&idx| {
-        let (s, eq, le) = info.kv[idx as usize];
-        let k = &info.text[s as usize + 4..eq as usize];
-        let name = &info.text[eq as usize + 1..le as usize];
-        let kind = match k.as_bytes()[0] {
-            b'g' => GpuKind::Nvidia,
-            b'a' => GpuKind::Amd,
-            b'm' => GpuKind::Apple,
-            _ => GpuKind::Other,
-        };
-        Gpu { prefix: k, kind, name }
-    })
-}
 
 /// Power breakdown from a host's info and a value lookup (the fleet view
 /// keeps one Info and Dir per host).
@@ -1022,344 +768,225 @@ impl Dir {
     }
 }
 
-#[test]
-fn chip_power_includes_ane_in_parts() {
-    let mut info = Info::default();
-    info.set(b"os=macos\n");
-    let pw = power_of(&info, &|n| match n {
-        "p.cpu" => Some(5.0),
-        "p.gpu" => Some(2.0),
-        "p.ane" => Some(1.5),
-        _ => None,
-    });
-    assert_eq!(pw.total, Some(8.5));
-    assert!(pw.parts.iter().any(|p| p.label == "ANE" && p.w == Some(1.5)));
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-fn graph_names_have_no_duplicates() {
-    let cfg = crate::config::Config::default();
-    let st = btop::tests::fake_state(&cfg, false);
-    let names = st.graph_names();
-    let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
-    assert_eq!(names.len(), unique.len(), "duplicate graph_names: {names:?}");
-}
-
-#[test]
-fn cost_line_clamps_zero_psu_efficiency() {
-    let cfg = crate::config::Config::default();
-    let mut st = btop::tests::fake_state(&cfg, false);
-    st.info.set(b"host=x\nprice_per_kwh=0.25\npsu_efficiency=0\nbaseline_watts=30\n");
-    let pw = power_of(&st.info, &|n| (n == "p.pkg").then_some(50.0));
-    let line = st.cost_line(&pw).expect("cost_line");
-    assert!(line.contains("800W") && !line.contains("inf") && !line.contains("NaN"), "{line}");
-}
-
-#[test]
-fn windows_meter_power() {
-    let mut info = Info::default();
-    info.set(b"os=windows\n");
-    let p = power_of(&info, &|name| match name {
-        "p.cpu" => Some(2.0),
-        "p.npu" => Some(1.0),
-        "p.sys" => Some(6.0),
-        _ => None,
-    });
-    assert_eq!(p.label, "system");
-    assert_eq!(p.total, Some(6.0));
-    assert!(p.parts.iter().any(|part| part.label == "NPU" && part.w == Some(1.0)));
-    assert!(p.parts.iter().any(|part| part.label == "Other" && part.w == Some(3.0)));
-}
-
-#[test]
-fn windows_package_is_a_component_not_extra_system_power() {
-    let mut info = Info::default();
-    info.set(b"os=windows\n");
-    let p = power_of(&info, &|name| match name {
-        "p.sys" => Some(40.0),
-        "p.pkg" => Some(12.0),
-        "p.core" => Some(6.0),
-        _ => None,
-    });
-    assert_eq!(p.total, Some(40.0));
-    assert!(p.parts.iter().any(|part| part.label == "CPU" && part.w == Some(12.0)));
-    assert!(p.parts.iter().any(|part| part.label == "Other" && part.w == Some(28.0)));
-}
-
-#[test]
-fn gpu_only_power_explains_the_missing_cpu_per_os() {
-    let note = |os: &[u8]| {
+    #[test]
+    fn chip_power_includes_ane_in_parts() {
         let mut info = Info::default();
-        info.set(&[os, b"gpu.g0=RTX 3090\ngpu_series.g0=nvidia,g0.u,g0.mem,g0.memt,g0.pw,g0.t\n"].concat());
-        let p = power_of(&info, &|n| (n == "g0.pw").then_some(29.0));
-        assert_eq!((p.label, p.total), ("GPU only", Some(29.0)));
-        p.note.to_string()
-    };
-    assert_eq!(note(b"os=linux\n"), "CPU power: RAPL is root-only (install bedside-read)");
-    assert_eq!(note(b"os=linux\nnote.rapl=no RAPL domains\n"), "no RAPL domains");
-    assert_eq!(note(b"os=windows\n"), "CPU power: Windows has no Energy Meter for this CPU");
-    assert_eq!(note(b"os=macos\n"), "");
-}
+        info.set(b"os=macos\n");
+        let pw = power_of(&info, &|n| match n {
+            "p.cpu" => Some(5.0),
+            "p.gpu" => Some(2.0),
+            "p.ane" => Some(1.5),
+            _ => None,
+        });
+        assert_eq!(pw.total, Some(8.5));
+        assert!(pw.parts.iter().any(|p| p.label == "ANE" && p.w == Some(1.5)));
+    }
 
-#[test]
-fn chip_power_includes_dram_without_system_meter() {
-    let info = Info::default();
-    let p = power_of(&info, &|name| match name {
-        "p.cpu" => Some(2.0),
-        "p.gpu" => Some(1.0),
-        "p.npu" => Some(0.5),
-        "p.dram" => Some(0.25),
-        _ => None,
-    });
-    assert_eq!(p.total, Some(3.75));
-    assert!(p.parts.iter().any(|part| part.label == "DRAM" && part.w == Some(0.25)));
-}
+    #[test]
+    fn graph_names_have_no_duplicates() {
+        let cfg = crate::config::Config::default();
+        let st = btop::tests::fake_state(&cfg, false);
+        let names = st.graph_names();
+        let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
+        assert_eq!(names.len(), unique.len(), "duplicate graph_names: {names:?}");
+    }
 
-#[test]
-fn orin_power_keeps_shared_rails_distinct() {
-    let info = Info::default();
-    let p = power_of(&info, &|name| match name {
-        "p.module" => Some(10.0),
-        "p.module.cpu_cv" => Some(2.0),
-        "p.module.gpu_soc" => Some(5.0),
-        "p.module.5v" => Some(3.0),
-        _ => None,
-    });
-    assert_eq!((p.label, p.total, p.estimated), ("module", Some(10.0), false));
-    assert_eq!(p.parts.iter().map(|part| (part.label, part.w)).collect::<Vec<_>>(), [("GPU+SoC", Some(5.0)), ("CPU+CV", Some(2.0)), ("5V", Some(3.0))]);
-}
+    #[test]
+    fn cost_line_clamps_zero_psu_efficiency() {
+        let cfg = crate::config::Config::default();
+        let mut st = btop::tests::fake_state(&cfg, false);
+        st.info.set(b"host=x\nprice_per_kwh=0.25\npsu_efficiency=0\nbaseline_watts=30\n");
+        let pw = power_of(&st.info, &|n| (n == "p.pkg").then_some(50.0));
+        let line = st.cost_line(&pw).expect("cost_line");
+        assert!(line.contains("800W") && !line.contains("inf") && !line.contains("NaN"), "{line}");
+    }
 
-#[test]
-fn modeled_pi4_power_is_marked_estimated() {
-    let mut info = Info::default();
-    info.set(b"os=linux\nboard=Raspberry Pi 4 Model B Rev 1.4\npower_method=model\n");
-    let p = power_of(&info, &|name| match name {
-        "p.sys" => Some(3.2),
-        "p.cpu" => Some(0.3),
-        "p.gpu" => Some(0.0),
-        _ => None,
-    });
-    assert!(p.estimated);
-    assert_eq!(p.label, "board (est.)");
-    assert_eq!(p.total, Some(3.2));
-    assert!(p.note.contains("estimated"));
-    assert_eq!(p.parts.iter().map(|part| part.label).collect::<Vec<_>>(), ["CPU", "GPU", "Other"]);
-}
+    #[test]
+    fn windows_meter_power() {
+        let mut info = Info::default();
+        info.set(b"os=windows\n");
+        let p = power_of(&info, &|name| match name {
+            "p.cpu" => Some(2.0),
+            "p.npu" => Some(1.0),
+            "p.sys" => Some(6.0),
+            _ => None,
+        });
+        assert_eq!(p.label, "system");
+        assert_eq!(p.total, Some(6.0));
+        assert!(p.parts.iter().any(|part| part.label == "NPU" && part.w == Some(1.0)));
+        assert!(p.parts.iter().any(|part| part.label == "Other" && part.w == Some(3.0)));
+    }
 
-#[test]
-fn battery_power_fallback_and_adreno_tracks() {
-    let mut info = Info::default();
-    info.set(b"gpu.q0=Qualcomm Adreno\nprice_per_kwh=0.50\ncurrency=$\nbaseline_watts=30\npsu_efficiency=0.9\n");
+    #[test]
+    fn windows_package_is_a_component_not_extra_system_power() {
+        let mut info = Info::default();
+        info.set(b"os=windows\n");
+        let p = power_of(&info, &|name| match name {
+            "p.sys" => Some(40.0),
+            "p.pkg" => Some(12.0),
+            "p.core" => Some(6.0),
+            _ => None,
+        });
+        assert_eq!(p.total, Some(40.0));
+        assert!(p.parts.iter().any(|part| part.label == "CPU" && part.w == Some(12.0)));
+        assert!(p.parts.iter().any(|part| part.label == "Other" && part.w == Some(28.0)));
+    }
 
-    // Discharging: whole-machine battery draw with no fake CPU/GPU n/a parts.
-    let dis = power_of(&info, &|n| (n == "batt.w").then_some(-6.4));
-    assert_eq!((dis.label, dis.total, dis.parts.len(), dis.note), ("battery", Some(6.4), 0, ""));
-
-    // Charging on AC: surfaces +charging total for corner/graph + Charge part + AC note, and skips $/day cost estimate.
-    let chg = power_of(&info, &|n| (n == "batt.w").then_some(24.0));
-    assert_eq!((chg.label, chg.total, chg.parts.len()), ("charging", Some(24.0), 1));
-    assert_eq!((chg.parts[0].label, chg.parts[0].w), ("Charge", Some(24.0)));
-    assert_eq!(power_badge(&chg).as_deref(), Some("↯+24W"));
-    assert_eq!(power_badge(&dis).as_deref(), Some("↯6.4W"));
-    assert!(chg.note.starts_with("on AC"), "{}", chg.note);
-
-    // GPU-only power (no CPU/system rail): qualified so fleet cards never present GPU board draw as host power (#311).
-    let mut gpu_info = Info::default();
-    gpu_info.set(b"os=windows\ngpu.g0=RTX 3090\n");
-    let gpu_only = power_of(&gpu_info, &|n| (n == "g0.pw").then_some(29.0));
-    assert!(gpu_only.is_gpu_only());
-    assert_eq!(power_badge(&gpu_only).as_deref(), Some("↯GPU 29W"));
-
-    // Full on AC: no total, AC note.
-    let full = power_of(&info, &|n| (n == "batt.w").then_some(0.0));
-    assert_eq!((full.total, full.parts.len()), (None, 0));
-    assert!(full.note.starts_with("on AC"), "{}", full.note);
-
-    // Track & graph discovery include batt.w and Qualcomm Adreno q0.*.
-    assert!(Tracks::wanted("batt.w"));
-    assert!(Tracks::wanted("q0.t"));
-    assert!(Tracks::wanted("q0.pw"));
-    let cfg = crate::config::Config::default();
-    let mut st = State::new(&cfg);
-    st.info = info.clone();
-    st.dir.set_all([("cpu", 1), ("q0.u", 1), ("q0.t", 1), ("batt.w", 10)].into_iter());
-    assert!(st.has_power());
-    let gn = st.graph_names();
-    assert!(gn.contains(&"batt.w") && gn.contains(&"q0.u"), "{gn:?}");
-    let cost = st.cost_line(&dis).unwrap();
-    assert!(cost.contains("at 6.4W") && !cost.contains("wall est."), "{cost}");
-    assert!(st.cost_line(&chg).is_none());
-
-    // With calibrated power_est in INFO, AC falls back to ≈ estimated whole-machine power.
-    let mut info_est = info.clone();
-    info_est.set(b"gpu.q0=Qualcomm Adreno\nprice_per_kwh=0.50\ncurrency=$\npower_est=4.6,40.0\n");
-    let est = power_of(&info_est, &|n| match n {
-        "batt.w" => Some(12.0),
-        "cpu" => Some(10.0),
-        _ => None,
-    });
-    assert!(est.estimated);
-    assert!((est.total.unwrap() - 8.6).abs() < 1e-6);
-    assert_eq!(power_badge(&est).as_deref(), Some("↯≈8.6W"));
-    assert_eq!(est.parts.len(), 1);
-    assert_eq!(est.parts[0].label, "Charge");
-    st.info = info_est.clone();
-    let est_cost = st.cost_line(&est).unwrap();
-    assert!(est_cost.contains("at ≈8.6W"), "{est_cost}");
-
-    // Zoomed windows exclude uncalibrated charging-only buckets from energy accumulation.
-    let mut zst = State::new(&cfg);
-    zst.info = info.clone();
-    zst.mode = Mode::H1;
-    let enc = |vals: &[i64]| {
-        let mut aggs = Vec::with_capacity(vals.len());
-        for &v in vals {
-            let a = crate::proto::Agg { n: 1800, sum: (v * 1800) as f64, min: v, max: v, secs: 1800 };
-            aggs.push(a);
-        }
-        let qr = crate::proto::QueryResult {
-            start: 1_700_000_000,
-            step: 1800,
-            nb: vals.len(),
-            tier: "1m".into(),
-            series: vec![crate::proto::SeriesResult { name: "batt.w".into(), scale: 10, aggs }],
+    #[test]
+    fn gpu_only_power_explains_the_missing_cpu_per_os() {
+        let note = |os: &[u8]| {
+            let mut info = Info::default();
+            info.set(&[os, b"gpu.g0=RTX 3090\ngpu_series.g0=nvidia,g0.u,g0.mem,g0.memt,g0.pw,g0.t\n"].concat());
+            let p = power_of(&info, &|n| (n == "g0.pw").then_some(29.0));
+            assert_eq!((p.label, p.total), ("GPU only", Some(29.0)));
+            p.note.to_string()
         };
-        let mut f = Vec::new();
-        crate::proto::history_frame(&mut f, &qr, None).unwrap();
-        f[5..].to_vec()
-    };
-    // Pure charging (+24W for 1h) -> 0 kWh and no zoomed cost line.
-    zst.on_result(&enc(&[240, 240]));
-    assert_eq!(zst.z.kwh, 0.0);
-    assert!(zst.z.kwh_charging_only);
-    assert!(zst.cost_line(&chg).is_none());
-    // Mixed window (0.5h discharging at 10W + 0.5h charging at +24W) -> only 0.005 kWh from discharge.
-    zst.on_result(&enc(&[-100, 240]));
-    assert!((zst.z.kwh - 0.005).abs() < 1e-6, "{}", zst.z.kwh);
-    assert!(!zst.z.kwh_charging_only);
-    assert!(zst.cost_line(&dis).unwrap().contains("0.01 kWh"));
-}
+        assert_eq!(note(b"os=linux\n"), "CPU power: RAPL is root-only (install bedside-read)");
+        assert_eq!(note(b"os=linux\nnote.rapl=no RAPL domains\n"), "no RAPL domains");
+        assert_eq!(note(b"os=windows\n"), "CPU power: Windows has no Energy Meter for this CPU");
+        assert_eq!(note(b"os=macos\n"), "");
+    }
 
-#[test]
-fn info_get_and_get2_binary_search_parity() {
-    let mut text = String::from("host=first-host\r\nos=linux\n");
-    text.push_str("host=second-host\n");
-    text.push_str("if=bare\nif.=empty-suffix\nif.eth0=ether\nif.eth0=virtual\n");
-    text.push_str("gpu.=bad\ngpu.g1=Second GPU\ngpu.a0=First AMD\n");
-    // Unsorted high-cardinality keys to exercise O(log K) binary search thoroughly
-    for i in (1..=600).rev() {
-        let kind = if i % 3 == 0 {
-            "ether"
-        } else if i % 3 == 1 {
-            "wifi"
-        } else {
-            "virtual"
+    #[test]
+    fn chip_power_includes_dram_without_system_meter() {
+        let info = Info::default();
+        let p = power_of(&info, &|name| match name {
+            "p.cpu" => Some(2.0),
+            "p.gpu" => Some(1.0),
+            "p.npu" => Some(0.5),
+            "p.dram" => Some(0.25),
+            _ => None,
+        });
+        assert_eq!(p.total, Some(3.75));
+        assert!(p.parts.iter().any(|part| part.label == "DRAM" && part.w == Some(0.25)));
+    }
+
+    #[test]
+    fn orin_power_keeps_shared_rails_distinct() {
+        let info = Info::default();
+        let p = power_of(&info, &|name| match name {
+            "p.module" => Some(10.0),
+            "p.module.cpu_cv" => Some(2.0),
+            "p.module.gpu_soc" => Some(5.0),
+            "p.module.5v" => Some(3.0),
+            _ => None,
+        });
+        assert_eq!((p.label, p.total, p.estimated), ("module", Some(10.0), false));
+        assert_eq!(p.parts.iter().map(|part| (part.label, part.w)).collect::<Vec<_>>(), [("GPU+SoC", Some(5.0)), ("CPU+CV", Some(2.0)), ("5V", Some(3.0))]);
+    }
+
+    #[test]
+    fn modeled_pi4_power_is_marked_estimated() {
+        let mut info = Info::default();
+        info.set(b"os=linux\nboard=Raspberry Pi 4 Model B Rev 1.4\npower_method=model\n");
+        let p = power_of(&info, &|name| match name {
+            "p.sys" => Some(3.2),
+            "p.cpu" => Some(0.3),
+            "p.gpu" => Some(0.0),
+            _ => None,
+        });
+        assert!(p.estimated);
+        assert_eq!(p.label, "board (est.)");
+        assert_eq!(p.total, Some(3.2));
+        assert!(p.note.contains("estimated"));
+        assert_eq!(p.parts.iter().map(|part| part.label).collect::<Vec<_>>(), ["CPU", "GPU", "Other"]);
+    }
+
+    #[test]
+    fn battery_power_fallback_and_adreno_tracks() {
+        let mut info = Info::default();
+        info.set(b"gpu.q0=Qualcomm Adreno\nprice_per_kwh=0.50\ncurrency=$\nbaseline_watts=30\npsu_efficiency=0.9\n");
+
+        // Discharging: whole-machine battery draw with no fake CPU/GPU n/a parts.
+        let dis = power_of(&info, &|n| (n == "batt.w").then_some(-6.4));
+        assert_eq!((dis.label, dis.total, dis.parts.len(), dis.note), ("battery", Some(6.4), 0, ""));
+
+        // Charging on AC: surfaces +charging total for corner/graph + Charge part + AC note, and skips $/day cost estimate.
+        let chg = power_of(&info, &|n| (n == "batt.w").then_some(24.0));
+        assert_eq!((chg.label, chg.total, chg.parts.len()), ("charging", Some(24.0), 1));
+        assert_eq!((chg.parts[0].label, chg.parts[0].w), ("Charge", Some(24.0)));
+        assert_eq!(power_badge(&chg).as_deref(), Some("↯+24W"));
+        assert_eq!(power_badge(&dis).as_deref(), Some("↯6.4W"));
+        assert!(chg.note.starts_with("on AC"), "{}", chg.note);
+
+        // GPU-only power (no CPU/system rail): qualified so fleet cards never present GPU board draw as host power (#311).
+        let mut gpu_info = Info::default();
+        gpu_info.set(b"os=windows\ngpu.g0=RTX 3090\n");
+        let gpu_only = power_of(&gpu_info, &|n| (n == "g0.pw").then_some(29.0));
+        assert!(gpu_only.is_gpu_only());
+        assert_eq!(power_badge(&gpu_only).as_deref(), Some("↯GPU 29W"));
+
+        // Full on AC: no total, AC note.
+        let full = power_of(&info, &|n| (n == "batt.w").then_some(0.0));
+        assert_eq!((full.total, full.parts.len()), (None, 0));
+        assert!(full.note.starts_with("on AC"), "{}", full.note);
+
+        // Track & graph discovery include batt.w and Qualcomm Adreno q0.*.
+        assert!(Tracks::wanted("batt.w"));
+        assert!(Tracks::wanted("q0.t"));
+        assert!(Tracks::wanted("q0.pw"));
+        let cfg = crate::config::Config::default();
+        let mut st = State::new(&cfg);
+        st.info = info.clone();
+        st.dir.set_all([("cpu", 1), ("q0.u", 1), ("q0.t", 1), ("batt.w", 10)].into_iter());
+        assert!(st.has_power());
+        let gn = st.graph_names();
+        assert!(gn.contains(&"batt.w") && gn.contains(&"q0.u"), "{gn:?}");
+        let cost = st.cost_line(&dis).unwrap();
+        assert!(cost.contains("at 6.4W") && !cost.contains("wall est."), "{cost}");
+        assert!(st.cost_line(&chg).is_none());
+
+        // With calibrated power_est in INFO, AC falls back to ≈ estimated whole-machine power.
+        let mut info_est = info.clone();
+        info_est.set(b"gpu.q0=Qualcomm Adreno\nprice_per_kwh=0.50\ncurrency=$\npower_est=4.6,40.0\n");
+        let est = power_of(&info_est, &|n| match n {
+            "batt.w" => Some(12.0),
+            "cpu" => Some(10.0),
+            _ => None,
+        });
+        assert!(est.estimated);
+        assert!((est.total.unwrap() - 8.6).abs() < 1e-6);
+        assert_eq!(power_badge(&est).as_deref(), Some("↯≈8.6W"));
+        assert_eq!(est.parts.len(), 1);
+        assert_eq!(est.parts[0].label, "Charge");
+        st.info = info_est.clone();
+        let est_cost = st.cost_line(&est).unwrap();
+        assert!(est_cost.contains("at ≈8.6W"), "{est_cost}");
+
+        // Zoomed windows exclude uncalibrated charging-only buckets from energy accumulation.
+        let mut zst = State::new(&cfg);
+        zst.info = info.clone();
+        zst.mode = Mode::H1;
+        let enc = |vals: &[i64]| {
+            let mut aggs = Vec::with_capacity(vals.len());
+            for &v in vals {
+                let a = crate::proto::Agg { n: 1800, sum: (v * 1800) as f64, min: v, max: v, secs: 1800 };
+                aggs.push(a);
+            }
+            let qr = crate::proto::QueryResult {
+                start: 1_700_000_000,
+                step: 1800,
+                nb: vals.len(),
+                tier: "1m".into(),
+                series: vec![crate::proto::SeriesResult { name: "batt.w".into(), scale: 10, aggs }],
+            };
+            let mut f = Vec::new();
+            crate::proto::history_frame(&mut f, &qr, None).unwrap();
+            f[5..].to_vec()
         };
-        text.push_str(&format!("if.nic{i:04}={kind}\n"));
+        // Pure charging (+24W for 1h) -> 0 kWh and no zoomed cost line.
+        zst.on_result(&enc(&[240, 240]));
+        assert_eq!(zst.z.kwh, 0.0);
+        assert!(zst.z.kwh_charging_only);
+        assert!(zst.cost_line(&chg).is_none());
+        // Mixed window (0.5h discharging at 10W + 0.5h charging at +24W) -> only 0.005 kWh from discharge.
+        zst.on_result(&enc(&[-100, 240]));
+        assert!((zst.z.kwh - 0.005).abs() < 1e-6, "{}", zst.z.kwh);
+        assert!(!zst.z.kwh_charging_only);
+        assert!(zst.cost_line(&dis).unwrap().contains("0.01 kWh"));
     }
-    let mut info = Info::default();
-    info.set(text.as_bytes());
-
-    // Exact and prefix+suffix matches, including duplicate keys (first-wins parity)
-    assert_eq!(info.get("host"), Some("first-host"));
-    assert_eq!(info.get2("ho", "st"), Some("first-host"));
-    assert_eq!(info.get2("", "host"), Some("first-host"));
-    assert_eq!(info.get2("host", ""), Some("first-host"));
-    assert_eq!(info.get("if"), Some("bare"));
-    assert_eq!(info.get2("if.", ""), Some("empty-suffix"));
-    assert_eq!(info.get2("if.", "eth0"), Some("ether"));
-    assert_eq!(info.get("if.eth0"), Some("ether"));
-    assert_eq!(info.get("missing"), None);
-    assert_eq!(info.get2("if.", "missing"), None);
-    assert_eq!(info.get2("zzzz.", "k"), None);
-    assert_eq!(info.get2("aa.", "k"), None);
-
-    // Parity against bedside_proto::info::Info across all keys
-    let proto_info = crate::proto::info::Info::parse(text.as_bytes());
-    for i in 1..=600 {
-        let suffix = format!("nic{i:04}");
-        let full = format!("if.{suffix}");
-        assert_eq!(info.get(&full), proto_info.get(&full));
-        assert_eq!(info.get2("if.", &suffix), proto_info.get(&full));
-    }
-
-    // gpus_of preserves original line order and skips malformed `gpu.=`
-    let gpus: Vec<_> = gpus_of(&info).map(|g| (g.prefix, g.kind == GpuKind::Nvidia, g.name)).collect();
-    assert_eq!(gpus, [("g1", true, "Second GPU"), ("a0", false, "First AMD")]);
-}
-
-#[test]
-fn phys_net_cache_updates_on_dir_and_info_changes() {
-    let cfg = crate::config::Config::default();
-    let mut st = State::new(&cfg);
-    st.info.set(b"host=box\nif.eth0=ether\nif.wlan0=wifi\nif.veth0=virtual\nif.ts0=tailscale\n");
-    st.dir.set_all(
-        [("cpu", 10), ("n.eth0.rx", 1), ("n.eth0.tx", 1), ("n.wlan0.rx", 1), ("n.wlan0.tx", 1), ("n.veth0.rx", 1), ("n.veth0.tx", 1), ("n.ts0.rx", 1)]
-            .into_iter(),
-    );
-    st.dir.set("n.eth0.rx", 1, 10);
-    st.dir.set("n.eth0.tx", 1, 2);
-    st.dir.set("n.wlan0.rx", 1, 5);
-    st.dir.set("n.wlan0.tx", 1, 3);
-    st.dir.set("n.veth0.rx", 1, 999);
-    st.dir.set("n.ts0.rx", 1, 888);
-
-    // 1. Initial: eth0 (ether) + wlan0 (wifi) summed, veth0/ts0 excluded
-    let d1 = st.derive(&|n| st.dir.get(n));
-    assert_eq!((d1.rx, d1.tx), (Some(15.0 * 1024.0), Some(5.0 * 1024.0)));
-    assert_eq!((d1.rx, d1.tx), phys_net(&st.info, &st.dir.names, &|n| st.dir.get(n)).map_or((None, None), |(r, t)| (Some(r), Some(t))));
-
-    // 2. Reclassify via Info::set: eth0 becomes virtual, veth0 becomes ether
-    st.info.set(b"host=box\nif.eth0=virtual\nif.wlan0=wifi\nif.veth0=ether\nif.ts0=tailscale\n");
-    let d2 = st.derive(&|n| st.dir.get(n));
-    assert_eq!((d2.rx, d2.tx), (Some(1004.0 * 1024.0), Some(3.0 * 1024.0)));
-
-    // 3. Replace Dir via set_all: only eth1 (ether) present
-    st.info.set(b"host=box\nif.eth1=ether\n");
-    st.dir.set_all([("n.eth1.rx", 1), ("n.eth1.tx", 1)].into_iter());
-    st.dir.set("n.eth1.rx", 1, 7);
-    st.dir.set("n.eth1.tx", 1, 11);
-    let d3 = st.derive(&|n| st.dir.get(n));
-    assert_eq!((d3.rx, d3.tx), (Some(7.0 * 1024.0), Some(11.0 * 1024.0)));
-
-    // 4. Direct Info replacement (as in host cache restore) invalidates cache
-    let mut empty_info = Info::default();
-    empty_info.set(b"host=box\nif.eth1=virtual\n");
-    st.info = empty_info;
-    let d4 = st.derive(&|n| st.dir.get(n));
-    assert_eq!((d4.rx, d4.tx), (None, None));
-
-    // 5. phys_net_series + phys_net_at matches phys_net on multi-bucket RFrame with gaps
-    st.info.set(b"host=box\nif.eth1=ether\nif.wlan1=wifi\nif.veth1=virtual\n");
-    st.dir.set_all([("n.eth1.rx", 1), ("n.eth1.tx", 1), ("n.wlan1.rx", 1), ("n.veth1.rx", 1)].into_iter());
-    let mk = |name: &str, vals: &[Option<i32>]| {
-        let buckets = vals
-            .iter()
-            .map(|&v| match v {
-                Some(x) => proto::Bucket { n: 1, min: x, avg: x, max: x },
-                None => proto::Bucket { n: 0, min: proto::NONE, avg: proto::NONE, max: proto::NONE },
-            })
-            .collect();
-        proto::RSeries::new(name, 1, buckets)
-    };
-    let rf = proto::RFrame::new(
-        1000,
-        60,
-        3,
-        "1m",
-        vec![
-            mk("n.eth1.rx", &[Some(10), None, None]),
-            mk("n.eth1.tx", &[Some(4), Some(8), None]),
-            mk("n.wlan1.rx", &[Some(2), Some(3), None]),
-            mk("n.veth1.rx", &[Some(500), Some(500), Some(500)]),
-        ],
-    );
-    let idx = rf.index();
-    let net_s = st.phys_net_series(&idx);
-    for i in 0..3 {
-        assert_eq!(phys_net_at(&net_s, i), phys_net(&st.info, &st.dir.names, &rf.at(i)));
-    }
-    assert_eq!(phys_net_at(&net_s, 0), Some((12.0 * 1024.0, 4.0 * 1024.0)));
-    assert_eq!(phys_net_at(&net_s, 1), Some((3.0 * 1024.0, 8.0 * 1024.0)));
-    assert_eq!(phys_net_at(&net_s, 2), None);
 }
