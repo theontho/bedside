@@ -880,6 +880,7 @@ pub(crate) fn query_time_sliced_ref(
 
 mod export;
 mod summary;
+mod val_store;
 mod views;
 
 pub use export::*;
