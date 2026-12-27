@@ -30,6 +30,11 @@ pub fn bump_generation(root: &Path) -> io::Result<Generation> {
 /// The default bound of a `ChunkCache` (16 MiB).
 pub const CACHE_BYTES: usize = 16 << 20;
 
+/// Hard upper bound for the interned series-name pool and per-chunk name
+/// catalog (4 MiB). Normal 2 GiB stores use ~200 KiB (~20× below this cap);
+/// ephemeral/adversarial series churn resets the catalog before it can leak.
+pub(super) const CATALOG_CAP: usize = 4 << 20;
+
 /// Default idle lifetime of a cached chunk before periodic eviction (5 min).
 pub const CACHE_IDLE_TTL_NS: u64 = 5 * 60 * 1_000_000_000;
 
@@ -67,6 +72,7 @@ pub(super) type ChunkKey = (u32, i64);
 pub(super) struct NamePool {
     names: Vec<std::sync::Arc<str>>,
     index: std::collections::HashMap<std::sync::Arc<str>, u32, sys::FastBuildHasher>,
+    bytes: usize,
 }
 
 impl NamePool {
@@ -76,6 +82,7 @@ impl NamePool {
         }
         let id = self.names.len() as u32;
         let arc: std::sync::Arc<str> = std::sync::Arc::from(name);
+        self.bytes += name.len() + std::mem::size_of::<std::sync::Arc<str>>() * 2 + std::mem::size_of::<u32>();
         self.names.push(std::sync::Arc::clone(&arc));
         self.index.insert(arc, id);
         id
@@ -93,9 +100,20 @@ impl NamePool {
         self.names.len()
     }
 
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub(super) fn clear(&mut self) {
         self.names.clear();
         self.index.clear();
+        self.bytes = 0;
+    }
+
+    pub(super) fn clear_and_shrink(&mut self) {
+        self.names = Vec::new();
+        self.index = Default::default();
+        self.bytes = 0;
     }
 }
 
@@ -110,6 +128,10 @@ pub(super) struct NameList {
 impl NameList {
     pub(super) fn contains(&self, sid: u32) -> bool {
         self.sorted.binary_search(&sid).is_ok()
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + std::mem::size_of_val(&*self.ordered) + std::mem::size_of_val(&*self.sorted)
     }
 }
 
@@ -154,7 +176,9 @@ pub struct ChunkCache {
     /// (used both for O(log S) negative lookups and cached `Db::names_in`).
     pub(super) names: NamePool,
     pub(super) name_lists: std::collections::HashMap<u64, Vec<std::sync::Arc<NameList>>, sys::FastBuildHasher>,
+    pub(super) name_lists_bytes: usize,
     pub(super) name_catalog: std::collections::HashMap<ChunkKey, ChunkNames, sys::FastBuildHasher>,
+    pub(super) last_catalog_used_ns: u64,
     pub(super) bytes: usize,
     pub(super) cap: usize,
     /// Queries begun; an entry's `used` is the last query that read it.
@@ -300,7 +324,9 @@ impl ChunkCache {
             tier_chunks: Vec::new(),
             names: NamePool::default(),
             name_lists: Default::default(),
+            name_lists_bytes: 0,
             name_catalog: Default::default(),
+            last_catalog_used_ns: 0,
             bytes: 0,
             cap,
             tick: 0,
@@ -333,8 +359,49 @@ impl ChunkCache {
         self.tier_chunks.clear();
         self.name_catalog.clear();
         self.name_lists.clear();
+        self.name_lists_bytes = 0;
         self.names.clear();
         self.bytes = 0;
+    }
+
+    /// Approximate bytes held by the series-name interner, hash-consed name
+    /// lists, and per-chunk name catalog.
+    pub(super) fn catalog_bytes(&self) -> usize {
+        self.names.bytes() + self.name_lists_bytes + self.name_catalog.len() * std::mem::size_of::<(ChunkKey, ChunkNames)>()
+    }
+
+    /// Enforce `CATALOG_CAP` on the per-chunk name catalog so ephemeral series
+    /// churn can never grow metadata memory without bound.
+    fn enforce_catalog_cap(&mut self) {
+        if self.catalog_bytes() <= CATALOG_CAP {
+            return;
+        }
+        self.name_catalog.clear();
+        self.name_lists.clear();
+        self.name_lists_bytes = 0;
+        if self.chunks.is_empty() && self.last_raw.is_none() {
+            self.names.clear();
+        }
+    }
+
+    /// Debug-only byte-accounting invariant check: `self.bytes` must equal the
+    /// exact sum of cached chunk metadata, decoded series, and `last_raw`, and
+    /// must never exceed `self.cap`.
+    pub(super) fn debug_assert_accounting(&self) {
+        #[cfg(debug_assertions)]
+        {
+            let mut sum = self.last_raw.as_ref().map_or(0, |r| r.bytes);
+            for c in self.chunks.values() {
+                debug_assert!(c.series.len() <= c.names.sorted.len());
+                sum += c.meta_bytes;
+                for s in c.series.values() {
+                    debug_assert_eq!(s.bytes, s.vals.bytes() + SERIES_OVERHEAD);
+                    sum += s.bytes;
+                }
+            }
+            debug_assert_eq!(self.bytes, sum, "ChunkCache byte accounting drifted");
+            debug_assert!(self.bytes <= self.cap, "ChunkCache exceeded cap: {} > {}", self.bytes, self.cap);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -374,8 +441,15 @@ impl ChunkCache {
         sorted.sort_unstable();
         sorted.dedup();
         let nl = std::sync::Arc::new(NameList { ordered: ordered.into(), sorted: sorted.into_boxed_slice() });
+        self.name_lists_bytes += nl.bytes();
         bucket.push(std::sync::Arc::clone(&nl));
         nl
+    }
+
+    pub(super) fn put_name_catalog(&mut self, key: ChunkKey, stamp: FileStamp, list: std::sync::Arc<NameList>, now_ns: u64) {
+        self.enforce_catalog_cap();
+        self.last_catalog_used_ns = now_ns;
+        self.name_catalog.insert(key, ChunkNames { stamp, list });
     }
 
     /// Record the series names of a freshly written chunk (e.g. right after
@@ -390,7 +464,7 @@ impl ChunkCache {
         let sids: Vec<u32> = names.map(|n| self.names.intern(n)).collect();
         let list = self.intern_name_list(&sids);
         let key = (self.dir_id(dir), start);
-        self.name_catalog.insert(key, ChunkNames { stamp, list });
+        self.put_name_catalog(key, stamp, list, sys::mono_ns());
     }
 
     /// Drop entries not read for at least `ttl_ns` as of `now_ns` (monotonic
@@ -429,7 +503,15 @@ impl ChunkCache {
                 self.tier_chunks.clear();
                 self.tier_chunks.shrink_to_fit();
             }
+            if !self.name_catalog.is_empty() && now_ns.saturating_sub(self.last_catalog_used_ns) >= ttl_ns {
+                self.name_catalog = Default::default();
+                self.name_lists = Default::default();
+                self.name_lists_bytes = 0;
+                self.names.clear_and_shrink();
+                self.dirs = Vec::new();
+            }
         }
+        self.debug_assert_accounting();
         before - self.bytes
     }
 
@@ -551,7 +633,15 @@ impl ChunkCache {
 
     /// Return the series names in chunk `(dir, s)`, reading only on catalog miss
     /// (or stamp mismatch when `generation` is absent).
-    pub(super) fn chunk_names(&mut self, dir: &Path, dir_id: u32, s: i64, path_buf: &mut PathBuf, buf: &mut Vec<u8>) -> Option<std::sync::Arc<NameList>> {
+    pub(super) fn chunk_names(
+        &mut self,
+        dir: &Path,
+        dir_id: u32,
+        s: i64,
+        now_ns: u64,
+        path_buf: &mut PathBuf,
+        buf: &mut Vec<u8>,
+    ) -> Option<std::sync::Arc<NameList>> {
         let key = (dir_id, s);
         let trust = self.trust_generation();
         if let Some(cn) = self.name_catalog.get(&key) {
@@ -560,7 +650,9 @@ impl ChunkCache {
                 {
                     self.name_catalog_hits += 1;
                 }
-                return Some(std::sync::Arc::clone(&cn.list));
+                let list = std::sync::Arc::clone(&cn.list);
+                self.last_catalog_used_ns = now_ns;
+                return Some(list);
             }
             chunk_path_into(dir, s, path_buf);
             if FileStamp::stat(path_buf) == Some(cn.stamp) {
@@ -568,7 +660,9 @@ impl ChunkCache {
                 {
                     self.name_catalog_hits += 1;
                 }
-                return Some(std::sync::Arc::clone(&cn.list));
+                let list = std::sync::Arc::clone(&cn.list);
+                self.last_catalog_used_ns = now_ns;
+                return Some(list);
             }
             self.name_catalog.remove(&key);
         }
@@ -584,7 +678,7 @@ impl ChunkCache {
             sids.push(self.names.intern(&e.name));
         }
         let list = self.intern_name_list(&sids);
-        self.name_catalog.insert(key, ChunkNames { stamp, list: std::sync::Arc::clone(&list) });
+        self.put_name_catalog(key, stamp, std::sync::Arc::clone(&list), now_ns);
         Some(list)
     }
 
@@ -606,6 +700,7 @@ impl ChunkCache {
             self.bytes -= old.bytes;
         }
         self.bytes += added;
+        self.debug_assert_accounting();
         true
     }
 
@@ -704,6 +799,7 @@ impl ChunkCache {
         }
         self.bytes += raw.bytes;
         self.last_raw = Some(raw);
+        self.debug_assert_accounting();
     }
 
     /// Drop the entries least recently read until `need` more bytes fit, never

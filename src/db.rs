@@ -2218,4 +2218,98 @@ mod tests {
         assert_eq!(raw_at(root, hour, "cpu", 5), 420);
         assert_eq!(m1_n(root, hour, 0), 1);
     }
+
+    #[test]
+    fn streaming_wal_replay_handles_mid_record_truncation_torn_header_bad_crc_and_i32_extremes() {
+        let hour = recent_hour();
+        // Build a valid WAL containing 2 samples with extreme i32 values.
+        let src = TmpDir::new("waledge-src");
+        {
+            let (mut db, mut reg) = fresh_db(&src.0);
+            db.recover(&mut reg, hour).unwrap();
+            reg.add("lo", 1);
+            reg.add("hi", 1);
+            db.append(&mut reg, hour + 1, &[i32::MIN as i64 + 1, i32::MAX as i64]).unwrap();
+            db.append(&mut reg, hour + 2, &[i32::MAX as i64, i32::MIN as i64 + 1]).unwrap();
+            db.sync();
+        }
+        let good_wal = std::fs::read(src.0.join("wal")).unwrap();
+        // 1) Truncate mid-payload inside the second sample record (last 3 bytes).
+        {
+            let root = TmpDir::new("waledge-mid");
+            std::fs::write(root.0.join("wal"), &good_wal[..good_wal.len() - 3]).unwrap();
+            let (mut db, mut reg) = fresh_db(&root.0);
+            db.recover(&mut reg, hour + 3600).unwrap();
+            assert_eq!(raw_at(&root.0, hour, "lo", 1), i32::MIN as i64 + 1);
+            assert_eq!(raw_at(&root.0, hour, "hi", 1), i32::MAX as i64);
+            assert_eq!(raw_at(&root.0, hour, "lo", 2), MISSING, "truncated second sample dropped");
+        }
+        // 2) Torn 5-byte record header appended at EOF.
+        {
+            let root = TmpDir::new("waledge-eofhdr");
+            let mut w = good_wal.clone();
+            w.extend_from_slice(&[1, 2, 3, 4, 5]);
+            std::fs::write(root.0.join("wal"), &w).unwrap();
+            let (mut db, mut reg) = fresh_db(&root.0);
+            db.recover(&mut reg, hour + 3600).unwrap();
+            assert_eq!(raw_at(&root.0, hour, "lo", 1), i32::MIN as i64 + 1);
+            assert_eq!(raw_at(&root.0, hour, "lo", 2), i32::MAX as i64);
+            assert_eq!(raw_at(&root.0, hour, "hi", 2), i32::MIN as i64 + 1);
+        }
+        // 3) Bad CRC on an appended valid-length record.
+        {
+            let root = TmpDir::new("waledge-crc");
+            let mut w = good_wal;
+            w.u32le(4);
+            w.u32le(0x1234_5678);
+            w.extend_from_slice(b"junk");
+            std::fs::write(root.0.join("wal"), &w).unwrap();
+            let (mut db, mut reg) = fresh_db(&root.0);
+            db.recover(&mut reg, hour + 3600).unwrap();
+            assert_eq!(raw_at(&root.0, hour, "lo", 2), i32::MAX as i64);
+            assert_eq!(m1_n(&root.0, hour, 0), 0); // "cpu" absent
+            let mut q = QueryResult::new(&["lo", "hi"], hour, hour + 3600, 60, "1m");
+            store::query_files(&root.0, &Tiers::default().m1, &mut q);
+            assert_eq!(q.find("lo").unwrap().aggs[0].min, i32::MIN as i64 + 1);
+            assert_eq!(q.find("lo").unwrap().aggs[0].max, i32::MAX as i64);
+            assert_eq!(q.find("hi").unwrap().aggs[0].min, i32::MIN as i64 + 1);
+            assert_eq!(q.find("hi").unwrap().aggs[0].max, i32::MAX as i64);
+        }
+        // 4) Real Db::retention removes an expired chunk and updates Db::names_in.
+        {
+            let root = TmpDir::new("dbnames-ret");
+            let (mut db, mut reg) = fresh_db(&root.0);
+            let now = sys::now();
+            let recent = db.tiers.raw.chunk_start(now) - 2 * 3600;
+            let expired = db.tiers.raw.chunk_start(now) - 40 * 86400;
+            let raw_dir = root.0.join("raw");
+            let mut s = Scratch::new();
+            let write_raw = |s: &mut Scratch, start: i64, nm: &str| {
+                let mut w = store::ChunkWriter::new(store::Kind::Raw, start, 1, 3600);
+                w.add_series(s, nm, 1, &[&vec![1i64; 3600]]).unwrap();
+                sys::write_atomic(&raw_dir, &store::chunk_name(start), &w.finish()).unwrap();
+            };
+            write_raw(&mut s, expired, "old.disk");
+            // 24 recent hours so clock-jump guard trusts `now`
+            for h in 1..=24 {
+                write_raw(&mut s, recent - h * 3600, "cpu");
+            }
+            store::bump_generation(&root.0).unwrap();
+            // Start with 50d raw retention so `names_in` caches `expired`, then
+            // tighten retention to 30d (as `reload` does) and run `db.retention`.
+            db.tiers.raw.retention = 50 * 86400;
+            let before = db.names_in(&reg, expired, expired + 3600);
+            assert_eq!(before, ["old.disk"]);
+            db.tiers.raw.retention = 30 * 86400;
+            db.retention(now);
+            // Re-widen retention so `names_in` inspects `raw` again and proves
+            // the deleted chunk was pruned from both `tier_chunks` and `name_catalog`.
+            db.tiers.raw.retention = 50 * 86400;
+            let after = db.names_in(&reg, expired, expired + 3600);
+            assert!(after.is_empty(), "expired chunk pruned from names_in after retention");
+            let live = db.names_in(&reg, recent - 2 * 3600, recent);
+            assert_eq!(live, ["cpu"]);
+            let _ = &mut reg;
+        }
+    }
 }

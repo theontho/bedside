@@ -82,6 +82,16 @@ struct ActiveEntry {
     vals: Decoded,
 }
 
+fn hash_series_names(series: &[SeriesResult]) -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut h = sys::FastBuildHasher::default().build_hasher();
+    series.len().hash(&mut h);
+    for s in series {
+        s.name.hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Single currently-active chunk held by `FileQuerySession::fill` across
 /// consecutive ascending time slices that land inside the same chunk file.
 struct ActiveChunk {
@@ -91,6 +101,7 @@ struct ActiveChunk {
     interval: u32,
     slots: usize,
     nseries: usize,
+    req_hash: u64,
     entries: Vec<ActiveEntry>,
 }
 
@@ -265,7 +276,8 @@ impl<'a> FileQuerySession<'a> {
     }
 
     pub(super) fn fill_chunk(&mut self, s: i64, res: &mut QueryResult) {
-        if let Some(ac) = self.active.as_ref().filter(|ac| ac.chunk_s == s && ac.nseries == res.series.len()) {
+        let req_hash = hash_series_names(&res.series);
+        if let Some(ac) = self.active.as_ref().filter(|ac| ac.chunk_s == s && ac.nseries == res.series.len() && ac.req_hash == req_hash) {
             if !sys::sane_time(ac.start) {
                 return;
             }
@@ -289,13 +301,21 @@ impl<'a> FileQuerySession<'a> {
         let may_revisit = res.end() < s.saturating_add(self.tier.chunk_secs as i64);
         if read_chunk_path_into(&self.scratch.path_buf, &mut buf).is_ok() {
             if may_revisit {
-                self.fold_and_activate_chunk(s, &buf, res);
+                self.fold_and_activate_chunk(s, req_hash, &buf, res);
             } else {
                 self.fold_chunk(&buf, res);
             }
         } else if may_revisit {
-            self.active =
-                Some(ActiveChunk { chunk_s: s, kind: Kind::Raw, start: i64::MIN, interval: 1, slots: 0, nseries: res.series.len(), entries: Vec::new() });
+            self.active = Some(ActiveChunk {
+                chunk_s: s,
+                kind: Kind::Raw,
+                start: i64::MIN,
+                interval: 1,
+                slots: 0,
+                nseries: res.series.len(),
+                req_hash,
+                entries: Vec::new(),
+            });
         }
         self.scratch.file_buf = buf;
     }
@@ -303,10 +323,18 @@ impl<'a> FileQuerySession<'a> {
     /// Decode requested entries of chunk `s` into `self.active` and fold them
     /// into `res`, so subsequent ascending slices overlapping `s` reuse the
     /// decoded columns with zero open/read/CRC/decode work.
-    fn fold_and_activate_chunk(&mut self, chunk_s: i64, data: &[u8], res: &mut QueryResult) {
+    fn fold_and_activate_chunk(&mut self, chunk_s: i64, req_hash: u64, data: &[u8], res: &mut QueryResult) {
         let Ok(mut cr) = ChunkReader::open(data) else {
-            self.active =
-                Some(ActiveChunk { chunk_s, kind: Kind::Raw, start: i64::MIN, interval: 1, slots: 0, nseries: res.series.len(), entries: Vec::new() });
+            self.active = Some(ActiveChunk {
+                chunk_s,
+                kind: Kind::Raw,
+                start: i64::MIN,
+                interval: 1,
+                slots: 0,
+                nseries: res.series.len(),
+                req_hash,
+                entries: Vec::new(),
+            });
             return;
         };
         if !sys::sane_time(cr.start) {
@@ -317,6 +345,7 @@ impl<'a> FileQuerySession<'a> {
                 interval: cr.interval,
                 slots: cr.slots as usize,
                 nseries: res.series.len(),
+                req_hash,
                 entries: Vec::new(),
             });
             return;
@@ -336,7 +365,7 @@ impl<'a> FileQuerySession<'a> {
             }
             entries.push(ActiveEntry { si, scale: e.scale, vals: Decoded::from_i64(&self.scratch.cols[..n]) });
         }
-        self.active = Some(ActiveChunk { chunk_s, kind: cr.kind, start: cr.start, interval: cr.interval, slots, nseries: res.series.len(), entries });
+        self.active = Some(ActiveChunk { chunk_s, kind: cr.kind, start: cr.start, interval: cr.interval, slots, nseries: res.series.len(), req_hash, entries });
     }
 
     /// Add the chunk file `data` to `res` (nothing when it does not read).
@@ -386,6 +415,7 @@ impl<'a> FileQuerySession<'a> {
         let mut have_meta = false;
         if let Some(c) = cache.chunks.get_mut(&key) {
             have_meta = true;
+            debug_assert!(c.series.len() <= c.names.sorted.len());
             // When every series present in this chunk is already decoded in
             // `c.series`, no requested series can possibly be missing: fold in
             // a single pass with one lookup per series.
@@ -558,7 +588,7 @@ impl<'a> FileQuerySession<'a> {
             }
         }
         let name_list = cache.intern_name_list(&self.scratch.chunk_sids);
-        cache.name_catalog.insert(key, ChunkNames { stamp: file_stamp, list: std::sync::Arc::clone(&name_list) });
+        cache.put_name_catalog(key, file_stamp, std::sync::Arc::clone(&name_list), now_ns);
 
         let can_cache_chunk = cache.ensure_chunk_meta(key, file_stamp, kind, start, interval, slots_u32, name_list, now_ns);
         if !sys::sane_time(start) {
