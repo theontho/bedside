@@ -1,9 +1,7 @@
 //! End to end: a client that sends thousands of requests for the listening
 //! sockets (`t`) at once does not cost the daemon its samples. The daemon is
 //! a scratch one, with its own config, data and socket.
-#![cfg(unix)]
-mod common;
-use common::{Scratch, frame, read_frame, spawn_daemon};
+use crate::common::{Scratch, frame, read_frame, spawn_daemon};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -12,12 +10,14 @@ use std::time::{Duration, Instant};
 /// A connection past its hello.
 fn connect(sock: &Path) -> UnixStream {
     let until = Instant::now() + Duration::from_secs(30);
+    let mut delay = Duration::from_millis(10);
     let mut s = loop {
         match UnixStream::connect(sock) {
             Ok(s) => break s,
             Err(e) => assert!(Instant::now() < until, "no daemon: {e}"),
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(50));
     };
     s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     s.write_all(&frame(b'a', &4u32.to_le_bytes())).unwrap();

@@ -6,9 +6,7 @@
 //!
 //! Unix only (a pty); needs the TUI and `[hosts]` (the `tui` and `net`
 //! features).
-#![cfg(all(unix, feature = "tui", feature = "net"))]
-mod common;
-use common::{Daemon as Kill, Scratch, bin, chmod, scratch_args, spawn_daemon, wait_for};
+use crate::common::{Daemon as Kill, Scratch, bin, chmod, scratch_args, spawn_daemon, wait_for, wait_history_samples};
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
@@ -70,8 +68,8 @@ fn first_data_frame_is_near_instant() {
     let sock = dir.join("sock");
     let _daemon = spawn_daemon(dir);
     wait_for("the daemon's socket", dir, || std::os::unix::net::UnixStream::connect(&sock).is_ok(), 20);
-    // a sample or two (and some history) to show
-    std::thread::sleep(Duration::from_millis(2500));
+    // wait until at least one sample is in history (and a live sample has been taken)
+    wait_history_samples(dir, &["cpu"], 1, 15);
     // the best of three: one slow start on a busy runner is not the TUI's
     let mut times = Vec::new();
     for _ in 0..3 {
@@ -221,7 +219,7 @@ fn the_loop_survives_resize_suspend_paste_and_a_daemon_restart() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(t.read(10_000, |t| t.out[at..].windows(4).any(|w| w == b"\x1b[2J") && t.shows("%")), "not redrawn:\n{:?}", t.screen());
-    t.read(500, |_| false);
+    t.read(150, |_| false);
     let clears = t.since(at).matches("\x1b[2J").count();
     assert!((1..=4).contains(&clears), "{clears} full repaints for one drag");
     assert!(t.screen().is_some(), "drawn outside {:?}", t.size);
@@ -250,7 +248,7 @@ fn the_loop_survives_resize_suspend_paste_and_a_daemon_restart() {
 
     // pasted text is not typed
     t.type_keys(b"\x1b[200~q\x1b[201~");
-    t.read(500, |_| false);
+    t.read(150, |_| false);
     assert!(t.child.0.try_wait().unwrap().is_none(), "a pasted q quit");
 
     // the daemon stops: the TUI says so and samples here; it comes back

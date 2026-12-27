@@ -1,8 +1,6 @@
 //! End to end: what a daemon refuses to start on, and its log file. Each
 //! daemon is a scratch one, with its own config, data and socket.
-#![cfg(unix)]
-mod common;
-use common::{Scratch, bin};
+use crate::common::{Scratch, bin};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -29,13 +27,15 @@ fn daemon(dir: &Path, args: &[&str]) -> Command {
 fn ends(c: &mut Command) -> Output {
     let mut child = c.stderr(Stdio::piped()).spawn().unwrap();
     let until = Instant::now() + Duration::from_secs(60);
+    let mut delay = Duration::from_millis(10);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > until {
             let _ = child.kill();
             let _ = child.wait();
             panic!("the daemon kept running");
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(50));
     }
     child.wait_with_output().unwrap()
 }
@@ -73,9 +73,11 @@ fn the_log_file_is_private_and_has_times() {
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
     let mut child = daemon(&s.0, &["--data", s.0.join("data").to_str().unwrap(), "--log", log.to_str().unwrap()]).stderr(Stdio::null()).spawn().unwrap();
     let until = Instant::now() + Duration::from_secs(60);
+    let mut delay = Duration::from_millis(10);
     let mut text = String::new();
     while !text.contains("daemon on") && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(50));
         text = std::fs::read_to_string(&log).unwrap();
     }
     let _ = child.kill();

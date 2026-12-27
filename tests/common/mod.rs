@@ -9,7 +9,10 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The binary under test; `BEDSIDE_BIN` overrides it (a cross-compiled test
 /// run on another machine, where cargo's build path does not exist).
@@ -24,14 +27,16 @@ impl Scratch {
     /// Fresh directory under `std::env::temp_dir()` with an empty `config.toml`
     /// and a `home/` subdirectory.
     pub fn new(tag: &str) -> Scratch {
-        Self::at(std::env::temp_dir().join(format!("bedside-it-{tag}-{}", std::process::id())))
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        Self::at(std::env::temp_dir().join(format!("bedside-it-{tag}-{}-{seq}", std::process::id())))
     }
 
     /// Fresh directory under `/tmp` on Unix (keeping Unix socket paths well
     /// below the 104-byte macOS `sun_path` limit).
     #[cfg(unix)]
     pub fn short(tag: &str) -> Scratch {
-        Self::at(PathBuf::from(format!("/tmp/bsr-{tag}-{}", std::process::id())))
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        Self::at(PathBuf::from(format!("/tmp/bsr-{tag}-{}-{seq}", std::process::id())))
     }
 
     fn at(dir: PathBuf) -> Scratch {
@@ -121,11 +126,13 @@ pub fn listening_on(dir: &Path, addr: &str) -> bool {
 /// Poll `f` until it returns `true`, panicking with `daemon.log` after `secs`.
 pub fn wait_for(what: &str, dir: &Path, mut f: impl FnMut() -> bool, secs: u64) {
     let until = Instant::now() + Duration::from_secs(secs);
+    let mut delay = Duration::from_millis(10);
     while Instant::now() < until {
         if f() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(50));
     }
     panic!("timed out waiting for {what}: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
 }
@@ -146,12 +153,14 @@ pub fn start_daemon_ready(dir: &Path) -> (Daemon, Client) {
     let d = spawn_daemon(dir);
     let s = sock(dir);
     let until = Instant::now() + Duration::from_secs(20);
+    let mut delay = Duration::from_millis(10);
     let first = loop {
         match Client::open(&s, None) {
             Ok(c) => break c,
             Err(_) => {
                 assert!(Instant::now() < until, "no daemon after 20 s: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(50));
             }
         }
     };
@@ -161,6 +170,52 @@ pub fn start_daemon_ready(dir: &Path) -> (Daemon, Client) {
 /// Start a scratch daemon and wait until its local socket answers.
 pub fn start_daemon(dir: &Path) -> Daemon {
     start_daemon_ready(dir).0
+}
+
+/// Wait via a live subscription until the daemon at `dir` emits a sample with
+/// timestamp strictly greater than `after_t`, returning its timestamp.
+pub fn wait_sample_after(dir: &Path, after_t: i64, secs: u64) -> i64 {
+    let c = Client::open(&sock(dir), None).unwrap();
+    let mut live = c.subscribe().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for sample after {after_t}: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
+        live.set_timeout(Some(rem));
+        let t = live
+            .next()
+            .unwrap_or_else(|e| panic!("sample after {after_t} failed ({e:?}): {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default()))
+            .time();
+        if t > after_t {
+            return t;
+        }
+    }
+}
+
+/// Wait via a live subscription until the daemon at `dir` has at least
+/// `min_samples` recorded samples strictly before `now` for every series in
+/// `metrics` (matching the `[start, now)` window used by `export`/`summary`).
+pub fn wait_history_samples(dir: &Path, metrics: &[&str], min_samples: usize, secs: u64) {
+    let c = Client::open(&sock(dir), None).unwrap();
+    let mut live = c.subscribe().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let has_enough = |live: &mut bedside_client::Subscription| -> bool {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let h = live.history(now - 300, now, 1, metrics).unwrap();
+        h.series.len() == metrics.len() && h.series.iter().all(|s| s.buckets.iter().filter(|b| b.n > 0).count() >= min_samples)
+    };
+    while !has_enough(&mut live) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for {min_samples} samples of {metrics:?}: {}",
+            std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default()
+        );
+        live.set_timeout(Some(rem));
+        live.next().unwrap_or_else(|e| {
+            panic!("waiting for {min_samples} samples of {metrics:?} failed ({e:?}): {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default())
+        });
+    }
 }
 
 /// Start a daemon on a freshly probed loopback port, retrying up to 10 times
