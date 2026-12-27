@@ -295,7 +295,7 @@ fn read_chunk_path_into(path: &Path, buf: &mut Vec<u8>) -> io::Result<()> {
 }
 
 /// Read a chunk into a reusable buffer (failing if > 256 MiB).
-fn read_chunk_into(dir: &Path, start: i64, buf: &mut Vec<u8>) -> io::Result<()> {
+pub(crate) fn read_chunk_into(dir: &Path, start: i64, buf: &mut Vec<u8>) -> io::Result<()> {
     let mut path = PathBuf::with_capacity(dir.as_os_str().len() + 32);
     chunk_path_into(dir, start, &mut path);
     read_chunk_path_into(&path, buf)
@@ -1612,5 +1612,70 @@ mod tests {
         let mut pq = QueryResult::new(&["cpu"], day, day + 60, 60, tiers.m1.name);
         query_files(mroot, &tiers.m1, &mut pq);
         assert_eq!(pq.series[0].aggs[0].secs, 5);
+    }
+
+    #[test]
+    fn hours_with_data_col0_early_exit_and_bounds() {
+        let mut s = Scratch::new();
+        let day: i64 = 1_796_515_200;
+        let slots = 1440usize;
+        let zeros = vec![0i64; slots];
+        let ones = vec![1i64; slots];
+
+        // Rollup chunk: series 0 covers hours {2, 5}, series 1 covers {0, 2, 10},
+        // series 2 has n=0 everywhere (must NOT count as present in Rollup).
+        let mut n0 = vec![MISSING; slots];
+        n0[2 * 60 + 5] = 60;
+        n0[5 * 60 + 59] = 1;
+        let mut n1 = vec![MISSING; slots];
+        n1[0] = 60;
+        n1[2 * 60] = 60;
+        n1[10 * 60 + 30] = 5;
+        let mut w = ChunkWriter::new(Kind::Rollup, day, 60, slots as u32);
+        w.add_series(&mut s, "s0", 1, &[&n0, &ones, &ones, &ones, &ones]).unwrap();
+        w.add_series(&mut s, "s1", 1, &[&n1, &ones, &ones, &ones, &ones]).unwrap();
+        w.add_series(&mut s, "s2", 1, &[&zeros, &ones, &ones, &ones, &ones]).unwrap();
+        let chunk = w.finish();
+
+        // Full scan returns sorted hours across all series.
+        assert_eq!(hours_with_data(&chunk), vec![day, day + 2 * 3600, day + 5 * 3600, day + 10 * 3600]);
+
+        // max_hour cap and pre-populated hours set skip already-covered/future hours.
+        let mut set = std::collections::BTreeSet::new();
+        hours_with_data_into(&chunk, day - 1, &mut set);
+        assert!(set.is_empty());
+        hours_with_data_into(&chunk, day, &mut set);
+        assert_eq!(set.iter().copied().collect::<Vec<_>>(), vec![day]);
+        hours_with_data_into(&chunk, day + 5 * 3600 - 1, &mut set);
+        assert_eq!(set.iter().copied().collect::<Vec<_>>(), vec![day, day + 2 * 3600]);
+        hours_with_data_into(&chunk, day + 5 * 3600, &mut set);
+        assert_eq!(set.iter().copied().collect::<Vec<_>>(), vec![day, day + 2 * 3600, day + 5 * 3600]);
+
+        // Dense rollup chunk: series 0 covers all 24h -> early exit still returns all 24h.
+        let mut dw = ChunkWriter::new(Kind::Rollup, day, 60, slots as u32);
+        dw.add_series(&mut s, "dense", 1, &[&ones, &ones, &ones, &ones, &ones]).unwrap();
+        dw.add_series(&mut s, "extra", 1, &[&zeros, &ones, &ones, &ones, &ones]).unwrap();
+        let dense = dw.finish();
+        let want24: Vec<i64> = (0..24).map(|h| day + h * 3600).collect();
+        assert_eq!(hours_with_data(&dense), want24);
+
+        // Raw chunk: value 0 counts as present (only MISSING is absent).
+        let mut rw = ChunkWriter::new(Kind::Raw, day, 1, 3600);
+        let mut raw_v = vec![MISSING; 3600];
+        raw_v[1234] = 0;
+        rw.add_series(&mut s, "cpu", 10, &[&raw_v]).unwrap();
+        assert_eq!(hours_with_data(&rw.finish()), vec![day]);
+
+        // Non-dividing interval (iv=7, slots=515 => secs=3605, bucket 1 has 0 slots)
+        // and interval > 1h (iv=7200, slots=2 => buckets 0 and 2 only).
+        let mut nw = ChunkWriter::new(Kind::Raw, day, 7, 515);
+        nw.add_series(&mut s, "x", 1, &[&vec![1i64; 515]]).unwrap();
+        assert_eq!(hours_with_data(&nw.finish()), vec![day]);
+        let mut bw = ChunkWriter::new(Kind::Raw, day, 7200, 2);
+        bw.add_series(&mut s, "x", 1, &[&[1i64, 1]]).unwrap();
+        assert_eq!(hours_with_data(&bw.finish()), vec![day, day + 2 * 3600]);
+
+        // Corrupt bytes return empty.
+        assert!(hours_with_data(b"not a chunk").is_empty());
     }
 }

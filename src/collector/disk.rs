@@ -104,6 +104,25 @@ pub fn enforce(opts: &Opts, now: i64) -> Enforced {
     done
 }
 
+/// Whether every hour in `[start, end)` with `h <= now` is already in `hours`.
+fn all_hours_covered(hours: &std::collections::BTreeSet<i64>, start: i64, end: i64, now: i64) -> bool {
+    let hour = store::HOUR as i64;
+    let Some(span) = end.checked_sub(start) else { return false };
+    if span <= 0 || span % hour != 0 {
+        return false;
+    }
+    let last_in_chunk = end - hour;
+    let max_h = last_in_chunk.min(now);
+    if max_h < start {
+        return true;
+    }
+    let count = (max_h - start) / hour + 1;
+    if (hours.len() as i64) < count {
+        return false;
+    }
+    (0..count).all(|k| hours.contains(&(start + k * hour)))
+}
+
 /// The last hours up to `now` the files of `cats` have data for, ascending,
 /// at least as many as `store::trusted_now` looks at. The files are read for
 /// it, newest first: a week's file can hold a quarter of an hour.
@@ -111,12 +130,16 @@ pub(super) fn last_hours(cats: &[Cat], now: i64) -> Vec<i64> {
     let mut files: Vec<(&Cat, &DataFile)> = cats.iter().flat_map(|c| c.files.iter().map(move |f| (c, f))).filter(|(_, f)| f.start <= now).collect();
     files.sort_by_key(|(_, f)| std::cmp::Reverse((f.end, f.start)));
     let mut hours = std::collections::BTreeSet::new();
+    let mut buf = Vec::new();
     for (c, f) in files {
         if hours.len() >= store::JUMP_HOLDS {
             break;
         }
-        if let Ok(data) = store::read_chunk(&c.dir, f.start) {
-            hours.extend(store::hours_with_data(&data).into_iter().filter(|&h| h <= now));
+        if all_hours_covered(&hours, f.start, f.end, now) {
+            continue;
+        }
+        if store::read_chunk_into(&c.dir, f.start, &mut buf).is_ok() {
+            store::hours_with_data_into(&buf, now, &mut hours);
         }
     }
     hours.into_iter().collect()

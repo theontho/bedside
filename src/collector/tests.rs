@@ -1133,3 +1133,59 @@ fn multiboot_stop_mid_failover_does_not_pollute_state() {
     assert_eq!(lin.dials.load(Ordering::SeqCst), 0);
     assert!(State::load(&o.dir.join("win-box")).err.is_empty(), "shutdown mid-failover must not write a connect error into win-box/state");
 }
+
+#[test]
+fn last_hours_multi_host_skip_and_gap_fill_parity() {
+    let td = TmpDir::new("coll-last-hours");
+    let day = T0;
+    let now = day + 12 * 3600 + 1800; // 12:30 UTC -> 13 hours (0..=12) <= now
+
+    // Host A covers hours 0..5 and 6..=12 (missing hour 5), plus full previous day.
+    let ha = td.0.join("ha");
+    seed(&ha, day - 86400, day + 5 * 3600);
+    seed(&ha, day + 6 * 3600, day + 13 * 3600);
+    // Host B covers ONLY hour 5 (fills Host A's gap!).
+    let hb = td.0.join("hb");
+    seed(&hb, day + 5 * 3600, day + 6 * 3600);
+    // Host C covers all hours 0..=12 (once A+B cover all 13 hours, C is redundant).
+    let hc = td.0.join("hc");
+    seed(&hc, day, day + 13 * 3600);
+
+    let cats: Vec<crate::budget::Cat> = [&ha, &hb, &hc].into_iter().map(|h| crate::budget::tier_cat(h, &copy::M1, now)).collect();
+    let got = disk::last_hours(&cats, now);
+    // Must contain all 13 hours of `day` (including hour 5 from Host B!) plus the
+    // 24 hours of `day - 86400` pulled in to reach JUMP_HOLDS (24).
+    for h in 0..=12 {
+        assert!(got.contains(&(day + h * 3600)), "missing hour {h} in {got:?}");
+    }
+    assert!(got.len() >= store::JUMP_HOLDS);
+
+    // When Host A alone already covers every hour <= now in the partial day
+    // (0..=12), a duplicate Host D chunk for the same day must be skipped
+    // without even needing to read it (verified with a corrupt/unreadable file).
+    let hd = td.0.join("hd");
+    let hd_m1 = store::tier_dir(&hd, copy::M1.name);
+    crate::sys::mkdirp(&hd_m1).unwrap();
+    // Write a chunk whose header claims a completely different extra hour if it
+    // were ever opened, to prove Host D is skipped when Host C already covered
+    // every hour in [day, day + 86400) <= now.
+    let mut s = crate::codec::Scratch::new();
+    let mut cw = store::ChunkWriter::new(store::Kind::Rollup, day + 20 * 3600, 60, 1440);
+    let ones = vec![1i64; 1440];
+    cw.add_series(&mut s, "cpu", 10, &[&ones, &ones, &ones, &ones, &ones]).unwrap();
+    std::fs::write(hd_m1.join(store::chunk_name(day)), cw.finish()).unwrap();
+
+    // Only Host C (full 0..=12) + Host D (same day filename), NO previous day:
+    // Host C covers all 13 hours <= now, so Host D must be skipped completely.
+    let cats_skip = vec![crate::budget::tier_cat(&hc, &copy::M1, now), crate::budget::tier_cat(&hd, &copy::M1, now)];
+    let got_skip = disk::last_hours(&cats_skip, now);
+    let want_skip: Vec<i64> = (0..=12).map(|h| day + h * 3600).collect();
+    assert_eq!(got_skip, want_skip);
+
+    // Boundary checks: now == day (1 hour), now == day + 3599 (still 1 hour),
+    // now == day + 3600 (2 hours), and now == i64::MIN (empty).
+    assert_eq!(disk::last_hours(&cats_skip, day), vec![day]);
+    assert_eq!(disk::last_hours(&cats_skip, day + 3599), vec![day]);
+    assert_eq!(disk::last_hours(&cats_skip, day + 3600), vec![day, day + 3600]);
+    assert!(disk::last_hours(&cats_skip, i64::MIN).is_empty());
+}

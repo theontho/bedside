@@ -430,46 +430,86 @@ pub fn trusted_now(starts: &[i64], now: i64) -> i64 {
     t
 }
 
-/// Maximum span (seconds) a single chunk can cover in [`hours_with_data`].
+/// Maximum span (seconds) a single chunk can cover in [`hours_with_data_into`].
 /// Real chunks are at most 30 days (15m tier); cap at 366 days so a CRC-valid
 /// chunk with a huge `interval` cannot OOM.
 const MAX_HOURS_SPAN: i64 = 366 * 86400;
 
-/// The hours the chunk file `data` has a value for, of any of its series,
-/// ascending (none when it does not read).
-pub fn hours_with_data(data: &[u8]) -> Vec<i64> {
+/// Scan a chunk file for hours `<= max_hour` that have a value in any series,
+/// skipping hours for which `skip` returns `true`. Decodes only column 0
+/// (`COL_N` for rollups, values for raw) and stops as soon as all candidate
+/// hours are covered.
+fn scan_hours(data: &[u8], max_hour: i64, mut skip: impl FnMut(i64) -> bool) -> Vec<i64> {
     let Ok(mut cr) = ChunkReader::open(data) else { return Vec::new() };
     let start = cr.start;
     let secs = (cr.slots as i64).saturating_mul(cr.interval as i64);
-    if !sys::sane_time(start) || secs <= 0 || secs > MAX_HOURS_SPAN || start.checked_add(secs).is_none() {
+    if !sys::sane_time(start) || secs <= 0 || secs > MAX_HOURS_SPAN || start.checked_add(secs).is_none() || max_hour < start {
         return Vec::new();
     }
-    let nb = (secs.saturating_add(HOUR as i64 - 1) / HOUR as i64) as usize;
-    let mut has = vec![false; nb];
+    let hour = HOUR as i64;
+    let nb_all = (secs.saturating_add(hour - 1) / hour) as usize;
+    let nb = (max_hour.saturating_sub(start) / hour).saturating_add(1).min(nb_all as i64) as usize;
     let slots = cr.slots as usize;
     let iv = cr.interval as i64;
-    let mut cols = Vec::new();
+    let mut has = vec![false; nb];
+    let mut remaining = 0usize;
+    for (b, slot_has) in has.iter_mut().enumerate() {
+        let k_lo = ((b as i64 * hour + iv - 1) / iv) as usize;
+        let k_hi = (((b as i64 + 1) * hour + iv - 1) / iv).min(slots as i64) as usize;
+        if k_lo >= k_hi || skip(start + b as i64 * hour) {
+            *slot_has = true;
+        } else {
+            remaining += 1;
+        }
+    }
+    if remaining == 0 {
+        return Vec::new();
+    }
+    let mut found = Vec::with_capacity(remaining);
+    let mut col0 = vec![0i64; slots];
     let mut u = Vec::new();
-    while let Ok(Some(e)) = cr.next_entry() {
-        cols.resize(slots * e.ncols, 0);
-        if decode_entry(&e, &mut cols, slots, &mut u).is_err() {
+    while remaining > 0 {
+        let Ok(Some(e)) = cr.next_entry() else { break };
+        if codec::decode_column(&mut Reader::new(e.body), &mut col0, &mut u).is_err() {
             continue;
         }
-        let first = &cols[..slots];
-        for (k, &v) in first.iter().enumerate() {
+        for (b, slot_has) in has.iter_mut().enumerate() {
+            if *slot_has {
+                continue;
+            }
+            let k_lo = ((b as i64 * hour + iv - 1) / iv) as usize;
+            let k_hi = (((b as i64 + 1) * hour + iv - 1) / iv).min(slots as i64) as usize;
             let present = match cr.kind {
-                Kind::Raw => v != MISSING,
-                Kind::Rollup => v != MISSING && v > 0,
+                Kind::Raw => col0[k_lo..k_hi].iter().any(|&v| v != MISSING),
+                Kind::Rollup => col0[k_lo..k_hi].iter().any(|&v| v != MISSING && v > 0),
             };
             if present {
-                let b = ((k as i64 * iv) / HOUR as i64) as usize;
-                if b < nb {
-                    has[b] = true;
+                *slot_has = true;
+                remaining -= 1;
+                found.push(start + b as i64 * hour);
+                if remaining == 0 {
+                    break;
                 }
             }
         }
     }
-    has.into_iter().enumerate().filter_map(|(i, ok)| ok.then_some(start + i as i64 * HOUR as i64)).collect()
+    found
+}
+
+/// The hours the chunk file `data` has a value for, of any of its series,
+/// ascending (none when it does not read).
+#[cfg(test)]
+pub fn hours_with_data(data: &[u8]) -> Vec<i64> {
+    let mut out = scan_hours(data, i64::MAX, |_| false);
+    out.sort_unstable();
+    out
+}
+
+/// Insert into `hours` every hour `<= max_hour` that the chunk file `data` has
+/// a value for, stopping early once all hours not already in `hours` are found.
+pub fn hours_with_data_into(data: &[u8], max_hour: i64, hours: &mut std::collections::BTreeSet<i64>) {
+    let found = scan_hours(data, max_hour, |h| hours.contains(&h));
+    hours.extend(found);
 }
 
 /// Rebuild the rollup chunk of `tier` at `cstart` from the finer tiers'
