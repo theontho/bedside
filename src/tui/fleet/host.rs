@@ -44,17 +44,69 @@ impl FHost {
             energy: None,
             copy: None,
             copy_at_ns: 0,
+            #[cfg(feature = "collector")]
+            copy_loading: None,
         }
     }
 }
 
+/// Metadata stamp of a host's collector `state` file. Unchanged `(mtime_ns, size, ino)`
+/// means the collector has not pulled new history since the copy was last read.
+#[cfg(feature = "collector")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct CopyStamp {
+    pub(super) mtime_ns: u128,
+    pub(super) size: u64,
+    #[cfg(unix)]
+    pub(super) ino: u64,
+}
+
+#[cfg(feature = "collector")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct CopyInFlight {
+    pub(super) req_id: u64,
+    pub(super) stamp: Option<CopyStamp>,
+    pub(super) need_cards: bool,
+    pub(super) period_days: Option<u16>,
+    pub(super) period_start: Option<i64>,
+}
+
 /// What the cards show of a host from the collector's copy.
+#[derive(Default)]
 pub(crate) struct CopyView {
     /// when the collector last pulled it, and how far its history goes
     pub(super) pulled: i64,
     pub(super) until: i64,
     /// the period start its energy was read for (0: none)
     pub(super) period: i64,
+    /// `state` file metadata stamp when this copy was loaded
+    #[cfg(feature = "collector")]
+    pub(super) stamp: Option<CopyStamp>,
+    /// discovered power series names (`crate::energy::inputs(&c.names())`)
+    /// cached for this `stamp` so period toggles never re-scan chunks
+    #[cfg(feature = "collector")]
+    pub(super) power_inputs: Option<Vec<String>>,
+    /// cached energy results per `period_start` for this `stamp`
+    #[cfg(feature = "collector")]
+    pub(super) energies: Vec<table::Energy>,
+}
+
+#[cfg(feature = "collector")]
+impl CopyView {
+    pub(super) fn energy_for(&self, start: i64) -> Option<table::Energy> {
+        self.energies.iter().copied().find(|e| e.start == start)
+    }
+
+    pub(super) fn cache_energy(&mut self, e: table::Energy) {
+        if let Some(slot) = self.energies.iter_mut().find(|x| x.start == e.start) {
+            *slot = e;
+        } else {
+            if self.energies.len() >= 6 {
+                self.energies.remove(0);
+            }
+            self.energies.push(e);
+        }
+    }
 }
 
 impl FHost {
@@ -62,6 +114,19 @@ impl FHost {
     /// last live values, if any, are stale) and there is a copy.
     pub(crate) fn copy_shown(&self) -> bool {
         self.copy.is_some() && matches!(self.state, HostState::Down | HostState::AuthFailed | HostState::Version(_))
+    }
+
+    /// The period start currently being loaded asynchronously from the
+    /// collector copy, if any (shown as `…` in the period view).
+    pub(super) fn copy_loading_period(&self) -> Option<i64> {
+        #[cfg(feature = "collector")]
+        {
+            self.copy_loading.and_then(|inf| inf.period_start)
+        }
+        #[cfg(not(feature = "collector"))]
+        {
+            None
+        }
     }
 
     /// Configured `[hosts]` name, masked at `privacy >= 1` (matches `H` Hosts modal rows).
@@ -441,44 +506,285 @@ pub(super) fn fill_hists(h_cpu: &mut Hist, h_gpu: &mut [Hist; MAX_GPU_ROWS], h_r
 /// Minutes of history a card shows from the collector's copy.
 pub(super) const COPY_MINUTES: i64 = 300;
 
-/// Read host `h`'s copy under the collector directory `root`: the last
-/// hours of history into its rings, and with `period` the energy since
-/// then. No copy: none shown.
+/// Wake byte written when the background copy worker finishes all queued hosts,
+/// requesting an immediate redraw (distinct from `WAKE`).
 #[cfg(feature = "collector")]
-pub(super) fn load_copy(root: &std::path::Path, h: &mut FHost, period: Option<i64>) {
-    let Some(c) = crate::collector::copy::open(root, &h.name) else {
-        h.copy = None;
-        return;
+const COPY_DONE_WAKE: u8 = b'C';
+
+/// Cheap single-`stat` metadata stamp of `<root>/<host>/state`.
+#[cfg(feature = "collector")]
+pub(super) fn state_stamp(root: &std::path::Path, host_name: &str) -> Option<CopyStamp> {
+    let meta = std::fs::metadata(root.join(crate::collector::copy::dir_name(host_name)).join("state")).ok()?;
+    let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
     };
-    let now = sys::now();
+    Some(CopyStamp {
+        mtime_ns,
+        size: meta.len(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+#[cfg(feature = "collector")]
+pub(super) struct CopyReq {
+    pub(super) hi: usize,
+    pub(super) req_id: u64,
+    pub(super) root: std::path::PathBuf,
+    pub(super) host_name: String,
+    pub(super) stamp: Option<CopyStamp>,
+    pub(super) need_cards: bool,
+    pub(super) period_days: Option<u16>,
+    pub(super) has_host_info: bool,
+    pub(super) zone: Option<crate::tz::Zone>,
+    pub(super) own_zone: bool,
+    pub(super) cached_power_inputs: Option<Vec<String>>,
+    pub(super) now: i64,
+}
+
+#[cfg(feature = "collector")]
+pub(super) struct CopyLoaded {
+    pub(super) pulled: i64,
+    pub(super) until: i64,
+    pub(super) info: Info,
+    pub(super) cards: Option<proto::RFrame>,
+    pub(super) power_inputs: Option<Vec<String>>,
+    pub(super) energy: Option<table::Energy>,
+}
+
+#[cfg(feature = "collector")]
+pub(super) struct CopyResp {
+    pub(super) hi: usize,
+    pub(super) req_id: u64,
+    pub(super) stamp: Option<CopyStamp>,
+    pub(super) data: Option<CopyLoaded>,
+}
+
+/// Read host `req.host_name`'s copy under `req.root`: card history only when
+/// `req.need_cards`, and period energy when `req.period_days` is `Some`
+/// (reusing `req.cached_power_inputs` to avoid re-scanning chunk series names).
+#[cfg(feature = "collector")]
+pub(super) fn compute_copy(req: CopyReq) -> CopyResp {
+    let Some(c) = crate::collector::copy::open(&req.root, &req.host_name) else {
+        return CopyResp { hi: req.hi, req_id: req.req_id, stamp: req.stamp, data: None };
+    };
     let mut info = Info::default();
     info.set(c.info.as_bytes());
-    let mut names: Vec<String> = PREFILL_NAMES.iter().map(|s| s.to_string()).collect();
-    for g in gpus_of(&info) {
-        names.push(format!("{}.u", g.prefix));
-        names.push(format!("{}.pw", g.prefix));
-    }
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    // the copy's last hours, whenever they were
-    let end = c.until().max(60).min(now + 60);
-    let end = end - end.rem_euclid(60);
-    let res = c.query(&refs, end - COPY_MINUTES * 60, end, 60, now);
-    fill_hists(&mut h.h_cpu, &mut h.h_gpu, &mut h.h_ram, &mut h.h_watts, &info, &proto::RFrame::from_result(&res));
-    if let Some(start) = period {
-        let inputs = crate::energy::inputs(&c.names());
-        if !inputs.is_empty() {
-            let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
-            let stop = now.max(start + 1);
-            let res = c.query(&refs, start, stop, table::energy_step(stop - start), now);
-            h.energy = Some(table::energy_of(&info, c.interval(), &proto::RFrame::from_result(&res), start));
+    let cards = if req.need_cards {
+        let mut names: Vec<String> = PREFILL_NAMES.iter().map(|s| s.to_string()).collect();
+        for g in gpus_of(&info) {
+            names.push(format!("{}.u", g.prefix));
+            names.push(format!("{}.pw", g.prefix));
         }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        // the copy's last hours, whenever they were
+        let end = c.until().max(60).min(req.now + 60);
+        let end = end - end.rem_euclid(60);
+        let res = c.query(&refs, end - COPY_MINUTES * 60, end, 60, req.now);
+        Some(proto::RFrame::from_result(&res))
+    } else {
+        None
+    };
+    let (power_inputs, energy) = if let Some(days) = req.period_days {
+        let loaded_zone = (!req.has_host_info && req.own_zone)
+            .then(|| crate::tz::Zone::of_host(info.get("tz"), info.get("tz_offset").and_then(|o| o.trim().parse().ok())))
+            .flatten();
+        let zone = if req.has_host_info { req.zone.as_ref() } else { loaded_zone.as_ref() };
+        let start = table::host_period_start(zone, days, req.now);
+        let inputs = match req.cached_power_inputs {
+            Some(v) => v,
+            None => crate::energy::inputs(&c.names()),
+        };
+        let e = if inputs.is_empty() {
+            table::Energy { start, wh: 0.0, covered_s: 0.0, estimated: false, gpu_only: false }
+        } else {
+            let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+            let stop = req.now.max(start + 1);
+            let res = c.query(&refs, start, stop, table::energy_step(stop - start), req.now);
+            table::energy_of(&info, c.interval(), &proto::RFrame::from_result(&res), start)
+        };
+        (Some(inputs), Some(e))
+    } else {
+        (None, None)
+    };
+    CopyResp {
+        hi: req.hi,
+        req_id: req.req_id,
+        stamp: req.stamp,
+        data: Some(CopyLoaded { pulled: c.pulled_at(), until: c.until(), info, cards, power_inputs, energy }),
+    }
+}
+
+/// Apply a completed copy load to host `h`, preserving cached per-period energy
+/// and power-series names whenever the `state` stamp is unchanged.
+#[cfg(feature = "collector")]
+pub(super) fn apply_copy_resp(h: &mut FHost, resp: CopyResp) -> bool {
+    if h.copy_loading.is_some_and(|inf| inf.req_id == resp.req_id) {
+        h.copy_loading = None;
+    }
+    if h.dup || !matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_)) {
+        return false;
+    }
+    let Some(loaded) = resp.data else {
+        let had = h.copy.take().is_some();
+        return had;
+    };
+    if let Some(ref r) = loaded.cards {
+        fill_hists(&mut h.h_cpu, &mut h.h_gpu, &mut h.h_ram, &mut h.h_watts, &loaded.info, r);
     }
     // the period view's price and currency come with the info
     if h.info.get("host").is_none() {
-        h.info = info;
+        h.info = loaded.info;
         h.find_zone(matches!(crate::tz::view(), crate::tz::View::Host));
     }
-    h.copy = Some(Box::new(CopyView { pulled: c.pulled_at(), until: c.until(), period: period.unwrap_or(0) }));
+    let same_stamp = h.copy.as_ref().is_some_and(|cv| resp.stamp.is_some() && cv.stamp == resp.stamp);
+    let cv = if same_stamp {
+        let cv = h.copy.as_mut().unwrap();
+        cv.pulled = loaded.pulled;
+        cv.until = loaded.until;
+        cv
+    } else {
+        h.copy.insert(Box::new(CopyView { pulled: loaded.pulled, until: loaded.until, period: 0, stamp: resp.stamp, power_inputs: None, energies: Vec::new() }))
+    };
+    if let Some(pi) = loaded.power_inputs {
+        cv.power_inputs = Some(pi);
+    }
+    if let Some(e) = loaded.energy {
+        cv.cache_energy(e);
+        cv.period = e.start;
+        h.energy = Some(e);
+    }
+    true
+}
+
+#[cfg(feature = "collector")]
+struct CopyQueue {
+    pending: std::collections::VecDeque<CopyReq>,
+    done: Vec<CopyResp>,
+    active: usize,
+    shutdown: bool,
+}
+
+#[cfg(feature = "collector")]
+struct CopyShared {
+    q: std::sync::Mutex<CopyQueue>,
+    work_cv: std::sync::Condvar,
+    done_cv: std::sync::Condvar,
+}
+
+/// Lightweight single-thread background loader for offline collector copies,
+/// coalescing per-host requests and joining cleanly on `Drop`.
+#[cfg(feature = "collector")]
+pub(super) struct CopyLoader {
+    shared: std::sync::Arc<CopyShared>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "collector")]
+impl CopyLoader {
+    pub(super) fn spawn(wake: Option<LocalStream>) -> Option<Self> {
+        let shared = std::sync::Arc::new(CopyShared {
+            q: std::sync::Mutex::new(CopyQueue { pending: std::collections::VecDeque::new(), done: Vec::new(), active: 0, shutdown: false }),
+            work_cv: std::sync::Condvar::new(),
+            done_cv: std::sync::Condvar::new(),
+        });
+        let bg = std::sync::Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("fleet-copy".into())
+            .stack_size(512 << 10)
+            .spawn(move || {
+                let mut wake = wake;
+                let mut last_wake_ns = 0u64;
+                loop {
+                    let req = {
+                        let mut g = bg.q.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if g.shutdown {
+                                return;
+                            }
+                            if let Some(req) = g.pending.pop_front() {
+                                g.active += 1;
+                                break req;
+                            }
+                            g = bg.work_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let resp = compute_copy(req);
+                    let idle = {
+                        let mut g = bg.q.lock().unwrap_or_else(|e| e.into_inner());
+                        g.done.push(resp);
+                        g.active = g.active.saturating_sub(1);
+                        let idle = g.pending.is_empty() && g.active == 0;
+                        if idle {
+                            bg.done_cv.notify_all();
+                        }
+                        idle
+                    };
+                    if let Some(w) = wake.as_mut() {
+                        let now_ns = sys::mono_ns();
+                        if idle {
+                            last_wake_ns = now_ns;
+                            let _ = std::io::Write::write(w, &[COPY_DONE_WAKE]);
+                        } else if now_ns.saturating_sub(last_wake_ns) >= 50_000_000 {
+                            last_wake_ns = now_ns;
+                            let _ = std::io::Write::write(w, &[WAKE]);
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(CopyLoader { shared, handle: Some(handle) })
+    }
+
+    pub(super) fn enqueue(&self, mut req: CopyReq) {
+        let mut g = self.shared.q.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = g.pending.iter_mut().find(|r| r.hi == req.hi) {
+            req.need_cards |= existing.need_cards;
+            *existing = req;
+        } else {
+            g.pending.push_back(req);
+        }
+        self.shared.work_cv.notify_one();
+    }
+
+    pub(super) fn drain(&self) -> Vec<CopyResp> {
+        let mut g = self.shared.q.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut g.done)
+    }
+
+    pub(super) fn wait_idle(&self, timeout_ms: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        let mut g = self.shared.q.lock().unwrap_or_else(|e| e.into_inner());
+        while !g.pending.is_empty() || g.active > 0 {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (next, res) = self.shared.done_cv.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+            g = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "collector")]
+impl Drop for CopyLoader {
+    fn drop(&mut self) {
+        {
+            let mut g = self.shared.q.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending.clear();
+            g.shutdown = true;
+            self.shared.work_cv.notify_one();
+            self.shared.done_cv.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 /// Append the current values to the host's history rings.

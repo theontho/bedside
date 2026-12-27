@@ -128,7 +128,7 @@ pub(super) fn period_items(f: &Fleet, rows: &[(usize, PRow)]) -> Vec<PeriodItem>
                 // subtotal row closes the cluster with `└`.
                 meta.vis_pos = if p == 0 { ClusterPos::First } else { ClusterPos::Mid };
                 member_rows.push(r);
-                pending |= f.hosts[hi].pending;
+                pending |= f.hosts[hi].pending | if f.hosts[hi].copy_loading_period().is_some() { PEND_ENERGY } else { 0 };
                 items.push(PeriodItem::Host { hi, row: r.clone(), meta });
             }
             let (rollup_row, mixed_cur) = period_rollup(&member_rows);
@@ -313,7 +313,9 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
                     if c == PCol::Host {
                         host_cell(cx, s, y, cw, h, sibling_live, f.cursor == Some(h.idx), *meta, k == 0);
                     } else {
-                        cell(s, c, x, y, cw, r, h.pending);
+                        let start = host_period_start(h.zone.as_ref(), days, now);
+                        let pend = h.pending | if h.copy_loading_period() == Some(start) { PEND_ENERGY } else { 0 };
+                        cell(s, c, x, y, cw, r, pend);
                     }
                 }
                 if let Some(ht) = hits.as_deref_mut() {

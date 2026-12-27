@@ -447,7 +447,8 @@ impl<'c> State<'c> {
         self.view = View::Fleet;
     }
 
-    pub(super) fn switch_host(&mut self, idx: usize) {
+    pub(in crate::tui) fn switch_host(&mut self, idx: usize) {
+        self.cancel_storage();
         self.host_i = idx;
         self.want_connect = true;
         self.hover = None;

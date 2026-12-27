@@ -44,6 +44,9 @@ impl<'c> State<'c> {
                 return true;
             }
             Overlay::Storage | Overlay::Hosts | Overlay::Help | Overlay::Menu | Overlay::Proc => {
+                if self.overlay == Overlay::Storage {
+                    self.cancel_storage();
+                }
                 self.hosts_view.cancel_edit();
                 self.overlay = Overlay::None;
                 self.proc_page = None;
@@ -495,7 +498,10 @@ impl<'c> State<'c> {
     /// A key on the storage page.
     fn storage_key(&mut self, k: u8) -> bool {
         match k {
-            b'q' | b'Q' | b'S' | b'?' => self.overlay = Overlay::None,
+            b'q' | b'Q' | b'S' | b'?' => {
+                self.cancel_storage();
+                self.overlay = Overlay::None;
+            }
             3 => self.quit = true,
             b'j' => self.storage.select(1),
             b'k' => self.storage.select(-1),

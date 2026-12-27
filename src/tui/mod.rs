@@ -234,6 +234,10 @@ pub(crate) struct State<'c> {
     /// keys where they scroll
     help_rows: usize,
     storage: storageview::View,
+    /// monotonic tag for async storage load/apply requests (discards stale replies)
+    storage_req_id: u64,
+    /// background storage load/apply thread reply channel
+    storage_pending: Option<settings::StoragePending>,
     hosts_view: hostsview::View,
     /// while `Overlay::Proc` shows it, and not after
     proc_page: Option<procpage::View>,
@@ -432,6 +436,8 @@ impl<'c> State<'c> {
             help_sel: 0,
             help_rows: btop::HELP_OPT_COUNT,
             storage: storageview::View::default(),
+            storage_req_id: 0,
+            storage_pending: None,
             hosts_view: hostsview::View::default(),
             proc_page: None,
             menu_scroll: 0,

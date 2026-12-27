@@ -39,6 +39,56 @@ pub enum Src {
     File(Option<PathBuf>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UsageKey {
+    files: usize,
+    bytes: u64,
+    oldest: i64,
+    per_day_bits: Option<u64>,
+    retention: i64,
+    budget: Option<u64>,
+}
+
+#[derive(Clone, PartialEq)]
+struct SummaryKey {
+    choice: Choice,
+    now: i64,
+    marks: crate::config::StorageAuto,
+    raw_every_bits: u64,
+    fs: Option<sp::Fs>,
+    usage: [UsageKey; 4],
+    cat_lens: Option<[usize; 3]>,
+}
+
+impl SummaryKey {
+    fn of(input: &Input, choice: Choice) -> Self {
+        SummaryKey {
+            choice,
+            now: input.now,
+            marks: input.marks,
+            raw_every_bits: input.raw_every.to_bits(),
+            fs: input.fs.clone(),
+            usage: input.usage.map(|u| UsageKey {
+                files: u.files,
+                bytes: u.bytes,
+                oldest: u.oldest,
+                per_day_bits: u.per_day.map(f64::to_bits),
+                retention: u.retention,
+                budget: u.budget,
+            }),
+            cat_lens: input.cats.as_ref().map(|cats| [cats[0].files.len(), cats[1].files.len(), cats[2].files.len()]),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SummaryCache {
+    key: Option<SummaryKey>,
+    lines: Vec<String>,
+    #[cfg(test)]
+    computes: usize,
+}
+
 #[derive(Default)]
 pub struct View {
     /// 0: the limit; 1..=3: the rows
@@ -54,16 +104,46 @@ pub struct View {
     /// showing what Enter would apply; `y` writes it
     pub confirm: bool,
     pub msg: String,
+    /// background load or apply in flight (None: idle)
+    pub busy: Option<&'static str>,
     /// the daemon keeps its history in memory for this many seconds
     /// (`storage=memory`, built without storage): nothing to show or set
     pub memory: Option<i64>,
     /// the last frame showed every line of the review: `y` may apply it
     pub review_fits: std::cell::Cell<bool>,
+    /// cached `summary(input, ch)` lines invalidated automatically when
+    /// facts/choice change (avoids recomputing twice per frame on confirm ticks)
+    summary_cache: std::cell::RefCell<SummaryCache>,
 }
 
 impl View {
     pub fn editable(&self) -> bool {
-        self.choice.is_some() && self.input.is_some() && self.src != Src::None
+        self.busy.is_none() && self.choice.is_some() && self.input.is_some() && self.src != Src::None
+    }
+
+    pub fn invalidate_summary(&mut self) {
+        self.summary_cache.get_mut().key = None;
+    }
+
+    pub(super) fn cached_summary(&self, input: &Input, ch: &Choice) -> std::cell::Ref<'_, [String]> {
+        let key = SummaryKey::of(input, *ch);
+        {
+            let mut cache = self.summary_cache.borrow_mut();
+            if cache.key.as_ref() != Some(&key) {
+                cache.lines = summary(input, ch);
+                cache.key = Some(key);
+                #[cfg(test)]
+                {
+                    cache.computes += 1;
+                }
+            }
+        }
+        std::cell::Ref::map(self.summary_cache.borrow(), |c| c.lines.as_slice())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn summary_computes(&self) -> usize {
+        self.summary_cache.borrow().computes
     }
 
     pub fn dirty(&self) -> bool {
@@ -248,8 +328,8 @@ fn draw_review(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, in_: super::
     let (w, h) = (in_.r.w, in_.r.h);
     let foot = h - 2;
     let mut lines = Vec::new();
-    for l in summary(input, ch) {
-        lines.extend(wrap(&l, w - 3));
+    for l in v.cached_summary(input, ch).iter() {
+        lines.extend(wrap(l, w - 3));
     }
     let fits = y + 1 + lines.len() <= foot;
     v.review_fits.set(fits);
@@ -441,6 +521,15 @@ fn draw_footer(
             x += in_.text(s, x, keys_y, l, fill);
             hits.add(in_.r.x + x0, in_.r.y + keys_y, x - x0, 1, a);
         }
+    } else if let Some(busy) = v.busy {
+        if msg_line {
+            in_.text(s, 1, msg_y, super::cut(busy, w - 1), cx.hi_st());
+            in_.text(s, 1, keys_y, "q", cx.hi_st());
+            in_.text(s, 2, keys_y, " close", fill);
+            hits.add(in_.r.x + 1, in_.r.y + keys_y, 7, 1, Act::Key(b'q'));
+        } else {
+            in_.text(s, 1, keys_y, super::cut(busy, w - 1), cx.hi_st());
+        }
     } else {
         let msg = cx.scrub(&v.msg);
         let why = if v.msg.is_empty() { "read-only over TCP" } else { &msg };
@@ -576,7 +665,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     let review = match (&v.input, v.choice) {
         (Some(i), Some(ch)) if v.confirm && v.editable() => {
             let lw = mw.saturating_sub(5);
-            summary(i, &ch).iter().map(|l| wrap(l, lw).len()).sum::<usize>() + 6
+            v.cached_summary(i, &ch).iter().map(|l| wrap(l, lw).len()).sum::<usize>() + 6
         }
         _ => 0,
     };
@@ -616,6 +705,11 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     let tmp;
     let input: &Input = match (&v.input, figs) {
         (Some(i), _) => i,
+        (None, _) if v.busy.is_some() => {
+            in_.text(s, 1, 0, super::cut(v.busy.unwrap_or("loading storage…"), w - 1), cx.gtext());
+            close(s, hits, h - 1);
+            return;
+        }
         (None, Some((u, auto))) => {
             tmp = Input::from_usage(u, auto, now);
             &tmp
