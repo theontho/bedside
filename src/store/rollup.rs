@@ -575,25 +575,3 @@ pub fn hours_with_data_into(data: &[u8], max_hour: i64, hours: &mut std::collect
     let found = scan_hours(data, max_hour, |h| hours.contains(&h));
     hours.extend(found);
 }
-
-/// Rebuild the rollup chunk of `tier` at `cstart` from the finer tiers'
-/// files (1m, then raw, whose data wins), merging into the chunk there, if
-/// any. False when they hold nothing of its span.
-pub fn rebuild_rollup(scratch: &mut Scratch, root: &Path, tiers: &Tiers, tier: &Tier, cstart: i64) -> io::Result<bool> {
-    let end = cstart.saturating_add(tier.chunk_secs as i64);
-    let mut found = false;
-    for from in [tiers.m1, tiers.raw].into_iter().filter(|t| t.name != tier.name) {
-        let mut names = Names::default();
-        names.add_tier(root, &from, cstart, end);
-        let names: Vec<&str> = names.list.iter().map(String::as_str).collect();
-        let mut res = QueryResult::new(&names, cstart, end, tier.interval, from.name);
-        query_files(root, &from, &mut res);
-        let buckets: Vec<Vec<bedside_proto::Bucket>> = res.series.iter().map(|s| s.aggs.iter().map(bedside_proto::Bucket::of).collect()).collect();
-        let secs: Vec<Vec<u32>> = res.series.iter().map(|s| s.aggs.iter().map(|a| a.secs.clamp(0, u32::MAX as i64) as u32).collect()).collect();
-        let src: Vec<Pulled> =
-            res.series.iter().zip(&buckets).zip(&secs).map(|((s, b), sc)| Pulled { name: &s.name, scale: s.scale, first: 0, b, secs: sc }).collect();
-        found |= src.iter().any(RollupSource::has_data);
-        merge_pulled(scratch, root, tier, cstart, &src)?;
-    }
-    Ok(found)
-}
