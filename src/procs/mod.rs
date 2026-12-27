@@ -1297,8 +1297,15 @@ mod tests {
         assert_eq!(a.rates.get(&12), Some(&[1000.0, 0.0]));
         assert!(!a.rates.contains_key(&9) && !a.totals.contains_key(&7));
 
+        static GATE: std::sync::OnceLock<(std::sync::Mutex<bool>, std::sync::Condvar)> = std::sync::OnceLock::new();
+        let (lock, cv) = GATE.get_or_init(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        *lock.lock().unwrap() = false;
         fn slow() -> Option<String> {
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            let (lock, cv) = GATE.get().unwrap();
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
             Some("foo.12,1000,200,\n".into())
         }
         let mut p = NetPoller::default();
@@ -1311,10 +1318,12 @@ mod tests {
         p.want(t0, slow);
         assert_eq!(seen(&p), 0);
         assert!(sys::mono_ns() - t0 < 250_000_000, "waited for the reading");
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
         let until = t0 + 20_000_000_000;
         while seen(&p) == 0 && sys::mono_ns() < until {
             p.want(sys::mono_ns(), slow);
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert_eq!(seen(&p), 1);
         // nobody wants it any more: nothing is shown

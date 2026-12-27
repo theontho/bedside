@@ -11,7 +11,8 @@ pub(super) fn storage_cfg(tag: &str) -> (crate::store::TmpDir, Config) {
     let put = |sub: &str, name: String, size: usize| {
         let d = data.join(sub);
         sys::mkdirp(&d).unwrap();
-        std::fs::write(d.join(name), vec![0u8; size]).unwrap();
+        // Sparse file with exact metadata().len(): budget::usage only stats sizes.
+        std::fs::File::create(d.join(name)).unwrap().set_len(size as u64).unwrap();
     };
     let hour = now - now.rem_euclid(3600);
     for h in 1..=72 {

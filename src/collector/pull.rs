@@ -236,8 +236,12 @@ pub(super) fn pull_connected(opts: &Opts, t: &Target, dir: &Path, st: &mut State
     let mut sub = c.subscribe().map_err(|e| crate::proto::conn_why(&ConnError::from(e)))?;
     // the host's clock, not ours: a bucket is complete when its time has
     // passed there
-    let wait = (2 * interval as u64 + 5).min(FIRST_SAMPLE_SECS);
-    let host_now = sub.latest_or_wait(Some(Duration::from_secs(wait))).map_err(|e| crate::proto::conn_why(&e))?.time();
+    let default_wait = Duration::from_secs((2 * interval as u64 + 5).min(FIRST_SAMPLE_SECS));
+    #[cfg(test)]
+    let wait = opts.first_sample_timeout.unwrap_or(default_wait);
+    #[cfg(not(test))]
+    let wait = default_wait;
+    let host_now = sub.latest_or_wait(Some(wait)).map_err(|e| crate::proto::conn_why(&e))?.time();
     check_clock(host_now, sys::now(), opts.max_skew.saturating_add(2 * interval))?;
     // (an older daemon may still list the series of removed features)
     let names: Vec<String> = sub.directory().series.iter().map(|(n, _)| n.clone()).filter(|n| !crate::series::removed(n)).collect();

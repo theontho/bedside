@@ -47,11 +47,15 @@ impl std::error::Error for TooLarge {}
 /// 23. An answer that would still pass [`MAX_FRAME`] is not written: Err,
 /// and `b` is as it was.
 pub fn history_frame(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) -> Result<(), TooLarge> {
+    history_frame_with_limit(b, res, raw, MAX_FRAME as usize)
+}
+
+pub(crate) fn history_frame_with_limit(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>, max_frame: usize) -> Result<(), TooLarge> {
     if res.series.len() > u16::MAX as usize || res.nb > u32::MAX as usize {
         return Err(TooLarge);
     }
     let at = begin(b, resp::COMPACT);
-    let est = res.series.len().saturating_mul(res.nb.min(512).saturating_mul(4).saturating_add(24)).min(MAX_FRAME as usize / 4);
+    let est = res.series.len().saturating_mul(res.nb.min(512).saturating_mul(4).saturating_add(24)).min(max_frame / 4);
     b.reserve(est);
     write_result_head(b, res);
     for (i, s) in res.series.iter().enumerate() {
@@ -105,7 +109,7 @@ pub fn history_frame(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) 
         }
         let len = (b.len() - len_at - 4) as u32;
         b[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
-        if b.len() - at - 4 > MAX_FRAME as usize {
+        if b.len() - at - 4 > max_frame {
             b.truncate(at);
             return Err(TooLarge);
         }
@@ -113,7 +117,7 @@ pub fn history_frame(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) 
     for s in &res.series {
         write_secs(b, &s.aggs);
     }
-    if b.len() - at - 4 > MAX_FRAME as usize {
+    if b.len() - at - 4 > max_frame {
         b.truncate(at);
         return Err(TooLarge);
     }

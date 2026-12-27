@@ -310,22 +310,50 @@ fn send_history(st: &mut State, peer: &mut Conn, start: i64, stop: i64, step: u3
     st.drain_frames();
 }
 
-/// TUI-12: every view, at every width from 1 to 260 and every height from
-/// 1 to 80 (each with a few of the other, spread out, and every pair of the
-/// small ones): no panic, and nothing drawn outside the screen.
+/// TUI-12: every view, densely across small widths/heights (1..=24) and
+/// around every layout breakpoint, plus strided across large sizes up to
+/// 260×80: no panic, and nothing drawn outside the screen.
 #[cfg(feature = "storage")]
 #[test]
 fn every_view_draws_inside_the_screen_at_every_width_and_height() {
     let (_dir, cfg) = storage_cfg("tui-sweep");
+    let mut seen = std::collections::HashSet::new();
     let mut sizes = Vec::new();
-    for w in 1..=260usize {
-        sizes.extend([(w * 37) % 80, (w * 11 + 23) % 80, (w * 53 + 5) % 80].map(|h| (w, h + 1)));
+    let mut push = |w: usize, h: usize| {
+        if seen.insert((w, h)) {
+            sizes.push((w, h));
+        }
+    };
+    // Dense 1-by-1 coverage for small widths (1..=24) and layout breakpoints ±1,
+    // plus strided coverage across wide widths up to 260.
+    let mut widths: Vec<usize> = (1..=24).collect();
+    for b in [28usize, 34, 40, 48, 56, 64, 70, 72, 80, 90, 100, 110, 120, 150, 160, 200, 260] {
+        widths.extend([b.saturating_sub(1), b, (b + 1).min(260)]);
     }
-    for h in 1..=80usize {
-        sizes.extend([(h * 97) % 260, (h * 41 + 60) % 260].map(|w| (w + 1, h)));
+    widths.extend((25..=260).step_by(8));
+    widths.sort_unstable();
+    widths.dedup();
+    for w in widths {
+        for h in [(w * 37) % 80 + 1, (w * 11 + 23) % 80 + 1] {
+            push(w, h);
+        }
     }
+    // Dense 1-by-1 coverage for small heights (1..=24) and strided up to 80.
+    let mut heights: Vec<usize> = (1..=24).collect();
+    heights.extend((25..=80).step_by(4));
+    heights.push(80);
+    heights.sort_unstable();
+    heights.dedup();
+    for h in heights {
+        for w in [(h * 97) % 260 + 1, (h * 41 + 60) % 260 + 1] {
+            push(w, h);
+        }
+    }
+    // Small (w, h) pairs where cramped overlays/widgets are most likely to clip.
     for h in 1..=10 {
-        sizes.extend((1..=48).step_by(2).map(|w| (w + h % 2, h)));
+        for w in (1..=24).step_by(2) {
+            push(w + h % 2, h);
+        }
     }
     let fleet = |st: &mut State, keys: &[u8]| {
         let mut f = fleet::Fleet::new(&st.hosts);

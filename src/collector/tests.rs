@@ -251,6 +251,7 @@ fn opts_for(dir: &Path, targets: Vec<Target>, concurrency: usize) -> Opts {
         m15_retention: 365 * 86400,
         // the sources' clocks are the tests'
         max_skew: i64::MAX,
+        first_sample_timeout: None,
     }
 }
 
@@ -586,7 +587,8 @@ fn failing_hosts_back_off() {
     let td = TmpDir::new("coll-back");
     let src = Source::start(&td.0, T0 + 86400);
     seed(&src.root, T0, T0 + 86400);
-    let o = opts(&td.0, &src);
+    let mut o = opts(&td.0, &src);
+    o.first_sample_timeout = Some(Duration::from_millis(150));
     let rounds = Rounds::default();
     let health = || rounds.hosts.lock().unwrap()["src"].clone();
     src.fault.store(SILENT, Ordering::SeqCst);

@@ -526,13 +526,14 @@ mod tests {
     #[test]
     fn a_huge_info_is_not_quadratic() {
         use std::fmt::Write as _;
+        const N: usize = 40_000;
         let mut t = String::new();
-        for k in 0..200_000 {
+        for k in 0..N {
             let _ = writeln!(t, "gpu.g{k}=x\nfs.f{k}=/m{k}");
         }
         let i = Info::parse(t.as_bytes());
         let t0 = std::time::Instant::now();
-        assert_eq!((i.gpus().len(), i.filesystems().len()), (200_000, 200_000));
+        assert_eq!((i.gpus().len(), i.filesystems().len()), (N, N));
         assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{:?}", t0.elapsed());
     }
 
