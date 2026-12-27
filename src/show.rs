@@ -9,6 +9,7 @@
 use crate::config::Config;
 use crate::proto::RFrame;
 use crate::report::{self, Source};
+use crate::store::QueryResult;
 use crate::tz::{MinuteClock, Zone};
 use crate::{json, proto, sys};
 use std::fmt::Write as _;
@@ -359,6 +360,9 @@ impl Rows {
                     count += 1;
                 }
             }
+            if count == nb {
+                break;
+            }
         }
         if count == 0 {
             return;
@@ -366,21 +370,117 @@ impl Rows {
         let scales: Vec<u32> = f.series.iter().map(|s| s.scale.max(1)).collect();
         let mut times = Vec::with_capacity(count);
         let mut vals = Vec::with_capacity(count * ncols);
-        for (i, &h) in has.iter().enumerate() {
-            if h == 0 {
-                continue;
+        let step = f.step as i64;
+        if count == nb {
+            for i in 0..nb {
+                times.push(f.start + i as i64 * step);
+                for s in &f.series {
+                    let v = match s.buckets.get(i) {
+                        Some(b) if b.n > 0 => b.avg,
+                        _ => proto::NONE,
+                    };
+                    vals.push(v);
+                }
             }
-            times.push(f.start + i as i64 * f.step as i64);
-            for s in &f.series {
-                let v = match s.buckets.get(i) {
-                    Some(b) if b.n > 0 => b.avg,
-                    _ => proto::NONE,
-                };
-                vals.push(v);
+        } else {
+            for (i, &h) in has.iter().enumerate() {
+                if h == 0 {
+                    continue;
+                }
+                times.push(f.start + i as i64 * step);
+                for s in &f.series {
+                    let v = match s.buckets.get(i) {
+                        Some(b) if b.n > 0 => b.avg,
+                        _ => proto::NONE,
+                    };
+                    vals.push(v);
+                }
             }
         }
         self.total += count;
         self.slices.push(SliceRows { times, scales, vals });
+    }
+
+    fn push_result(&mut self, res: &QueryResult, has: &mut Vec<u8>) {
+        let nb = res.nb;
+        let ncols = res.series.len();
+        if nb == 0 || ncols == 0 {
+            return;
+        }
+        has.clear();
+        has.resize(nb, 0);
+        let mut count = 0usize;
+        for s in &res.series {
+            for (h, a) in has.iter_mut().zip(&s.aggs) {
+                if a.n > 0 && *h == 0 {
+                    *h = 1;
+                    count += 1;
+                }
+            }
+            if count == nb {
+                break;
+            }
+        }
+        if count == 0 {
+            return;
+        }
+        let scales: Vec<u32> = res.series.iter().map(|s| s.scale.max(1)).collect();
+        let mut times = Vec::with_capacity(count);
+        let mut vals = Vec::with_capacity(count * ncols);
+        let step = res.step as i64;
+        if count == nb {
+            for i in 0..nb {
+                times.push(res.start + i as i64 * step);
+                for s in &res.series {
+                    let v = match s.aggs.get(i) {
+                        Some(a) if a.n > 0 => report::agg_avg_i32(a),
+                        _ => proto::NONE,
+                    };
+                    vals.push(v);
+                }
+            }
+        } else {
+            for (i, &h) in has.iter().enumerate() {
+                if h == 0 {
+                    continue;
+                }
+                times.push(res.start + i as i64 * step);
+                for s in &res.series {
+                    let v = match s.aggs.get(i) {
+                        Some(a) if a.n > 0 => report::agg_avg_i32(a),
+                        _ => proto::NONE,
+                    };
+                    vals.push(v);
+                }
+            }
+        }
+        self.total += count;
+        self.slices.push(SliceRows { times, scales, vals });
+    }
+
+    /// Prepend an earlier contiguous `Rows` before `self`.
+    fn prepend(&mut self, mut prefix: Rows) {
+        if prefix.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = prefix;
+            return;
+        }
+        if self.skip > 0 {
+            let skip = self.skip;
+            if let Some(first) = self.slices.first_mut() {
+                let ncols = first.scales.len();
+                first.times.drain(..skip);
+                first.vals.drain(..skip * ncols);
+                self.total -= skip;
+            }
+            self.skip = 0;
+        }
+        prefix.slices.append(&mut self.slices);
+        self.slices = prefix.slices;
+        self.total += prefix.total;
+        self.skip = prefix.skip;
     }
 
     fn len(&self) -> usize {
@@ -468,10 +568,18 @@ fn fetch(src: &mut Source, cols: &Cols, start: i64, end: i64) -> io::Result<Rows
         return Ok(Rows::default());
     }
     let mut rows = Rows::default();
-    report::query_time_sliced_ref(src, &names, start, end, step, |f| {
-        rows.push_frame(f);
-        Ok(())
-    })?;
+    if !src.is_remote() {
+        let mut has = Vec::new();
+        report::query_local_sliced(src, &names, start, end, step, 3600, |res| {
+            rows.push_result(res, &mut has);
+            Ok(())
+        })?;
+    } else {
+        report::query_time_sliced_ref(src, &names, start, end, step, |f| {
+            rows.push_frame(f);
+            Ok(())
+        })?;
+    }
     Ok(rows)
 }
 
@@ -502,7 +610,17 @@ fn latest(src: &mut Source, cols: &Cols, n: usize, now: i64) -> io::Result<Rows>
             report::HistoryFloor::Unknown => {}
         }
     }
-    let mut rows = fetch(src, cols, fetch_start, end)?;
+    // For large offline lookbacks, start at the raw chunk boundary so the
+    // boundary chunk is decoded once even if a tail gap triggers the fallback.
+    if want >= 3600 {
+        let aligned = src.align_local_raw_chunk_start(fetch_start, iv as u32);
+        fetch_start = match floor {
+            Some(report::HistoryFloor::At(t)) => aligned.max(t),
+            _ => aligned,
+        };
+    }
+    let fetched_start = fetch_start - fetch_start.rem_euclid(iv);
+    let mut rows = fetch(src, cols, fetched_start, end)?;
     if rows.len() < n {
         let fl = match floor {
             Some(fl) => fl,
@@ -513,7 +631,7 @@ fn latest(src: &mut Source, cols: &Cols, n: usize, now: i64) -> io::Result<Rows>
             report::HistoryFloor::At(t) => {
                 // If the initial fetch already reached back to (or before) the
                 // earliest timestamp across all tiers, no older samples exist.
-                if fetch_start <= t || t >= end {
+                if fetched_start <= t || t >= end {
                     rows.keep_last(n);
                     return Ok(rows);
                 }
@@ -533,9 +651,23 @@ fn latest(src: &mut Source, cols: &Cols, n: usize, now: i64) -> io::Result<Rows>
                 // no point looking back past the first minute with data
                 let first = f.start + (0..f.nb as usize).find(|&i| has(i)).unwrap_or(0) as i64 * 60;
                 let mut w = want.max(120);
+                let target_end = last.min(end);
+                // Reuse already-fetched slices when the window overlaps [fetched_start, end),
+                // fetching only the earlier prefix that has not been read yet.
+                let mut covered_start = if target_end >= fetched_start {
+                    fetched_start
+                } else {
+                    rows = Rows::default();
+                    target_end
+                };
                 loop {
                     let start = (last - w).max(first);
-                    rows = fetch(src, cols, start, last.min(end))?;
+                    let aligned_start = start - start.rem_euclid(iv);
+                    if aligned_start < covered_start {
+                        let prefix = fetch(src, cols, aligned_start, covered_start)?;
+                        rows.prepend(prefix);
+                        covered_start = aligned_start;
+                    }
                     if rows.len() >= n || w >= MAX_WINDOW || start <= first {
                         break;
                     }
@@ -558,6 +690,15 @@ pub enum Style {
     Json,
 }
 
+fn json_keys_for(cols: &Cols, style: Style) -> (Vec<String>, usize) {
+    if style == Style::Table {
+        return (Vec::new(), 0);
+    }
+    let keys: Vec<String> = cols.query.iter().map(|n| format!(",{}:", json::quote(n))).collect();
+    let cap = 64 + keys.iter().map(|k| k.len() + 10).sum::<usize>();
+    (keys, cap)
+}
+
 /// Prints rows: as a table with a date line whenever the local date
 /// changes, or as JSON.
 struct Printer {
@@ -565,60 +706,106 @@ struct Printer {
     style: Style,
     day: Option<(i32, u32, u32)>,
     clock: MinuteClock,
+    /// Precomputed `,"<escaped-name>":` key prefixes for JSON/NDJSON rows.
+    json_keys: Vec<String>,
+    /// Estimated byte size of one JSON row for upfront buffer reservation.
+    json_row_cap: usize,
 }
 
 impl Printer {
     fn new(cols: Cols, style: Style) -> Printer {
-        Printer { cols, style, day: None, clock: MinuteClock::new(Zone::Local) }
+        let (json_keys, json_row_cap) = json_keys_for(&cols, style);
+        Printer { cols, style, day: None, clock: MinuteClock::new(Zone::Local), json_keys, json_row_cap }
+    }
+
+    fn set_cols(&mut self, cols: Cols) -> bool {
+        let changed = cols.query != self.cols.query;
+        self.cols = cols;
+        if changed {
+            let (json_keys, json_row_cap) = json_keys_for(&self.cols, self.style);
+            self.json_keys = json_keys;
+            self.json_row_cap = json_row_cap;
+        }
+        changed
     }
 
     /// `{"time":"...","unix":N,"cpu":12.5,...}`: the series read for the
     /// table, by name (null: no value).
-    fn json_row(&self, s: &mut String, t: i64, vals: &[Option<f64>]) {
-        let _ = write!(s, "{{\"time\":{},\"unix\":{t}", json::quote(&Zone::Local.iso(t)));
-        for (n, v) in self.cols.query.iter().zip(vals) {
-            match v {
-                Some(v) if v.is_finite() => {
-                    let _ = write!(s, ",{}:{v}", json::quote(n));
-                }
-                _ => {
-                    let _ = write!(s, ",{}:null", json::quote(n));
-                }
+    fn json_row(&mut self, out: &mut Vec<u8>, t: i64, raw: &[i32], scales: &[u32]) {
+        out.reserve(self.json_row_cap);
+        let tm = self.clock.at(t);
+        out.extend_from_slice(b"{\"time\":\"");
+        report::push_4d(out, tm.year);
+        out.push(b'-');
+        report::push_2d(out, tm.mon);
+        out.push(b'-');
+        report::push_2d(out, tm.mday);
+        out.push(b'T');
+        report::push_2d(out, tm.hour);
+        out.push(b':');
+        report::push_2d(out, tm.min);
+        out.push(b':');
+        report::push_2d(out, tm.sec);
+        out.extend_from_slice(self.clock.offset().as_bytes());
+        out.extend_from_slice(b"\",\"unix\":");
+        report::push_i64(out, t);
+        for ((key, &v), &sc) in self.json_keys.iter().zip(raw).zip(scales) {
+            out.extend_from_slice(key.as_bytes());
+            if v != proto::NONE {
+                report::push_scaled(out, v, sc);
+            } else {
+                out.extend_from_slice(b"null");
             }
         }
-        s.push('}');
+        out.push(b'}');
     }
 
     fn print(&mut self, out: &mut dyn Write, rows: &Rows) -> io::Result<()> {
         let total = rows.len();
-        let mut s = String::with_capacity(total.min(512) * 140);
-        let mut cell = String::with_capacity(24);
-        let mut vals: Vec<Option<f64>> = Vec::with_capacity(self.cols.query.len());
-        rows.for_each(|i, t, raw, scales| {
-            vals.clear();
-            vals.extend(raw.iter().zip(scales).map(|(&v, &sc)| (v != proto::NONE).then(|| v as f64 / sc as f64)));
-            if self.style == Style::Table {
+        if total == 0 {
+            return out.flush();
+        }
+        if self.style == Style::Table {
+            let mut s = String::with_capacity(total.min(512) * 140);
+            let mut cell = String::with_capacity(24);
+            let mut vals: Vec<Option<f64>> = Vec::with_capacity(self.cols.query.len());
+            rows.for_each(|_, t, raw, scales| {
+                vals.clear();
+                vals.extend(raw.iter().zip(scales).map(|(&v, &sc)| (v != proto::NONE).then(|| v as f64 / sc as f64)));
                 let tm = self.clock.at(t);
                 if self.day != Some((tm.year, tm.mon, tm.mday)) {
                     self.day = Some((tm.year, tm.mon, tm.mday));
                     let _ = writeln!(s, "-- {:04}-{:02}-{:02}", tm.year, tm.mon, tm.mday);
                 }
                 self.cols.row_vals_into(&tm, &vals, &mut cell, &mut s);
-            } else {
-                self.json_row(&mut s, t, &vals);
-                if self.style == Style::Json && i + 1 < total {
-                    s.push(',');
+                s.push('\n');
+                if s.len() >= 65536 {
+                    out.write_all(s.as_bytes())?;
+                    s.clear();
                 }
-            }
-            s.push('\n');
-            if s.len() >= 65536 {
+                Ok(())
+            })?;
+            if !s.is_empty() {
                 out.write_all(s.as_bytes())?;
-                s.clear();
+            }
+            return out.flush();
+        }
+        let mut buf = Vec::with_capacity(total.saturating_mul(self.json_row_cap).min(128 * 1024));
+        let trailing_comma = self.style == Style::Json;
+        rows.for_each(|i, t, raw, scales| {
+            self.json_row(&mut buf, t, raw, scales);
+            if trailing_comma && i + 1 < total {
+                buf.push(b',');
+            }
+            buf.push(b'\n');
+            if buf.len() >= 65536 {
+                out.write_all(&buf)?;
+                buf.clear();
             }
             Ok(())
         })?;
-        if !s.is_empty() {
-            out.write_all(s.as_bytes())?;
+        if !buf.is_empty() {
+            out.write_all(&buf)?;
         }
         out.flush()
     }
@@ -762,9 +949,7 @@ fn follow<'a>(out: &mut dyn Write, cfg: &'a Config, host: Option<&'a str>, src: 
                     last_info = now;
                     reconnect_ms = RECONNECT_MIN_MS;
                     // Refresh columns and power model even when query names are unchanged.
-                    let cols = cols_of(&s);
-                    let changed = cols.query != p.cols.query;
-                    p.cols = cols;
+                    let changed = p.set_cols(cols_of(&s));
                     if changed && p.style == Style::Table {
                         writeln!(out, "{}", p.cols.header())?;
                     }
@@ -800,7 +985,7 @@ mod tests {
     #[cfg(feature = "storage")]
     use crate::db::Db;
     use crate::series::Registry;
-    use crate::store::{QueryResult, Tiers, TmpDir};
+    use crate::store::{Tiers, TmpDir};
 
     #[cfg(feature = "storage")]
     fn opts(n: usize) -> Opts<'static> {
@@ -1186,5 +1371,338 @@ mod tests {
         let (queries, got_times) = run_case("old", old_t - 60, old_samples.clone());
         assert_eq!(got_times, old_samples);
         assert!(queries.iter().all(|&(s, _, _)| s >= old_t - 120), "queries went before oldest: {queries:?}");
+
+        // Case 3: 30-second tail gap — fallback reuses the initial fetch and
+        // queries only the non-overlapping earlier prefix.
+        let (queries, got_times) = {
+            let sock = std::path::PathBuf::from(format!("/tmp/bs-show-{}-tailgap.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock);
+            let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            let samples: Vec<i64> = (now - 180..now - 30).collect();
+            let oldest = now - 3600;
+            let serve = std::thread::spawn(move || {
+                let mut queries: Vec<(i64, i64, u32)> = Vec::new();
+                for _ in 0..2 {
+                    let (mut c, _) = listener.accept().unwrap();
+                    loop {
+                        let mut head = [0u8; 5];
+                        if c.read_exact(&mut head).is_err() {
+                            break;
+                        }
+                        let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize - 1;
+                        let mut p = vec![0u8; len];
+                        c.read_exact(&mut p).unwrap();
+                        let mut b = Vec::new();
+                        match head[4] {
+                            proto::auth::req::HELLO => proto::auth::challenge_frame(&mut b, proto::auth::Mode::Off, None),
+                            proto::req::INFO => proto::frame(&mut b, proto::resp::INFO, b"host=mock\nproto=4\ninterval=1\ncaps=changes\n"),
+                            proto::req::SUBSCRIBE => proto::frame(&mut b, proto::resp::DIRECTORY, b"\x01\0\0\0\x01\0\x03\0cpu\x0a\0\0\0"),
+                            proto::req::CHANGES => {
+                                let mut ch = proto::changes::Changes::default();
+                                ch.t = now;
+                                ch.full = true;
+                                ch.history_from = Some(oldest);
+                                ch.history_oldest = [Some(oldest), Some(oldest), Some(oldest)];
+                                let mut txt = String::new();
+                                proto::changes::write(&mut txt, &ch);
+                                proto::frame(&mut b, proto::resp::CHANGES, txt.as_bytes());
+                            }
+                            proto::req::QUERY => {
+                                let q = proto::decode_query(&p).unwrap();
+                                queries.push((q.start, q.stop, q.step));
+                                let names: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
+                                let mut res = QueryResult::new(&names, q.start, q.stop, q.step.max(1), "raw");
+                                res.series[0].scale = 10;
+                                for &st in &samples {
+                                    if st >= q.start && st < q.stop {
+                                        let idx = ((st - q.start) / q.step.max(1) as i64) as usize;
+                                        if let Some(a) = res.series[0].aggs.get_mut(idx) {
+                                            a.add_raw(420);
+                                            a.add_secs(1);
+                                        }
+                                    }
+                                }
+                                proto::history_frame(&mut b, &res, Some(&q.names)).unwrap();
+                            }
+                            other => panic!("unexpected request {other}"),
+                        }
+                        c.write_all(&b).unwrap();
+                    }
+                }
+                queries
+            });
+
+            let cfg = Config { data_dir: dir.0.clone(), socket: sock.to_string_lossy().into_owned(), interval: 1, ..Config::default() };
+            let mut src = Source::open(&cfg, None).unwrap();
+            let cols = cols_of(&src);
+            let rows = latest(&mut src, &cols, 100, now).unwrap();
+            drop(src);
+            let _ = std::fs::remove_file(&sock);
+            let mut times = Vec::new();
+            rows.for_each(|_, t, _, _| {
+                times.push(t);
+                Ok(())
+            })
+            .unwrap();
+            (serve.join().unwrap(), times)
+        };
+        assert_eq!(got_times, (now - 130..now - 30).collect::<Vec<_>>());
+        let raw_queries: Vec<(i64, i64)> = queries.iter().filter(|q| q.2 == 1).map(|q| (q.0, q.1)).collect();
+        assert_eq!(raw_queries.len(), 3, "expected initial + two non-overlapping prefix queries, got {queries:?}");
+        for pair in raw_queries.windows(2) {
+            assert_eq!(pair[1].1, pair[0].0, "prefix query must end where previous query started: {raw_queries:?}");
+        }
+    }
+
+    /// Reference JSON row formatter matching the original `Zone::Local.iso` +
+    /// `json::quote` + `f64` `Display` behavior byte-for-byte.
+    fn ref_json_row(cols: &Cols, t: i64, raw: &[i32], scales: &[u32]) -> String {
+        let mut s = format!("{{\"time\":{},\"unix\":{t}", json::quote(&Zone::Local.iso(t)));
+        for ((n, &v), &sc) in cols.query.iter().zip(raw).zip(scales) {
+            if v != proto::NONE {
+                let f = v as f64 / sc.max(1) as f64;
+                let _ = write!(s, ",{}:{f}", json::quote(n));
+            } else {
+                let _ = write!(s, ",{}:null", json::quote(n));
+            }
+        }
+        s.push('}');
+        s
+    }
+
+    #[test]
+    fn json_and_ndjson_formatting_parity() {
+        // Include special characters in disk/net series names to verify JSON escaping.
+        let cols = Cols::new(&names(&["cpu", "load1", "mem.avail", "t.cpu", "d.a\"b\\c.r", "n.eth\t0.rx", "p.pkg"]), &|_| None);
+        let ncols = cols.query.len();
+        // Cover scales 1, 10, 100, 1000, and non-power-of-10 fallback (4).
+        let scales: Vec<u32> = (0..ncols).map(|i| [1, 10, 100, 1000, 4][i % 5]).collect();
+        // Timestamps spanning same-minute, minute boundary, and US/EU DST transition windows.
+        let timestamps: Vec<i64> = [
+            1_772_953_195..=1_772_953_205, // 2026-03-08 06:59:55..07:00:05 UTC
+            1_772_963_995..=1_772_964_005, // 2026-03-08 09:59:55..10:00:05 UTC (US Pacific spring forward)
+            1_774_745_995..=1_774_746_005, // 2026-03-29 00:59:55..01:00:05 UTC (Europe/London spring forward)
+            1_793_523_595..=1_793_523_605, // 2026-11-01 08:59:55..09:00:05 UTC (US Pacific fall back)
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let sample_vals: [i32; 14] = [0, 1, -1, 9, 10, -10, 105, -105, 1000, 1050, -1005, i32::MAX, i32::MIN + 1, proto::NONE];
+        let mut vals = Vec::with_capacity(timestamps.len() * ncols);
+        for (r, _) in timestamps.iter().enumerate() {
+            for c in 0..ncols {
+                vals.push(sample_vals[(r + c * 3) % sample_vals.len()]);
+            }
+        }
+        let rows = Rows { slices: vec![SliceRows { times: timestamps.clone(), scales: scales.clone(), vals: vals.clone() }], total: timestamps.len(), skip: 0 };
+
+        for style in [Style::Json, Style::Ndjson] {
+            let mut p = Printer::new(Cols::new(&names(&["cpu", "load1", "mem.avail", "t.cpu", "d.a\"b\\c.r", "n.eth\t0.rx", "p.pkg"]), &|_| None), style);
+            let mut out = Vec::new();
+            p.print(&mut out, &rows).unwrap();
+            let got = String::from_utf8(out).unwrap();
+            let mut expected = String::new();
+            for (r, &t) in timestamps.iter().enumerate() {
+                expected.push_str(&ref_json_row(&cols, t, &vals[r * ncols..(r + 1) * ncols], &scales));
+                if style == Style::Json && r + 1 < timestamps.len() {
+                    expected.push(',');
+                }
+                expected.push('\n');
+            }
+            assert_eq!(got, expected, "parity mismatch for {style:?}");
+        }
+
+        // Empty rows produce no bytes.
+        let mut empty_out = Vec::new();
+        Printer::new(cols, Style::Ndjson).print(&mut empty_out, &Rows::default()).unwrap();
+        assert!(empty_out.is_empty());
+
+        // `set_cols` refreshes precomputed JSON keys when columns change (e.g. tail reconnect).
+        let cols1 = Cols::new(&names(&["cpu", "d.sda.r"]), &|_| None);
+        let cols2 = Cols::new(&names(&["cpu", "d.nvme0.r", "p.pkg"]), &|_| None);
+        let mut p = Printer::new(cols1, Style::Ndjson);
+        assert!(p.set_cols(Cols::new(&names(&["cpu", "d.nvme0.r", "p.pkg"]), &|_| None)));
+        assert!(!p.set_cols(Cols::new(&names(&["cpu", "d.nvme0.r", "p.pkg"]), &|_| None)));
+        let r2_scales = vec![10u32; cols2.query.len()];
+        let r2_vals: Vec<i32> = (0..cols2.query.len()).map(|i| if i % 2 == 0 { (i as i32) * 15 - 5 } else { proto::NONE }).collect();
+        let r2 = Rows { slices: vec![SliceRows { times: vec![1_796_594_405], scales: r2_scales.clone(), vals: r2_vals.clone() }], total: 1, skip: 0 };
+        let mut out2 = Vec::new();
+        p.print(&mut out2, &r2).unwrap();
+        assert_eq!(String::from_utf8(out2).unwrap(), format!("{}\n", ref_json_row(&cols2, 1_796_594_405, &r2_vals, &r2_scales)));
+    }
+
+    #[test]
+    fn rows_push_result_matches_push_frame_and_prepend() {
+        let mut has = Vec::new();
+        let make_dense = |start: i64| {
+            let mut r = QueryResult::new(&["cpu", "load1", "empty"], start, start + 4, 1, "raw");
+            r.series[0].scale = 10;
+            r.series[1].scale = 100;
+            r.series[2].scale = 0; // normalized to 1
+            for i in 0..4 {
+                r.series[0].aggs[i].add_raw((i as i64 + 1) * 25);
+                if i % 2 == 0 {
+                    // Multi-sample average with rounding + negative values.
+                    r.series[1].aggs[i].add_raw(-101);
+                    r.series[1].aggs[i].add_raw(-102);
+                }
+            }
+            r
+        };
+        let make_sparse = |start: i64| {
+            let mut r = QueryResult::new(&["cpu", "load1", "empty"], start, start + 5, 1, "raw");
+            r.series[0].scale = 10;
+            r.series[1].scale = 100;
+            r.series[0].aggs[1].add_raw(420);
+            r.series[1].aggs[3].add_raw(75);
+            r
+        };
+
+        let d = make_dense(1000);
+        let empty = QueryResult::new(&["cpu", "load1", "empty"], 1004, 1008, 1, "raw");
+        let sp = make_sparse(1008);
+
+        let mut via_result = Rows::default();
+        via_result.push_result(&d, &mut has);
+        via_result.push_result(&empty, &mut has);
+        via_result.push_result(&sp, &mut has);
+
+        let mut via_frame = Rows::default();
+        via_frame.push_frame(&RFrame::from_result(&d));
+        via_frame.push_frame(&RFrame::from_result(&empty));
+        via_frame.push_frame(&RFrame::from_result(&sp));
+
+        let collect_rows = |rows: &Rows| {
+            let mut out = Vec::new();
+            rows.for_each(|i, t, raw, scales| {
+                out.push((i, t, raw.to_vec(), scales.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            out
+        };
+        assert_eq!(collect_rows(&via_result), collect_rows(&via_frame));
+        assert_eq!(via_result.len(), 6);
+
+        // Prepend earlier slice onto a non-empty Rows (including after keep_last sets skip > 0).
+        let mut tail = Rows::default();
+        tail.push_result(&sp, &mut has);
+        tail.keep_last(1); // skips first row (t=1009), keeping t=1011
+        let mut prefix = Rows::default();
+        prefix.push_result(&d, &mut has);
+        tail.prepend(prefix);
+        let got: Vec<i64> = collect_rows(&tail).into_iter().map(|(_, t, _, _)| t).collect();
+        assert_eq!(got, vec![1000, 1001, 1002, 1003, 1011]);
+    }
+
+    /// Offline `fetch` (via `query_local_sliced`) matches `RFrame` query output
+    /// bit-for-bit across multi-chunk raw spans, `1m` and `15m` rollups, open
+    /// WAL data, and `latest()` tail-gap fallbacks.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn offline_fetch_and_latest_match_frame_path_across_tiers_gaps_and_wal() {
+        let dir = TmpDir::new("show-local-sliced");
+        let now = sys::now();
+        // Align to an hour boundary so we seal 3 full raw chunks + leave an open WAL hour.
+        let h0 = (now - 4 * 3600) - (now - 4 * 3600).rem_euclid(3600);
+        let mut cfg = Config { data_dir: dir.0.join("data"), socket: dir.0.join("no.sock").to_string_lossy().into_owned(), ..Config::default() };
+        cfg.interval = 1;
+        cfg.tiers = Tiers::default();
+        cfg.tiers.raw.interval = 1;
+
+        {
+            let mut reg = Registry::new();
+            let mut db = Db::new(&cfg.data_dir, cfg.tiers).unwrap();
+            db.quiet = true;
+            db.recover(&mut reg, h0).unwrap();
+            reg.add("cpu", 10);
+            reg.add("load1", 100);
+            reg.add("mem.avail", 1);
+            reg.add("d.nvme0.r", 1);
+            // 3 sealed raw chunks (h0..h0+3*3600) with a small internal hole in chunk 1,
+            // plus 120s of open WAL in hour 3 (h0+3*3600..h0+3*3600+120).
+            for hour in 0..3i64 {
+                for s in (0..3600i64).step_by(30) {
+                    if hour == 1 && (600..1200).contains(&s) {
+                        continue;
+                    }
+                    let t = h0 + hour * 3600 + s;
+                    db.append(&mut reg, t, &[((t - h0) % 1000) * 10, 125 + hour * 10, 8192, 512]).unwrap();
+                }
+            }
+            for s in 0..120i64 {
+                let t = h0 + 3 * 3600 + s;
+                db.append(&mut reg, t, &[333, 250, 4096, 1024]).unwrap();
+            }
+            db.sync();
+        }
+
+        let collect = |rows: &Rows| {
+            let mut out = Vec::new();
+            rows.for_each(|_, t, raw, scales| {
+                out.push((t, raw.to_vec(), scales.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            out
+        };
+
+        let compare_fetch = |cfg: &Config, start: i64, end: i64| {
+            let mut src = Source::open(cfg, None).unwrap();
+            let cols = cols_of(&src);
+            let fast = fetch(&mut src, &cols, start, end).unwrap();
+            let names: Vec<&str> = cols.query.iter().map(String::as_str).collect();
+            let step = src.interval.max(1);
+            let astart = start - start.rem_euclid(step as i64);
+            let mut slow = Rows::default();
+            report::query_time_sliced_ref(&mut src, &names, astart, end, step, |f| {
+                slow.push_frame(f);
+                Ok(())
+            })
+            .unwrap();
+            let got = collect(&fast);
+            assert_eq!(got, collect(&slow), "fetch mismatch for [{start}, {end})");
+            got
+        };
+
+        // 1. Multi-chunk raw span + open WAL (mid-chunk start to mid-WAL end).
+        let wal_end = h0 + 3 * 3600 + 120;
+        let raw_span = compare_fetch(&cfg, h0 + 1234, wal_end + 10);
+        assert!(raw_span.iter().any(|(t, _, _)| *t < h0 + 3600), "expected samples from chunk 0");
+        assert!(raw_span.iter().any(|(t, _, _)| *t >= h0 + 3 * 3600), "expected samples from open WAL");
+
+        // 2. 1m tier span (set raw retention shorter than h0 so pick_tier selects 1m).
+        let mut cfg_1m = cfg.clone();
+        cfg_1m.tiers.raw.retention = 60;
+        let m1_span = compare_fetch(&cfg_1m, h0, h0 + 2 * 3600);
+        assert!(!m1_span.is_empty(), "expected 1m rollup rows");
+
+        // 3. 15m tier span (set raw and 1m retention shorter than h0 so pick_tier selects 15m).
+        let mut cfg_15m = cfg.clone();
+        cfg_15m.tiers.raw.retention = 60;
+        cfg_15m.tiers.m1.retention = 60;
+        let m15_span = compare_fetch(&cfg_15m, h0, h0 + 2 * 3600);
+        assert!(!m15_span.is_empty(), "expected 15m rollup rows");
+
+        // 4. `latest()` across a 1-hour tail gap (triggers prefix-only fallback + WAL + chunks).
+        let mut src = Source::open(&cfg, None).unwrap();
+        let cols = cols_of(&src);
+        let rows_gap = latest(&mut src, &cols, 200, wal_end + 3600).unwrap();
+        let rows_exact = latest(&mut src, &cols, 200, wal_end).unwrap();
+        assert_eq!(rows_gap.len(), 200);
+        assert_eq!(collect(&rows_gap), collect(&rows_exact));
+
+        // 5. `show_to` JSON & NDJSON output on the multi-chunk + WAL store parses cleanly.
+        for style in [Style::Json, Style::Ndjson] {
+            let mut out = Vec::new();
+            let until_str = wal_end.to_string();
+            show_to(&mut out, &cfg, None, Opts { n: 20, follow: false, until: Some(&until_str), style }).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            if style == Style::Json {
+                assert!(text.starts_with("{\"host\":") && text.trim_end().ends_with("]}"));
+            } else {
+                assert_eq!(text.lines().count(), 20);
+            }
+        }
     }
 }

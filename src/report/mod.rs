@@ -414,6 +414,21 @@ impl<'a> Source<'a> {
         self.conn.is_some()
     }
 
+    /// Round `t` down to the start of its local 1-hour raw chunk when reading
+    /// files directly, provided the earlier timestamp stays in the same tier.
+    pub(crate) fn align_local_raw_chunk_start(&self, t: i64, step: u32) -> i64 {
+        if self.conn.is_some() {
+            return t;
+        }
+        let now = sys::now();
+        let tier = store::pick_tier(&self.tiers, t, step, now);
+        if tier.chunk_secs > store::HOUR {
+            return t;
+        }
+        let aligned = t - t.rem_euclid(tier.chunk_secs as i64);
+        if store::pick_tier(&self.tiers, aligned, step, now).name == tier.name { aligned } else { t }
+    }
+
     /// Earliest timestamp this source may hold across all tiers (`raw`, `1m`,
     /// `15m`, and the open hour / live ring), so `show -n N` on a fresh store
     /// does not query hours of empty buckets.
@@ -621,7 +636,7 @@ fn weighted_percentile<T: Copy>(sorted: &[(T, f64)], total: f64, p: f64) -> T {
 /// Convert an `Agg` with `n > 0` to its wire-compatible rounded `i32` average,
 /// skipping float division and rounding on the common single-sample bucket.
 #[inline]
-fn agg_avg_i32(a: &store::Agg) -> i32 {
+pub(crate) fn agg_avg_i32(a: &store::Agg) -> i32 {
     if a.n == 1 && a.min == a.max { proto::clamp32(a.min) } else { proto::clamp32((a.sum / a.n as f64).round() as i64) }
 }
 
@@ -733,7 +748,7 @@ fn slices(start: i64, nb: usize, step64: i64, slice_nb: usize, chunk_secs: i64) 
 
 /// Time-sliced local file query reusing a single L3-resident `QueryResult` and
 /// `FileQuerySession` (zero `RFrame`/`Bucket` conversion, zero repeated chunk reads).
-fn query_local_sliced(
+pub(crate) fn query_local_sliced(
     src: &Source,
     names: &[&str],
     start: i64,
@@ -856,6 +871,7 @@ mod summary;
 mod views;
 
 pub use export::*;
+pub(crate) use export::{push_2d, push_4d, push_i64, push_scaled};
 pub use summary::*;
 pub use views::*;
 
