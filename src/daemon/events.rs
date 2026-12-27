@@ -9,9 +9,13 @@ use crate::proto::{self, resp};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// How often the listening sockets are read for events (as for a `t`).
 pub(super) const LISTENING_EVERY_NS: u64 = 5_000_000_000;
+const LISTENING_EVERY: Duration = Duration::from_nanos(LISTENING_EVERY_NS);
 /// Most events of one pass; past it the pass is a `resync` for everyone.
 pub(super) const MAX_PER_PASS: usize = 4096;
 /// A subscriber's queue: at most this many events, or bytes of frames,
@@ -123,12 +127,129 @@ fn sock_key(l: &Listener) -> SockKey {
     (l.proto as u8, l.addr, l.port, l.pid)
 }
 
+#[derive(Default)]
+struct PollerState {
+    stop: bool,
+    want_gen: u64,
+    done_gen: u64,
+    /// `want_gen` observed *before* the most recent completed scan started
+    done_for_want: u64,
+    latest: Option<Result<Vec<Listener>, String>>,
+}
+
+struct PollerShared {
+    want_args: AtomicBool,
+    state: Mutex<PollerState>,
+    cvar: Condvar,
+}
+
+/// Periodic listening-socket collector running on a dedicated background
+/// thread so `SUBSCRIBE(events=1)` and `event_pass()` never stall the
+/// daemon's live sampling loop.
+pub(super) struct ListeningPoller {
+    shared: Arc<PollerShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ListeningPoller {
+    pub(super) fn start(args: bool) -> Option<Self> {
+        let shared = Arc::new(PollerShared { want_args: AtomicBool::new(args), state: Mutex::new(PollerState::default()), cvar: Condvar::new() });
+        let sh = shared.clone();
+        let run = move || {
+            let mut collector = crate::listening::Collector::new();
+            loop {
+                let started_for = {
+                    let st = sh.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.stop {
+                        break;
+                    }
+                    st.want_gen
+                };
+                let want_args = sh.want_args.load(Ordering::Relaxed);
+                let res = collector.collect_with(want_args, &[]).map(|l| l.listeners);
+                let mut st = sh.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.done_gen = st.done_gen.saturating_add(1);
+                st.done_for_want = started_for;
+                st.latest = Some(res);
+                sh.cvar.notify_all();
+                if st.stop {
+                    break;
+                }
+                let deadline = Instant::now() + LISTENING_EVERY;
+                while !st.stop && st.want_gen == started_for {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (guard, timeout) = sh.cvar.wait_timeout(st, deadline - now).unwrap_or_else(|e| e.into_inner());
+                    st = guard;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
+            }
+        };
+        match std::thread::Builder::new().name("listening-events".into()).spawn(run) {
+            Ok(h) => Some(Self { shared, thread: Some(h) }),
+            Err(e) => {
+                crate::elog!("events: cannot start listening poller thread: {e}");
+                None
+            }
+        }
+    }
+
+    fn set_args(&self, args: bool) {
+        self.shared.want_args.store(args, Ordering::Relaxed);
+    }
+
+    fn take_latest(&self) -> Option<Result<Vec<Listener>, String>> {
+        self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).latest.take()
+    }
+
+    /// Tests: wait until the initial background baseline scan finishes.
+    #[cfg(test)]
+    pub(super) fn wait_first_scan(&self) {
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.stop && st.done_gen == 0 {
+            st = self.shared.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Tests: trigger an immediate fresh scan on the background thread and
+    /// wait until a scan started *after* this call finishes.
+    #[cfg(test)]
+    pub(super) fn refresh_and_wait(&self) {
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.want_gen = st.want_gen.saturating_add(1);
+        let target = st.want_gen;
+        self.shared.cvar.notify_all();
+        while !st.stop && st.done_for_want < target {
+            st = self.shared.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for ListeningPoller {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop = true;
+            self.shared.cvar.notify_all();
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// What the daemon last saw of each source (None: not looked at yet; the
 /// first look sets it without events).
 #[derive(Default)]
 pub(super) struct Feed {
     listeners: Option<BTreeMap<SockKey, Listener>>,
-    pub(super) listening_ns: u64,
+    poller: Option<ListeningPoller>,
+    /// Fallback synchronous timer used only if spawning `poller` failed.
+    listening_ns: u64,
     /// the sockets could not be read (logged once while the feed runs)
     listening_failed: bool,
 }
@@ -156,6 +277,22 @@ impl Feed {
         }
         self.listeners = Some(next);
     }
+
+    #[cfg(test)]
+    pub(super) fn wait_listening_baseline(&self) {
+        if let Some(p) = &self.poller {
+            p.wait_first_scan();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn refresh_listening_now(&mut self) {
+        if let Some(p) = &self.poller {
+            p.refresh_and_wait();
+        } else {
+            self.listening_ns = 0;
+        }
+    }
 }
 
 impl super::Daemon<'_> {
@@ -164,25 +301,56 @@ impl super::Daemon<'_> {
         self.clients.iter().any(|c| c.events.is_some() && !c.dead)
     }
 
-    /// Start keeping what the sources hold, if not yet: a first look,
-    /// which sends nothing (a subscriber that asked for events is told
-    /// what changes from now on).
+    fn events_want_args(&self) -> bool {
+        self.clients.iter().any(|c| c.events.as_ref().is_some_and(|q| q.view.args))
+    }
+
+    /// Start keeping what the sources hold, if not yet: spawns the background
+    /// listening poller without blocking the event loop (its first completed
+    /// snapshot seeds the baseline without emitting events).
     pub(super) fn start_feed(&mut self) {
-        if self.feed.is_none() {
-            let mut f = Feed::default();
+        let args = self.events_want_args();
+        if let Some(f) = &self.feed {
+            if let Some(p) = &f.poller {
+                p.set_args(args);
+            }
+            return;
+        }
+        let mut f = Feed { poller: ListeningPoller::start(args), ..Feed::default() };
+        if f.poller.is_none() {
+            // Thread spawn failed: fall back to synchronous baseline look.
             let mut p = Pass::new();
             self.look(&mut f, &mut p);
-            self.feed = Some(f);
         }
+        self.feed = Some(f);
     }
 
     /// Look at each source that is due and add what changed to `pass`.
     fn look(&mut self, f: &mut Feed, pass: &mut Pass) {
+        let args = self.events_want_args();
+        if let Some(poller) = &f.poller {
+            poller.set_args(args);
+            if let Some(res) = poller.take_latest() {
+                match res {
+                    Ok(listeners) => {
+                        let before = pass.len();
+                        f.listeners(listeners, pass);
+                        if pass.len() != before {
+                            self.listening.invalidate();
+                        }
+                    }
+                    Err(e) if !f.listening_failed => {
+                        f.listening_failed = true;
+                        crate::elog!("events: cannot read the listening sockets: {e}");
+                    }
+                    Err(_) => {}
+                }
+            }
+            return;
+        }
         let now_ns = crate::sys::mono_ns();
         if f.listening_ns == 0 || now_ns.saturating_sub(f.listening_ns) >= LISTENING_EVERY_NS {
             f.listening_ns = now_ns.max(1);
-            // command lines only when a subscriber may have them
-            let args = self.clients.iter().any(|c| c.events.as_ref().is_some_and(|q| q.view.args));
             match self.listening.collect_with(args, &[]) {
                 Ok(l) => f.listeners(l.listeners, pass),
                 Err(e) if !f.listening_failed => {
@@ -324,5 +492,28 @@ mod tests {
         q.push(f, 3, 20);
         q.lose(MAX_PER_PASS + 1, 21);
         assert_eq!(q.waiting(), (0, 0, MAX_PER_PASS as u64 + 4));
+    }
+
+    #[test]
+    fn listening_poller_starts_refreshes_and_joins_cleanly_on_drop() {
+        let poller = ListeningPoller::start(false).expect("spawn listening poller");
+        poller.wait_first_scan();
+        let first = poller.take_latest().expect("initial baseline scan").expect("collect ok");
+        assert!(poller.take_latest().is_none(), "non-blocking poll drains once");
+
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        assert!(!first.iter().any(|l| l.port == port && l.pid == Some(std::process::id())));
+
+        poller.set_args(true);
+        poller.refresh_and_wait();
+        let second = poller.take_latest().expect("refreshed scan").expect("collect ok");
+        let mine = second.iter().find(|l| l.port == port && l.pid == Some(std::process::id())).expect("new listener seen by background poller");
+        assert!(mine.args.is_some(), "updated want_args reaches background poller");
+
+        drop(sock);
+        let t0 = Instant::now();
+        drop(poller);
+        assert!(t0.elapsed() < Duration::from_secs(2), "poller drop must wake and join promptly");
     }
 }

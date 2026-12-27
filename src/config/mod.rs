@@ -98,14 +98,98 @@ impl Collector {
     pub fn on(&self) -> bool {
         self.enabled.unwrap_or(!self.hosts.is_empty() || !self.per_host.is_empty())
     }
+}
 
-    fn host_mut(&mut self, name: &str) -> &mut CollectorHost {
-        match self.per_host.iter().position(|h| h.name == name) {
-            Some(i) => &mut self.per_host[i],
-            None => {
-                self.per_host.push(CollectorHost { name: name.to_string(), ..CollectorHost::default() });
-                self.per_host.last_mut().expect("just pushed")
+type FastMap<K, V> = std::collections::HashMap<K, V, sys::FastBuildHasher>;
+
+/// Temporary O(1) indices used during [`apply`] to avoid O(N²) linear
+/// scans/retains across large `[thresholds]`, `[theme]`, and
+/// `[collector.host.*]` sections while preserving exact ordering semantics.
+#[derive(Default)]
+struct ApplyIndex<'a> {
+    thresholds: FastMap<std::borrow::Cow<'a, str>, usize>,
+    thresholds_seeded: bool,
+    thresholds_dups: bool,
+    theme: FastMap<std::borrow::Cow<'a, str>, usize>,
+    theme_seeded: bool,
+    theme_dups: bool,
+    collector_hosts: FastMap<std::borrow::Cow<'a, str>, usize>,
+    collector_seeded: bool,
+}
+
+impl<'a> ApplyIndex<'a> {
+    fn push_threshold(&mut self, cfg: &mut Config, key: &'a str, limit: Option<f64>) {
+        if !self.thresholds_seeded {
+            self.thresholds_seeded = true;
+            if !cfg.thresholds.is_empty() {
+                self.thresholds.reserve(cfg.thresholds.len());
+                for (i, t) in cfg.thresholds.iter().enumerate() {
+                    self.thresholds.insert(std::borrow::Cow::Owned(t.pattern.clone()), i);
+                }
             }
+        }
+        let idx = cfg.thresholds.len();
+        cfg.thresholds.push(crate::series::Threshold { pattern: key.to_string(), limit });
+        if self.thresholds.insert(std::borrow::Cow::Borrowed(key), idx).is_some() {
+            self.thresholds_dups = true;
+        }
+    }
+
+    fn push_theme(&mut self, cfg: &mut Config, key: &'a str, val: &str) {
+        if !self.theme_seeded {
+            self.theme_seeded = true;
+            if !cfg.theme_entries.is_empty() {
+                self.theme.reserve(cfg.theme_entries.len());
+                for (i, (k, _)) in cfg.theme_entries.iter().enumerate() {
+                    self.theme.insert(std::borrow::Cow::Owned(k.clone()), i);
+                }
+            }
+        }
+        let idx = cfg.theme_entries.len();
+        cfg.theme_entries.push((key.to_string(), val.to_string()));
+        if self.theme.insert(std::borrow::Cow::Borrowed(key), idx).is_some() {
+            self.theme_dups = true;
+        }
+    }
+
+    fn collector_host_mut<'c>(&mut self, collector: &'c mut Collector, name: &'a str) -> &'c mut CollectorHost {
+        if !self.collector_seeded {
+            self.collector_seeded = true;
+            if !collector.per_host.is_empty() {
+                self.collector_hosts.reserve(collector.per_host.len());
+                for (i, h) in collector.per_host.iter().enumerate() {
+                    self.collector_hosts.insert(std::borrow::Cow::Owned(h.name.clone()), i);
+                }
+            }
+        }
+        let idx = match self.collector_hosts.get(name) {
+            Some(&i) => i,
+            None => {
+                let i = collector.per_host.len();
+                collector.per_host.push(CollectorHost { name: name.to_string(), ..CollectorHost::default() });
+                self.collector_hosts.insert(std::borrow::Cow::Borrowed(name), i);
+                i
+            }
+        };
+        &mut collector.per_host[idx]
+    }
+
+    fn compact(&self, cfg: &mut Config) {
+        if self.thresholds_dups {
+            let mut i = 0usize;
+            cfg.thresholds.retain(|t| {
+                let keep = self.thresholds.get(t.pattern.as_str()) == Some(&i);
+                i += 1;
+                keep
+            });
+        }
+        if self.theme_dups {
+            let mut i = 0usize;
+            cfg.theme_entries.retain(|(k, _)| {
+                let keep = self.theme.get(k.as_str()) == Some(&i);
+                i += 1;
+                keep
+            });
         }
     }
 }
@@ -530,6 +614,7 @@ fn whole(key: &str, v: &str, lo: u32, hi: u32) -> Result<u32, String> {
 pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
     // a section the parser does not know: its keys are not reported again
     let mut skip = false;
+    let mut idx = ApplyIndex::default();
     for line in toml::lines(text) {
         let at = |e: String| format!("line {}: {e}", line.no);
         match line.kind {
@@ -547,20 +632,26 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
             }
             toml::Kind::Pair(key, val_raw) => {
                 let val = toml::string(val_raw);
-                match apply_kv(cfg, line.section, key, &val, val_raw).map_err(at)? {
+                match apply_kv(cfg, &mut idx, line.section, key, &val, val_raw).map_err(at)? {
                     Known::Yes => {}
                     Known::Removed(why) => cfg.warnings.push(at(why.into())),
                     Known::No(_) if skip => {}
                     Known::No(what) if line.section.is_empty() => cfg.warnings.push(at(format!("unknown key {what}, ignored"))),
                     Known::No(what) => cfg.warnings.push(at(format!("unknown key {what} in [{}], ignored", line.section))),
                 }
+                if line.section == "budget"
+                    && let Some(c) = crate::budget::NAMES.iter().position(|n| *n == key)
+                {
+                    cfg.storage_auto.budget[c] = has_auto_mark(&line.text[line.code.len()..]);
+                } else if line.section == "retention"
+                    && let Some(c) = crate::budget::NAMES.iter().position(|n| *n == key)
+                {
+                    cfg.storage_auto.retention[c] = has_auto_mark(&line.text[line.code.len()..]);
+                }
             }
         }
     }
-    // the lines there are say whose they are; a missing line stays as it was
-    for (section, marks) in [("budget", &mut cfg.storage_auto.budget), ("retention", &mut cfg.storage_auto.retention)] {
-        each_line(text, section, |c, _, comment| marks[c] = has_auto_mark(comment));
-    }
+    idx.compact(cfg);
     for h in &cfg.collector.per_host {
         if !h.ssh_bin.is_empty() {
             bedside_client::transport::validate_remote_binary(&h.ssh_bin, h.ssh_shell).map_err(|e| format!("[collector.host.{}] ssh_bin: {e}", h.name))?;
@@ -665,12 +756,12 @@ fn apply_cgroups_kv(cfg: &mut Config, key: &str, val: &str, val_raw: &str) -> Re
     Ok(Known::Yes)
 }
 
-fn apply_collector_host_kv(cfg: &mut Config, section: &str, key: &str, val: &str) -> Result<Known, String> {
+fn apply_collector_host_kv<'a>(cfg: &mut Config, idx: &mut ApplyIndex<'a>, section: &'a str, key: &str, val: &str) -> Result<Known, String> {
     let name = &section["collector.host.".len()..];
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) || name.starts_with('.') {
         return Err(format!("[{section}]: a host name takes letters, digits, '.', '_' and '-'"));
     }
-    let h = cfg.collector.host_mut(name);
+    let h = idx.collector_host_mut(&mut cfg.collector, name);
     match key {
         "addr" => h.addr = val.to_string(),
         "token" => h.token = token(val),
@@ -696,7 +787,7 @@ fn apply_collector_host_kv(cfg: &mut Config, section: &str, key: &str, val: &str
 /// One `key = value` of `[section]`; `val` is the value as a string,
 /// `val_raw` as written. Keys that were removed and would change what the
 /// daemon does if ignored are errors.
-fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str) -> Result<Known, String> {
+fn apply_kv<'a>(cfg: &mut Config, idx: &mut ApplyIndex<'a>, section: &'a str, key: &'a str, val: &str, val_raw: &str) -> Result<Known, String> {
     match section {
         "" => return apply_root_kv(cfg, key, val),
         "retention" => {
@@ -747,8 +838,7 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 "false" | "off" => None,
                 v => Some(num(key, v, f64::MIN, f64::MAX)?),
             };
-            cfg.thresholds.retain(|t| t.pattern != key);
-            cfg.thresholds.push(crate::series::Threshold { pattern: key.to_string(), limit });
+            idx.push_threshold(cfg, key, limit);
         }
         // every entry is kept: the TUI applies them in order
         "btop" => {
@@ -763,8 +853,7 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             if !crate::features::theme_key(key) {
                 return Ok(Known::No(key.into()));
             }
-            cfg.theme_entries.retain(|(k, _)| k != key);
-            cfg.theme_entries.push((key.to_string(), val.to_string()));
+            idx.push_theme(cfg, key, val);
         }
         "hosts" => {
             let (h, unknown) = parse_host(key, val_raw)?;
@@ -802,7 +891,7 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             "budget" => cfg.top_procs.budget = crate::budget::parse_size(val)?,
             _ => return Ok(Known::No(key.into())),
         },
-        s if s.starts_with("collector.host.") => return apply_collector_host_kv(cfg, s, key, val),
+        s if s.starts_with("collector.host.") => return apply_collector_host_kv(cfg, idx, s, key, val),
         _ => return Ok(Known::No(key.into())),
     }
     Ok(Known::Yes)
@@ -1454,5 +1543,52 @@ nas = "100.64.0.2:7777"  # simple
         let mut qcfg2 = Config::default();
         apply(&mut qcfg2, &q2).unwrap();
         assert!(qcfg2.hosts[0].disconnected && qcfg2.hosts[0].machine == "rack-1" && qcfg2.hosts[0].token == "file:/keys/lab");
+    }
+
+    #[test]
+    fn apply_dedup_order_and_storage_text_parity() {
+        // Duplicate thresholds & theme keys: last occurrence wins and moves to end
+        // (both within one apply() and across repeated apply() calls).
+        let mut cfg = Config::default();
+        apply(
+            &mut cfg,
+            "[thresholds]\na = 10\nb = 20\na = 30\nc = 40\nb = off\n\
+             [theme]\nmain_bg = \"#111111\"\ncpu_box = \"#222222\"\nmain_bg = \"#333333\"\n\
+             [collector.host.beta]\naddr = \"b:1\"\n\
+             [collector.host.alpha]\naddr = \"a:1\"\n\
+             [collector.host.beta]\nretention_1m = \"14d\"\n",
+        )
+        .unwrap();
+        let th: Vec<(&str, Option<f64>)> = cfg.thresholds.iter().map(|t| (t.pattern.as_str(), t.limit)).collect();
+        assert_eq!(th, [("a", Some(30.0)), ("c", Some(40.0)), ("b", None)]);
+        let tm: Vec<(&str, &str)> = cfg.theme_entries.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(tm, [("cpu_box", "#222222"), ("main_bg", "#333333")]);
+        // Repeated collector.host sections preserve first-seen order and merge fields.
+        let ch: Vec<(&str, &str, Option<i64>)> = cfg.collector.per_host.iter().map(|h| (h.name.as_str(), h.addr.as_str(), h.m1_retention)).collect();
+        assert_eq!(ch, [("beta", "b:1", Some(14 * 86400)), ("alpha", "a:1", None)]);
+
+        // Second apply() on the same Config merges and moves re-specified keys to end.
+        apply(&mut cfg, "[thresholds]\na = 99\n[collector.host.alpha]\nretention_15m = \"30d\"\n").unwrap();
+        let th2: Vec<(&str, Option<f64>)> = cfg.thresholds.iter().map(|t| (t.pattern.as_str(), t.limit)).collect();
+        assert_eq!(th2, [("c", Some(40.0)), ("b", None), ("a", Some(99.0))]);
+        assert_eq!(cfg.collector.per_host[1].m15_retention, Some(30 * 86400));
+
+        // storage_text handles [budget] before [retention], [retention] before [budget],
+        // and missing sections identically while preserving comments and auto marks.
+        let budget_first = "[budget]\nraw = \"10M\"   # auto\n\n[retention]\nraw = 14\n";
+        let mut c_bf = Config::default();
+        apply(&mut c_bf, budget_first).unwrap();
+        let old_bf = Storage::of(&c_bf);
+        let mut new_bf = old_bf;
+        new_bf.retention[1] = 180 * 86400;
+        new_bf.budgets.cat[1] = Some(500 << 20);
+        new_bf.budgets.total = Some(2 << 30);
+        let auto = StorageAuto { total: false, budget: [false, true, true], retention: [false, true, true] };
+        let out = storage_text(budget_first, &old_bf, &new_bf, Some(auto));
+        assert_eq!(out, "[budget]\nraw = \"10M\"\n1m = \"500M\"   # auto\ntotal = \"2G\"\n\n[retention]\nraw = 14\n1m = 180   # auto\n");
+        let mut parsed = Config::default();
+        apply(&mut parsed, &out).unwrap();
+        assert_eq!(Storage::of(&parsed), new_bf);
+        assert_eq!(parsed.storage_auto, auto);
     }
 }

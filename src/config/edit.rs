@@ -1,4 +1,20 @@
 use super::*;
+use std::borrow::Cow;
+
+/// Join borrowed/owned lines into a preallocated `String`.
+fn join_lines(out: &[Cow<'_, str>], hint: usize, trailing_nl: bool) -> String {
+    let mut s = String::with_capacity(hint);
+    for (i, line) in out.iter().enumerate() {
+        if i > 0 {
+            s.push('\n');
+        }
+        s.push_str(line);
+    }
+    if trailing_nl {
+        s.push('\n');
+    }
+    s
+}
 
 /// Rewrite a `key = value` line with `new_val`, preserving its key spelling
 /// and keeping any trailing comment in its original column when it fits.
@@ -22,7 +38,7 @@ fn rewrite_kv_line(l: &toml::Line, new_val: &str) -> String {
 /// line, spelling and trailing comment; a missing one is added after the
 /// section's last line, or in a new section at the end.
 pub fn set_keys(text: &str, section: &str, keys: &[(&str, Option<String>)]) -> String {
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<Cow<'_, str>> = Vec::new();
     let mut done = vec![false; keys.len()];
     // where the first [section] ends: after its last key line
     let mut insert_at: Option<usize> = None;
@@ -50,32 +66,30 @@ pub fn set_keys(text: &str, section: &str, keys: &[(&str, Option<String>)]) -> S
                     }
                     continue;
                 };
-                out.push(rewrite_kv_line(&l, v));
+                out.push(Cow::Owned(rewrite_kv_line(&l, v)));
                 continue;
             }
         }
-        out.push(l.text.to_string());
+        out.push(Cow::Borrowed(l.text));
     }
     let missing: Vec<String> = keys.iter().zip(&done).filter(|(_, d)| !**d).filter_map(|((k, v), _)| v.as_ref().map(|v| format!("{k} = {v}"))).collect();
     if !missing.is_empty() {
         match insert_at {
             Some(at) => {
                 for (n, l) in missing.into_iter().enumerate() {
-                    out.insert(at + n, l);
+                    out.insert(at + n, Cow::Owned(l));
                 }
             }
             None => {
                 if out.last().is_some_and(|l| !l.trim().is_empty()) {
-                    out.push(String::new());
+                    out.push(Cow::Borrowed(""));
                 }
-                out.push(format!("[{section}]"));
-                out.extend(missing);
+                out.push(Cow::Owned(format!("[{section}]")));
+                out.extend(missing.into_iter().map(Cow::Owned));
             }
         }
     }
-    let mut text = out.join("\n");
-    text.push('\n');
-    text
+    join_lines(&out, text.len() + 128, true)
 }
 
 /// Rewrite the config file at `path` (created when missing) with `edit`:
@@ -169,6 +183,7 @@ pub fn budget_auto_marks(text: &str) -> [bool; 3] {
 /// The planner's settings in config text `text` ([`StorageAuto`]); a
 /// text that does not parse gives the defaults (every setting the
 /// planner's).
+#[cfg(test)]
 pub fn storage_auto_marks(text: &str) -> StorageAuto {
     let mut cfg = Config::default();
     match apply(&mut cfg, text) {
@@ -186,6 +201,7 @@ pub(super) fn has_auto_mark(comment: &str) -> bool {
 
 /// Calls `f(category, code, comment)` for each raw, 1m or 15m line
 /// under `[section]` (any of its sections).
+#[cfg(test)]
 pub(super) fn each_line(text: &str, section: &str, mut f: impl FnMut(usize, &str, &str)) {
     for l in toml::lines(text) {
         if let Some(c) = category(&l, section) {
@@ -202,33 +218,150 @@ pub(super) fn category(l: &toml::Line, section: &str) -> Option<usize> {
     }
 }
 
-/// `text` with [`AUTO_MARK`] on the `[section]` lines of the categories in
-/// `auto` (after a comment already there) and taken off the others; other
-/// comments stay.
-pub(super) fn mark_auto(text: &str, section: &str, auto: [bool; 3]) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for l in toml::lines(text) {
-        let (line, code) = (l.text, l.code);
-        let Some(c) = category(&l, section) else {
-            lines.push(line.to_string());
-            continue;
-        };
-        let comment = line[code.len()..].trim_end_matches('\r');
-        let marked = has_auto_mark(comment);
-        lines.push(if auto[c] && comment.trim().is_empty() {
-            format!("{}   {AUTO_MARK}", code.trim_end())
-        } else if auto[c] && !marked {
-            format!("{} {AUTO_MARK}", line.trim_end())
-        } else if !auto[c] && comment.trim() == AUTO_MARK {
-            code.trim_end().to_string()
-        } else if !auto[c] && marked {
-            let l = line.trim_end();
-            l[..l.len() - AUTO_MARK.len()].trim_end().to_string()
-        } else {
-            line.to_string()
-        });
+/// Add or remove [`AUTO_MARK`] on one `[budget]` or `[retention]` line,
+/// borrowing unchanged lines without allocating.
+fn apply_auto_mark<'a>(line: &'a str, code: &'a str, want_auto: bool) -> Cow<'a, str> {
+    let comment = line[code.len()..].trim_end_matches('\r');
+    let marked = has_auto_mark(comment);
+    if want_auto && comment.trim().is_empty() {
+        Cow::Owned(format!("{}   {AUTO_MARK}", code.trim_end()))
+    } else if want_auto && !marked {
+        Cow::Owned(format!("{} {AUTO_MARK}", line.trim_end()))
+    } else if !want_auto && comment.trim() == AUTO_MARK {
+        Cow::Owned(code.trim_end().to_string())
+    } else if !want_auto && marked {
+        let l = line.trim_end();
+        Cow::Owned(l[..l.len() - AUTO_MARK.len()].trim_end().to_string())
+    } else {
+        Cow::Borrowed(line)
     }
-    lines.join("\n")
+}
+
+fn apply_auto_mark_owned(line: String, want_auto: bool) -> String {
+    let code_len = toml::strip_comment(&line).len();
+    match apply_auto_mark(&line, &line[..code_len], want_auto) {
+        Cow::Borrowed(_) => line,
+        Cow::Owned(s) => s,
+    }
+}
+
+/// Scan `text` once to collect `[budget]`/`[retention]` auto marks and line
+/// presence without running a full `config::apply()`.
+fn scan_storage_lines(text: &str) -> (StorageAuto, [bool; 3], [bool; 3]) {
+    let mut old_auto = StorageAuto::default();
+    let mut bline = [false; 3];
+    let mut rline = [false; 3];
+    for l in toml::lines(text) {
+        if l.section == "budget" {
+            if let toml::Kind::Pair("total", v) = l.kind {
+                old_auto.total = toml::string(v).eq_ignore_ascii_case("auto");
+            } else if let Some(c) = category(&l, "budget") {
+                bline[c] = true;
+                old_auto.budget[c] = has_auto_mark(&l.text[l.code.len()..]);
+            }
+        } else if l.section == "retention"
+            && let Some(c) = category(&l, "retention")
+        {
+            rline[c] = true;
+            old_auto.retention[c] = has_auto_mark(&l.text[l.code.len()..]);
+        }
+    }
+    (old_auto, bline, rline)
+}
+
+struct SectionEdit<'a> {
+    name: &'static str,
+    keys: &'a [(&'static str, Option<String>)],
+    done: Vec<bool>,
+    marks: Option<[bool; 3]>,
+    seen: bool,
+    in_first: bool,
+    insert_at: Option<usize>,
+}
+
+impl<'a> SectionEdit<'a> {
+    fn new(name: &'static str, keys: &'a [(&'static str, Option<String>)], marks: Option<[bool; 3]>) -> Self {
+        Self { name, keys, done: vec![false; keys.len()], marks, seen: false, in_first: false, insert_at: None }
+    }
+
+    fn on_header(&mut self, section: &str, out_len: usize) {
+        self.in_first = section == self.name && !self.seen;
+        if self.in_first {
+            self.seen = true;
+            self.insert_at = Some(out_len + 1);
+        }
+    }
+
+    fn on_line<'t>(&mut self, l: &toml::Line<'t>, out: &mut Vec<Cow<'t, str>>) {
+        if !matches!(l.kind, toml::Kind::Blank) {
+            if self.in_first {
+                self.insert_at = Some(out.len() + 1);
+            }
+            if let toml::Kind::Pair(k, _) = l.kind {
+                let cat = crate::budget::NAMES.iter().position(|n| *n == k);
+                if let Some(ki) = self.keys.iter().position(|(name, _)| *name == k) {
+                    self.done[ki] = true;
+                    let Some(v) = &self.keys[ki].1 else {
+                        if self.in_first {
+                            self.insert_at = Some(out.len());
+                        }
+                        return;
+                    };
+                    let mut line = rewrite_kv_line(l, v);
+                    if let (Some(marks), Some(c)) = (self.marks, cat) {
+                        line = apply_auto_mark_owned(line, marks[c]);
+                    }
+                    out.push(Cow::Owned(line));
+                    return;
+                }
+                if let (Some(marks), Some(c)) = (self.marks, cat) {
+                    out.push(apply_auto_mark(l.text, l.code, marks[c]));
+                    return;
+                }
+            }
+        }
+        out.push(Cow::Borrowed(l.text));
+    }
+
+    fn insert_missing(&self, out: &mut Vec<Cow<'_, str>>, other_insert_at: Option<&mut Option<usize>>) {
+        let missing: Vec<String> = self
+            .keys
+            .iter()
+            .zip(&self.done)
+            .filter(|(_, d)| !**d)
+            .filter_map(|((k, v), _)| {
+                let v = v.as_ref()?;
+                let mut line = format!("{k} = {v}");
+                if let (Some(marks), Some(c)) = (self.marks, crate::budget::NAMES.iter().position(|n| n == k)) {
+                    line = apply_auto_mark_owned(line, marks[c]);
+                }
+                Some(line)
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        match self.insert_at {
+            Some(at) => {
+                let added = missing.len();
+                for (n, l) in missing.into_iter().enumerate() {
+                    out.insert(at + n, Cow::Owned(l));
+                }
+                if let Some(Some(other_at)) = other_insert_at
+                    && *other_at >= at
+                {
+                    *other_at += added;
+                }
+            }
+            None => {
+                if out.last().is_some_and(|l| !l.trim().is_empty()) {
+                    out.push(Cow::Borrowed(""));
+                }
+                out.push(Cow::Owned(format!("[{}]", self.name)));
+                out.extend(missing.into_iter().map(Cow::Owned));
+            }
+        }
+    }
 }
 
 /// [`save_storage`], and with `auto` whose each setting is: the
@@ -242,12 +375,7 @@ pub fn save_storage_marked(path: &std::path::Path, old: &Storage, st: &Storage, 
 /// Config text `text` with the settings of [`save_storage_marked`].
 pub(super) fn storage_text(text: &str, old: &Storage, st: &Storage, auto: Option<StorageAuto>) -> String {
     let names = crate::budget::NAMES;
-    let old_auto = storage_auto_marks(text);
-    let mut line = [[false; 3]; 2];
-    for (k, section) in ["budget", "retention"].into_iter().enumerate() {
-        each_line(text, section, |c, _, _| line[k][c] = true);
-    }
-    let (bline, rline) = (line[0], line[1]);
+    let (old_auto, bline, rline) = scan_storage_lines(text);
     let def = Storage::of(&Config::default());
     let mut ret: Vec<(&str, Option<String>)> = Vec::new();
     for i in 0..3 {
@@ -287,12 +415,40 @@ pub(super) fn storage_text(text: &str, old: &Storage, st: &Storage, auto: Option
         _ if st.budgets.total != old.budgets.total => bud.push(("total", size(st.budgets.total))),
         _ => {}
     }
-    let text = if ret.is_empty() { text.to_string() } else { set_keys(text, "retention", &ret) };
-    let text = if bud.is_empty() { text } else { set_keys(&text, "budget", &bud) };
-    match auto {
-        Some(a) => mark_auto(&mark_auto(&text, "budget", a.budget), "retention", a.retention),
-        None => text,
+    if ret.is_empty() && bud.is_empty() {
+        let Some(a) = auto else { return text.to_string() };
+        let mut out: Vec<Cow<'_, str>> = Vec::new();
+        for l in toml::lines(text) {
+            if let Some(c) = category(&l, "budget") {
+                out.push(apply_auto_mark(l.text, l.code, a.budget[c]));
+            } else if let Some(c) = category(&l, "retention") {
+                out.push(apply_auto_mark(l.text, l.code, a.retention[c]));
+            } else {
+                out.push(Cow::Borrowed(l.text));
+            }
+        }
+        return join_lines(&out, text.len() + 64, false);
     }
+    let mut ret_edit = SectionEdit::new("retention", &ret, auto.map(|a| a.retention));
+    let mut bud_edit = SectionEdit::new("budget", &bud, auto.map(|a| a.budget));
+    let mut out: Vec<Cow<'_, str>> = Vec::new();
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    for l in toml::lines(body).filter(|_| !text.is_empty()) {
+        if let toml::Kind::Header = l.kind {
+            ret_edit.on_header(l.section, out.len());
+            bud_edit.on_header(l.section, out.len());
+            out.push(Cow::Borrowed(l.text));
+        } else if l.section == "retention" {
+            ret_edit.on_line(&l, &mut out);
+        } else if l.section == "budget" {
+            bud_edit.on_line(&l, &mut out);
+        } else {
+            out.push(Cow::Borrowed(l.text));
+        }
+    }
+    ret_edit.insert_missing(&mut out, Some(&mut bud_edit.insert_at));
+    bud_edit.insert_missing(&mut out, None);
+    join_lines(&out, text.len() + 256, true)
 }
 
 /// Re-read only `[retention]` and `[budget]` from the config file at

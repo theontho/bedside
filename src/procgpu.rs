@@ -538,6 +538,12 @@ mod linux {
             self.pids.retain(|&pid, e| is_live(pid, e.start));
         }
 
+        /// True when `pid` (still at `start`) is already known to hold at least
+        /// one non-NVIDIA DRM descriptor from an earlier sample.
+        pub(crate) fn has_known_drm(&self, pid: i32, start: u64) -> bool {
+            self.pids.get(&pid).is_some_and(|e| e.start == start && !e.fds.is_empty())
+        }
+
         #[cfg(test)]
         pub fn is_empty(&self) -> bool {
             self.pids.is_empty()

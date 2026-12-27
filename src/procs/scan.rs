@@ -134,13 +134,23 @@ impl Scanner {
         s
     }
 
+    /// Disable caching `/proc/<pid>/{stat,io}` descriptors across scans
+    /// (for infrequent periodic scanners such as `[top_procs]`), closing any
+    /// descriptors already held.
+    pub fn disable_fd_cache(&mut self) {
+        self.fd_budget = 0;
+        self.release_fds();
+    }
+
     /// Close the fds the entries of `map` hold (the entries stay).
     pub(super) fn close_fds(map: &mut HashMap<i32, Prev, sys::FastBuildHasher>, open_fds: &mut usize) {
         #[cfg(unix)]
-        for v in map.values_mut() {
-            for fd in [&mut v.stat_fd, &mut v.io_fd] {
-                if fd.take().is_some() {
-                    *open_fds = open_fds.saturating_sub(1);
+        if *open_fds > 0 {
+            for v in map.values_mut() {
+                for fd in [&mut v.stat_fd, &mut v.io_fd] {
+                    if fd.take().is_some() {
+                        *open_fds = open_fds.saturating_sub(1);
+                    }
                 }
             }
         }

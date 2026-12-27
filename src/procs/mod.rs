@@ -1900,4 +1900,82 @@ mod tests {
         assert_eq!(total, 0);
         assert!(idx.is_empty());
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_top_scopes_drm_to_candidates_and_known_drm_pids() {
+        let td = crate::store::TmpDir::new("top-drm-scope");
+        let root = td.0.to_str().unwrap();
+        let mk_drm_pid = |pid: i32, busy_ns: u64, vram_kib: u64| {
+            std::fs::create_dir_all(format!("{root}/{pid}/fd")).unwrap();
+            std::fs::create_dir_all(format!("{root}/{pid}/fdinfo")).unwrap();
+            std::os::unix::fs::symlink("/dev/dri/renderD128", format!("{root}/{pid}/fd/3")).unwrap();
+            std::fs::write(
+                format!("{root}/{pid}/fdinfo/3"),
+                format!(
+                    "drm-driver:\tamdgpu\ndrm-pdev:\t0000:01:00.0\ndrm-client-id:\t{pid}\ndrm-engine-gfx:\t{busy_ns} ns\ndrm-resident-vram:\t{vram_kib} KiB\n"
+                ),
+            )
+            .unwrap();
+        };
+        mk_drm_pid(500, 1_000_000_000, 65_536);
+        mk_drm_pid(501, 1_000_000_000, 65_536);
+
+        let mut s = Scanner::new_at(root);
+        s.drm = Some(crate::procgpu::ProcDrmScan::new_at(root));
+        s.scan_gen = 1;
+        // Pre-discover pid 500 as a known DRM client on an earlier scan.
+        assert!(s.drm.as_mut().unwrap().sample_pid_once(500, 77, 1_000_000_000, 0).is_some());
+
+        // Populate DRM_CANDIDATES + 20 higher-ranked non-DRM processes so pids 500
+        // and 501 both rank well outside top CPU and top RSS.
+        let n_high = emit::DRM_CANDIDATES + 20;
+        for i in 1..=(n_high as i32) {
+            s.prev.insert(i, Prev { start: i as u64, ..Default::default() });
+            s.list.push(Proc { pid: i, name: format!("busy{i}"), cpu: Some(10.0 + i as f32), mem: Some((10 + i as u64) << 20), ..Default::default() });
+        }
+        s.prev.insert(500, Prev { start: 77, ..Default::default() });
+        s.list.push(Proc { pid: 500, name: "known_gpu".into(), cpu: Some(0.0), mem: Some(4096), ..Default::default() });
+        s.prev.insert(501, Prev { start: 88, ..Default::default() });
+        s.list.push(Proc { pid: 501, name: "tail_gpu".into(), cpu: Some(0.0), mem: Some(4096), ..Default::default() });
+
+        let snap = s.snapshot_top(8, 2_000_000_000);
+        // Known DRM pid 500 is still sampled despite tiny CPU & RSS, and included via GPU quota.
+        let p500 = snap.iter().find(|p| p.pid == 500).expect("known DRM pid must stay tracked");
+        assert_eq!(p500.gpu_mem, Some(65_536 << 10));
+        // Unrelated tail pid 501 outside top CPU & top RSS was skipped by candidate scoping.
+        assert!(!snap.iter().any(|p| p.pid == 501), "out-of-scope tail pid should be skipped");
+        assert!(!s.drm.as_ref().unwrap().has_known_drm(501, 88));
+
+        // When process count <= DRM_CANDIDATES, every process with mem > 0 is sampled.
+        s.list.retain(|p| p.pid == 500 || p.pid == 501);
+        s.scan_gen = 2;
+        let small = s.snapshot_top(8, 3_000_000_000);
+        assert!(small.iter().any(|p| p.pid == 501 && p.gpu_mem == Some(65_536 << 10)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disable_fd_cache_prevents_holding_proc_fds() {
+        let td = crate::store::TmpDir::new("top-nofd");
+        let root = td.0.to_str().unwrap();
+        std::fs::create_dir_all(format!("{root}/42")).unwrap();
+        std::fs::write(format!("{root}/42/stat"), "42 (worker) R 1 42 42 0 -1 0 0 0 0 0 100 0 0 0 20 0 1 0 500 0 1000").unwrap();
+        std::fs::write(format!("{root}/42/io"), "read_bytes: 1024\nwrite_bytes: 2048\n").unwrap();
+
+        let mut s = Scanner::new_at(root);
+        s.disable_fd_cache();
+        s.scan(1_000_000_000, None);
+        assert_eq!(s.open_fds, 0, "fd cache disabled must keep zero cached fds");
+        assert_eq!(s.list.len(), 1);
+        assert_eq!(s.list[0].pid, 42);
+
+        std::fs::write(format!("{root}/42/stat"), "42 (worker) R 1 42 42 0 -1 0 0 0 0 0 150 0 0 0 20 0 1 0 500 0 1000").unwrap();
+        std::fs::write(format!("{root}/42/io"), "read_bytes: 5120\nwrite_bytes: 6144\n").unwrap();
+        s.scan(2_000_000_000, None);
+        assert_eq!(s.open_fds, 0);
+        assert!(s.list[0].cpu.unwrap_or(0.0) > 0.0);
+        assert_eq!(s.list[0].rd, Some(4096.0));
+        assert_eq!(s.list[0].wr, Some(4096.0));
+    }
 }

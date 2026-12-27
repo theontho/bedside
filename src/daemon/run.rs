@@ -187,7 +187,6 @@ impl<'a> Daemon<'a> {
                 } else {
                     self.top_primed = true;
                 }
-                scanner.release_fds();
                 self.top_next_ns = now.saturating_add(u64::from(self.cfg.top_procs.every) * 1_000_000_000);
                 if t.saturating_sub(self.top_last_prune) >= 3600 {
                     store.prune(t);

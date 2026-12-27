@@ -88,9 +88,15 @@ pub struct Collector {
     unreadable: u32,
     #[cfg(target_os = "macos")]
     helper: crate::macos_helper::Client,
-    /// whole walks done (Linux; for tests)
+    /// walks done (Linux; for tests)
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub walks: u64,
+    /// `<pid>/fd` directories opened (Linux; for tests)
+    #[cfg(all(test, target_os = "linux"))]
+    fd_dirs_opened: u64,
+    /// Optional per-PID UID overrides for fake-`/proc` tests (Linux).
+    #[cfg(all(test, target_os = "linux"))]
+    test_pid_uids: FastMap<u32, u32>,
 }
 
 impl Default for Collector {
@@ -117,6 +123,10 @@ impl Collector {
             #[cfg(target_os = "macos")]
             helper: crate::macos_helper::Client::default_path(),
             walks: 0,
+            #[cfg(all(test, target_os = "linux"))]
+            fd_dirs_opened: 0,
+            #[cfg(all(test, target_os = "linux"))]
+            test_pid_uids: FastMap::default(),
         }
     }
 
@@ -163,6 +173,12 @@ impl Collector {
         if self.last.as_ref().is_some_and(|a| crate::sys::mono_ns().saturating_sub(a.at_ns) >= ANSWER_TTL_NS) {
             self.last = None;
         }
+    }
+
+    /// Drop any kept `T` answer so the next request sees a fresh snapshot
+    /// (called when the event stream reports a listener change).
+    pub fn invalidate(&mut self) {
+        self.last = None;
     }
 
     /// [`Collector::collect`], with the environment variables `env` of each
@@ -317,6 +333,68 @@ fn socket_inode(link: &[u8]) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
+enum UidFilter<'a> {
+    All,
+    Only(&'a FastSet<u32>),
+    Except(&'a FastSet<u32>),
+}
+
+#[cfg(target_os = "linux")]
+struct DirGuard(std::ptr::NonNull<libc::DIR>);
+
+#[cfg(target_os = "linux")]
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` came from opendir/fdopendir and is closed once here.
+        unsafe { libc::closedir(self.0.as_ptr()) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_u32_bytes(b: &[u8]) -> Option<u32> {
+    if b.is_empty() || b.len() > 10 || !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let v = b.iter().fold(0u64, |acc, &c| acc * 10 + u64::from(c - b'0'));
+    u32::try_from(v).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn fmt_u32_bytes(buf: &mut [u8; 10], mut v: u32) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    &buf[i..]
+}
+
+/// Read `<pid>/fd/<fd>` relative to an open `/proc` directory fd without
+/// heap allocations.
+#[cfg(target_os = "linux")]
+fn readlink_pid_fd(proc_dfd: libc::c_int, pid: u32, fd: u32, buf: &mut [u8]) -> Option<&[u8]> {
+    let mut pb = [0u8; 10];
+    let mut fb = [0u8; 10];
+    let p = fmt_u32_bytes(&mut pb, pid);
+    let f = fmt_u32_bytes(&mut fb, fd);
+    let mut rel = [0u8; 32];
+    let mut pos = 0;
+    rel[..p.len()].copy_from_slice(p);
+    pos += p.len();
+    rel[pos..pos + 4].copy_from_slice(b"/fd/");
+    pos += 4;
+    rel[pos..pos + f.len()].copy_from_slice(f);
+    // rel[pos + f.len()] is already 0 (NUL terminator)
+    // SAFETY: `proc_dfd` is an open directory fd, `rel` is NUL-terminated, `buf` holds `buf.len()` bytes.
+    let n = unsafe { libc::readlinkat(proc_dfd, rel.as_ptr().cast(), buf.as_mut_ptr().cast(), buf.len()) };
+    (n > 0).then(|| &buf[..n as usize])
+}
+
+#[cfg(target_os = "linux")]
 impl Collector {
     /// A collector reading `root` instead of `/proc` (tests).
     #[cfg(test)]
@@ -337,12 +415,18 @@ impl Collector {
             return Err(format!("cannot read {}/net/tcp", self.proc_root));
         }
         let now = crate::sys::mono_ns();
+        let want: FastSet<u64> = socks.iter().map(|s| s.inode).filter(|&i| i != 0).collect();
         let stale = self.walked_ns == 0 || now.saturating_sub(self.walked_ns) >= WALK_TTL_NS;
-        let unknown = socks.iter().any(|s| s.inode != 0 && !self.owners.contains_key(&s.inode) && !self.orphans.contains(&s.inode));
-        if stale || unknown || !self.owners_still_hold(&socks) {
-            let want: FastSet<u64> = socks.iter().map(|s| s.inode).filter(|&i| i != 0).collect();
-            self.walk(&want);
+        if stale {
+            self.walk_full(&want);
             self.walked_ns = now;
+        } else {
+            self.prune_owners(&want);
+            let missing: FastSet<u64> =
+                socks.iter().map(|s| s.inode).filter(|&i| i != 0 && !self.owners.contains_key(&i) && !self.orphans.contains(&i)).collect();
+            if !missing.is_empty() {
+                self.walk_incremental(&socks, &missing);
+            }
         }
         let mut l = listing(self.unreadable, "procfs");
         let mut meta: FastMap<u32, Meta> = FastMap::default();
@@ -376,55 +460,173 @@ impl Collector {
         Ok(l)
     }
 
-    /// Whether every kept (pid, fd) of the sockets still links to its inode.
-    fn owners_still_hold(&self, socks: &[Sock]) -> bool {
-        let mut buf = [0u8; 64];
-        socks.iter().all(|s| {
-            self.owners.get(&s.inode).is_none_or(|v| {
-                v.iter().all(|&(pid, fd)| {
-                    let p = format!("{}/{pid}/fd/{fd}", self.proc_root);
-                    readlink(&p, &mut buf).and_then(socket_inode) == Some(s.inode)
-                })
-            })
-        })
+    fn open_proc_dir(&self) -> Option<DirGuard> {
+        let c = std::ffi::CString::new(self.proc_root.as_str()).ok()?;
+        // SAFETY: `c` is NUL-terminated.
+        std::ptr::NonNull::new(unsafe { libc::opendir(c.as_ptr()) }).map(DirGuard)
     }
 
-    /// Walk every process's descriptors for the inodes in `want`.
-    fn walk(&mut self, want: &FastSet<u64>) {
+    /// Drop closed sockets and verify kept `(pid, fd)` links in place instead
+    /// of wiping the entire table on a single closed or replaced descriptor.
+    fn prune_owners(&mut self, want: &FastSet<u64>) {
+        self.owners.retain(|ino, _| want.contains(ino));
+        self.orphans.retain(|ino| want.contains(ino));
+        if self.owners.is_empty() {
+            return;
+        }
+        let Some(dir) = self.open_proc_dir() else {
+            self.owners.clear();
+            return;
+        };
+        // SAFETY: `dir.0` is a live DIR*.
+        let proc_dfd = unsafe { libc::dirfd(dir.0.as_ptr()) };
+        if proc_dfd < 0 {
+            self.owners.clear();
+            return;
+        }
+        let mut buf = [0u8; 64];
+        for (&ino, holders) in &mut self.owners {
+            holders.retain(|&(pid, fd)| readlink_pid_fd(proc_dfd, pid, fd, &mut buf).and_then(socket_inode) == Some(ino));
+        }
+        self.owners.retain(|_, holders| !holders.is_empty());
+    }
+
+    /// Full walk of every process's descriptors for the inodes in `want`.
+    fn walk_full(&mut self, want: &FastSet<u64>) {
         self.walks += 1;
         self.owners.clear();
         self.orphans.clear();
         self.unreadable = 0;
-        let Ok(dir) = std::fs::read_dir(&self.proc_root) else { return };
-        let mut buf = [0u8; 64];
-        for e in dir.flatten() {
-            let name = e.file_name();
-            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-            let fd_dir = format!("{}/{pid}/fd", self.proc_root);
-            let fds = match std::fs::read_dir(&fd_dir) {
-                Ok(d) => d,
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    self.unreadable += 1;
-                    continue;
-                }
-                // gone meanwhile
-                Err(_) => continue,
-            };
-            if want.is_empty() {
-                continue;
-            }
-            for f in fds.flatten() {
-                let fname = f.file_name();
-                let Some(fd) = fname.to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-                let p = format!("{fd_dir}/{fd}");
-                if let Some(ino) = readlink(&p, &mut buf).and_then(socket_inode)
-                    && want.contains(&ino)
-                {
-                    self.owners.entry(ino).or_default().push((pid, fd));
+        self.scan_proc(want, UidFilter::All, true);
+        self.orphans = want.iter().copied().filter(|i| !self.owners.contains_key(i)).collect();
+    }
+
+    /// Incremental walk for unresolved inodes: first scan only PIDs whose
+    /// owner UID matches a missing socket's UID, then fall back to remaining
+    /// PIDs if any inode is still unresolved (e.g. `setuid`-inherited FDs).
+    fn walk_incremental(&mut self, socks: &[Sock], missing: &FastSet<u64>) {
+        self.walks += 1;
+        let mut missing_uids = FastSet::default();
+        let mut all_have_uid = true;
+        for s in socks {
+            if missing.contains(&s.inode) {
+                match s.uid {
+                    Some(uid) => {
+                        missing_uids.insert(uid);
+                    }
+                    None => {
+                        all_have_uid = false;
+                        break;
+                    }
                 }
             }
         }
-        self.orphans = want.iter().copied().filter(|i| !self.owners.contains_key(i)).collect();
+        if all_have_uid && !missing_uids.is_empty() {
+            self.scan_proc(missing, UidFilter::Only(&missing_uids), false);
+            let still_missing: FastSet<u64> = missing.iter().copied().filter(|i| !self.owners.contains_key(i)).collect();
+            if !still_missing.is_empty() {
+                self.scan_proc(&still_missing, UidFilter::Except(&missing_uids), false);
+            }
+        } else {
+            self.scan_proc(missing, UidFilter::All, false);
+        }
+        for &ino in missing {
+            if !self.owners.contains_key(&ino) {
+                self.orphans.insert(ino);
+            }
+        }
+    }
+
+    fn pid_uid(&self, proc_dfd: libc::c_int, pid: u32, dname: &std::ffi::CStr) -> Option<u32> {
+        #[cfg(test)]
+        if let Some(&uid) = self.test_pid_uids.get(&pid) {
+            return Some(uid);
+        }
+        #[cfg(not(test))]
+        let _ = pid;
+        // SAFETY: `proc_dfd` is an open directory fd, `dname` is NUL-terminated, `st` is a valid out-pointer.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        (unsafe { libc::fstatat(proc_dfd, dname.as_ptr(), &mut st, 0) } == 0).then_some(st.st_uid)
+    }
+
+    /// Scan `/proc/<pid>/fd` using `openat` + `fdopendir` + `readlinkat`
+    /// without per-PID or per-FD heap allocations.
+    fn scan_proc(&mut self, want: &FastSet<u64>, uid_filter: UidFilter<'_>, count_unreadable: bool) {
+        let Some(proc_dir) = self.open_proc_dir() else { return };
+        // SAFETY: `proc_dir.0` is a live DIR*.
+        let proc_dfd = unsafe { libc::dirfd(proc_dir.0.as_ptr()) };
+        if proc_dfd < 0 {
+            return;
+        }
+        let mut link_buf = [0u8; 64];
+        let mut fd_path = [0u8; 16];
+        loop {
+            // SAFETY: `proc_dir.0` is a live DIR*; entry valid until next readdir/closedir.
+            let ent = unsafe { libc::readdir(proc_dir.0.as_ptr()) };
+            if ent.is_null() {
+                break;
+            }
+            // SAFETY: `d_name` is NUL-terminated inside dirent.
+            let dname = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+            let name_bytes = dname.to_bytes();
+            let Some(pid) = parse_u32_bytes(name_bytes) else { continue };
+            match uid_filter {
+                UidFilter::All => {}
+                UidFilter::Only(uids) => {
+                    if !self.pid_uid(proc_dfd, pid, dname).is_some_and(|u| uids.contains(&u)) {
+                        continue;
+                    }
+                }
+                UidFilter::Except(uids) => {
+                    if self.pid_uid(proc_dfd, pid, dname).is_none_or(|u| uids.contains(&u)) {
+                        continue;
+                    }
+                }
+            }
+            fd_path[..name_bytes.len()].copy_from_slice(name_bytes);
+            fd_path[name_bytes.len()..name_bytes.len() + 4].copy_from_slice(b"/fd\0");
+            // SAFETY: `proc_dfd` is an open directory fd; `fd_path` is NUL-terminated.
+            let dfd = unsafe { libc::openat(proc_dfd, fd_path.as_ptr().cast(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+            if dfd < 0 {
+                if count_unreadable && matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EACCES | libc::EPERM)) {
+                    self.unreadable += 1;
+                }
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.fd_dirs_opened += 1;
+            }
+            if want.is_empty() {
+                // SAFETY: `dfd` is a fresh open fd not yet owned by a DIR*.
+                unsafe { libc::close(dfd) };
+                continue;
+            }
+            // SAFETY: `dfd` is a valid open directory fd; ownership transfers to DIR* on non-null return.
+            let Some(fdd) = std::ptr::NonNull::new(unsafe { libc::fdopendir(dfd) }).map(DirGuard) else {
+                // SAFETY: `fdopendir` failed, so we still own `dfd`.
+                unsafe { libc::close(dfd) };
+                continue;
+            };
+            loop {
+                // SAFETY: `fdd.0` is a live DIR*; entry valid until next readdir/closedir.
+                let fent = unsafe { libc::readdir(fdd.0.as_ptr()) };
+                if fent.is_null() {
+                    break;
+                }
+                // SAFETY: `d_name` is NUL-terminated inside dirent.
+                let fname = unsafe { std::ffi::CStr::from_ptr((*fent).d_name.as_ptr()) };
+                let Some(fd_num) = parse_u32_bytes(fname.to_bytes()) else { continue };
+                // SAFETY: `dfd` stays open for the lifetime of `fdd`; `fname` is NUL-terminated.
+                let n = unsafe { libc::readlinkat(dfd, fname.as_ptr(), link_buf.as_mut_ptr().cast(), link_buf.len()) };
+                if n > 0
+                    && let Some(ino) = socket_inode(&link_buf[..n as usize])
+                    && want.contains(&ino)
+                {
+                    self.owners.entry(ino).or_default().push((pid, fd_num));
+                }
+            }
+        }
     }
 
     /// A process's parent, name, (when `args`) command line and (when
@@ -464,15 +666,6 @@ fn read_environ(path: &str) -> Option<Vec<u8>> {
     let mut b = Vec::new();
     std::fs::File::open(path).ok()?.take(1 << 20).read_to_end(&mut b).ok()?;
     Some(b)
-}
-
-/// The target of the link at `path` into `buf`.
-#[cfg(target_os = "linux")]
-fn readlink<'a>(path: &str, buf: &'a mut [u8]) -> Option<&'a [u8]> {
-    let c = std::ffi::CString::new(path).ok()?;
-    // SAFETY: c is NUL-terminated; buf holds buf.len() bytes.
-    let n = unsafe { libc::readlink(c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-    (n > 0).then(|| &buf[..n as usize])
 }
 
 // ---------------------------------------------------------------- macOS
@@ -963,5 +1156,80 @@ mod tests {
         assert!(l.listeners.iter().all(|r| r.pid.is_none()));
         // a missing /proc/net is an error
         assert!(Collector::new_at(&format!("{root}/nope")).collect(false).is_err());
+    }
+
+    /// Incremental walks filter by socket UID, fall back for cross-UID
+    /// inherited descriptors, and prune individual dead `(pid, fd)` pairs
+    /// without wiping healthy entries.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_incremental_walk_filters_by_uid_and_falls_back_for_cross_uid() {
+        let dir = crate::store::TmpDir::new("lsn-uid");
+        let root = dir.0.to_str().unwrap().to_string();
+        std::fs::create_dir_all(format!("{root}/net")).unwrap();
+        let write_tcp = |rows: &[(&str, u32, u64)]| {
+            let mut s = String::from("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+            for (i, &(port_hex, uid, ino)) in rows.iter().enumerate() {
+                s.push_str(&format!("   {i}: 00000000:{port_hex} 00000000:0000 0A 00000000:00000000 00:00000000 00000000 {uid:5} 0 {ino} 1 0\n"));
+            }
+            std::fs::write(format!("{root}/net/tcp"), s).unwrap();
+        };
+        let mk_proc = |pid: u32, name: &str| {
+            std::fs::create_dir_all(format!("{root}/{pid}/fd")).unwrap();
+            std::fs::write(format!("{root}/{pid}/stat"), format!("{pid} ({name}) S 1 {pid} {pid} 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 100 0 0")).unwrap();
+        };
+        mk_proc(10, "app1");
+        mk_proc(20, "other_user");
+        mk_proc(30, "app2");
+        std::os::unix::fs::symlink("socket:[100]", format!("{root}/10/fd/3")).unwrap();
+        for fd in 0..32 {
+            std::os::unix::fs::symlink("/dev/null", format!("{root}/20/fd/{fd}")).unwrap();
+        }
+        write_tcp(&[("0050", 1000, 100)]);
+
+        let mut c = Collector::new_at(&root);
+        c.test_pid_uids.insert(10, 1000);
+        c.test_pid_uids.insert(20, 2000);
+        c.test_pid_uids.insert(30, 1000);
+
+        // 1. Cold full walk inspects all 3 processes.
+        let l = c.collect(false).unwrap();
+        assert_eq!((c.walks, c.fd_dirs_opened), (1, 3));
+        assert_eq!(l.listeners.len(), 1);
+        assert_eq!(l.listeners[0].pid, Some(10));
+
+        // 2. New socket owned by uid 1000: incremental walk scans ONLY uid 1000
+        //    processes (pids 10 & 30) and skips pid 20 (uid 2000).
+        std::os::unix::fs::symlink("socket:[200]", format!("{root}/30/fd/4")).unwrap();
+        write_tcp(&[("0050", 1000, 100), ("0051", 1000, 200)]);
+        c.fd_dirs_opened = 0;
+        let l = c.collect(false).unwrap();
+        assert_eq!(c.walks, 2);
+        assert_eq!(c.fd_dirs_opened, 2, "uid 2000 process must be skipped");
+        assert_eq!(l.listeners.iter().find(|r| r.port == 80).unwrap().pid, Some(10));
+        assert_eq!(l.listeners.iter().find(|r| r.port == 81).unwrap().pid, Some(30));
+
+        // 3. Cross-UID socket (uid 0 in /proc/net/tcp, held by pid 20 of uid 2000):
+        //    UID-filtered pass misses it and fallback pass finds it on pid 20.
+        std::os::unix::fs::symlink("socket:[300]", format!("{root}/20/fd/99")).unwrap();
+        write_tcp(&[("0050", 1000, 100), ("0051", 1000, 200), ("0052", 0, 300)]);
+        c.fd_dirs_opened = 0;
+        let l = c.collect(false).unwrap();
+        assert_eq!(c.walks, 3);
+        assert_eq!(l.listeners.iter().find(|r| r.port == 82).unwrap().pid, Some(20));
+
+        // 4. Shared socket where one holder closes its fd: dead (pid, fd) is
+        //    pruned in place without triggering a walk.
+        std::os::unix::fs::symlink("socket:[400]", format!("{root}/10/fd/5")).unwrap();
+        std::os::unix::fs::symlink("socket:[400]", format!("{root}/30/fd/5")).unwrap();
+        write_tcp(&[("0053", 1000, 400)]);
+        let l = c.collect(false).unwrap();
+        assert_eq!(l.listeners.len(), 2);
+        std::fs::remove_file(format!("{root}/30/fd/5")).unwrap();
+        let walks_before = c.walks;
+        let l = c.collect(false).unwrap();
+        assert_eq!(c.walks, walks_before, "pruning one dead holder must not trigger a walk");
+        assert_eq!(l.listeners.len(), 1);
+        assert_eq!(l.listeners[0].pid, Some(10));
     }
 }

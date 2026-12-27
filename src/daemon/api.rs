@@ -2071,6 +2071,10 @@ mod tests {
         with.write_all(&subscribe_bytes(proto::SUBSCRIBE_EVENTS)).unwrap();
         d.read_client(0);
         d.read_client(1);
+        // Wait for the background poller's baseline snapshot before opening the
+        // test socket, and apply it so the baseline emits no events.
+        d.feed.as_ref().unwrap().wait_listening_baseline();
+        d.event_pass();
         let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = sock.local_addr().unwrap().port();
         let mut sock = Some(sock);
@@ -2093,7 +2097,7 @@ mod tests {
                 sock = None;
             }
             // the sockets are read again at this tick
-            d.feed.as_mut().unwrap().listening_ns = 0;
+            d.feed.as_mut().unwrap().refresh_listening_now();
             d.tick(t + k).unwrap();
             if k == 2 {
                 d.deliver(&every_kind());

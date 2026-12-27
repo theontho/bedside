@@ -1,5 +1,11 @@
 use super::*;
 
+/// Maximum top CPU and top RSS candidates inspected for Linux DRM `fdinfo`
+/// during a periodic `snapshot_top` pass (in addition to every PID already
+/// known to hold DRM FDs or already reporting GPU usage).
+#[cfg(target_os = "linux")]
+pub(super) const DRM_CANDIDATES: usize = 48;
+
 impl Scanner {
     /// The start time of `list[i]`'s process (0: unknown), and whether its
     /// cached name, user and arguments can be used: same process, younger
@@ -24,10 +30,32 @@ impl Scanner {
     pub fn snapshot_top(&mut self, max_rows: usize, now_ns: u64) -> Vec<crate::proto::top_procs::TopProc> {
         #[cfg(target_os = "linux")]
         if let Some(drm) = &mut self.drm {
-            for p in &mut self.list {
-                if p.mem.is_none_or(|m| m == 0) {
-                    continue;
+            let candidates: Vec<usize> = if self.list.len() <= DRM_CANDIDATES {
+                (0..self.list.len()).filter(|&i| self.list[i].mem.is_some_and(|m| m > 0)).collect()
+            } else {
+                let mut c = Vec::with_capacity(DRM_CANDIDATES * 2 + 16);
+                for (i, p) in self.list.iter().enumerate() {
+                    if p.mem.is_none_or(|m| m == 0) {
+                        continue;
+                    }
+                    let start = self.prev.get(&p.pid).map_or(0, |v| v.start);
+                    if drm.has_known_drm(p.pid, start) || p.gpu.is_some() || p.gpu_mem.is_some() {
+                        c.push(i);
+                    }
                 }
+                for key in [Key::Cpu, Key::Mem] {
+                    for i in top_n(&self.list, key, DRM_CANDIDATES) {
+                        if self.list[i].mem.is_some_and(|m| m > 0) {
+                            c.push(i);
+                        }
+                    }
+                }
+                c.sort_unstable();
+                c.dedup();
+                c
+            };
+            for i in candidates {
+                let p = &mut self.list[i];
                 let start = self.prev.get(&p.pid).map_or(0, |v| v.start);
                 if let Some(g) = drm.sample_pid_once(p.pid, start, now_ns, self.scan_gen) {
                     let mut merged = crate::procgpu::PidGpu { gpu: p.gpu, vram: p.gpu_mem };

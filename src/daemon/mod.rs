@@ -294,7 +294,11 @@ impl<'a> Daemon<'a> {
             let dir = (cfg!(feature = "storage") && !cfg.data_dir.as_os_str().is_empty()).then(|| cfg.data_dir.join(crate::top_procs::DIR));
             crate::top_procs::Store::open(dir, cfg.top_procs.retention, cfg.top_procs.budget)
         });
-        let top_scanner = top_active.then(procs::Scanner::new);
+        let top_scanner = top_active.then(|| {
+            let mut s = procs::Scanner::new();
+            s.disable_fd_cache();
+            s
+        });
         #[cfg_attr(not(feature = "storage"), allow(unused_mut))]
         let mut d = Daemon {
             cfg,
