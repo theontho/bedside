@@ -352,16 +352,53 @@ pub struct DrmPrev {
     pub t_ns: u64,
 }
 
-/// Rescan an fd table at least this often (catches fd replacement at an
-/// unchanged count and kernels where `st_size` of `/proc/<pid>/fd` is 0).
-pub const RELIST_S: u64 = 60;
+/// Rescan an fd table at least this often for nonzero `st_size` (catches fd
+/// replacement at an unchanged count without multi-minute blind windows).
+pub const RELIST_S: u64 = 30;
+
+/// Rescan interval on Linux < 6.2 where `/proc/<pid>/fd` reports `st_size == 0`
+/// (do not treat `0` as an unchanged descriptor count).
+pub const ZERO_SIZE_RELIST_S: u64 = 15;
+
+/// FD-count thresholds and bounded cooldowns for `st_size`-triggered relists on
+/// already-cached processes, preventing ±1 FD churn in high-FD servers and
+/// browsers from re-walking tens of thousands of descriptors on every 2 s
+/// `PROCS` scan while keeping discovery latency strictly <= 30 s.
+pub const HIGH_FD_THRESHOLD: i64 = 256;
+pub const HIGH_FD_COOLDOWN_S: u64 = 15;
+pub const VERY_HIGH_FD_THRESHOLD: i64 = 2048;
+pub const VERY_HIGH_FD_COOLDOWN_S: u64 = 30;
 
 /// True when a process's `/proc/<pid>/fd` directory should be re-listed:
-/// either its `st_size` changed (or was invalidated) or `RELIST_S` has elapsed
-/// since the last listing (including when `n > 0`, since an unchanged
-/// descriptor count can still hide a replaced fd).
+/// - Always when uncached or invalidated (`cached` is `None`),
+/// - On Linux < 6.2 (`n == 0` or `prev == 0`), every `ZERO_SIZE_RELIST_S`,
+/// - When `RELIST_S` has elapsed since the last listing,
+/// - When `st_size` changed: immediately for `<= HIGH_FD_THRESHOLD` FDs, or
+///   after a bounded cooldown (`HIGH_FD_COOLDOWN_S` / `VERY_HIGH_FD_COOLDOWN_S`)
+///   for high-FD processes.
 pub fn should_relist(n: i64, cached: Option<i64>, listed_ns: u64, now_ns: u64) -> bool {
-    Some(n) != cached || now_ns.saturating_sub(listed_ns) >= RELIST_S * 1_000_000_000
+    let Some(prev) = cached else {
+        return true;
+    };
+    let age_ns = now_ns.saturating_sub(listed_ns);
+    if n == 0 || prev == 0 {
+        return age_ns >= ZERO_SIZE_RELIST_S * 1_000_000_000;
+    }
+    if age_ns >= RELIST_S * 1_000_000_000 {
+        return true;
+    }
+    if n == prev {
+        return false;
+    }
+    let max_n = n.max(prev);
+    let cooldown_s = if max_n > VERY_HIGH_FD_THRESHOLD {
+        VERY_HIGH_FD_COOLDOWN_S
+    } else if max_n > HIGH_FD_THRESHOLD {
+        HIGH_FD_COOLDOWN_S
+    } else {
+        0
+    };
+    age_ns >= cooldown_s * 1_000_000_000
 }
 
 /// Busy fraction delta between two DRM readings of the same client, or `None`
@@ -392,7 +429,7 @@ mod linux {
     use super::{DrmPrev, PidGpu, drm_busy_delta, parse_fdinfo, should_relist};
     use crate::procs::{proc_path, read_proc};
     use crate::sys;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::{CStr, CString};
     use std::ptr::NonNull;
 
@@ -415,14 +452,6 @@ mod linux {
         })
     }
 
-    pub fn fd_count(pid: i32) -> Option<i64> {
-        let mut path = [0u8; 48];
-        let p = proc_path(&mut path, pid, b"/fd");
-        // SAFETY: p is NUL-terminated; st is a valid out-pointer.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        (unsafe { libc::stat(p, &mut st) } == 0).then_some(st.st_size)
-    }
-
     fn fd_stat_proc(pid: i32) -> Option<(i64, u32)> {
         let mut path = [0u8; 48];
         let p = proc_path(&mut path, pid, b"/fd");
@@ -431,14 +460,19 @@ mod linux {
         (unsafe { libc::stat(p, &mut st) } == 0).then_some((st.st_size, st.st_uid))
     }
 
-    pub(super) fn fd_count_at(root: &str, pid: i32) -> Option<i64> {
+    pub(super) fn fd_stat_at(root: &str, pid: i32) -> Option<(i64, u32)> {
         if root == "/proc" {
-            return fd_count(pid);
+            return fd_stat_proc(pid);
         }
         let path = CString::new(format!("{root}/{pid}/fd")).ok()?;
         // SAFETY: path is NUL-terminated; st is a valid out-pointer.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        (unsafe { libc::stat(path.as_ptr(), &mut st) } == 0).then_some(st.st_size)
+        (unsafe { libc::stat(path.as_ptr(), &mut st) } == 0).then_some((st.st_size, st.st_uid))
+    }
+
+    #[cfg(test)]
+    pub(super) fn fd_count_at(root: &str, pid: i32) -> Option<i64> {
+        fd_stat_at(root, pid).map(|(n, _)| n)
     }
 
     pub fn list_drm_fds_at(root: &str, pid: i32, out: &mut Vec<i32>) {
@@ -513,11 +547,14 @@ mod linux {
     /// repeated `write_pids` calls on the same scan incur zero extra syscalls.
     pub struct ProcDrmScan {
         root: String,
+        euid: Option<u32>,
         pids: HashMap<i32, PidDrm, sys::FastBuildHasher>,
         buf: Vec<u8>,
         seen_keys: Vec<u64>,
         dev_busy: Vec<(u64, f64)>,
         next_prev: Vec<DrmPrev>,
+        #[cfg(test)]
+        pub(super) relist_calls: u64,
     }
 
     impl ProcDrmScan {
@@ -526,7 +563,18 @@ mod linux {
         }
 
         pub fn new_at(root: &str) -> Self {
-            Self { root: root.to_string(), pids: HashMap::default(), buf: vec![0; 8192], seen_keys: Vec::new(), dev_busy: Vec::new(), next_prev: Vec::new() }
+            let euid = (root == "/proc").then(crate::listening::proc_fd_uid_filter).flatten();
+            Self {
+                root: root.to_string(),
+                euid,
+                pids: HashMap::default(),
+                buf: vec![0; 8192],
+                seen_keys: Vec::new(),
+                dev_busy: Vec::new(),
+                next_prev: Vec::new(),
+                #[cfg(test)]
+                relist_calls: 0,
+            }
         }
 
         pub fn reset(&mut self) {
@@ -539,8 +587,13 @@ mod linux {
         }
 
         #[cfg(test)]
-        pub fn is_empty(&self) -> bool {
+        pub(super) fn is_empty(&self) -> bool {
             self.pids.is_empty()
+        }
+
+        #[cfg(test)]
+        pub(super) fn set_euid_for_test(&mut self, euid: Option<u32>) {
+            self.euid = euid;
         }
 
         /// Sample one PID at most once per `scan_gen`.
@@ -563,12 +616,23 @@ mod linux {
                 return None;
             }
             entry.last_gen = Some(scan_gen);
-            let Some(n) = fd_count_at(&self.root, pid) else {
+            let Some((n, uid)) = fd_stat_at(&self.root, pid) else {
                 entry.fds.clear();
                 entry.prev.clear();
                 return None;
             };
+            if let Some(me) = self.euid
+                && uid != me
+            {
+                entry.fds.clear();
+                entry.prev.clear();
+                return None;
+            }
             if should_relist(n, entry.nfds, entry.listed_ns, now_ns) {
+                #[cfg(test)]
+                {
+                    self.relist_calls += 1;
+                }
                 list_drm_fds_at(&self.root, pid, &mut entry.fds);
                 entry.nfds = Some(n);
                 entry.listed_ns = now_ns;
@@ -692,11 +756,13 @@ mod linux {
         fds_scratch: Vec<i32>,
         buf: Vec<u8>,
         last_discover_ns: u64,
-        dirty: bool,
+        dirty_pids: HashSet<i32, sys::FastBuildHasher>,
         #[cfg(test)]
-        fdinfo_reads: u64,
+        pub(super) fdinfo_reads: u64,
         #[cfg(test)]
-        discover_calls: u64,
+        pub(super) discover_calls: u64,
+        #[cfg(test)]
+        pub(super) relist_calls: u64,
     }
 
     const MSM_DISCOVER_NS: u64 = 30_000_000_000;
@@ -719,22 +785,14 @@ mod linux {
                 fds_scratch: Vec::new(),
                 buf: vec![0; 8192],
                 last_discover_ns: 0,
-                dirty: true,
+                dirty_pids: HashSet::default(),
                 #[cfg(test)]
                 fdinfo_reads: 0,
                 #[cfg(test)]
                 discover_calls: 0,
+                #[cfg(test)]
+                relist_calls: 0,
             }
-        }
-
-        #[cfg(test)]
-        pub fn fdinfo_reads(&self) -> u64 {
-            self.fdinfo_reads
-        }
-
-        #[cfg(test)]
-        pub fn discover_calls(&self) -> u64 {
-            self.discover_calls
         }
 
         /// Advance stored client timestamps without reading `/proc` when the
@@ -750,20 +808,15 @@ mod linux {
         }
 
         fn inspect_pid(&mut self, pid: i32, now_ns: u64, epoch: u32, force_relist: bool, euid: Option<u32>) {
-            let nfds = if self.root == "/proc" {
-                let Some((n, uid)) = fd_stat_proc(pid) else { return };
-                if let Some(me) = euid
-                    && uid != me
-                {
-                    return;
-                }
-                n
-            } else {
-                let Some(n) = fd_count_at(&self.root, pid) else { return };
-                n
-            };
+            let Some((nfds, uid)) = fd_stat_at(&self.root, pid) else { return };
+            if let Some(me) = euid
+                && uid != me
+            {
+                return;
+            }
+            let pid_dirty = force_relist || self.dirty_pids.contains(&pid);
             if let Some(e) = self.pid_cache.get_mut(&pid)
-                && !force_relist
+                && !pid_dirty
                 && !should_relist(nfds, Some(e.nfds), e.listed_ns, now_ns)
             {
                 e.seen_gen = epoch;
@@ -771,6 +824,10 @@ mod linux {
                     self.targets.push(MsmTarget::new(pid, fd));
                 }
                 return;
+            }
+            #[cfg(test)]
+            {
+                self.relist_calls += 1;
             }
             list_drm_fds_at(&self.root, pid, &mut self.fds_scratch);
             let mut msm_fds = self.pid_cache.remove(&pid).map_or_else(Vec::new, |mut e| {
@@ -798,7 +855,7 @@ mod linux {
         }
 
         /// Rediscover `(pid, fd)` pairs pointing to `msm` DRM clients.
-        fn discover(&mut self, now_ns: u64) {
+        fn discover(&mut self, now_ns: u64, force_relist: bool) {
             #[cfg(test)]
             {
                 self.discover_calls += 1;
@@ -808,11 +865,8 @@ mod linux {
             self.last_discover_ns = now_ns;
             self.discover_gen = self.discover_gen.wrapping_add(1);
             let epoch = self.discover_gen;
-            let force_relist = self.dirty || self.root != "/proc";
             if self.root == "/proc" {
-                // SAFETY: geteuid has no preconditions.
-                let uid = unsafe { libc::geteuid() };
-                let euid = (uid != 0).then_some(uid);
+                let euid = crate::listening::proc_fd_uid_filter();
                 if let Some(dir) = sys::ProcDir::open(c"/proc") {
                     for ent in dir {
                         if ent.pid > 0 {
@@ -830,7 +884,7 @@ mod linux {
                 }
             }
             self.pid_cache.retain(|_, e| e.seen_gen == epoch);
-            self.dirty = false;
+            self.dirty_pids.clear();
         }
 
         /// Sample cached `msm` clients with full refresh and rediscovery allowed.
@@ -853,9 +907,9 @@ mod linux {
         pub fn sample_paced(&mut self, now_ns: u64, refresh_idle: bool, allow_discover: bool, force_rescan: bool) -> MsmGpuSample {
             let need_initial = self.last_discover_ns == 0;
             let periodic_due = now_ns.saturating_sub(self.last_discover_ns) >= MSM_DISCOVER_NS;
-            let dirty_due = self.dirty && now_ns.saturating_sub(self.last_discover_ns) >= MSM_DIRTY_MIN_NS;
+            let dirty_due = !self.dirty_pids.is_empty() && now_ns.saturating_sub(self.last_discover_ns) >= MSM_DIRTY_MIN_NS;
             if (need_initial || force_rescan || periodic_due || dirty_due) && (allow_discover || self.targets.is_empty()) {
-                self.discover(now_ns);
+                self.discover(now_ns, force_rescan);
             }
             self.seen_keys.clear();
             self.next_prev.clear();
@@ -888,15 +942,15 @@ mod linux {
                     self.fdinfo_reads += 1;
                 }
                 let Some(len) = read_fdinfo_at(&self.root, t.pid, t.fd, &mut self.buf) else {
-                    self.dirty = true;
+                    self.dirty_pids.insert(t.pid);
                     continue;
                 };
                 let Some(c) = std::str::from_utf8(&self.buf[..len]).ok().and_then(parse_fdinfo) else {
-                    self.dirty = true;
+                    self.dirty_pids.insert(t.pid);
                     continue;
                 };
                 if !c.is_msm {
-                    self.dirty = true;
+                    self.dirty_pids.insert(t.pid);
                     continue;
                 }
                 if c.key != 0 {
@@ -940,6 +994,16 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    impl linux::MsmGpuScan {
+        pub fn fdinfo_reads(&self) -> u64 {
+            self.fdinfo_reads
+        }
+        pub fn discover_calls(&self) -> u64 {
+            self.discover_calls
+        }
+    }
 
     const AMDGPU: &str = "pos:\t0\nflags:\t02100002\nmnt_id:\t39\nino:\t556\ndrm-driver:\tamdgpu\ndrm-client-id:\t37\ndrm-pdev:\t0000:03:00.0\npasid:\t37\n\
 drm-total-cpu:\t0\ndrm-resident-cpu:\t0\ndrm-total-gtt:\t21332 KiB\ndrm-resident-gtt:\t21332 KiB\ndrm-total-vram:\t209236 KiB\ndrm-shared-vram:\t0\n\
@@ -1021,6 +1085,7 @@ drm-cycles-vcs:\t100\ndrm-total-cycles-vcs:\t7655183225\ndrm-engine-capacity-vcs
     fn should_relist_applies_periodic_timeout_to_nonzero_fd_counts() {
         let t0 = 10_000_000_000u64;
         let timeout_ns = RELIST_S * 1_000_000_000;
+        let zero_timeout_ns = ZERO_SIZE_RELIST_S * 1_000_000_000;
         // Uncached / invalidated always relists.
         assert!(should_relist(12, None, t0, t0));
         // Changed count relists immediately.
@@ -1028,9 +1093,37 @@ drm-cycles-vcs:\t100\ndrm-total-cycles-vcs:\t7655183225\ndrm-engine-capacity-vcs
         // Unchanged nonzero count stays cached before RELIST_S, then relists at RELIST_S.
         assert!(!should_relist(12, Some(12), t0, t0 + timeout_ns - 1));
         assert!(should_relist(12, Some(12), t0, t0 + timeout_ns));
-        // Unchanged zero count also follows RELIST_S.
-        assert!(!should_relist(0, Some(0), t0, t0 + timeout_ns - 1));
-        assert!(should_relist(0, Some(0), t0, t0 + timeout_ns));
+        // Linux < 6.2 st_size == 0 uses shorter ZERO_SIZE_RELIST_S interval.
+        assert!(!should_relist(0, Some(0), t0, t0 + zero_timeout_ns - 1));
+        assert!(should_relist(0, Some(0), t0, t0 + zero_timeout_ns));
+    }
+
+    #[test]
+    fn should_relist_bounds_blind_window_and_throttles_high_fd_churn() {
+        const { assert!(RELIST_S <= 30) };
+        const { assert!(ZERO_SIZE_RELIST_S <= 15) };
+        const { assert!(VERY_HIGH_FD_COOLDOWN_S <= 30) };
+        let sec = 1_000_000_000u64;
+        let t0 = 10 * sec;
+        // Unchanged high-FD process stays cached within RELIST_S and relists at RELIST_S.
+        assert!(!should_relist(50_000, Some(50_000), t0, t0 + 10 * sec));
+        assert!(should_relist(50_000, Some(50_000), t0, t0 + RELIST_S * sec));
+
+        // Low-FD (<= HIGH_FD_THRESHOLD) relists immediately on st_size change.
+        assert!(should_relist(HIGH_FD_THRESHOLD, Some(HIGH_FD_THRESHOLD - 1), t0, t0 + 1));
+
+        // Mid-high-FD (> HIGH_FD_THRESHOLD, <= VERY_HIGH_FD_THRESHOLD) enforces HIGH_FD_COOLDOWN_S.
+        assert!(!should_relist(HIGH_FD_THRESHOLD + 1, Some(HIGH_FD_THRESHOLD), t0, t0 + 2 * sec));
+        assert!(!should_relist(HIGH_FD_THRESHOLD + 1, Some(HIGH_FD_THRESHOLD), t0, t0 + (HIGH_FD_COOLDOWN_S - 1) * sec));
+        assert!(should_relist(HIGH_FD_THRESHOLD + 1, Some(HIGH_FD_THRESHOLD), t0, t0 + HIGH_FD_COOLDOWN_S * sec));
+
+        // Very-high-FD (> VERY_HIGH_FD_THRESHOLD) enforces VERY_HIGH_FD_COOLDOWN_S (bounded <= 30 s).
+        assert!(!should_relist(50_001, Some(50_000), t0, t0 + 2 * sec));
+        assert!(!should_relist(50_001, Some(50_000), t0, t0 + (VERY_HIGH_FD_COOLDOWN_S - 1) * sec));
+        assert!(should_relist(50_001, Some(50_000), t0, t0 + VERY_HIGH_FD_COOLDOWN_S * sec));
+
+        // Uncached / invalidated high-FD process still relists immediately.
+        assert!(should_relist(50_000, None, t0, t0));
     }
 
     #[test]
@@ -1292,8 +1385,8 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         let mut scan = linux::MsmGpuScan::new_at(root.0.to_str().unwrap());
         let t0 = 10_000_000_000u64;
         let s0 = scan.sample_paced(t0, true, true, false);
-        assert_eq!(scan.discover_calls(), 1);
-        assert_eq!(scan.fdinfo_reads(), 2);
+        assert_eq!(scan.discover_calls, 1);
+        assert_eq!(scan.fdinfo_reads, 2);
         assert_eq!(s0.clients, 2);
         assert_eq!(s0.mem_bytes, Some((64 + 32) << 20));
 
@@ -1304,8 +1397,8 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         std::fs::write(p2.join("fdinfo/4"), "drm-driver:\tmsm\ndrm-client-id:\t20\ndrm-resident-memory:\t40 MiB\ndrm-engine-gpu:\t100000000 ns\n").unwrap();
         let t1 = t0 + 1_000_000_000;
         let s1 = scan.sample_paced(t1, false, true, false);
-        assert_eq!(scan.discover_calls(), 1);
-        assert_eq!(scan.fdinfo_reads(), 3, "only the active non-zero client should be read on fast ticks");
+        assert_eq!(scan.discover_calls, 1);
+        assert_eq!(scan.fdinfo_reads, 3, "only the active non-zero client should be read on fast ticks");
         assert_eq!(s1.clients, 2);
         assert_eq!(s1.mem_bytes, Some((70 + 32) << 20));
         assert!((s1.util_pct.unwrap() - 20.0).abs() < 1e-6, "got {:?}", s1.util_pct);
@@ -1313,22 +1406,22 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         // Medium tick (+5 s from t0): refreshes 0-ns clients, catching PID 200's 100 ms / 5 s = 2.0%.
         let t5 = t0 + 5_000_000_000;
         let s5 = scan.sample_paced(t5, true, true, false);
-        assert_eq!(scan.fdinfo_reads(), 5);
+        assert_eq!(scan.fdinfo_reads, 5);
         assert_eq!(s5.mem_bytes, Some((70 + 40) << 20));
         assert!((s5.util_pct.unwrap() - 2.0).abs() < 1e-6, "got {:?}", s5.util_pct);
 
         // Next fast tick (+6 s from t0): PID 200 is now non-zero, so both clients are read.
         let t6 = t0 + 6_000_000_000;
         let _ = scan.sample_paced(t6, false, true, false);
-        assert_eq!(scan.fdinfo_reads(), 7);
+        assert_eq!(scan.fdinfo_reads, 7);
 
         // Discovery is paced to 30 s (not 10 s) and skipped while GPU is suspended if targets exist.
         let _ = scan.sample_paced(t0 + 10_000_000_000, false, true, false);
-        assert_eq!(scan.discover_calls(), 1, "10 s must not trigger periodic discovery");
+        assert_eq!(scan.discover_calls, 1, "10 s must not trigger periodic discovery");
         let _ = scan.sample_paced(t0 + 30_000_000_000, true, false, false);
-        assert_eq!(scan.discover_calls(), 1, "suspended GPU skips periodic discovery when targets exist");
+        assert_eq!(scan.discover_calls, 1, "suspended GPU skips periodic discovery when targets exist");
         let _ = scan.sample_paced(t0 + 30_000_000_000, true, true, false);
-        assert_eq!(scan.discover_calls(), 2, "active GPU runs periodic discovery at 30 s");
+        assert_eq!(scan.discover_calls, 2, "active GPU runs periodic discovery at 30 s");
     }
 
     #[cfg(target_os = "linux")]
@@ -1346,11 +1439,11 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         let mut scan = linux::MsmGpuScan::new_at(root.0.to_str().unwrap());
         let t0 = 10_000_000_000u64;
         let _ = scan.sample_paced(t0, true, true, false);
-        let reads_before = scan.fdinfo_reads();
+        let reads_before = scan.fdinfo_reads;
         for step in 1..=4 {
             scan.advance_idle_baseline(t0 + step * 1_000_000_000);
         }
-        assert_eq!(scan.fdinfo_reads(), reads_before);
+        assert_eq!(scan.fdinfo_reads, reads_before);
         // GPU wakes in the 5th second and does 500 ms of work.
         std::fs::write(p1.join("fdinfo/3"), "drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t64 MiB\ndrm-engine-gpu:\t1500000000 ns\n").unwrap();
         let s = scan.sample_paced(t0 + 5_000_000_000, false, true, false);
@@ -1395,5 +1488,131 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         let g2 = drm.sample_pid_once(102, 2, t1, 2).unwrap();
         assert_eq!(g2.vram, Some(75 << 20));
         assert!((g2.gpu.unwrap() - 25.0).abs() < 1e-6, "got {:?}", g2.gpu);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_proc_drm_scan_caches_within_relist_filters_euid_and_relists_on_closed_drm_fd() {
+        let root = crate::store::TmpDir::new("procgpu-drm-policy");
+        let sec = 1_000_000_000u64;
+        let t0 = 10 * sec;
+        let info = "drm-driver:\tamdgpu\ndrm-client-id:\t5\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram:\t64 MiB\n";
+        add_drm_fd(&root.0, "100", "3", "/dev/dri/renderD128", info);
+        std::fs::create_dir_all(root.0.join("200/fd")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", root.0.join("200/fd/0")).unwrap();
+
+        let mut drm = ProcDrmScan::new_at(root.0.to_str().unwrap());
+        assert_eq!(drm.sample_pid_once(100, 1, t0, 1), Some(PidGpu { gpu: None, vram: Some(64 << 20) }));
+        assert_eq!(drm.sample_pid_once(200, 2, t0, 1), None);
+        assert_eq!(drm.relist_calls, 2);
+
+        // Scans within RELIST_S hit cache (0 extra relists).
+        for step in 1..=4u64 {
+            let t = t0 + step * 5 * sec;
+            let scan_gen = 1 + step as u32;
+            assert_eq!(drm.sample_pid_once(100, 1, t, scan_gen), Some(PidGpu { gpu: None, vram: Some(64 << 20) }));
+            assert_eq!(drm.sample_pid_once(200, 2, t, scan_gen), None);
+        }
+        assert_eq!(drm.relist_calls, 2, "scans within RELIST_S must hit cache instead of relisting");
+
+        // Closing PID 100's known DRM fd invalidates its cache and triggers immediate relist on next scan.
+        std::fs::remove_file(root.0.join("100/fd/3")).unwrap();
+        std::fs::remove_file(root.0.join("100/fdinfo/3")).unwrap();
+        let new_info = "drm-driver:\tamdgpu\ndrm-client-id:\t6\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram:\t128 MiB\n";
+        add_drm_fd(&root.0, "100", "9", "/dev/dri/renderD128", new_info);
+        // First scan after fd 3 vanishes detects the missing fd and clears entry.nfds.
+        assert_eq!(drm.sample_pid_once(100, 1, t0 + 21 * sec, 6), None);
+        // Very next scan immediately relists PID 100 and picks up replacement fd 9.
+        assert_eq!(drm.sample_pid_once(100, 1, t0 + 22 * sec, 7), Some(PidGpu { gpu: None, vram: Some(128 << 20) }));
+        assert_eq!(drm.relist_calls, 3);
+
+        // Brand-new PID 300 is scanned immediately on first sight.
+        add_drm_fd(&root.0, "300", "3", "/dev/dri/renderD128", info);
+        assert_eq!(drm.sample_pid_once(300, 3, t0 + 22 * sec, 7), Some(PidGpu { gpu: None, vram: Some(64 << 20) }));
+        assert_eq!(drm.relist_calls, 4);
+
+        // Mismatched euid skips opendir without relisting.
+        add_drm_fd(&root.0, "400", "3", "/dev/dri/renderD128", info);
+        let (_, dir_uid) = linux::fd_stat_at(root.0.to_str().unwrap(), 400).unwrap();
+        drm.set_euid_for_test(Some(dir_uid.wrapping_add(1)));
+        assert_eq!(drm.sample_pid_once(400, 4, t0 + 23 * sec, 8), None);
+        assert_eq!(drm.relist_calls, 4, "mismatched st_uid must skip opendir/relist");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_msm_gpu_scan_dirty_rediscovery_only_relists_dirty_or_new_pids() {
+        let root = crate::store::TmpDir::new("procgpu-msm-dirty-pid");
+        let sec = 1_000_000_000u64;
+        let t0 = 10 * sec;
+        // PID 100: unrelated non-GPU process.
+        std::fs::create_dir_all(root.0.join("100/fd")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", root.0.join("100/fd/0")).unwrap();
+        // PID 200 and PID 300: two active msm clients.
+        add_drm_fd(
+            &root.0,
+            "200",
+            "3",
+            "/dev/dri/renderD128",
+            "drm-driver:\tmsm\ndrm-client-id:\t20\ndrm-resident-memory:\t64 MiB\ndrm-engine-gpu:\t1000000000 ns\n",
+        );
+        add_drm_fd(
+            &root.0,
+            "300",
+            "4",
+            "/dev/dri/renderD128",
+            "drm-driver:\tmsm\ndrm-client-id:\t30\ndrm-resident-memory:\t32 MiB\ndrm-engine-gpu:\t2000000000 ns\n",
+        );
+
+        let mut scan = linux::MsmGpuScan::new_at(root.0.to_str().unwrap());
+        let s0 = scan.sample(t0, false);
+        assert_eq!(s0.clients, 2);
+        assert_eq!(scan.discover_calls, 1);
+        assert_eq!(scan.relist_calls, 3, "initial discovery lists all 3 PIDs");
+
+        // PID 300 closes fd 4 and opens replacement DRM fd 5.
+        std::fs::remove_file(root.0.join("300/fd/4")).unwrap();
+        std::fs::remove_file(root.0.join("300/fdinfo/4")).unwrap();
+        add_drm_fd(
+            &root.0,
+            "300",
+            "5",
+            "/dev/dri/renderD128",
+            "drm-driver:\tmsm\ndrm-client-id:\t31\ndrm-resident-memory:\t48 MiB\ndrm-engine-gpu:\t500000000 ns\n",
+        );
+        // Sample before MSM_DIRTY_MIN_NS marks ONLY PID 300 dirty.
+        let s1 = scan.sample(t0 + sec, false);
+        assert_eq!(s1.clients, 1);
+        assert_eq!(scan.discover_calls, 1);
+
+        // Dirty rediscovery after MSM_DIRTY_MIN_NS must relist ONLY PID 300 (not PID 100 or PID 200).
+        let s2 = scan.sample(t0 + 6 * sec, false);
+        assert_eq!(scan.discover_calls, 2);
+        assert_eq!(scan.relist_calls, 4, "dirty rediscovery must not relist unrelated cached PIDs");
+        assert_eq!(s2.clients, 2);
+        assert_eq!(s2.mem_bytes, Some((64 + 48) << 20));
+
+        // PID 300 exits completely: dirty rediscovery prunes it with 0 relists of surviving PIDs.
+        std::fs::remove_dir_all(root.0.join("300")).unwrap();
+        let _ = scan.sample(t0 + 7 * sec, false);
+        let s3 = scan.sample(t0 + 12 * sec, false);
+        assert_eq!(scan.discover_calls, 3);
+        assert_eq!(scan.relist_calls, 4, "exited dirty PID must not force relist of unrelated PIDs");
+        assert_eq!(s3.clients, 1);
+        assert_eq!(s3.mem_bytes, Some(64 << 20));
+
+        // New PID 400 spawns: periodic discovery at t0 + 42 s picks it up (and bounds
+        // relist age on surviving PIDs to RELIST_S = 30 s).
+        add_drm_fd(
+            &root.0,
+            "400",
+            "3",
+            "/dev/dri/renderD128",
+            "drm-driver:\tmsm\ndrm-client-id:\t40\ndrm-resident-memory:\t16 MiB\ndrm-engine-gpu:\t100000000 ns\n",
+        );
+        let s4 = scan.sample(t0 + 42 * sec, false);
+        assert_eq!(scan.discover_calls, 4);
+        assert_eq!(s4.clients, 2);
+        assert_eq!(s4.mem_bytes, Some((64 + 16) << 20));
     }
 }

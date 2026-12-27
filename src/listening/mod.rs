@@ -11,26 +11,26 @@
 //!   has not seen appears, a kept link is gone, or the last walk is over
 //!   60 s old (only a process that came to share a socket already known,
 //!   by `fork`, waits for that). Other users' `fd` directories are not
-//!   readable without root: their sockets are listed with the uid but no
-//!   process.
+//!   readable without root or capabilities: their sockets are listed with
+//!   the uid but no process.
 //! - macOS: libproc, in-process: `PROC_PIDLISTFDS` and
 //!   `PROC_PIDFDSOCKETINFO` for each process. Other users' processes are
 //!   not readable without root; with the root helper running
 //!   (`bedside macos-helper`, its `S` query) every process is.
 //! - Windows: `GetExtendedTcpTable` and `GetExtendedUdpTable` (iphlpapi),
 //!   which give every socket's owning pid.
-#[cfg(target_os = "linux")]
-use crate::sys::FastBuildHasher;
-use bedside_proto::listening::{EnvStatus, Listener, Listening, Proto};
-#[cfg(target_os = "linux")]
-use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
-use std::rc::Rc;
+mod linux;
 
 #[cfg(target_os = "linux")]
-type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub(crate) use linux::proc_fd_uid_filter;
 #[cfg(target_os = "linux")]
-type FastSet<T> = HashSet<T, FastBuildHasher>;
+use linux::{FastMap, FastSet};
+
+#[cfg(any(target_os = "macos", windows, test))]
+use bedside_proto::listening::Listener;
+use bedside_proto::listening::{EnvStatus, Listening, Proto};
+use std::net::IpAddr;
+use std::rc::Rc;
 
 /// A socket as the OS lists it, before its process is looked up.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,13 +44,6 @@ pub struct Sock {
     /// macOS and Windows: the process holding it
     pub pid: Option<u32>,
 }
-
-/// How long a Linux walk of every process's descriptors stays good. A
-/// walk costs ~0.1 s on a host with 5,000 processes; checking the kept
-/// links is one readlink each. Sockets that appear, and holders that close theirs or
-/// exit, walk at once; only a new holder of a known socket waits for this.
-#[cfg(target_os = "linux")]
-const WALK_TTL_NS: u64 = 60_000_000_000;
 
 /// How long an answer to `t` is given again to the same question: reading
 /// every socket takes tens of milliseconds, and a client may ask as fast as
@@ -74,23 +67,32 @@ pub struct Collector {
     /// times the sockets were read
     pub reads: u64,
     #[cfg(target_os = "linux")]
-    proc_root: String,
+    pub(super) proc_root: String,
     /// inode → (pid, fd) of each process holding it, from the last walk
     #[cfg(target_os = "linux")]
-    owners: FastMap<u64, Vec<(u32, u32)>>,
+    pub(super) owners: FastMap<u64, Vec<(u32, u32)>>,
     /// inodes the last walk found no process for
     #[cfg(target_os = "linux")]
-    orphans: FastSet<u64>,
+    pub(super) orphans: FastSet<u64>,
+    /// pid → `/proc/<pid>/fd` `st_size` observed when that pid's fds were last scanned
     #[cfg(target_os = "linux")]
-    walked_ns: u64,
+    pub(super) pid_fd_sizes: FastMap<u32, i64>,
+    #[cfg(target_os = "linux")]
+    pub(super) walked_ns: u64,
     /// processes whose descriptors the last walk could not read
     #[cfg(target_os = "linux")]
-    unreadable: u32,
+    pub(super) unreadable: u32,
     #[cfg(target_os = "macos")]
     helper: crate::macos_helper::Client,
     /// whole walks done (Linux; for tests)
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub walks: u64,
+    /// incremental-only walks done (Linux; for tests)
+    #[cfg(all(test, target_os = "linux"))]
+    pub incremental_walks: u64,
+    /// total per-PID fd directories scanned across walks (Linux; for tests)
+    #[cfg(all(test, target_os = "linux"))]
+    pub scanned_pids: u64,
 }
 
 impl Default for Collector {
@@ -111,12 +113,18 @@ impl Collector {
             #[cfg(target_os = "linux")]
             orphans: FastSet::default(),
             #[cfg(target_os = "linux")]
+            pid_fd_sizes: FastMap::default(),
+            #[cfg(target_os = "linux")]
             walked_ns: 0,
             #[cfg(target_os = "linux")]
             unreadable: 0,
             #[cfg(target_os = "macos")]
             helper: crate::macos_helper::Client::default_path(),
             walks: 0,
+            #[cfg(all(test, target_os = "linux"))]
+            incremental_walks: 0,
+            #[cfg(all(test, target_os = "linux"))]
+            scanned_pids: 0,
         }
     }
 
@@ -217,7 +225,7 @@ fn fit(l: &mut Listening, max: usize) {
 }
 
 /// An empty answer: complete unless some processes were `unreadable`.
-fn listing(unreadable: u32, source: &str) -> Listening {
+pub(super) fn listing(unreadable: u32, source: &str) -> Listening {
     let mut l = Listening::default();
     l.complete = unreadable == 0;
     l.unreadable = unreadable;
@@ -257,222 +265,8 @@ pub fn pick_env(block: &[u8], names: &[String]) -> Vec<(String, String)> {
 }
 
 /// `args` cut to the protocol's limit, on a character boundary.
-fn cut_args(s: &str) -> String {
+pub(super) fn cut_args(s: &str) -> String {
     crate::sys::str_prefix(s, bedside_proto::listening::MAX_ARGS).to_string()
-}
-
-// ---------------------------------------------------------------- Linux
-
-/// Parse one of `/proc/net/{tcp,tcp6,udp,udp6}` into `out`: TCP sockets in
-/// the listen state (0A), UDP sockets not connected (state 07 with no
-/// remote port).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn parse_proc_net(text: &[u8], proto: Proto, out: &mut Vec<Sock>) {
-    for line in text.split(|&b| b == b'\n').skip(1) {
-        let mut f = line.split(|&b| b == b' ').filter(|s| !s.is_empty());
-        let (Some(_sl), Some(local), Some(remote), Some(st)) = (f.next(), f.next(), f.next(), f.next()) else { continue };
-        let ok = match proto {
-            Proto::Tcp => st == b"0A",
-            _ => st == b"07" && remote.ends_with(b":0000"),
-        };
-        if !ok {
-            continue;
-        }
-        // tx:rx, tr:when, retrnsmt, then uid, timeout, inode
-        let mut f = f.skip(3);
-        let uid = f.next().and_then(|s| std::str::from_utf8(s).ok()?.parse().ok());
-        let inode = f.nth(1).and_then(|s| std::str::from_utf8(s).ok()?.parse().ok()).unwrap_or(0);
-        let Some((addr, port)) = parse_hex_addr(local) else { continue };
-        out.push(Sock { proto, addr, port, uid, inode, pid: None });
-    }
-}
-
-/// `0100007F:1F90` (IPv4) or 32 hex digits and a port (IPv6): the kernel
-/// prints each 32-bit word of the address in the host's byte order.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_hex_addr(s: &[u8]) -> Option<(IpAddr, u16)> {
-    let s = std::str::from_utf8(s).ok()?;
-    let (a, p) = s.split_once(':')?;
-    let port = u16::from_str_radix(p, 16).ok()?;
-    let word = |i: usize| u32::from_str_radix(a.get(i * 8..i * 8 + 8)?, 16).ok().map(u32::to_ne_bytes);
-    let addr = match a.len() {
-        8 => IpAddr::from(word(0)?),
-        32 => {
-            let mut b = [0u8; 16];
-            for i in 0..4 {
-                b[i * 4..i * 4 + 4].copy_from_slice(&word(i)?);
-            }
-            IpAddr::from(b)
-        }
-        _ => return None,
-    };
-    Some((addr, port))
-}
-
-/// The inode in a descriptor's link text `socket:[12345]`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn socket_inode(link: &[u8]) -> Option<u64> {
-    let n = link.strip_prefix(b"socket:[")?.strip_suffix(b"]")?;
-    std::str::from_utf8(n).ok()?.parse().ok()
-}
-
-#[cfg(target_os = "linux")]
-impl Collector {
-    /// A collector reading `root` instead of `/proc` (tests).
-    #[cfg(test)]
-    pub fn new_at(root: &str) -> Collector {
-        Collector { proc_root: root.into(), ..Collector::new() }
-    }
-
-    fn collect_os(&mut self, args: bool, env: &[String]) -> Result<Listening, String> {
-        let mut socks = Vec::new();
-        let mut read_any = false;
-        for (file, proto) in [("tcp", Proto::Tcp), ("tcp6", Proto::Tcp), ("udp", Proto::Udp), ("udp6", Proto::Udp)] {
-            if let Ok(t) = std::fs::read(format!("{}/net/{file}", self.proc_root)) {
-                read_any = true;
-                parse_proc_net(&t, proto, &mut socks);
-            }
-        }
-        if !read_any {
-            return Err(format!("cannot read {}/net/tcp", self.proc_root));
-        }
-        let now = crate::sys::mono_ns();
-        let stale = self.walked_ns == 0 || now.saturating_sub(self.walked_ns) >= WALK_TTL_NS;
-        let unknown = socks.iter().any(|s| s.inode != 0 && !self.owners.contains_key(&s.inode) && !self.orphans.contains(&s.inode));
-        if stale || unknown || !self.owners_still_hold(&socks) {
-            let want: FastSet<u64> = socks.iter().map(|s| s.inode).filter(|&i| i != 0).collect();
-            self.walk(&want);
-            self.walked_ns = now;
-        }
-        let mut l = listing(self.unreadable, "procfs");
-        let mut meta: FastMap<u32, Meta> = FastMap::default();
-        for s in &socks {
-            let holders = self.owners.get(&s.inode).map(Vec::as_slice).unwrap_or(&[]);
-            if holders.is_empty() {
-                let mut r = Listener::new(s.proto, s.addr, s.port);
-                r.uid = s.uid;
-                l.listeners.push(r);
-                continue;
-            }
-            // a socket shared by several processes: one row each (a
-            // process with it on several descriptors: one)
-            let mut seen: Vec<u32> = Vec::with_capacity(holders.len());
-            for &(pid, _) in holders {
-                if seen.contains(&pid) {
-                    continue;
-                }
-                seen.push(pid);
-                let m = meta.entry(pid).or_insert_with(|| self.meta(pid, args, env)).clone();
-                let mut r = Listener::new(s.proto, s.addr, s.port);
-                r.uid = s.uid;
-                r.pid = Some(pid);
-                r.ppid = m.ppid;
-                r.name = m.name;
-                r.args = m.args;
-                r.env = m.env;
-                l.listeners.push(r);
-            }
-        }
-        Ok(l)
-    }
-
-    /// Whether every kept (pid, fd) of the sockets still links to its inode.
-    fn owners_still_hold(&self, socks: &[Sock]) -> bool {
-        let mut buf = [0u8; 64];
-        socks.iter().all(|s| {
-            self.owners.get(&s.inode).is_none_or(|v| {
-                v.iter().all(|&(pid, fd)| {
-                    let p = format!("{}/{pid}/fd/{fd}", self.proc_root);
-                    readlink(&p, &mut buf).and_then(socket_inode) == Some(s.inode)
-                })
-            })
-        })
-    }
-
-    /// Walk every process's descriptors for the inodes in `want`.
-    fn walk(&mut self, want: &FastSet<u64>) {
-        self.walks += 1;
-        self.owners.clear();
-        self.orphans.clear();
-        self.unreadable = 0;
-        let Ok(dir) = std::fs::read_dir(&self.proc_root) else { return };
-        let mut buf = [0u8; 64];
-        for e in dir.flatten() {
-            let name = e.file_name();
-            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-            let fd_dir = format!("{}/{pid}/fd", self.proc_root);
-            let fds = match std::fs::read_dir(&fd_dir) {
-                Ok(d) => d,
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    self.unreadable += 1;
-                    continue;
-                }
-                // gone meanwhile
-                Err(_) => continue,
-            };
-            if want.is_empty() {
-                continue;
-            }
-            for f in fds.flatten() {
-                let fname = f.file_name();
-                let Some(fd) = fname.to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-                let p = format!("{fd_dir}/{fd}");
-                if let Some(ino) = readlink(&p, &mut buf).and_then(socket_inode)
-                    && want.contains(&ino)
-                {
-                    self.owners.entry(ino).or_default().push((pid, fd));
-                }
-            }
-        }
-        self.orphans = want.iter().copied().filter(|i| !self.owners.contains_key(i)).collect();
-    }
-
-    /// A process's parent, name, (when `args`) command line and (when
-    /// any are named) environment variables.
-    fn meta(&self, pid: u32, args: bool, env: &[String]) -> Meta {
-        let stat = std::fs::read(format!("{}/{pid}/stat", self.proc_root)).unwrap_or_default();
-        let (ppid, name) = match crate::procs::parse_stat(&stat) {
-            Some(f) => (u32::try_from(f.ppid).ok(), String::from_utf8_lossy(f.comm).into_owned()),
-            None => (None, String::new()),
-        };
-        let a = args
-            .then(|| std::fs::read(format!("{}/{pid}/cmdline", self.proc_root)).ok())
-            .flatten()
-            .map(|raw| crate::procs::cmdline(&raw, 4096))
-            .map(|s| cut_args(&s));
-        // another user's environ is not readable without root
-        let env = (!env.is_empty()).then(|| read_environ(&format!("{}/{pid}/environ", self.proc_root))).flatten().map(|b| pick_env(&b, env));
-        Meta { ppid, name, args: a, env }
-    }
-}
-
-/// What a listener row says of its process (Linux).
-#[cfg(target_os = "linux")]
-#[derive(Clone)]
-struct Meta {
-    ppid: Option<u32>,
-    name: String,
-    args: Option<String>,
-    env: Option<Vec<(String, String)>>,
-}
-
-/// A process's environment block (at most 1 MiB of it; the kernel's
-/// limit on arguments and environment together is about that much).
-#[cfg(target_os = "linux")]
-fn read_environ(path: &str) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-    let mut b = Vec::new();
-    std::fs::File::open(path).ok()?.take(1 << 20).read_to_end(&mut b).ok()?;
-    Some(b)
-}
-
-/// The target of the link at `path` into `buf`.
-#[cfg(target_os = "linux")]
-fn readlink<'a>(path: &str, buf: &'a mut [u8]) -> Option<&'a [u8]> {
-    let c = std::ffi::CString::new(path).ok()?;
-    // SAFETY: c is NUL-terminated; buf holds buf.len() bytes.
-    let n = unsafe { libc::readlink(c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-    (n > 0).then(|| &buf[..n as usize])
 }
 
 // ---------------------------------------------------------------- macOS
@@ -764,7 +558,20 @@ impl Collector {
 
 #[cfg(test)]
 mod tests {
+    use super::linux::{has_proc_fd_cap, parse_cap_eff, parse_hex_addr, parse_proc_net, socket_inode};
     use super::*;
+
+    #[test]
+    fn cap_eff_parsing_and_proc_fd_capabilities() {
+        let status = "Name:\tbedside\nUid:\t1000\t1000\t1000\t1000\nCapInh:\t0000000000000000\nCapPrm:\t0000000000080004\nCapEff:\t0000000000080004\n";
+        let eff = parse_cap_eff(status).unwrap();
+        assert_eq!(eff, (1 << 19) | (1 << 2));
+        assert!(has_proc_fd_cap(1 << 2), "CAP_DAC_READ_SEARCH");
+        assert!(has_proc_fd_cap(1 << 19), "CAP_SYS_PTRACE");
+        assert!(!has_proc_fd_cap(0));
+        assert!(!has_proc_fd_cap(1 << 10), "unrelated cap");
+        assert_eq!(parse_cap_eff("Name:\tbedside\n"), None);
+    }
 
     #[test]
     fn proc_net_lines() {
@@ -963,5 +770,142 @@ mod tests {
         assert!(l.listeners.iter().all(|r| r.pid.is_none()));
         // a missing /proc/net is an error
         assert!(Collector::new_at(&format!("{root}/nope")).collect(false).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_incremental_walk_resolves_new_socket_without_rescanning_unchanged_pids() {
+        let dir = crate::store::TmpDir::new("lsn-inc");
+        let root = dir.0.to_str().unwrap().to_string();
+        std::fs::create_dir_all(format!("{root}/net")).unwrap();
+        let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+        let row_80 = "   0: 00000000:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 100 1 0\n";
+        let row_8080 = "   1: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 200 1 0\n";
+        std::fs::write(format!("{root}/net/tcp"), format!("{header}{row_80}")).unwrap();
+
+        // PID 42 holds port 80; PID 99 is an unrelated process holding non-socket fds.
+        std::fs::create_dir_all(format!("{root}/42/fd")).unwrap();
+        std::os::unix::fs::symlink("socket:[100]", format!("{root}/42/fd/3")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", format!("{root}/42/fd/0")).unwrap();
+        std::fs::write(format!("{root}/42/stat"), "42 (srv) S 1 42 42 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 100 0 0").unwrap();
+        std::fs::create_dir_all(format!("{root}/99/fd")).unwrap();
+        for fd in 0..8 {
+            std::os::unix::fs::symlink("/dev/null", format!("{root}/99/fd/{fd}")).unwrap();
+        }
+
+        let mut c = Collector::new_at(&root);
+        let l1 = c.collect(false).unwrap();
+        assert_eq!(c.walks, 1);
+        assert_eq!(c.incremental_walks, 0);
+        assert_eq!(c.scanned_pids, 2);
+        assert_eq!(l1.listeners.len(), 1);
+        assert_eq!((l1.listeners[0].port, l1.listeners[0].pid), (80, Some(42)));
+
+        // New PID 150 opens port 8080 (inode 200): incremental walk must scan ONLY PID 150.
+        std::fs::create_dir_all(format!("{root}/150/fd")).unwrap();
+        std::os::unix::fs::symlink("socket:[200]", format!("{root}/150/fd/3")).unwrap();
+        std::fs::write(format!("{root}/150/stat"), "150 (api) S 1 150 150 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 100 0 0").unwrap();
+        std::fs::write(format!("{root}/net/tcp"), format!("{header}{row_80}{row_8080}")).unwrap();
+
+        let l2 = c.collect(false).unwrap();
+        assert_eq!(c.walks, 1, "new socket in new PID must not trigger a full walk");
+        assert_eq!(c.incremental_walks, 1);
+        assert_eq!(c.scanned_pids, 3, "only new PID 150 should be scanned; unchanged PIDs 42 and 99 skipped");
+        assert_eq!(l2.listeners.len(), 2);
+        assert!(l2.listeners.iter().any(|r| r.port == 80 && r.pid == Some(42)));
+        assert!(l2.listeners.iter().any(|r| r.port == 8080 && r.pid == Some(150) && r.name == "api"));
+
+        // Closing port 8080 prunes stale owners without walking any PID.
+        std::fs::write(format!("{root}/net/tcp"), format!("{header}{row_80}")).unwrap();
+        let l3 = c.collect(false).unwrap();
+        assert_eq!(c.walks, 1);
+        assert_eq!(c.incremental_walks, 1);
+        assert_eq!(c.scanned_pids, 3, "closing a socket must scan 0 PIDs");
+        assert_eq!(l3.listeners.len(), 1);
+        assert_eq!((l3.listeners[0].port, l3.listeners[0].pid), (80, Some(42)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_incremental_walk_keeps_high_fd_coholders() {
+        let dir = crate::store::TmpDir::new("lsn-cohold");
+        let root = dir.0.to_str().unwrap().to_string();
+        std::fs::create_dir_all(format!("{root}/net")).unwrap();
+        let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+        let row_80 = "   0: 00000000:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 100 1 0\n";
+        let row_443 = "   1: 00000000:01BB 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 443 1 0\n";
+        std::fs::write(format!("{root}/net/tcp"), format!("{header}{row_80}")).unwrap();
+        std::fs::create_dir_all(format!("{root}/42/fd")).unwrap();
+        std::os::unix::fs::symlink("socket:[100]", format!("{root}/42/fd/3")).unwrap();
+        std::fs::write(format!("{root}/42/stat"), "42 (srv) S 1 42 42 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 100 0 0").unwrap();
+
+        let mut c = Collector::new_at(&root);
+        let _ = c.collect(false).unwrap();
+
+        // Two new co-holders share inode 443: small PID 200 (2 FDs) and high-FD PID 201 (300 FDs).
+        std::fs::create_dir_all(format!("{root}/200/fd")).unwrap();
+        std::os::unix::fs::symlink("socket:[443]", format!("{root}/200/fd/3")).unwrap();
+        std::fs::write(format!("{root}/200/stat"), "200 (master) S 1 200 200 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 100 0 0").unwrap();
+
+        std::fs::create_dir_all(format!("{root}/201/fd")).unwrap();
+        for fd in 0..300 {
+            std::os::unix::fs::symlink("/dev/null", format!("{root}/201/fd/{fd}")).unwrap();
+        }
+        std::os::unix::fs::symlink("socket:[443]", format!("{root}/201/fd/300")).unwrap();
+        std::fs::write(format!("{root}/201/stat"), "201 (worker) S 200 200 200 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 100 0 0").unwrap();
+        std::fs::write(format!("{root}/net/tcp"), format!("{header}{row_80}{row_443}")).unwrap();
+
+        let l = c.collect(false).unwrap();
+        let pids: Vec<Option<u32>> = l.listeners.iter().filter(|r| r.port == 443).map(|r| r.pid).collect();
+        assert!(pids.contains(&Some(200)) && pids.contains(&Some(201)), "high-FD co-holder dropped: {pids:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_incremental_walk_falls_back_on_exact_count_fd_replacement() {
+        let dir = crate::store::TmpDir::new("lsn-fallback");
+        let root = dir.0.to_str().unwrap().to_string();
+        std::fs::create_dir_all(format!("{root}/net")).unwrap();
+        let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+        let row_80 = "   0: 00000000:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 100 1 0\n";
+        let row_9090 = "   1: 00000000:2382 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 300 1 0\n";
+        std::fs::write(format!("{root}/net/tcp"), format!("{header}{row_80}")).unwrap();
+
+        std::fs::create_dir_all(format!("{root}/42/fd")).unwrap();
+        std::os::unix::fs::symlink("socket:[100]", format!("{root}/42/fd/3")).unwrap();
+        std::fs::write(format!("{root}/42/stat"), "42 (srv) S 1 42 42 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 100 0 0").unwrap();
+        std::fs::create_dir_all(format!("{root}/99/fd")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", format!("{root}/99/fd/0")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", format!("{root}/99/fd/1")).unwrap();
+        std::fs::write(format!("{root}/99/stat"), "99 (worker) S 1 99 99 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 100 0 0").unwrap();
+
+        let mut c = Collector::new_at(&root);
+        let _ = c.collect(false).unwrap();
+        assert_eq!(c.walks, 1);
+
+        // Replace PID 99's fd/1 in-place (exact same FD count / st_size) with socket:[300].
+        std::fs::remove_file(format!("{root}/99/fd/1")).unwrap();
+        std::os::unix::fs::symlink("socket:[300]", format!("{root}/99/fd/1")).unwrap();
+        std::fs::write(format!("{root}/net/tcp"), format!("{header}{row_80}{row_9090}")).unwrap();
+
+        let l2 = c.collect(false).unwrap();
+        assert_eq!(c.walks, 2, "unresolved exact-count replacement must fall back to unchanged PIDs");
+        assert!(l2.listeners.iter().any(|r| r.port == 80 && r.pid == Some(42)));
+        assert!(l2.listeners.iter().any(|r| r.port == 9090 && r.pid == Some(99) && r.name == "worker"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_live_incremental_walk_finds_newly_bound_and_closed_socket() {
+        let mut c = Collector::new();
+        let _ = c.collect(false).unwrap();
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let me = std::process::id();
+        let l = c.collect(false).unwrap();
+        assert!(l.listeners.iter().any(|r| r.proto == Proto::Tcp && r.port == port && r.pid == Some(me)));
+        drop(tcp);
+        let l2 = c.collect(false).unwrap();
+        assert!(!l2.listeners.iter().any(|r| r.proto == Proto::Tcp && r.port == port && r.pid == Some(me)));
     }
 }
