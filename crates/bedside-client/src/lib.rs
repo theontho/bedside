@@ -1230,7 +1230,12 @@ mod tests {
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "exit 127"]);
         let mut c = Client::over_command(cmd).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        let transport::Stream::Child(child) = c.conn.stream() else { unreachable!() };
+        let until = Instant::now() + Duration::from_secs(2);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < until, "child did not exit");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let e = c.info().err().unwrap();
         assert!(matches!(&e, ConnError::Exited(st) if st.code() == Some(127)), "{e:?}");
         // a child still running is not Exited: it closed its output but

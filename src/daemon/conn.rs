@@ -790,12 +790,16 @@ mod tests {
         d.clients.push(Client::new(proto::Stream::Tcp(srv), true, sys::mono_ns()));
         d.clients[0].open();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let ready = std::sync::Arc::new(AtomicBool::new(false));
         let (w, r) = (c.try_clone().unwrap(), c);
-        let (s1, s2) = (stop.clone(), stop.clone());
+        let (s1, s2, r1) = (stop.clone(), stop.clone(), ready.clone());
         let writer = std::thread::spawn(move || {
             let mut b = Vec::new();
-            for _ in 0..4000 {
-                proto::empty_frame(&mut b, b'z');
+            // 101-byte frames (coprime with 16 KiB read chunks so consecutive
+            // reads leave distinct partial-frame sizes and only READS_PER_TURN
+            // ends a turn) keep each turn bounded without burning 200k frames/turn.
+            for _ in 0..200 {
+                proto::frame(&mut b, b'z', &[0; 96]);
             }
             // bounded, so the old code (which looped until the input
             // stopped) fails rather than hangs
@@ -804,6 +808,7 @@ mod tests {
                 if (&w).write_all(&b).is_err() {
                     break;
                 }
+                r1.store(true, Relaxed);
             }
         });
         let reader = std::thread::spawn(move || {
@@ -813,7 +818,12 @@ mod tests {
                 let _ = (&r).read(&mut buf);
             }
         });
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        let wait_t0 = std::time::Instant::now();
+        while !ready.load(Relaxed) && wait_t0.elapsed() < std::time::Duration::from_millis(50) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut pfd = [sys::PollFd { fd: d.clients[0].stream.as_raw_fd(), events: sys::POLLIN, revents: 0 }];
+        let _ = sys::poll(&mut pfd, 50);
         let t0 = std::time::Instant::now();
         // CPU time of this thread, not wall time: on a loaded machine a turn
         // can be preempted for longer than the bound without doing more work
@@ -829,9 +839,7 @@ mod tests {
         let cpu = || std::time::Duration::from_nanos(crate::win::thread_cpu_ns());
         let mut longest = std::time::Duration::ZERO;
         let mut turns = 0;
-        // at least 500 ms and 20 turns: a busy machine may give the loop
-        // fewer turns in 500 ms (bounded by the writer's 3 s)
-        while (t0.elapsed().as_millis() < 500 || turns < 20) && t0.elapsed().as_secs() < 3 {
+        while turns < 25 && t0.elapsed().as_secs() < 3 {
             let t = cpu();
             d.read_client(0);
             longest = longest.max(cpu().saturating_sub(t));

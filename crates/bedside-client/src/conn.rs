@@ -175,12 +175,21 @@ impl Conn {
     /// that has exited, or exits within 200 ms, [`ConnError::Exited`] with
     /// its status; otherwise [`ConnError::Closed`].
     pub fn eof_error(&self) -> ConnError {
+        #[cfg(not(test))]
+        const CHILD_EOF_WAIT: Duration = Duration::from_millis(200);
+        #[cfg(test)]
+        const CHILD_EOF_WAIT: Duration = Duration::from_millis(20);
+        #[cfg(not(test))]
+        const CHILD_EOF_POLL: Duration = Duration::from_millis(5);
+        #[cfg(test)]
+        const CHILD_EOF_POLL: Duration = Duration::from_millis(2);
+
         if let Stream::Child(c) = &self.stream {
-            let until = std::time::Instant::now() + Duration::from_millis(200);
+            let until = std::time::Instant::now() + CHILD_EOF_WAIT;
             loop {
                 match c.try_wait() {
                     Ok(Some(st)) => return ConnError::Exited(st),
-                    Ok(None) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+                    Ok(None) if std::time::Instant::now() < until => std::thread::sleep(CHILD_EOF_POLL),
                     _ => break,
                 }
             }

@@ -264,7 +264,15 @@ pub struct ChildStream {
 struct ChildGuard(Mutex<Child>);
 
 /// How long a child gets to end by itself once its stdin closed.
+#[cfg(not(test))]
 const CHILD_GRACE: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const CHILD_GRACE: Duration = Duration::from_millis(25);
+
+#[cfg(not(test))]
+const CHILD_GRACE_POLL: Duration = Duration::from_millis(5);
+#[cfg(test)]
+const CHILD_GRACE_POLL: Duration = Duration::from_millis(2);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
@@ -275,7 +283,7 @@ impl Drop for ChildGuard {
                 let _ = c.kill();
                 break;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(CHILD_GRACE_POLL);
         }
         let _ = c.wait();
     }
