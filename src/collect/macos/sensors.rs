@@ -877,7 +877,7 @@ pub(super) fn refresh_held<T: Copy>(last_ns: &mut u64, last: &mut Option<T>, now
 /// Update cached thermal pressure using the `notify_check` result; only
 /// queries `get_state` on first sample, when `notify_check` fails, or when
 /// the kernel signals a change.
-pub(super) fn update_thermal_cache(last: &mut Option<i64>, check_rc: c_int, changed: c_int, get_state: impl FnOnce() -> Option<u64>) -> Option<i64> {
+pub(super) fn update_thermal_cache(last: &mut Option<i64>, check_rc: u32, changed: c_int, get_state: impl FnOnce() -> Option<u64>) -> Option<i64> {
     if last.is_none() || check_rc != 0 || changed != 0 {
         *last = get_state().map(|st| st.min(100) as i64);
     }

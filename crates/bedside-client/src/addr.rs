@@ -291,8 +291,6 @@ mod tests {
             "XDG_STATE_HOME" => Some("/st".into()),
             _ => None,
         };
-        let with_state = |k: &str| (k == "XDG_STATE_HOME").then(|| "/st".into());
-        let empty_env = |_: &str| Some(String::new());
 
         // [api] socket takes precedence over XDG_RUNTIME_DIR and expands ~/
         assert_eq!(default_local_with("# c\n[api]\nsocket = \"~/b.sock\" # here\n", "/home/u", with_runtime), Addr::Local("/home/u/b.sock".into()));
@@ -300,6 +298,8 @@ mod tests {
 
         #[cfg(unix)]
         {
+            let with_state = |k: &str| (k == "XDG_STATE_HOME").then(|| "/st".into());
+            let empty_env = |_: &str| Some(String::new());
             // XDG_RUNTIME_DIR takes precedence over data_dir and XDG_STATE_HOME
             assert_eq!(default_local_with("data_dir = \"/srv/bs\"\n", "/home/u", with_runtime), Addr::Local("/run/user/1000/bedside.sock".into()));
             // Without XDG_RUNTIME_DIR, data_dir wins (including ~/ expansion)
@@ -315,7 +315,6 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            let _ = (with_state, empty_env);
             let want = Addr::Local(PathBuf::from(crate::transport::default_name()));
             assert_eq!(default_local_with("data_dir = \"C:\\\\bs\"\n", "C:\\Users\\u", no_env), want);
             assert_eq!(default_local_with("", "C:\\Users\\u", no_env), want);
