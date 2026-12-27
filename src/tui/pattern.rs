@@ -279,15 +279,6 @@ impl BitNfa {
         let mut active = self.start0_mask;
         let mut permanent = self.start_mask;
         let mut sticky_seen = 0u64;
-        let mut ns = active & self.sticky_any;
-        while ns != 0 {
-            let k = ns.trailing_zeros() as usize;
-            ns &= ns - 1;
-            sticky_seen |= 1u64 << k;
-            let fk = self.follow[k];
-            permanent |= fk;
-            ns |= fk & self.sticky_any & !sticky_seen;
-        }
         for &b in head {
             let raw = active & self.char_mask[b as usize];
             if (raw & self.accept_after) != 0 {
@@ -304,18 +295,14 @@ impl BitNfa {
             let mut next = permanent;
             while m != 0 {
                 let k = m.trailing_zeros() as usize;
+                let bit = 1u64 << k;
                 m &= m - 1;
-                next |= self.follow[k];
-            }
-            let mut ns = next & self.sticky_any & !sticky_seen;
-            while ns != 0 {
-                let k = ns.trailing_zeros() as usize;
-                ns &= ns - 1;
-                sticky_seen |= 1u64 << k;
                 let fk = self.follow[k];
-                permanent |= fk;
                 next |= fk;
-                ns |= fk & self.sticky_any & !sticky_seen;
+                if (self.sticky_any & bit) != 0 {
+                    sticky_seen |= bit;
+                    permanent |= fk;
+                }
             }
             active = next;
         }
@@ -894,6 +881,13 @@ mod tests {
             "^.*a",
             "a.*$",
             "^a.*b$",
+            "a.+b",
+            "^a.+b$",
+            "foo.+bar",
+            "a.+.+b",
+            "^a.+.+$",
+            "^.+b$",
+            "^(.+)+b$",
             ".*.*a.*b",
             ".*worker.*prod.*zzz",
             ".*a.*a.*a.*a.*z",
@@ -909,8 +903,8 @@ mod tests {
             "x.*(y|z)+$",
         ];
         let texts = [
-            "", "a", "b", "x", "ab", "ba", "ax", "xax", "ababa", "foo", "foobaz", "xxbarbaz", "xxfoobaz", "bar", "12.ab c", "12.ab 1", "worker-prod-zzz",
-            "a-worker-b-PROD-c-zz", "aaabaaaaz", "aaabaaaa", "xPYTHONy", "xzy", "xy", "xz", "x",
+            "", "a", "b", "x", "ab", "ba", "ax", "axb", "axxb", "axxxb", "xax", "ababa", "foo", "foobar", "fooxbar", "foobaz", "xxbarbaz", "xxfoobaz", "bar",
+            "12.ab c", "12.ab 1", "worker-prod-zzz", "a-worker-b-PROD-c-zz", "aaabaaaaz", "aaabaaaa", "xPYTHONy", "xzy", "xy", "xz", "x",
         ];
         let mut sc = RegexScratch::default();
         for pat in patterns {
