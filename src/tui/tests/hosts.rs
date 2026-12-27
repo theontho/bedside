@@ -1093,3 +1093,51 @@ fn dump_gather_ready_accepts_cached_live_sample_and_waits_for_priming_rates() {
     assert!(!st.dir.has("cpu"));
     assert!(App::dump_gather_ready(&st, n0));
 }
+
+#[test]
+fn hosts_overlay_nav_invalidates_cached_order_on_disconnect_and_liveness_change() {
+    let cfg = Config {
+        hosts: vec![
+            Host { name: "arch".into(), addr: "10.0.0.1:7777".into(), machine: "desk".into(), ..Host::default() },
+            Host { name: "ubu".into(), addr: "10.0.0.2:7777".into(), machine: "desk".into(), ..Host::default() },
+            Host { name: "nas".into(), addr: "10.0.0.3:7777".into(), ..Host::default() },
+        ],
+        ..Config::default()
+    };
+    let mut st = State::new(&cfg);
+    st.hosts = vec![Host::new("local", "/nonexistent")];
+    st.hosts.extend(cfg.hosts.iter().cloned());
+    st.have_data = true;
+    // Start with arch (idx 1) live in host view:
+    // visual rows: [0: local, 1: arch (live), 2: ubu (enabled), 3: nas]
+    st.host_i = 1;
+    let (a, _b) = crate::sys::LocalStream::pair().unwrap();
+    st.conn = Some(crate::proto::Conn::new(crate::proto::Stream::Local(a)));
+    st.open_hosts();
+    assert_eq!(st.hosts_rows(0).iter().map(|r| r.idx).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+    assert_eq!(st.hosts_selected_idx(), Some(1));
+
+    // 1. Disconnecting arch via set_host_disconnected() directly (without redraw) reorders
+    // the desk cluster to [0: local, 2: ubu (enabled), 1: arch (disconnected), 3: nas].
+    // Immediately pressing `j` must step from arch (row 2) to nas (idx 3), NOT stale row 2 (ubu)!
+    st.set_host_disconnected(1, true);
+    assert_eq!(st.hosts_rows(0).iter().map(|r| r.idx).collect::<Vec<_>>(), vec![0, 2, 1, 3]);
+    assert_eq!(st.hosts_view.sel, 2, "set_host_disconnected must refresh visual row immediately");
+    assert!(st.on_keys(b"j"));
+    assert_eq!(st.hosts_selected_idx(), Some(3), "j after disconnect must step to nas in new visual order");
+
+    // 2. Re-enable arch and simulate a background liveness change (ubu becomes live while
+    // Overlay::Hosts is open, before any redraw):
+    // new order is [0: local, 2: ubu (live), 1: arch (enabled), 3: nas].
+    st.set_host_disconnected(1, false);
+    st.hosts_select_host(1);
+    assert_eq!(st.hosts_rows(0).iter().map(|r| r.idx).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+    assert_eq!(st.hosts_view.sel, 1);
+
+    let (a2, _b2) = crate::sys::LocalStream::pair().unwrap();
+    st.host_i = 2;
+    st.conn = Some(crate::proto::Conn::new(crate::proto::Stream::Local(a2)));
+    // Without calling draw(), press `k` from arch (now row 2): must step up to ubu (idx 2), NOT local (idx 0)!
+    assert!(st.on_keys(b"k"));
+    assert_eq!(st.hosts_selected_idx(), Some(2), "k after background liveness reorder must step to ubu");
+}

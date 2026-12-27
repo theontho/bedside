@@ -177,6 +177,7 @@ impl<'c> State<'c> {
             let Some(sr) = idx.find(name) else { continue };
             zv.extend((0..n).map(|i| to(sr.avg(i))));
         }
+        self.tracks.bump_z_rev();
     }
 
     pub(super) fn zoomed(&self) -> bool {

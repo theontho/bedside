@@ -593,14 +593,8 @@ impl<'c> State<'c> {
                 self.overlay = Overlay::None;
             }
             3 => self.quit = true,
-            b'j' => {
-                let rows = self.hosts_rows(self.privacy);
-                self.hosts_view.select(1, &rows);
-            }
-            b'k' => {
-                let rows = self.hosts_rows(self.privacy);
-                self.hosts_view.select(-1, &rows);
-            }
+            b'j' => self.hosts_select_step(1),
+            b'k' => self.hosts_select_step(-1),
             b'm' | b'M' => {
                 if let Some(idx) = self.hosts_selected_idx() {
                     self.start_edit_host_machine(idx);

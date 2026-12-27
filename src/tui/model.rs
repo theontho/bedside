@@ -127,18 +127,28 @@ pub(crate) struct Tracks {
     pub(super) names: Vec<String>,
     pub(super) hist: Vec<Hist>,
     pub(super) z: Vec<Vec<f32>>,
+    /// Global revision bumped whenever zoom tracks `z` are updated or cleared.
+    z_rev: u64,
     /// Cached index in `Dir.vals` for each track (updated by `sync`).
     dir_idx: Vec<Option<usize>>,
     pub(super) map: HashMap<String, usize, sys::FastBuildHasher>,
 }
 
 impl Tracks {
+    #[inline]
+    pub(super) fn z_rev(&self) -> u64 {
+        self.z_rev
+    }
     pub(super) fn clear(&mut self) {
         self.names.clear();
         self.hist.clear();
         self.z.clear();
+        self.z_rev = next_rev();
         self.dir_idx.clear();
         self.map.clear();
+    }
+    pub(super) fn bump_z_rev(&mut self) {
+        self.z_rev = next_rev();
     }
     fn wanted(name: &str) -> bool {
         let b = name.as_bytes();
@@ -289,12 +299,17 @@ pub(crate) struct Dir {
     pub(super) vals: Vec<i64>,
     pub(super) map: HashMap<String, usize, sys::FastBuildHasher>,
     rev: u64,
+    val_rev: u64,
 }
 
 impl Dir {
     #[inline]
     pub(super) fn rev(&self) -> u64 {
         self.rev
+    }
+    #[inline]
+    pub(super) fn val_rev(&self) -> u64 {
+        self.val_rev
     }
     /// "batt 80%", "batt 60% AC": the battery's charge, if it has one.
     pub(super) fn batt_label(&self) -> Option<SBuf<32>> {
@@ -328,6 +343,11 @@ impl Dir {
         self.vals.clear();
         self.vals.resize(self.names.len(), MISSING);
         self.rev = next_rev();
+        self.val_rev = next_rev();
+    }
+
+    pub(super) fn bump_vals(&mut self) {
+        self.val_rev = next_rev();
     }
 
     pub(super) fn clear(&mut self) {
@@ -369,11 +389,12 @@ impl Dir {
                 *slot = if v == proto::NONE { MISSING } else { v as i64 };
             }
         }
+        self.val_rev = next_rev();
         Ok(t)
     }
 
     #[inline]
-    fn val_at(&self, i: usize) -> Option<f64> {
+    pub(super) fn val_at(&self, i: usize) -> Option<f64> {
         let v = *self.vals.get(i)?;
         (v != MISSING).then(|| v as f64 / self.scales[i] as f64)
     }
@@ -765,6 +786,7 @@ impl Dir {
             self.map.insert(name.to_string(), i);
             self.rev = next_rev();
         }
+        self.val_rev = next_rev();
     }
 }
 

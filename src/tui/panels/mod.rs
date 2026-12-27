@@ -183,6 +183,8 @@ pub struct PanelState {
     pub hist_sort: u8,
     /// True when the latest `proc_box` frame rendered `top-procs` history or `units` (`view_len` owns scroll).
     custom_view_len: bool,
+    /// Cached sorted cgroups rows for `U` Units mode, invalidated on directory/value/info/zoom/sort changes.
+    cg_cache: history::CgCache,
     /// Full-screen solo `⁷sensors` interactive view state: scroll, sort, group, detail and filter.
     pub sensor_scroll: usize,
     pub sensor_visible: usize,
@@ -272,6 +274,7 @@ impl PanelState {
         self.units_mode = false;
         self.hist_sort = 0;
         self.custom_view_len = false;
+        self.cg_cache.clear();
         self.sensor_scroll = 0;
         self.sensor_visible = 0;
         self.sensor_total = 0;
@@ -1682,5 +1685,85 @@ mod tests {
         let ord = by_urgency(&st.ents);
         // Every reading has a unique tier-1 unit, so first-seen unit index dominates -> exact 0..1024 order.
         assert_eq!(ord, (0..1024).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn cgroups_cache_reuses_rows_across_scrolls_and_invalidates_on_mutations() {
+        let cfg = crate::config::Config::default();
+        let mut st = btop::tests::fake_state(&cfg, false);
+        st.info.set(
+            b"host=cgbox\nos=linux\ncores=8\n\
+              cg.alpha=/system.slice/alpha.service\n\
+              cg.beta=/system.slice/beta.service\n\
+              cg.gamma=/system.slice/gamma.service\n",
+        );
+        st.dir.set("cg.alpha.cpu", 10, 300);
+        st.dir.set("cg.alpha.mem", 1, 100);
+        st.dir.set("cg.alpha.r", 1, 50);
+        st.dir.set("cg.alpha.w", 1, 10);
+        st.dir.set("cg.beta.cpu", 10, 800);
+        st.dir.set("cg.beta.mem", 1, 900);
+        st.dir.set("cg.beta.r", 1, 10);
+        st.dir.set("cg.beta.w", 1, 5);
+        st.dir.set("cg.gamma.cpu", 10, 100);
+        st.dir.set("cg.gamma.mem", 1, 400);
+        st.dir.set("cg.gamma.r", 1, 500);
+        st.dir.set("cg.gamma.w", 1, 500);
+        st.tracks.sync(&st.dir.names);
+        st.pv.units_mode = true;
+
+        // First draw builds the cache once; scrolling/redrawing reuses it without rebuilding.
+        let out0 = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 90, 5);
+        assert_eq!(st.pv.cg_cache.builds, 1);
+        assert!(out0.contains("beta") && out0.contains("/system.slice/beta.service"), "{out0}");
+        st.pv.scroll = 1;
+        let out1 = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 90, 5);
+        st.pv.scroll = 2;
+        let out2 = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 90, 5);
+        assert_eq!(st.pv.cg_cache.builds, 1, "scrolling must not rebuild cgroups cache");
+        assert!(out1.contains("alpha"), "{out1}");
+        assert!(out2.contains("gamma"), "{out2}");
+
+        // Sort change rebuilds and reorders (sort=2 is Disk/s -> gamma leads).
+        st.pv.scroll = 0;
+        st.pv.hist_sort = 2;
+        let out_disk = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 90, 8);
+        assert_eq!(st.pv.cg_cache.builds, 2);
+        assert!(out_disk.find("gamma").unwrap() < out_disk.find("beta").unwrap(), "{out_disk}");
+
+        // Live value update bumps val_gen and invalidates cache.
+        st.pv.hist_sort = 0;
+        let _ = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 90, 8);
+        assert_eq!(st.pv.cg_cache.builds, 3);
+        st.dir.set("cg.gamma.cpu", 10, 999);
+        let out_val = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 90, 8);
+        assert_eq!(st.pv.cg_cache.builds, 4);
+        assert!(out_val.find("gamma").unwrap() < out_val.find("beta").unwrap(), "{out_val}");
+
+        // Info update bumps info_gen and refreshes cgroup path.
+        let updated_info = st.info.as_str().replace("/system.slice/gamma.service", "/system.slice/gamma-v2.svc");
+        st.info.set(updated_info.as_bytes());
+        let out_info = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 110, 8);
+        assert_eq!(st.pv.cg_cache.builds, 5);
+        assert!(out_info.contains("gamma-v2.svc"), "{out_info}");
+
+        // Zoom transition and zoom track updates invalidate cache; scrolling while zoomed reuses it.
+        st.mode = crate::tui::Mode::H1;
+        st.z.start = 1_700_000_000;
+        st.z.end = 1_700_003_600;
+        st.z.n = 4;
+        if let Some(ti) = st.tracks.find("cg.alpha.cpu") {
+            st.tracks.z[ti] = vec![95.0; 4];
+        }
+        if let Some(ti) = st.tracks.find("cg.gamma.cpu") {
+            st.tracks.z[ti] = vec![5.0; 4];
+        }
+        st.tracks.bump_z_rev();
+        let out_z = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 90, 8);
+        assert_eq!(st.pv.cg_cache.builds, 6);
+        assert!(out_z.find("alpha").unwrap() < out_z.find("gamma").unwrap(), "{out_z}");
+        st.pv.scroll = 1;
+        let _ = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 90, 5);
+        assert_eq!(st.pv.cg_cache.builds, 6, "scrolling while zoomed must reuse cgroups cache");
     }
 }

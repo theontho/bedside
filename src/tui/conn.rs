@@ -462,6 +462,7 @@ impl<'c> State<'c> {
         for (slot, &v) in self.dir.vals.iter_mut().zip(&l.sample.vals) {
             *slot = v;
         }
+        self.dir.bump_vals();
         self.have_data = true;
         self.cached_at = 0;
         self.last_t = l.sample.t;
@@ -555,6 +556,7 @@ impl<'c> State<'c> {
             self.push_derived(d);
         }
         self.tracks.push_frame(&idx, nb);
+        let mut updated_vals = false;
         for di in 0..self.dir.names.len() {
             if self.dir.vals[di] != MISSING {
                 continue;
@@ -563,7 +565,11 @@ impl<'c> State<'c> {
             if let Some(v) = (0..nb).rev().find_map(|k| sr.avg(k)) {
                 self.dir.vals[di] = (v * self.dir.scales[di] as f64).round() as i64;
                 self.have_data = true;
+                updated_vals = true;
             }
+        }
+        if updated_vals {
+            self.dir.bump_vals();
         }
         self.hist_upto = Some(end);
         Some(full && has_any)

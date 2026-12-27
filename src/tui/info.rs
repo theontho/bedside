@@ -47,6 +47,10 @@ pub(crate) struct Info {
 }
 
 impl Info {
+    #[inline]
+    pub(super) fn rev(&self) -> u64 {
+        self.rev
+    }
     pub(crate) fn as_str(&self) -> &str {
         &self.text
     }

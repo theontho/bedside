@@ -389,10 +389,16 @@ impl App<'_> {
             let min_ns = self.st.look.opts().update_ms as u64 * 1_000_000;
             if let Some(f) = self.st.fleet.as_mut() {
                 let changed = f.handle(&pfds[3..]);
-                if (changed | f.tick()) && show_fleet {
-                    // the hosts' samples arrive one by one: one frame for
-                    // those that come close together
-                    Self::hold_until(&mut held_ns, (sys::mono_ns() + FLEET_NS).max(last_draw_ns + min_ns));
+                let ticked = f.tick();
+                if changed | ticked {
+                    if self.st.overlay == Overlay::Hosts {
+                        self.st.hosts_view.invalidate_rows();
+                    }
+                    if show_fleet {
+                        // the hosts' samples arrive one by one: one frame for
+                        // those that come close together
+                        Self::hold_until(&mut held_ns, (sys::mono_ns() + FLEET_NS).max(last_draw_ns + min_ns));
+                    }
                 }
             }
             dirty |= self.handle_main_conn(net, show_fleet, min_ns, last_draw_ns, &mut fresh, &mut fresh_at, &mut held_ns);

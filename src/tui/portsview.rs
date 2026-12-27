@@ -17,6 +17,7 @@ use crate::proto::Conn;
 use crate::proto::listening::{Listener, Listening, Proto};
 use crate::sys;
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::net::IpAddr;
 
 /// How often the list is asked for while it is shown.
@@ -29,11 +30,46 @@ pub enum Sort {
     Program,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WidthsKey {
+    data_gen: u64,
+    data_ptr: usize,
+    data_len: usize,
+    data_time: i64,
+    privacy: u8,
+    anon_ptr: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RowsKey {
+    widths: WidthsKey,
+    sort: Sort,
+    rev: bool,
+    filter: String,
+}
+
+#[derive(Default)]
+struct PortsCache {
+    widths_key: Option<WidthsKey>,
+    addr_max: usize,
+    prog_max: usize,
+    rows_key: Option<RowsKey>,
+    indices: Vec<usize>,
+    #[cfg(test)]
+    row_builds: usize,
+    #[cfg(test)]
+    width_builds: usize,
+}
+
 #[derive(Default)]
 pub struct View {
     pub last_req_ns: u64,
     /// the last answer (None: none yet)
     pub data: Option<Listening>,
+    /// monotonic generation bumped on every `set_data` / `reset`
+    data_gen: u64,
+    /// cached filtered/sorted row indices and column widths
+    cache: PortsCache,
     /// the daemon could not list them (an `E` answer to `t`)
     pub err: Option<String>,
     pub scroll: super::ListScroll,
@@ -106,6 +142,15 @@ impl View {
         }
     }
 
+    /// Replace the stored listening snapshot and invalidate derived caches.
+    pub fn set_data(&mut self, l: Option<Listening>) {
+        self.data = l;
+        self.data_gen = self.data_gen.wrapping_add(1);
+        self.cache.widths_key = None;
+        self.cache.rows_key = None;
+        self.cache.indices.clear();
+    }
+
     /// No daemon: read the sockets here, at most every 5 s.
     pub fn maybe_collect(&mut self, col: &mut Option<crate::listening::Collector>) {
         let now = sys::mono_ns();
@@ -115,7 +160,7 @@ impl View {
         self.last_req_ns = now;
         match col.get_or_insert_with(crate::listening::Collector::new).collect_with(true, &[]) {
             Ok(l) => {
-                self.data = Some(l);
+                self.set_data(Some(l));
                 self.err = None;
             }
             Err(e) => self.fail(e),
@@ -124,7 +169,7 @@ impl View {
 
     /// A refresh failed: the error shows instead of the sockets of before.
     fn fail(&mut self, e: String) {
-        self.data = None;
+        self.set_data(None);
         self.err = Some(e);
     }
 
@@ -133,7 +178,7 @@ impl View {
         self.pending = false;
         match crate::proto::listening::parse(payload) {
             Ok(l) => {
-                self.data = Some(l);
+                self.set_data(Some(l));
                 self.err = None;
             }
             Err(_) => self.fail("the answer did not parse".into()),
@@ -148,7 +193,8 @@ impl View {
 
     /// Forget the list (host switch).
     pub fn reset(&mut self) {
-        *self = View { sort: self.sort, rev: self.rev, ..View::default() };
+        let next_gen = self.data_gen.wrapping_add(1);
+        *self = View { sort: self.sort, rev: self.rev, data_gen: next_gen, ..View::default() };
     }
 
     /// Keys of the view: `o` `n` sort (again: reverse), `/` starts the
@@ -207,42 +253,97 @@ impl View {
         self.scroll.nav(n)
     }
 
-    /// The rows shown: filtered (on what is shown, so a hidden name does
-    /// not match), sorted.
-    fn rows<'a>(&'a self, cx: &Ctx, l: &'a Listening) -> Vec<&'a Listener> {
-        let needle = self.filter.to_lowercase();
-        let mut v: Vec<&Listener> = l
-            .listeners
-            .iter()
-            .filter(|r| {
-                if needle.is_empty() {
-                    return true;
+    /// Ensure cached column widths and filtered/sorted row indices are up to date
+    /// for `(l, cx.privacy, self.sort, self.rev, self.filter)`.
+    fn ensure_cache(cache: &mut PortsCache, l: &Listening, data_gen: u64, sort: Sort, rev: bool, filter: &str, cx: &Ctx) {
+        let wkey = WidthsKey {
+            data_gen,
+            data_ptr: l.listeners.as_ptr() as usize,
+            data_len: l.listeners.len(),
+            data_time: l.time,
+            privacy: cx.privacy,
+            anon_ptr: std::ptr::from_ref(cx.anon) as usize,
+        };
+        if cache.widths_key != Some(wkey) {
+            let (mut addr_max, mut prog_max) = (0usize, 0usize);
+            for r in &l.listeners {
+                let a = sf!(48, "{}", r.addr);
+                addr_max = addr_max.max(ulen(&addr_shown(cx, &r.addr, &a)));
+                prog_max = prog_max.max(ulen(&program(cx, r)));
+            }
+            cache.addr_max = if l.listeners.is_empty() { 7 } else { addr_max.clamp(7, 25) };
+            cache.prog_max = if l.listeners.is_empty() { 7 } else { prog_max.clamp(7, 20) };
+            cache.widths_key = Some(wkey);
+            #[cfg(test)]
+            {
+                cache.width_builds += 1;
+            }
+        }
+        if let Some(prev) = cache.rows_key.as_mut()
+            && prev.widths == wkey
+            && prev.sort == sort
+            && prev.filter == filter
+        {
+            if prev.rev != rev {
+                cache.indices.reverse();
+                prev.rev = rev;
+            }
+            return;
+        }
+        cache.indices.clear();
+        if filter.is_empty() {
+            cache.indices.extend(0..l.listeners.len());
+        } else {
+            let needle = filter.to_lowercase();
+            let needle_ascii = needle.is_ascii();
+            let mut hay = String::with_capacity(128);
+            for (i, r) in l.listeners.iter().enumerate() {
+                hay.clear();
+                let a = sf!(48, "{}", r.addr);
+                let _ = write!(hay, "{} {} {} ", r.proto.name(), addr_shown(cx, &r.addr, &a), r.port);
+                if let Some(p) = r.pid {
+                    let _ = write!(hay, "{p}");
                 }
-                let a = r.addr.to_string();
-                let hay = format!(
-                    "{} {} {} {} {} {}",
-                    r.proto.name(),
-                    addr_shown(cx, &r.addr, &a),
-                    r.port,
-                    r.pid.map_or(String::new(), |p| p.to_string()),
-                    program(cx, r),
-                    if cx.privacy == 0 { r.args.as_deref().unwrap_or("") } else { "" }
-                );
-                hay.to_lowercase().contains(&needle)
-            })
-            .collect();
-        match self.sort {
-            Sort::Port => v.sort_by_key(|r| (r.port, r.proto, r.addr, r.pid)),
-            Sort::Program => v.sort_by_cached_key(|r| (program(cx, r).to_lowercase(), r.port, r.proto, r.addr, r.pid)),
+                let _ = write!(hay, " {} {}", program(cx, r), if cx.privacy == 0 { r.args.as_deref().unwrap_or("") } else { "" });
+                let matched = if needle_ascii && hay.is_ascii() {
+                    hay.make_ascii_lowercase();
+                    hay.contains(&needle)
+                } else {
+                    hay.to_lowercase().contains(&needle)
+                };
+                if matched {
+                    cache.indices.push(i);
+                }
+            }
         }
-        if self.rev {
-            v.reverse();
+        match sort {
+            Sort::Port => cache.indices.sort_by_key(|&i| {
+                let r = &l.listeners[i];
+                (r.port, r.proto, r.addr, r.pid)
+            }),
+            Sort::Program => cache.indices.sort_by_cached_key(|&i| {
+                let r = &l.listeners[i];
+                let mut p = program(cx, r).into_owned();
+                if p.is_ascii() {
+                    p.make_ascii_lowercase();
+                } else {
+                    p = p.to_lowercase();
+                }
+                (p, r.port, r.proto, r.addr, r.pid)
+            }),
         }
-        v
+        if rev {
+            cache.indices.reverse();
+        }
+        cache.rows_key = Some(RowsKey { widths: wkey, sort, rev, filter: filter.to_string() });
+        #[cfg(test)]
+        {
+            cache.row_builds += 1;
+        }
     }
 
     /// `connected`: a daemon (or local reading) to ask.
-    pub fn draw(&self, cx: &Ctx, s: &mut Screen, host: &str, connected: bool) {
+    pub fn draw(&mut self, cx: &Ctx, s: &mut Screen, host: &str, connected: bool) {
         let w = s.w;
         let x = super::view_title(s, host, " · ports");
         let Some(l) = self.data.as_ref() else {
@@ -255,10 +356,11 @@ impl View {
             self.footer(s);
             return;
         };
-        let rows = self.rows(cx, l);
+        Self::ensure_cache(&mut self.cache, l, self.data_gen, self.sort, self.rev, &self.filter, cx);
+        let row_len = self.cache.indices.len();
         let mut info = sf!(96, " · {} listening", l.listeners.len());
         if !self.filter.is_empty() || self.filter_edit {
-            info = sf!(96, " · {} of {}", rows.len(), l.listeners.len());
+            info = sf!(96, " · {row_len} of {}", l.listeners.len());
         }
         let x = x + s.text(x, 0, &info, Style::DIM, w.saturating_sub(x));
         if !l.complete && l.unreadable > 0 {
@@ -267,8 +369,8 @@ impl View {
         // columns: proto, address, port, pid, program, command; narrow
         // windows narrow the address and program, then drop the command
         // and the pid
-        let addr_max = l.listeners.iter().map(|r| ulen(&addr_shown(cx, &r.addr, &r.addr.to_string()))).max().unwrap_or(7).clamp(7, 25);
-        let prog_max = l.listeners.iter().map(|r| ulen(&program(cx, r))).max().unwrap_or(7).clamp(7, 20);
+        let addr_max = self.cache.addr_max;
+        let prog_max = self.cache.prog_max;
         let show_pid = w >= 56;
         let x_addr = 6;
         let avail = w.saturating_sub(x_addr + 6 + if show_pid { 8 } else { 0 });
@@ -297,13 +399,14 @@ impl View {
         }
         let top = if s.h > 3 { y0 + 1 } else { y0 };
         let room = s.h.saturating_sub(top + 1);
-        let first = self.scroll.layout(rows.len(), room);
-        let shown = rows.len().saturating_sub(first).min(room);
-        if rows.is_empty() && room > 0 {
+        let first = self.scroll.layout(row_len, room);
+        let shown = row_len.saturating_sub(first).min(room);
+        if row_len == 0 && room > 0 {
             s.text(0, top, if self.filter.is_empty() { "nothing listens" } else { "no socket matches the filter" }, Style::DIM, w);
         }
-        for (y, r) in (top..).zip(rows.iter().skip(first).take(room)) {
-            let a = r.addr.to_string();
+        for (y, &ri) in (top..).zip(self.cache.indices.iter().skip(first).take(room)) {
+            let r = &l.listeners[ri];
+            let a = sf!(48, "{}", r.addr);
             s.text(0, y, r.proto.name(), Style::DIM, 5);
             s.text(x_addr, y, &addr_shown(cx, &r.addr, &a), Style::PLAIN, addr_w);
             s.text(x_port, y, &sf!(8, "{:>5}", r.port), Style::fg(Color::Cyan), 5);
@@ -316,7 +419,7 @@ impl View {
                 s.text(x_cmd, y, super::panels::args_tail(&r.name, args), Style::DIM, w - x_cmd);
             }
         }
-        let more = more_tag(first, shown, rows.len());
+        let more = more_tag(first, shown, row_len);
         if !more.is_empty() && w > ulen(&more) + 2 && s.h > 3 {
             s.text(w - ulen(&more), y0, &more, Style::BOLD, ulen(&more));
         }
@@ -346,7 +449,7 @@ mod tests {
         v
     }
 
-    fn draw(v: &View, cx: &Ctx, w: usize, h: usize) -> String {
+    fn draw(v: &mut View, cx: &Ctx, w: usize, h: usize) -> String {
         let mut s = Screen::default();
         s.resize(w, h);
         v.draw(cx, &mut s, "mac", true);
@@ -359,8 +462,8 @@ mod tests {
     /// reverses; at 80x24 it scrolls.
     #[test]
     fn mac_answer_rows_sort_and_scroll() {
-        let v = view(fixtures::MAC_PORTS);
-        let all = draw(&v, &Ctx::DEFAULT, 200, 80);
+        let mut v = view(fixtures::MAC_PORTS);
+        let all = draw(&mut v, &Ctx::DEFAULT, 200, 80);
         assert!(all.starts_with("mac · ports · 70 listening"), "{all}");
         let l = all.lines().find(|l| l.contains(" 5000 ")).expect("ControlCenter's AirPlay port");
         assert!(l.starts_with("tcp   0.0.0.0") && l.contains("77489 ControlCenter"), "{l}");
@@ -369,9 +472,8 @@ mod tests {
         assert!(py.ends_with("77485 Python               /Users/sam/src/catalog-hub/hub.py --catalog /Users/sam/src/catalog-hub/catalog.json serve"), "{py}");
         // by port: 22 first
         assert!(all.lines().nth(2).is_some_and(|l| l.contains("   22 ") && l.contains("launchd")), "{all}");
-        let mut v = v;
         assert!(v.on_key(b'n'));
-        let all = draw(&v, &Ctx::DEFAULT, 200, 80);
+        let all = draw(&mut v, &Ctx::DEFAULT, 200, 80);
         assert!(all.lines().nth(1).is_some_and(|l| l.contains("PROGRAM▼")), "{all}");
         let progs: Vec<String> = all.lines().skip(2).take(70).map(|l| l.split_whitespace().nth(4).unwrap_or("").to_lowercase()).collect();
         assert!(progs.windows(2).all(|p| p[0] <= p[1]), "{progs:?}");
@@ -379,11 +481,11 @@ mod tests {
         assert!(v.rev);
         // 80x24: 21 rows fit, the rest scroll
         let mut v = view(fixtures::MAC_PORTS);
-        let small = draw(&v, &Ctx::DEFAULT, 80, 24);
+        let small = draw(&mut v, &Ctx::DEFAULT, 80, 24);
         assert!(small.lines().nth(1).is_some_and(|l| l.ends_with("▼ 49 more")), "{small}");
         assert!(small.lines().last().is_some_and(|l| l.starts_with("b back")), "{small}");
         assert!(v.nav(Nav::End));
-        let end = draw(&v, &Ctx::DEFAULT, 80, 24);
+        let end = draw(&mut v, &Ctx::DEFAULT, 80, 24);
         assert!(end.lines().nth(1).is_some_and(|l| l.ends_with("▲ 49 more")), "{end}");
     }
 
@@ -392,8 +494,8 @@ mod tests {
     /// could not be read.
     #[test]
     fn linux_answer_without_root_shows_unknown_holders() {
-        let v = view(fixtures::GPU_PORTS);
-        let all = draw(&v, &Ctx::DEFAULT, 160, 90);
+        let mut v = view(fixtures::GPU_PORTS);
+        let all = draw(&mut v, &Ctx::DEFAULT, 160, 90);
         assert!(all.starts_with("mac · ports · 80 listening · 364 processes not readable"), "{all}");
         let ssh = all.lines().find(|l| l.contains("   22 ")).unwrap();
         assert!(ssh.trim_end().ends_with('-'), "{ssh}");
@@ -407,17 +509,17 @@ mod tests {
         for &k in b"/contr" {
             assert!(v.on_key(k));
         }
-        let all = draw(&v, &Ctx::DEFAULT, 120, 30);
+        let all = draw(&mut v, &Ctx::DEFAULT, 120, 30);
         assert!(all.starts_with("mac · ports · 6 of 70"), "{all}");
         assert!(all.lines().last().unwrap().starts_with("filter: contr"), "{all}");
         assert!(v.on_key(b'\r'));
         assert!(!v.filter_edit);
         // sort keys work again, the filter stays
         assert!(v.on_key(b'n'));
-        assert!(draw(&v, &Ctx::DEFAULT, 120, 30).starts_with("mac · ports · 6 of 70"));
+        assert!(draw(&mut v, &Ctx::DEFAULT, 120, 30).starts_with("mac · ports · 6 of 70"));
         assert!(v.on_esc());
         assert!(!v.on_esc());
-        assert!(draw(&v, &Ctx::DEFAULT, 120, 30).starts_with("mac · ports · 70 listening"));
+        assert!(draw(&mut v, &Ctx::DEFAULT, 120, 30).starts_with("mac · ports · 70 listening"));
     }
 
     /// Privacy 1: programs as the process box shows them, no command
@@ -426,17 +528,17 @@ mod tests {
     #[test]
     fn privacy_masks_programs_paths_args_and_addresses() {
         let anon = super::super::anon::Anon::new();
-        let v = view(fixtures::MAC_PORTS);
+        let mut v = view(fixtures::MAC_PORTS);
         for lvl in [1u8, 2] {
             let cx = Ctx { privacy: lvl, anon: &anon, ..Ctx::DEFAULT };
             for (w, h) in [(200, 80), (80, 24), (40, 12)] {
-                let all = draw(&v, &cx, w, h);
+                let all = draw(&mut v, &cx, w, h);
                 for bad in ["/Users/", "catalog-hub", "hub.py", "203.0.113.", "2001:db8", "/System/", "/sbin/"] {
                     assert!(!all.contains(bad), "privacy {lvl} {w}x{h}: {bad}\n{all}");
                 }
                 assert!(all.contains("0.0.0.0"), "{all}");
             }
-            let all = draw(&v, &cx, 200, 80);
+            let all = draw(&mut v, &cx, 200, 80);
             assert!(all.contains("addr 1"), "{all}");
             assert!(!all.contains("COMMAND"), "{all}");
             if lvl == 1 {
@@ -449,7 +551,7 @@ mod tests {
             for &k in b"/catalog-hub" {
                 f.on_key(k);
             }
-            assert!(draw(&f, &cx, 120, 30).contains("no socket matches"), "privacy {lvl}");
+            assert!(draw(&mut f, &cx, 120, 30).contains("no socket matches"), "privacy {lvl}");
         }
     }
 
@@ -457,27 +559,27 @@ mod tests {
     /// an error and an empty list say so.
     #[test]
     fn sizes_and_states() {
-        let v = view(fixtures::GPU_PORTS);
+        let mut v = view(fixtures::GPU_PORTS);
         for w in [20, 33, 50, 64, 80, 120, 250] {
             for h in [5, 6, 8, 24, 60] {
-                draw(&v, &Ctx::DEFAULT, w, h);
+                draw(&mut v, &Ctx::DEFAULT, w, h);
             }
         }
-        assert!(draw(&View::default(), &Ctx::DEFAULT, 80, 24).contains("loading…"));
+        assert!(draw(&mut View::default(), &Ctx::DEFAULT, 80, 24).contains("loading…"));
         let mut e = View::default();
         e.on_error(b"Sys");
-        assert!(draw(&e, &Ctx::DEFAULT, 80, 24).contains("cannot list the listening sockets: Sys"));
-        assert!(draw(&view("t=1\n\n"), &Ctx::DEFAULT, 80, 24).contains("nothing listens"));
+        assert!(draw(&mut e, &Ctx::DEFAULT, 80, 24).contains("cannot list the listening sockets: Sys"));
+        assert!(draw(&mut view("t=1\n\n"), &Ctx::DEFAULT, 80, 24).contains("nothing listens"));
         // a refresh that fails shows the error, not the sockets of before
         let mut v = view(fixtures::MAC_PORTS);
         v.on_error(b"Sys");
-        assert!(draw(&v, &Ctx::DEFAULT, 80, 24).contains("cannot list the listening sockets: Sys"));
+        assert!(draw(&mut v, &Ctx::DEFAULT, 80, 24).contains("cannot list the listening sockets: Sys"));
         // letters beyond ASCII too
         let mut v = view("t=1\n\ntcp\t::\t80\t1\t1\t0\tcafé\t-\ntcp\t::\t81\t2\t1\t0\tcafe\t-\n");
         for &k in "/É".as_bytes() {
             assert!(v.on_key(k));
         }
-        assert!(draw(&v, &Ctx::DEFAULT, 80, 24).contains("1 of 2"));
+        assert!(draw(&mut v, &Ctx::DEFAULT, 80, 24).contains("1 of 2"));
         // a full filter keeps taking keys (none falls through as a shortcut)
         let mut v = view(fixtures::MAC_PORTS);
         assert!(v.on_key(b'/'));
@@ -503,5 +605,54 @@ mod tests {
         let cx = Ctx { privacy: 1, anon: &anon, ..Ctx::DEFAULT };
         let ts = ports_of(&cx, &l, 84874);
         assert!(ts.starts_with("tcp addr 1:2708 [addr 2]:2708 addr 1:8765") && ts.ends_with("127.0.0.1:57588 · udp :41641"), "{ts}");
+    }
+
+    #[test]
+    fn ports_cache_reuses_widths_and_sorted_indices_and_invalidates_correctly() {
+        let mut v = view(fixtures::MAC_PORTS);
+        let first = draw(&mut v, &Ctx::DEFAULT, 120, 24);
+        assert_eq!((v.cache.width_builds, v.cache.row_builds), (1, 1));
+
+        // Scrolling and resizing reuse both cached widths and sorted indices.
+        assert!(v.nav(Nav::Down));
+        let _ = draw(&mut v, &Ctx::DEFAULT, 120, 24);
+        assert!(v.nav(Nav::PageDown));
+        let _ = draw(&mut v, &Ctx::DEFAULT, 80, 20);
+        assert!(v.nav(Nav::End));
+        let _ = draw(&mut v, &Ctx::DEFAULT, 160, 40);
+        assert_eq!((v.cache.width_builds, v.cache.row_builds), (1, 1));
+
+        // Toggling reverse direction flips cached indices in place with zero rebuilds.
+        assert!(v.nav(Nav::Home));
+        assert!(v.on_key(b'o'));
+        let rev_out = draw(&mut v, &Ctx::DEFAULT, 120, 24);
+        assert_eq!((v.cache.width_builds, v.cache.row_builds), (1, 1));
+        assert_ne!(first.lines().nth(2), rev_out.lines().nth(2), "reverse toggle must flip row order");
+
+        // Changing sort column rebuilds indices only, keeping cached widths.
+        assert!(v.on_key(b'n'));
+        let _ = draw(&mut v, &Ctx::DEFAULT, 120, 24);
+        assert_eq!((v.cache.width_builds, v.cache.row_builds), (1, 2));
+
+        // Filtering rebuilds indices only, keeping cached widths.
+        for &k in b"/contr\r" {
+            assert!(v.on_key(k));
+        }
+        let filt_out = draw(&mut v, &Ctx::DEFAULT, 120, 24);
+        assert!(filt_out.starts_with("mac · ports · 6 of 70"), "{filt_out}");
+        assert_eq!((v.cache.width_builds, v.cache.row_builds), (1, 3));
+
+        // Switching privacy mode invalidates both widths and rows; redrawing at the same privacy reuses them.
+        let anon = super::super::anon::Anon::new();
+        let priv_cx = Ctx { privacy: 2, anon: &anon, ..Ctx::DEFAULT };
+        let _ = draw(&mut v, &priv_cx, 120, 24);
+        assert_eq!((v.cache.width_builds, v.cache.row_builds), (2, 4));
+        let _ = draw(&mut v, &priv_cx, 100, 24);
+        assert_eq!((v.cache.width_builds, v.cache.row_builds), (2, 4));
+
+        // Delivering a fresh snapshot invalidates both widths and rows.
+        v.on_ports(fixtures::GPU_PORTS.as_bytes());
+        let _ = draw(&mut v, &priv_cx, 120, 24);
+        assert_eq!((v.cache.width_builds, v.cache.row_builds), (3, 5));
     }
 }
