@@ -72,6 +72,8 @@ pub(super) fn clear_text_buf(buf: &mut String) {
     }
 }
 const LISTEN_RETRY_NS: u64 = 30_000_000_000;
+/// How long an answer to `n` (`SENSORS`) is reused without re-scanning sensors.
+const SENSORS_TTL_NS: u64 = 2_000_000_000;
 /// How often the tokens file is checked for revocations while
 /// authenticated clients are connected.
 const TOKENS_CHECK_NS: u64 = 60_000_000_000;
@@ -185,6 +187,12 @@ pub fn lock_data_dir(cfg: &Config) -> io::Result<File> {
     Ok(f)
 }
 
+struct SensorsCache {
+    at_ns: u64,
+    sample_t: i64,
+    text: std::rc::Rc<String>,
+}
+
 pub struct Daemon<'a> {
     cfg: &'a Config,
     reg: Registry,
@@ -268,6 +276,8 @@ pub struct Daemon<'a> {
     procs_until_ns: u64,
     /// the listening sockets (`t`), read only when asked
     listening: crate::listening::Collector,
+    /// cached `N` (`SENSORS`) answer, reused for `SENSORS_TTL_NS`
+    sensors_cache: Option<SensorsCache>,
     /// what the event sources last held, while a subscriber asks for
     /// events (src/daemon/events.rs)
     feed: Option<events::Feed>,
@@ -371,6 +381,7 @@ impl<'a> Daemon<'a> {
             procs: procs::Scanner::new(),
             procs_until_ns: 0,
             listening: crate::listening::Collector::new(),
+            sensors_cache: None,
             cgroups: None,
             top_store,
             top_scanner,
@@ -633,6 +644,7 @@ impl<'a> Daemon<'a> {
         self.storage_conf = (crate::config::Storage::of(&c), c.storage_auto);
         #[cfg(feature = "storage")]
         self.replan();
+        self.sensors_cache = None;
         self.store_info.clear();
         self.build_info();
         // what is in use: the planner's settings planned

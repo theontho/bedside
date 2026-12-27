@@ -38,8 +38,10 @@ impl Linux {
         self.held.write(s);
         self.prof.mark(8, &mut pt);
 
-        self.sample_thermals_and_power(reg, s, &mut buf, now_ns, medium_tick, slow_tick);
-        self.sample_battery_and_wifi(reg, s, slow_tick);
+        self.drain_slow(reg);
+        let first_sample = self.prev_ns == 0;
+        let (due_temps, idle_spins) = self.sample_thermals_and_power(reg, s, &mut buf, now_ns, medium_tick, slow_tick);
+        self.sample_battery_and_wifi(reg, s, now_ns, slow_tick, first_sample, due_temps, idle_spins);
         self.prof.mark(0, &mut pt);
 
         if self.rapl.mode != Mode::None {
@@ -79,13 +81,21 @@ impl Linux {
         self.prev_ns = now_ns;
     }
 
-    fn sample_thermals_and_power(&mut self, reg: &mut Registry, s: &mut Sample, buf: &mut [u8], now_ns: u64, medium_tick: bool, slow_tick: bool) {
+    fn sample_thermals_and_power(
+        &mut self,
+        reg: &mut Registry,
+        s: &mut Sample,
+        buf: &mut [u8],
+        now_ns: u64,
+        medium_tick: bool,
+        slow_tick: bool,
+    ) -> (Vec<slow_poller::SlowTempReq>, Vec<String>) {
         // temperatures (millidegrees). Only the CPU sensor every sample: NVMe
         // and drive sensors issue device commands (milliseconds of blocking),
-        // so they refresh every 10 s.
+        // so they refresh asynchronously every 10 s on the slow-device worker.
         let disks = &self.disks;
         let ios = |name: &str| disks.iter().find(|d| d.name == name)?.prev.map(|c| c.rd_ios.wrapping_add(c.wr_ios));
-        sample_temps(&mut self.temps, slow_tick, now_ns, ios, s);
+        let due_slow = sample_temps_async(&mut self.temps, slow_tick, now_ns, ios, s);
         sample_cpu_multi_temps(&self.cpu_multi_files, self.cpu_multi_id, &mut self.cpu_multi_last, &mut self.qcom_core_temps, medium_tick, s);
         if medium_tick {
             self.npu_temp_last = max_temp(&self.npu_temps);
@@ -190,19 +200,98 @@ impl Linux {
                 s.set(id, v.round() as i64);
             }
         }
+        due_slow
     }
 
-    pub(super) fn sample_battery_and_wifi(&mut self, reg: &mut Registry, s: &mut Sample, slow_tick: bool) {
-        // the battery every 10 s, like macOS: sysfs reads still talk to the
-        // embedded controller / PMIC; reuse the reading just captured during
-        // discovery on the very first tick.
-        if slow_tick && self.batt_id.is_some() {
-            if std::mem::take(&mut self.batt_fresh) && self.batt_last.is_some() {
-                // Already freshly read by `scan_sensors()`.
-            } else {
-                self.batt_last = self.battery();
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sample_battery_and_wifi(
+        &mut self,
+        reg: &mut Registry,
+        s: &mut Sample,
+        now_ns: u64,
+        slow_tick: bool,
+        first_sample: bool,
+        mut due_temps: Vec<slow_poller::SlowTempReq>,
+        idle_spins: Vec<String>,
+    ) {
+        let mut wifi_ifaces = Vec::new();
+        if slow_tick {
+            for idx in self.nets.iter().filter(|n| n.seen && n.kind == "wifi").filter_map(|n| n.ifindex) {
+                if wifi_ifaces.len() < MAX_NETS {
+                    wifi_ifaces.push(idx);
+                }
             }
         }
+        let mut poll_wifi = slow_tick && (!wifi_ifaces.is_empty() || self.wifi.last.is_some());
+        let wireless_file = poll_wifi.then(|| self.wifi.file.clone()).flatten();
+
+        // On Sample 1 (startup / `bedside --dump`), prime slow drive temperatures
+        // and Wi-Fi synchronously so Sample 1 never drops NVMe temps or Wi-Fi and
+        // one-shot runs do not spawn the background slow-poller thread.
+        if first_sample {
+            for req in due_temps.drain(..) {
+                let deg = read_temp(&req.file);
+                if let Some(t) = self.temps.iter_mut().find(|t| t.path == req.path) {
+                    t.last = deg;
+                    if let Some(v) = deg {
+                        s.set(t.id, v);
+                    }
+                }
+            }
+            if poll_wifi {
+                let mut nl = None;
+                let mut nl_tried = false;
+                if let Some(raw) = slow_poller::poll_wifi_raw(&mut nl, &mut nl_tried, &wifi_ifaces, wireless_file.as_deref(), || false) {
+                    apply_wifi_raw(&mut self.wifi, raw, reg);
+                }
+                poll_wifi = false;
+            }
+        }
+
+        // Only poll panel-only slow hwmon items and `/sys/class/power_supply`
+        // extra sensors when a `SENSORS` (`N`) client has recently demanded them
+        // so idle/headless hosts never spawn `bedside-slow` or walk power_supply.
+        let sensors_demanded = self.sensors_demanded_ns != 0 && now_ns.saturating_sub(self.sensors_demanded_ns) < SENSORS_DEMAND_TTL_NS;
+        let hw_items: Vec<slow_poller::SlowHwReq> = if sensors_demanded && (slow_tick || !self.slow_hw_ready) {
+            self.hw
+                .slow_items()
+                .into_iter()
+                .filter(|(_, path, _, _)| !idle_spins.iter().any(|p| p == path))
+                .map(|(idx, path, kind, file)| slow_poller::SlowHwReq { idx, path, kind, file })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let batt_file = if slow_tick && self.batt_id.is_some() {
+            if self.batt_seeded {
+                // `scan_sensors` just read a fresh `Battery` during `find()`;
+                // reuse it for sample 1 instead of blocking a second time.
+                self.batt_seeded = false;
+                None
+            } else {
+                self.batt_file.clone()
+            }
+        } else {
+            None
+        };
+        let poll_ps_sensors = slow_tick && sensors_demanded;
+        if !hw_items.is_empty() {
+            self.hw_in_flight_gen = self.hw_gen;
+        }
+        if poll_ps_sensors {
+            self.ps_in_flight_ns = now_ns;
+        }
+        self.submit_slow_job(slow_poller::SlowJob {
+            hw_gen: self.hw_gen,
+            batt_file,
+            temps: due_temps,
+            hw_items,
+            poll_wifi,
+            wifi_ifaces,
+            wireless_file,
+            poll_ps_sensors,
+        });
+
         if let Some(bid) = self.batt_id
             && let Some(b) = &self.batt_last
         {
@@ -221,17 +310,7 @@ impl Linux {
                 }
             }
         }
-        let mut wifi_ifaces = [0u32; MAX_NETS];
-        let mut n_wifi = 0usize;
-        if slow_tick {
-            for idx in self.nets.iter().filter(|n| n.seen && n.kind == "wifi").filter_map(|n| n.ifindex) {
-                if n_wifi < wifi_ifaces.len() {
-                    wifi_ifaces[n_wifi] = idx;
-                    n_wifi += 1;
-                }
-            }
-        }
-        sample_wifi(&mut self.wifi, &wifi_ifaces[..n_wifi], reg, s, slow_tick);
+        write_wifi_sample(&self.wifi, s);
     }
 
     pub(super) fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample, buf: &mut [u8], dt: f64, rate: Option<f64>) {

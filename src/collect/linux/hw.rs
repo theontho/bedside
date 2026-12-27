@@ -12,7 +12,7 @@ pub(super) struct TempState {
     /// the temp1_input it was opened from; a device that comes back under a
     /// new hwmonN is reopened at its new path
     pub(super) path: String,
-    pub(super) file: File,
+    pub(super) file: std::sync::Arc<File>,
     pub(super) id: u32,
     /// the last reading, None after a failed read
     pub(super) last: Option<i64>,
@@ -45,7 +45,17 @@ pub(super) fn sync_temps(temps: &mut Vec<TempState>, reg: &mut Registry, sources
         }
         let Some(file) = open(path) else { continue };
         let id = reg.add(&format!("t.{name}"), 1);
-        temps.push(TempState { name: name.clone(), path: path.clone(), file, id, last: None, fresh: true, spins: spins(name, path), read_ns: 0, io: None });
+        temps.push(TempState {
+            name: name.clone(),
+            path: path.clone(),
+            file: std::sync::Arc::new(file),
+            id,
+            last: None,
+            fresh: true,
+            spins: spins(name, path),
+            read_ns: 0,
+            io: None,
+        });
     }
     true
 }
@@ -59,11 +69,47 @@ pub(super) fn hwmon_changed(last: &mut Option<Vec<(String, u64)>>, root: &str) -
     changed
 }
 
-/// Read the temperatures due this sample (the CPUs every time, the rest on
-/// `slow_tick` or when new) and publish them. A failed read publishes
-/// nothing, rather than the value from before the device went away. A
-/// spinning disk whose request count (`ios`) stands still keeps its value
-/// for IDLE_DRIVE_NS, so that reading it does not keep it from standby.
+/// Read fast CPU temperatures synchronously and collect due slow drive
+/// temperatures (respecting spinning-disk standby gating) for the background
+/// slow-device poller. Returns `(due_temps, idle_spin_paths)`.
+pub(super) fn sample_temps_async(
+    temps: &mut [TempState],
+    slow_tick: bool,
+    now_ns: u64,
+    ios: impl Fn(&str) -> Option<u64>,
+    s: &mut Sample,
+) -> (Vec<slow_poller::SlowTempReq>, Vec<String>) {
+    let mut due_slow = Vec::new();
+    let mut idle_spins = Vec::new();
+    for t in temps {
+        if t.name.starts_with("cpu") {
+            t.last = read_temp(&t.file);
+            t.fresh = false;
+        } else {
+            let mut due = slow_tick || t.fresh;
+            if t.spins && due {
+                let io = ios(&t.name);
+                if !t.fresh && io.is_some() && io == t.io && now_ns.saturating_sub(t.read_ns) < IDLE_DRIVE_NS {
+                    due = false;
+                    idle_spins.push(t.path.clone());
+                } else {
+                    (t.io, t.read_ns) = (io, now_ns);
+                }
+            }
+            if due {
+                t.fresh = false;
+                due_slow.push(slow_poller::SlowTempReq { path: t.path.clone(), file: std::sync::Arc::clone(&t.file) });
+            }
+        }
+        if let Some(v) = t.last {
+            s.set(t.id, v);
+        }
+    }
+    (due_slow, idle_spins)
+}
+
+/// Read the temperatures due this sample synchronously (used by unit tests).
+#[cfg(test)]
 pub(super) fn sample_temps(temps: &mut [TempState], slow_tick: bool, now_ns: u64, ios: impl Fn(&str) -> Option<u64>, s: &mut Sample) {
     for t in temps {
         let mut due = slow_tick || t.fresh || t.name.starts_with("cpu");
@@ -251,13 +297,63 @@ pub(super) fn sample_intel_gpu(g: &mut IntelGpuState, s: &mut Sample, dt: f64) {
     }
 }
 
-/// Wi-Fi signal, noise, link rate, channel utilization (CCA %), and operating
-/// channel of the first associated wireless interface (`wifi.rssi`,
-/// `wifi.noise`, `wifi.rate`, `wifi.cca`, `INFO` `wifi.channel`), refreshed on
-/// `slow_tick` (10 s) and held in between. Prefers unprivileged `nl80211`
-/// (which works on drivers without WEXT such as `ath12k` and exposes station
-/// bitrate, operating channel/width, and channel survey noise + CCA), falling
-/// back to `/proc/net/wireless` for signal and noise.
+/// Apply a raw Wi-Fi poll result (from either the background slow poller or
+/// synchronous test path) into `WifiState`, registering series on first sight.
+pub(super) fn apply_wifi_raw(w: &mut WifiState, raw: slow_poller::WifiRaw, reg: &mut Registry) {
+    let slow_poller::WifiRaw { nl_phy, nl_ifindex, nl_survey, nl_chan, proc_w } = raw;
+    let rssi = nl_phy.and_then(|p| p.rssi_dbm.map(i64::from)).or_else(|| proc_w.map(|(l, _)| l.round() as i64));
+    let noise = nl_survey.and_then(|sv| sv.noise_dbm.map(i64::from)).or_else(|| proc_w.and_then(|(_, n)| n.map(|v| v.round() as i64)));
+    let rate = nl_phy.and_then(|p| p.rate_mbps);
+    let cca = nl_survey.and_then(|sv| {
+        let cur = (sv.active_ms?, sv.busy_ms?);
+        let ifx = nl_ifindex?;
+        let prev = w.prev_survey.filter(|&(p_ifx, p_freq, _, _)| p_ifx == ifx && p_freq == sv.freq_mhz).map(|(_, _, a, b)| (a, b));
+        let pct = crate::collect::nl80211::survey_cca_pct(prev, cur, SLOW_DEV_NS / 1_000_000);
+        w.prev_survey = Some((ifx, sv.freq_mhz, cur.0, cur.1));
+        pct
+    });
+    if nl_survey.is_none() {
+        w.prev_survey = None;
+    }
+    let next_chan = nl_chan.unwrap_or_default();
+    if w.channel != next_chan {
+        w.channel = next_chan;
+        w.channel_dirty = true;
+    }
+    if (rssi.is_some() || noise.is_some()) && w.ids.is_none() {
+        w.ids = Some([reg.add("wifi.rssi", 1), reg.add("wifi.noise", 1)]);
+    }
+    if rate.is_some() && w.rate_id.is_none() {
+        w.rate_id = Some(reg.add("wifi.rate", 10));
+    }
+    if cca.is_some() && w.cca_id.is_none() {
+        w.cca_id = Some(reg.add("wifi.cca", 1));
+    }
+    w.last = (rssi.is_some() || noise.is_some() || rate.is_some() || cca.is_some()).then_some(WifiLast { rssi, noise, rate, cca });
+}
+
+/// Write the held Wi-Fi metrics into `s`.
+pub(super) fn write_wifi_sample(w: &WifiState, s: &mut Sample) {
+    if let Some(WifiLast { rssi, noise, rate, cca }) = w.last {
+        if let Some(ids) = w.ids {
+            if let Some(v) = rssi {
+                s.set(ids[0], v);
+            }
+            if let Some(n) = noise {
+                s.set(ids[1], n);
+            }
+        }
+        if let (Some(id), Some(r)) = (w.rate_id, rate) {
+            s.set_f(id, 10, parse::quantize_wifi_rate(r));
+        }
+        if let (Some(id), Some(c)) = (w.cca_id, cca) {
+            s.set_f(id, 1, c);
+        }
+    }
+}
+
+/// Synchronous Wi-Fi sampling helper (used by unit tests).
+#[cfg(test)]
 pub(super) fn sample_wifi(w: &mut WifiState, wifi_ifaces: &[u32], reg: &mut Registry, s: &mut Sample, slow_tick: bool) {
     if slow_tick {
         let mut nl_phy = None;
@@ -282,49 +378,10 @@ pub(super) fn sample_wifi(w: &mut WifiState, wifi_ifaces: &[u32], reg: &mut Regi
             }
         }
         let mut b = [0u8; 1024];
-        let proc_w = read_text_one(&w.file, &mut b).and_then(parse::parse_wireless);
-        let rssi = nl_phy.and_then(|p| p.rssi_dbm.map(i64::from)).or_else(|| proc_w.map(|(_, l, _)| l.round() as i64));
-        let noise = nl_survey.and_then(|sv| sv.noise_dbm.map(i64::from)).or_else(|| proc_w.and_then(|(_, _, n)| n.map(|v| v.round() as i64)));
-        let rate = nl_phy.and_then(|p| p.rate_mbps);
-        let cca = nl_survey.and_then(|sv| {
-            let cur = (sv.active_ms?, sv.busy_ms?);
-            let ifx = nl_ifindex?;
-            let prev = w.prev_survey.filter(|&(p_ifx, p_freq, _, _)| p_ifx == ifx && p_freq == sv.freq_mhz).map(|(_, _, a, b)| (a, b));
-            let pct = crate::collect::nl80211::survey_cca_pct(prev, cur, SLOW_DEV_NS / 1_000_000);
-            w.prev_survey = Some((ifx, sv.freq_mhz, cur.0, cur.1));
-            pct
-        });
-        if nl_survey.is_none() {
-            w.prev_survey = None;
-        }
-        w.channel = nl_chan.unwrap_or_default();
-        if (rssi.is_some() || noise.is_some()) && w.ids.is_none() {
-            w.ids = Some([reg.add("wifi.rssi", 1), reg.add("wifi.noise", 1)]);
-        }
-        if rate.is_some() && w.rate_id.is_none() {
-            w.rate_id = Some(reg.add("wifi.rate", 10));
-        }
-        if cca.is_some() && w.cca_id.is_none() {
-            w.cca_id = Some(reg.add("wifi.cca", 1));
-        }
-        w.last = (rssi.is_some() || noise.is_some() || rate.is_some() || cca.is_some()).then_some(WifiLast { rssi, noise, rate, cca });
+        let proc_w = w.file.as_deref().and_then(|f| pread_one(f, &mut b)).map(text).and_then(parse::parse_wireless).map(|(_, l, n)| (l, n));
+        apply_wifi_raw(w, slow_poller::WifiRaw { nl_phy, nl_ifindex, nl_survey, nl_chan, proc_w }, reg);
     }
-    if let Some(WifiLast { rssi, noise, rate, cca }) = w.last {
-        if let Some(ids) = w.ids {
-            if let Some(v) = rssi {
-                s.set(ids[0], v);
-            }
-            if let Some(n) = noise {
-                s.set(ids[1], n);
-            }
-        }
-        if let (Some(id), Some(r)) = (w.rate_id, rate) {
-            s.set_f(id, 10, parse::quantize_wifi_rate(r));
-        }
-        if let (Some(id), Some(c)) = (w.cca_id, cca) {
-            s.set_f(id, 1, c);
-        }
-    }
+    write_wifi_sample(w, s);
 }
 
 /// Hardware video codec runtime-PM state (e.g. Qualcomm Iris `qcom-iris-decoder`

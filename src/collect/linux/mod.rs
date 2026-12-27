@@ -102,9 +102,17 @@ impl Held {
     }
 }
 
+/// TTL for `write_linux_extra_sensors` output cached in `Linux::sensor_list`
+/// (matches `Hwmon::refresh_fast`'s 2 s cadence).
+const EXTRA_SENSORS_TTL_NS: u64 = 2_000_000_000;
+/// How long recent `SENSORS` (`N`) demand keeps slow panel-only polling active
+/// on `slow_tick` before returning to zero background panel overhead on idle hosts.
+const SENSORS_DEMAND_TTL_NS: u64 = 30_000_000_000;
+
 mod hw;
 mod sample;
 mod scan;
+mod slow_poller;
 mod soc;
 
 use hw::*;
@@ -328,15 +336,39 @@ pub struct Linux {
     batt_id: Option<u32>,
     /// batt (%), ac (0/1) and batt.min (to empty, or to full when on AC)
     batt_ids: Option<[u32; 3]>,
-    /// the battery's dynamic sysfs handles (or uevent fallback), kept open
-    /// (see `battery`), its reading from the last discovery or slow tick, and
-    /// whether `batt_last` was just captured at discovery (so the immediate
-    /// first `sample()` reuses it without a duplicate EC/PMIC read).
-    batt_file: Option<sensors::BatteryFile>,
+    /// the battery's dynamic sysfs handles (or uevent fallback), kept open and
+    /// polled asynchronously on `slow_tick`, plus its most recent reading
+    batt_file: Option<std::sync::Arc<sensors::BatteryFile>>,
     batt_last: Option<sensors::Battery>,
-    batt_fresh: bool,
+    /// true right after `scan_sensors` populates `batt_last` from `BatteryFile::find()`,
+    /// so the very first `slow_tick` reuses it instead of re-reading immediately
+    batt_seeded: bool,
+    /// true when the background slow poller's `batt_file.read()` returned None,
+    /// triggering a re-probe at the next 60 s rescan
+    batt_lost: bool,
     /// `sensors::hwmon_sig` at the last rescan (None: not scanned yet)
     hw_sig: Option<Vec<(String, u64)>>,
+    /// incremented whenever `hw.scan_with_temps()` runs so in-flight slow-poller hwmon indices stay valid
+    hw_gen: u64,
+    /// lazy background worker for slow-blocking `slow_tick` device reads
+    slow_poller: Option<slow_poller::SlowPoller>,
+    /// true once slow hwmon drive values for `hw_gen` are populated (or when no slow hwmon items exist)
+    slow_hw_ready: bool,
+    /// `hw_gen` currently in flight on `slow_poller` (avoids duplicate submissions)
+    hw_in_flight_gen: u64,
+    /// monotonic ns of last `sensor_list()` demand (0 = never demanded)
+    sensors_demanded_ns: u64,
+    /// monotonic ns when a `poll_ps_sensors` request was last submitted (0 = none in flight)
+    ps_in_flight_ns: u64,
+    /// Wi-Fi reading drained during `sensor_list(&Registry)` awaiting `&mut Registry` on next `sample()`
+    pending_wifi: Option<slow_poller::WifiRaw>,
+    /// cached output of fast Linux extra sensors (devfreq, backlight, governor) and its timestamp
+    extra_sensors: String,
+    extra_sensors_ns: u64,
+    /// cached output of `/sys/class/power_supply` extra sensors (USB-C PD, charge limit, HID),
+    /// populated off-thread by `SlowPoller` so EC/PMIC-GLINK never stalls `SENSORS` (`N`)
+    ps_sensors: String,
+    ps_sensors_ready: bool,
     /// /proc/net/wireless: wifi.rssi and wifi.noise (dBm), registered once a
     /// wireless interface reports a level, refreshed every 10 s on `slow_tick`.
     wifi: WifiState,
@@ -367,8 +399,10 @@ struct WifiLast {
 }
 
 struct WifiState {
-    file: Option<File>,
+    file: Option<std::sync::Arc<File>>,
+    #[cfg(test)]
     nl: Option<Nl80211>,
+    #[cfg(test)]
     nl_tried: bool,
     ids: Option<[u32; 2]>,
     rate_id: Option<u32>,
@@ -376,6 +410,7 @@ struct WifiState {
     /// `(ifindex, freq_mhz, active_ms, busy_ms)` baseline; reset if iface or channel changes.
     prev_survey: Option<(u32, Option<u32>, u64, u64)>,
     channel: String,
+    channel_dirty: bool,
     last: Option<WifiLast>,
 }
 
@@ -572,17 +607,32 @@ impl Linux {
             batt_ids: None,
             batt_file: None,
             batt_last: None,
-            batt_fresh: false,
+            batt_seeded: false,
+            batt_lost: false,
             hw_sig: None,
+            hw_gen: 0,
+            slow_poller: None,
+            slow_hw_ready: true,
+            hw_in_flight_gen: 0,
+            sensors_demanded_ns: 0,
+            ps_in_flight_ns: 0,
+            pending_wifi: None,
+            extra_sensors: String::new(),
+            extra_sensors_ns: 0,
+            ps_sensors: String::new(),
+            ps_sensors_ready: false,
             wifi: WifiState {
-                file: open("/proc/net/wireless"),
+                file: open("/proc/net/wireless").map(std::sync::Arc::new),
+                #[cfg(test)]
                 nl: None,
+                #[cfg(test)]
                 nl_tried: false,
                 ids: None,
                 rate_id: None,
                 cca_id: None,
                 prev_survey: None,
                 channel: String::new(),
+                channel_dirty: false,
                 last: None,
             },
             board: None,
@@ -790,7 +840,7 @@ impl Linux {
     }
 
     pub fn info_dirty(&mut self) -> bool {
-        false
+        std::mem::take(&mut self.wifi.channel_dirty)
     }
 
     /// Host description for clients (key=value lines; see docs/PROTOCOL.md).
@@ -1240,7 +1290,7 @@ mod tests {
         std::fs::write(&path, format!("{hdr} wlan0: 0000   70.  -42.  -95.       0      0      0      0      0        0\n")).unwrap();
         let mut reg = Registry::new();
         let mut w = WifiState {
-            file: open(&path),
+            file: open(&path).map(std::sync::Arc::new),
             nl: None,
             nl_tried: true,
             ids: None,
@@ -1248,6 +1298,7 @@ mod tests {
             cca_id: None,
             prev_survey: None,
             channel: String::new(),
+            channel_dirty: false,
             last: None,
         };
         let mut s = Sample::new();
@@ -1832,27 +1883,28 @@ mod tests {
     #[test]
     fn battery_discovery_cached_for_first_sample_rescan_and_sensor_list() {
         let root = crate::store::TmpDir::new("linux-batt-cache");
-        let put = |p: &str, body: &str| {
+        let put_f = |p: &str, body: &str| {
             let path = root.0.join(p);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, body).unwrap();
         };
-        put("BAT0/type", "Battery\n");
-        put("BAT0/scope", "System\n");
-        put("BAT0/status", "Discharging\n");
-        put("BAT0/capacity", "50\n");
-        put("BAT0/power_now", "10000000\n");
-        put("BAT0/energy_now", "25000000\n");
-        put("BAT0/energy_full", "50000000\n");
-        put("BAT0/energy_full_design", "50000000\n");
+        put_f("BAT0/type", "Battery\n");
+        put_f("BAT0/scope", "System\n");
+        put_f("BAT0/status", "Discharging\n");
+        put_f("BAT0/capacity", "50\n");
+        put_f("BAT0/power_now", "10000000\n");
+        put_f("BAT0/energy_now", "25000000\n");
+        put_f("BAT0/energy_full", "50000000\n");
+        put_f("BAT0/energy_full_design", "50000000\n");
 
         let mut reg = Registry::new();
         let mut l = Linux::new(&mut reg).unwrap();
         let (bf, initial) = sensors::BatteryFile::find_at(root.0.to_str().unwrap()).unwrap();
         assert_eq!(initial.pct, Some(50.0));
-        l.batt_file = Some(bf);
+        l.batt_file = Some(std::sync::Arc::new(bf));
         l.batt_last = Some(initial);
-        l.batt_fresh = true;
+        l.batt_seeded = true;
+        l.batt_lost = false;
         if l.batt_id.is_none() {
             l.batt_id = Some(reg.add("batt.w", 10));
             l.batt_ids = Some([reg.add("batt", 1), reg.add("ac", 1), reg.add("batt.min", 1)]);
@@ -1861,28 +1913,141 @@ mod tests {
 
         // Change capacity on disk before the first sample(): it must reuse the
         // discovery reading instead of performing a duplicate sysfs read.
-        put("BAT0/capacity", "77\n");
+        put_f("BAT0/capacity", "77\n");
         let mut s = Sample::new();
         s.reset(reg.count(), sys::now());
-        l.sample_battery_and_wifi(&mut reg, &mut s, true);
+        l.sample_battery_and_wifi(&mut reg, &mut s, sys::mono_ns(), true, true, Vec::new(), Vec::new());
         assert_eq!(s.get(pct_id), 50);
         assert_eq!(s.get(ac_id), 0);
-        assert!(!l.batt_fresh);
+        assert!(!l.batt_seeded);
+        assert!(l.slow_poller.is_none(), "idle sample 1 without sensor demand must not spawn slow poller");
 
         // 60 s rescan must not re-read the battery while `batt_last` is live.
         l.scan_sensors(&mut reg, false);
         assert_eq!(l.batt_last.as_ref().and_then(|b| b.pct), Some(50.0));
 
-        // Next 10 s slow_tick refreshes live from the dynamic sysfs files.
+        // Next 10 s slow_tick refreshes asynchronously via SlowPoller.
         s.reset(reg.count(), sys::now());
-        l.sample_battery_and_wifi(&mut reg, &mut s, true);
-        assert_eq!(s.get(pct_id), 77);
+        l.sample_battery_and_wifi(&mut reg, &mut s, sys::mono_ns(), true, false, Vec::new(), Vec::new());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && l.batt_last.as_ref().and_then(|b| b.pct) != Some(77.0) {
+            l.drain_slow(&mut reg);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(l.batt_last.as_ref().and_then(|b| b.pct), Some(77.0));
 
         // `sensor_list()` reuses `batt_last` instead of hitting sysfs again.
-        put("BAT0/capacity", "88\n");
+        put_f("BAT0/capacity", "88\n");
         let mut out = String::new();
         l.sensor_list(&reg, &s, &mut out);
         assert!(out.contains("battery\tCharge\t%\t77"), "{out}");
+    }
+
+    #[test]
+    fn hwmon_refresh_fast_skips_slow_drives_and_accepts_async_values() {
+        let tmp = crate::store::TmpDir::new("hwmon-fast-slow");
+        put(&tmp.0, "hwmon0/name", "k10temp\n");
+        put(&tmp.0, "hwmon0/temp1_input", "55000\n");
+        put(&tmp.0, "hwmon1/name", "nvme\n");
+        put(&tmp.0, "hwmon1/temp1_input", "39850\n");
+        put(&tmp.0, "hwmon1/temp2_input", "41250\n");
+
+        let mut hw = Hwmon::default();
+        hw.root = tmp.0.to_string_lossy().into_owned();
+        hw.scan();
+        hw.scan_ns = 1_000_000_000;
+        assert!(hw.has_slow());
+        let slow = hw.slow_items();
+        assert_eq!(slow.len(), 2);
+
+        // refresh_fast reads k10temp but leaves slow NVMe items untouched (None).
+        hw.refresh_fast(2_000_000_000);
+        assert_eq!(hw.value_at(0), Some(55.0));
+        assert_eq!(hw.value_at(slow[0].0), None);
+        assert_eq!(hw.value_at(slow[1].0), None);
+
+        // Background poller populates slow NVMe items via set_value; subsequent
+        // refresh_fast updates fast items without overwriting or re-reading slow items.
+        hw.set_value(slow[0].0, Some(39.85));
+        hw.set_value(slow[1].0, Some(41.25));
+        put(&tmp.0, "hwmon0/temp1_input", "60000\n");
+        put(&tmp.0, "hwmon1/temp1_input", "99000\n");
+        hw.refresh_fast(5_000_000_000);
+        assert_eq!(hw.value_at(0), Some(60.0));
+        assert_eq!(hw.value_at(slow[0].0), Some(39.85));
+        assert_eq!(hw.value_at(slow[1].0), Some(41.25));
+    }
+
+    #[test]
+    fn idle_host_does_not_spawn_slow_poller_or_poll_ps_without_sensor_demand() {
+        let mut reg = Registry::new();
+        let mut l = Linux::new(&mut reg).unwrap();
+        // Simulate an idle headless host (no battery, no Wi-Fi, no slow temps, no SENSORS demand).
+        l.batt_file = None;
+        l.batt_id = None;
+        l.nets.retain(|n| n.kind != "wifi");
+        l.wifi.last = None;
+        l.sensors_demanded_ns = 0;
+        l.ps_sensors_ready = false;
+
+        let mut s = Sample::new();
+        s.reset(reg.count(), sys::now());
+        l.sample_battery_and_wifi(&mut reg, &mut s, sys::mono_ns(), true, false, Vec::new(), Vec::new());
+        assert!(l.slow_poller.is_none(), "idle headless host with no SENSORS demand must not spawn bedside-slow");
+        assert!(!l.ps_sensors_ready, "ps_sensors_ready must remain false until actually populated");
+    }
+
+    #[test]
+    fn sample1_primes_slow_drive_temps_synchronously_without_spawning_poller() {
+        let tmp = crate::store::TmpDir::new("sample1-nvme");
+        let p = tmp.0.join("temp1_input");
+        std::fs::write(&p, "42400\n").unwrap();
+        let mut reg = Registry::new();
+        let mut l = Linux::new(&mut reg).unwrap();
+        l.batt_file = None;
+        l.batt_id = None;
+        l.nets.retain(|n| n.kind != "wifi");
+        l.wifi.last = None;
+        let id = reg.add("t.nvme_test", 1);
+        let path_s = p.to_string_lossy().into_owned();
+        let file = std::sync::Arc::new(File::open(&p).unwrap());
+        l.temps.push(TempState {
+            name: "nvme_test".into(),
+            path: path_s.clone(),
+            file: std::sync::Arc::clone(&file),
+            id,
+            last: None,
+            fresh: false,
+            spins: false,
+            read_ns: 0,
+            io: None,
+        });
+
+        let mut s = Sample::new();
+        s.reset(reg.count(), sys::now());
+        let due = vec![slow_poller::SlowTempReq { path: path_s, file }];
+        l.sample_battery_and_wifi(&mut reg, &mut s, sys::mono_ns(), true, true, due, Vec::new());
+        assert_eq!(s.get(id), 42, "Sample 1 must include NVMe drive temperature immediately");
+        assert!(l.slow_poller.is_none(), "Sample 1 synchronous priming must not spawn bedside-slow");
+    }
+
+    #[test]
+    fn battery_seeded_flag_avoids_duplicate_read_on_first_slow_tick() {
+        let mut reg = Registry::new();
+        let mut l = Linux::new(&mut reg).unwrap();
+        if l.batt_file.is_some() {
+            assert!(l.batt_last.is_some(), "scan_sensors must retain BatteryFile::find()'s initial reading");
+            assert!(l.batt_seeded, "initial battery reading must set batt_seeded");
+        }
+        let mut s = Sample::new();
+        s.reset(reg.count(), sys::now());
+        l.sample(&mut reg, &mut s);
+        assert!(!l.batt_seeded);
+        if l.batt_file.is_some() {
+            assert!(l.batt_last.is_some());
+            assert_ne!(s.get(l.batt_ids.unwrap()[0]), crate::codec::MISSING);
+        }
+        drop(l);
     }
 
     /// Live check on a real host: `cargo test sample_live -- --ignored --nocapture`.

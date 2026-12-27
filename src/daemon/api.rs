@@ -429,6 +429,30 @@ impl Daemon<'_> {
         proto::end(out, at);
     }
 
+    /// Answer `n` (`SENSORS`), reusing a cached `Rc<String>` within
+    /// `SENSORS_TTL_NS` (2 s) unless the daemon has transitioned from unprimed
+    /// (`t == 0`) to a real sample.
+    fn answer_sensors(&mut self) -> std::rc::Rc<String> {
+        let now = sys::mono_ns();
+        if let Some(c) = &self.sensors_cache
+            && now.saturating_sub(c.at_ns) < super::SENSORS_TTL_NS
+            && (c.sample_t != 0 || self.sample.t == 0)
+        {
+            return std::rc::Rc::clone(&c.text);
+        }
+        use std::fmt::Write as _;
+        let cap = self.sensors_cache.as_ref().map_or(2048, |c| c.text.len());
+        let mut s = String::with_capacity(cap);
+        let _ = write!(s, "t={}\n\n", self.sample.t);
+        self.col.sensor_list(&self.reg, &self.sample, &mut s);
+        if let Some(c) = &self.custom {
+            c.sensor_list(&self.reg, &self.sample, &mut s);
+        }
+        let text = std::rc::Rc::new(s);
+        self.sensors_cache = Some(super::SensorsCache { at_ns: sys::mono_ns(), sample_t: self.sample.t, text: std::rc::Rc::clone(&text) });
+        text
+    }
+
     /// Answer one request into `out`; Err(name) becomes an 'E' frame.
     pub(super) fn handle(&mut self, ci: usize, ty: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
         if self.gate(ci, ty, payload, out)? {
@@ -481,15 +505,11 @@ impl Daemon<'_> {
                 self.answer_procs(session, payload, out)?;
             }
             req::SENSORS => {
-                use std::fmt::Write as _;
                 no_payload(payload)?;
-                text_frame(&mut self.text_buf, out, resp::SENSORS, |s| {
-                    let _ = write!(s, "t={}\n\n", self.sample.t);
-                    self.col.sensor_list(&self.reg, &self.sample, s);
-                    if let Some(c) = &self.custom {
-                        c.sensor_list(&self.reg, &self.sample, s);
-                    }
-                });
+                let text = self.answer_sensors();
+                let at = proto::begin(out, resp::SENSORS);
+                out.extend_from_slice(text.as_bytes());
+                proto::end(out, at);
             }
             req::LISTENING => {
                 let session = self.clients[ci].session();
@@ -821,6 +841,44 @@ mod tests {
         assert_eq!(ty, resp::SENSORS);
         assert!(body.starts_with(b"t=0\n\n"), "{:?}", String::from_utf8_lossy(&body));
         crate::proto::sensors::parse(&body).unwrap(); // well-formed or empty
+    }
+
+    /// `n` (`SENSORS`) reuses a cached `Rc<String>` within `SENSORS_TTL_NS`,
+    /// refreshes immediately when transitioning from unprimed `t=0` to a real
+    /// sample, refreshes after TTL expiry, and clears on `reload()`.
+    #[test]
+    fn sensors_request_caches_within_ttl_and_refreshes_after_expiry() {
+        let (_root, cfg) = test_cfg("dsensors-cache");
+        let mut d = test_daemon(&cfg);
+
+        // Two calls at t=0 return the exact same cached Rc<String>.
+        let r0 = d.answer_sensors();
+        let r1 = d.answer_sensors();
+        assert!(std::rc::Rc::ptr_eq(&r0, &r1), "back-to-back SENSORS should reuse cached Rc");
+        assert!(r0.starts_with("t=0\n\n"));
+
+        // Transitioning from unprimed t=0 to a real sample refreshes immediately.
+        d.sample.t = 1_700_000_000;
+        let r2 = d.answer_sensors();
+        assert!(!std::rc::Rc::ptr_eq(&r1, &r2));
+        assert!(r2.starts_with("t=1700000000\n\n"));
+
+        // Subsequent calls within TTL reuse r2 even as sample.t ticks forward.
+        d.sample.t = 1_700_000_001;
+        let r3 = d.answer_sensors();
+        assert!(std::rc::Rc::ptr_eq(&r2, &r3), "SENSORS within TTL should hit cache");
+
+        // Simulating TTL expiry forces a fresh scan with the new timestamp.
+        d.sensors_cache.as_mut().unwrap().at_ns = d.sensors_cache.as_ref().unwrap().at_ns.saturating_sub(crate::daemon::SENSORS_TTL_NS);
+        let r4 = d.answer_sensors();
+        assert!(!std::rc::Rc::ptr_eq(&r3, &r4), "SENSORS after TTL expiry must refresh");
+        assert!(r4.starts_with("t=1700000001\n\n"));
+
+        // reload() clears the cache.
+        d.reload().unwrap();
+        assert!(d.sensors_cache.is_none());
+        let r5 = d.answer_sensors();
+        assert!(!std::rc::Rc::ptr_eq(&r4, &r5));
     }
 
     /// `t` lists a socket this process listens on, with this process; the
