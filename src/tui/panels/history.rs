@@ -65,6 +65,139 @@ pub(super) fn draw_hist_top_border(st: &mut State, cx: &btop::Ctx, s: &mut Scree
     }
 }
 
+/// One aggregated `(user, name)` row across all recorded `top_hist` snapshots.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TopHistAggRow {
+    pub(crate) user: String,
+    pub(crate) name: String,
+    pub(crate) seen: usize,
+    pub(crate) cpu_peak: Option<f32>,
+    pub(crate) mem_peak: Option<u64>,
+    pub(crate) disk_peak: Option<u64>,
+    pub(crate) gpu_peak: Option<f32>,
+    pub(crate) score: f64,
+    pub(crate) peak_t: i64,
+}
+
+/// Cached summary of `State::top_hist` so zoomed redraws and mouse hovers do
+/// not rescan or re-aggregate up to `2048 x 32` rows on every frame.
+#[derive(Default)]
+pub(crate) struct TopHistCache {
+    key: (usize, usize, Option<i64>, Option<i64>),
+    has_gpu: Option<bool>,
+    timestamps_sorted: Option<bool>,
+    agg_sort: Option<u8>,
+    agg_rows: Vec<TopHistAggRow>,
+}
+
+impl TopHistCache {
+    pub(crate) fn clear(&mut self) {
+        self.key = (0, 0, None, None);
+        self.has_gpu = None;
+        self.timestamps_sorted = None;
+        self.agg_sort = None;
+        self.agg_rows = Vec::new();
+    }
+
+    fn sync(&mut self, snaps: &[crate::proto::top_procs::TopSnapshot]) {
+        let key = (snaps.as_ptr() as usize, snaps.len(), snaps.first().map(|s| s.t), snaps.last().map(|s| s.t));
+        if self.key != key {
+            self.key = key;
+            self.has_gpu = None;
+            self.timestamps_sorted = None;
+            self.agg_sort = None;
+            self.agg_rows.clear();
+        }
+    }
+
+    pub(crate) fn has_gpu(&mut self, snaps: &[crate::proto::top_procs::TopSnapshot]) -> bool {
+        self.sync(snaps);
+        *self.has_gpu.get_or_insert_with(|| snaps.iter().any(|sn| sn.procs.iter().any(|p| p.gpu.is_some())))
+    }
+
+    pub(crate) fn nearest_idx(&mut self, snaps: &[crate::proto::top_procs::TopSnapshot], ht: i64) -> Option<usize> {
+        if snaps.is_empty() {
+            return None;
+        }
+        self.sync(snaps);
+        let sorted = *self.timestamps_sorted.get_or_insert_with(|| snaps.windows(2).all(|w| w[0].t < w[1].t));
+        if sorted {
+            let pos = snaps.partition_point(|snap| snap.t < ht);
+            if pos == 0 {
+                Some(0)
+            } else if pos == snaps.len() {
+                Some(snaps.len() - 1)
+            } else if snaps[pos - 1].t.abs_diff(ht) <= snaps[pos].t.abs_diff(ht) {
+                Some(pos - 1)
+            } else {
+                Some(pos)
+            }
+        } else {
+            snaps.iter().enumerate().min_by_key(|(_, snap)| snap.t.abs_diff(ht)).map(|(i, _)| i)
+        }
+    }
+
+    pub(crate) fn aggregate(&mut self, snaps: &[crate::proto::top_procs::TopSnapshot], sort: u8) -> (&[TopHistAggRow], bool) {
+        self.sync(snaps);
+        if self.agg_sort != Some(sort) {
+            let mut map: HashMap<(&str, &str), usize, sys::FastBuildHasher> = HashMap::default();
+            let mut rows: Vec<TopHistAggRow> = Vec::new();
+            let mut any_gpu = false;
+            for snap in snaps {
+                for p in &snap.procs {
+                    if p.gpu.is_some() {
+                        any_gpu = true;
+                    }
+                    let sc = top_proc_score(sort, p);
+                    let ri = if let Some(&idx) = map.get(&(p.user.as_str(), p.name.as_str())) {
+                        idx
+                    } else {
+                        let idx = rows.len();
+                        map.insert((p.user.as_str(), p.name.as_str()), idx);
+                        rows.push(TopHistAggRow {
+                            user: p.user.clone(),
+                            name: p.name.clone(),
+                            seen: 0,
+                            cpu_peak: None,
+                            mem_peak: None,
+                            disk_peak: None,
+                            gpu_peak: None,
+                            score: -1.0,
+                            peak_t: snap.t,
+                        });
+                        idx
+                    };
+                    let e = &mut rows[ri];
+                    e.seen += 1;
+                    if let Some(c) = p.cpu {
+                        e.cpu_peak = Some(e.cpu_peak.map_or(c, |m| m.max(c)));
+                    }
+                    if let Some(m) = p.mem {
+                        e.mem_peak = Some(e.mem_peak.map_or(m, |cur| cur.max(m)));
+                    }
+                    if p.rd.is_some() || p.wr.is_some() {
+                        let d = p.rd.unwrap_or(0).saturating_add(p.wr.unwrap_or(0));
+                        e.disk_peak = Some(e.disk_peak.map_or(d, |cur| cur.max(d)));
+                    }
+                    if let Some(g) = p.gpu {
+                        e.gpu_peak = Some(e.gpu_peak.map_or(g, |cur| cur.max(g)));
+                    }
+                    if sc > e.score {
+                        e.score = sc;
+                        e.peak_t = snap.t;
+                    }
+                }
+            }
+            rows.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| b.seen.cmp(&a.seen)));
+            self.has_gpu = Some(any_gpu);
+            self.agg_rows = rows;
+            self.agg_sort = Some(sort);
+        }
+        let has_gpu = *self.has_gpu.get_or_insert(false);
+        (&self.agg_rows, has_gpu)
+    }
+}
+
 fn adj_hist_cpu(c: Option<f32>, per_core: bool, cores: f64) -> Option<f64> {
     c.map(|v| if per_core || cores <= 1.0 { f64::from(v) } else { f64::from(v) / cores })
 }
@@ -73,6 +206,7 @@ fn draw_top_history_snapshot(st: &mut State, cx: &btop::Ctx, s: &mut Screen, in_
     let w_ = in_.r.w;
     let h_ = in_.r.h - 1;
     let per_core = cx.o.proc_per_core;
+    let has_gpu = st.top_hist_cache.has_gpu(&st.top_hist);
     let mut rows: Vec<&crate::proto::top_procs::TopProc> = st.top_hist[ni].procs.iter().collect();
     rows.sort_by(|a, b| top_proc_score(st.pv.hist_sort, b).total_cmp(&top_proc_score(st.pv.hist_sort, a)));
     st.pv.view_len = rows.len();
@@ -82,7 +216,7 @@ fn draw_top_history_snapshot(st: &mut State, cx: &btop::Ctx, s: &mut Screen, in_
     let show_pid = w_ >= 31;
     let show_mem = w_ >= 22;
     let show_user = cx.privacy == 0 && w_ >= 64;
-    let show_gpu = w_ >= 48 && (st.pv.hist_sort == 3 || st.top_hist.iter().any(|sn| sn.procs.iter().any(|p| p.gpu.is_some())));
+    let show_gpu = w_ >= 48 && (st.pv.hist_sort == 3 || has_gpu);
     let show_disk = w_ >= 44;
     let fixed =
         usize::from(show_pid) * 8 + usize::from(show_user) * 10 + 7 + usize::from(show_mem) * 8 + usize::from(show_disk) * 8 + usize::from(show_gpu) * 7;
@@ -153,63 +287,21 @@ fn draw_top_history_aggregate(st: &mut State, cx: &btop::Ctx, s: &mut Screen, in
     let w_ = in_.r.w;
     let h_ = in_.r.h - 1;
     let per_core = cx.o.proc_per_core;
-    struct AggHist<'a> {
-        user: &'a str,
-        name: &'a str,
-        seen: usize,
-        cpu_peak: Option<f32>,
-        mem_peak: Option<u64>,
-        disk_peak: Option<u64>,
-        gpu_peak: Option<f32>,
-        score: f64,
-        peak_t: i64,
-    }
-    let mut map: HashMap<(&str, &str), AggHist<'_>, sys::FastBuildHasher> = HashMap::default();
-    for snap in &st.top_hist {
-        for p in &snap.procs {
-            let key = (p.user.as_str(), p.name.as_str());
-            let sc = top_proc_score(st.pv.hist_sort, p);
-            let e = map.entry(key).or_insert_with(|| AggHist {
-                user: &p.user,
-                name: &p.name,
-                seen: 0,
-                cpu_peak: None,
-                mem_peak: None,
-                disk_peak: None,
-                gpu_peak: None,
-                score: -1.0,
-                peak_t: snap.t,
-            });
-            e.seen += 1;
-            if let Some(c) = p.cpu {
-                e.cpu_peak = Some(e.cpu_peak.map_or(c, |m| m.max(c)));
-            }
-            if let Some(m) = p.mem {
-                e.mem_peak = Some(e.mem_peak.map_or(m, |cur| cur.max(m)));
-            }
-            if p.rd.is_some() || p.wr.is_some() {
-                let d = p.rd.unwrap_or(0).saturating_add(p.wr.unwrap_or(0));
-                e.disk_peak = Some(e.disk_peak.map_or(d, |cur| cur.max(d)));
-            }
-            if let Some(g) = p.gpu {
-                e.gpu_peak = Some(e.gpu_peak.map_or(g, |cur| cur.max(g)));
-            }
-            if sc > e.score {
-                e.score = sc;
-                e.peak_t = snap.t;
-            }
-        }
-    }
-    let mut rows: Vec<AggHist<'_>> = map.into_values().collect();
-    rows.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| b.seen.cmp(&a.seen)));
-    st.pv.view_len = rows.len();
+    let hist_sort = st.pv.hist_sort;
+    let (row_len, has_gpu) = {
+        let (rows, has_gpu) = st.top_hist_cache.aggregate(&st.top_hist, hist_sort);
+        (rows.len(), has_gpu)
+    };
+    st.pv.view_len = row_len;
     if st.pv.scroll > st.pv.max_scroll() {
         st.pv.scroll = st.pv.max_scroll();
     }
+    let scroll = st.pv.scroll;
+    let (rows, _) = st.top_hist_cache.aggregate(&st.top_hist, hist_sort);
 
     let show_user = cx.privacy == 0 && w_ >= 74;
     let show_seen = w_ >= 60;
-    let show_gpu = w_ >= 50 && (st.pv.hist_sort == 3 || st.top_hist.iter().any(|sn| sn.procs.iter().any(|p| p.gpu.is_some())));
+    let show_gpu = w_ >= 50 && (hist_sort == 3 || has_gpu);
     let show_disk = w_ >= 44;
     let show_mem = w_ >= 22;
     let show_at = w_ >= 38;
@@ -251,15 +343,15 @@ fn draw_top_history_aggregate(st: &mut State, cx: &btop::Ctx, s: &mut Screen, in
         in_.text_r(s, x + 6, 0, "At", cx.title_st());
     }
 
-    for (ri, rrow) in rows.iter().skip(st.pv.scroll).take(h_).enumerate() {
+    for (ri, rrow) in rows.iter().skip(scroll).take(h_).enumerate() {
         let y = 1 + ri;
         let mut rx = 0;
         if show_user {
-            let u = if rrow.user.is_empty() { "-" } else { rrow.user };
+            let u = if rrow.user.is_empty() { "-" } else { rrow.user.as_str() };
             in_.text(s, rx, y, cut(u, 9), PLAIN);
             rx += 10;
         }
-        let pname = cx.program(if rrow.name.is_empty() { "?" } else { rrow.name }, "");
+        let pname = cx.program(if rrow.name.is_empty() { "?" } else { rrow.name.as_str() }, "");
         in_.text(s, rx, y, cut(&pname, nw.saturating_sub(1)), PLAIN);
         rx += nw;
         if show_seen {
@@ -294,7 +386,7 @@ fn draw_top_history_aggregate(st: &mut State, cx: &btop::Ctx, s: &mut Screen, in
 /// F-1: Render recorded top processes in the process box whenever history zoom is active.
 pub(super) fn draw_top_history_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, in_: Reg, col: Ink, has_cgroups: bool) {
     let hover_t = hovered_history_ts(st);
-    let nearest_idx = hover_t.and_then(|ht| st.top_hist.iter().enumerate().min_by_key(|(_, snap)| snap.t.abs_diff(ht)).map(|(i, _)| i));
+    let nearest_idx = hover_t.and_then(|ht| st.top_hist_cache.nearest_idx(&st.top_hist, ht));
     let left_tag =
         if let Some(ni) = nearest_idx { sf!(32, "hist {}", fmt_hhmm(st.top_hist[ni].t)) } else { sf!(32, "hist {} ({})", st.mode.name(), st.top_hist.len()) };
     draw_hist_top_border(st, cx, s, r, col, &left_tag, has_cgroups);
@@ -308,7 +400,7 @@ pub(super) fn draw_top_history_box(st: &mut State, cx: &btop::Ctx, s: &mut Scree
     if st.top_hist.is_empty() {
         st.pv.view_len = 0;
         st.pv.scroll = 0;
-        let msg = if st.z_stale { "loading recorded process history…" } else { "no recorded process snapshots in this window" };
+        let msg = if st.z_stale || st.top_hist_out > 0 { "loading recorded process history…" } else { "no recorded process snapshots in this window" };
         in_.text_mid(s, msg, cx.inactive());
         return;
     }

@@ -274,6 +274,21 @@ impl Tracks {
             }
         }
     }
+    /// Clear and release capacity of all zoomed series buffers; returns true if
+    /// any allocation was freed.
+    pub(super) fn clear_zoom(&mut self) -> bool {
+        let mut freed = false;
+        for zv in &mut self.z {
+            if zv.capacity() > 0 {
+                *zv = Vec::new();
+                freed = true;
+            }
+        }
+        if freed {
+            self.bump_z_rev();
+        }
+        freed
+    }
     /// Samples that never came: `n` gaps.
     pub(super) fn push_gaps(&mut self, n: usize) {
         for h in &mut self.hist {
@@ -1010,5 +1025,109 @@ mod tests {
         assert!((zst.z.kwh - 0.005).abs() < 1e-6, "{}", zst.z.kwh);
         assert!(!zst.z.kwh_charging_only);
         assert!(zst.cost_line(&dis).unwrap().contains("0.01 kWh"));
+    }
+
+    #[test]
+    fn rframe_index_and_tracks_push_frame_are_bit_identical_to_linear_path() {
+        let cfg = crate::config::Config::default();
+        let nb = 16usize;
+        let mk_series = |name: &str, scale: u32, vals: Vec<Option<i64>>| {
+            let aggs = vals
+                .into_iter()
+                .map(|v| match v {
+                    Some(x) => crate::proto::Agg { n: 1, sum: x as f64, min: x, max: x, secs: 1 },
+                    None => crate::proto::Agg::default(),
+                })
+                .collect();
+            crate::proto::SeriesResult { name: name.into(), scale, aggs }
+        };
+
+        // Exercise every power branch plus multi-GPU, multi-NIC (ether/wifi/tailscale), and per-core tracks.
+        let cases: Vec<(&[u8], Vec<crate::proto::SeriesResult>)> = vec![
+            (
+                b"os=linux\npower_method=model\nif.eth0=ether\nif.wlan0=wifi\nif.ts0=tailscale\ngpu.g0=RTX 4090\ngpu.g1=RTX 4090\n",
+                vec![
+                    mk_series("cpu", 10, (0..nb).map(|i| Some(250 + i as i64 * 15)).collect()),
+                    mk_series("mem.used", 1, (0..nb).map(|i| Some(8192 + i as i64 * 10)).collect()),
+                    mk_series("mem.total", 1, vec![Some(32768); nb]),
+                    mk_series("p.sys", 10, (0..nb).map(|i| (i % 3 != 0).then_some(450 + i as i64)).collect()),
+                    mk_series("g0.u", 10, (0..nb).map(|i| Some(100 + i as i64 * 5)).collect()),
+                    mk_series("g1.u", 10, (0..nb).map(|i| Some(200 + i as i64 * 3)).collect()),
+                    mk_series("n.eth0.rx", 1, (0..nb).map(|i| Some(100 + i as i64)).collect()),
+                    mk_series("n.eth0.tx", 1, (0..nb).map(|i| Some(50 + i as i64)).collect()),
+                    mk_series("n.wlan0.rx", 1, (0..nb).map(|i| Some(20 + i as i64)).collect()),
+                    mk_series("n.ts0.rx", 1, vec![Some(9999); nb]),
+                    mk_series("c.0", 10, (0..nb).map(|i| Some(100 + i as i64)).collect()),
+                    mk_series("c.1", 10, (0..nb).map(|i| (i % 2 == 0).then_some(300 + i as i64)).collect()),
+                ],
+            ),
+            (
+                b"os=macos\nif.en0=ether\n",
+                vec![
+                    mk_series("cpu", 10, vec![Some(300); nb]),
+                    mk_series("p.cpu", 10, (0..nb).map(|i| (i % 2 == 0).then_some(80 + i as i64)).collect()),
+                    mk_series("p.gpu", 10, vec![Some(25); nb]),
+                    mk_series("p.ane", 10, vec![Some(10); nb]),
+                    mk_series("p.npu", 10, vec![Some(5); nb]),
+                    mk_series("p.dram", 10, vec![Some(15); nb]),
+                    mk_series("p.module", 10, (0..nb).map(|i| (i == 3).then_some(120)).collect()),
+                    mk_series("p.apu", 10, (0..nb).map(|i| (i == 5).then_some(95)).collect()),
+                ],
+            ),
+            (
+                b"os=linux\ngpu.g0=RTX 4090\ngpu.g1=RTX 4090\npower_est=5.0,30.0\npower_est.gpu=10.0\n",
+                vec![
+                    mk_series("cpu", 10, (0..nb).map(|i| Some(100 + i as i64 * 20)).collect()),
+                    mk_series("p.pkg", 10, (0..nb).map(|i| (i < 4).then_some(650)).collect()),
+                    mk_series("g0.pw", 10, (0..nb).map(|i| (i < 6).then_some(2200)).collect()),
+                    mk_series("g1.pw", 10, (0..nb).map(|i| (i < 2).then_some(1800)).collect()),
+                    mk_series("g0.u", 10, vec![Some(400); nb]),
+                    mk_series("batt.w", 10, (0..nb).map(|i| Some(if i % 3 == 0 { -120 } else { 180 })).collect()),
+                ],
+            ),
+        ];
+
+        let opt_bits = |x: Option<f64>| x.map(f64::to_bits);
+        for (ci, (info_bytes, sres)) in cases.into_iter().enumerate() {
+            let mut st_ref = State::new(&cfg);
+            let mut st_fast = State::new(&cfg);
+            st_ref.info.set(info_bytes);
+            st_fast.info.set(info_bytes);
+            let dir_entries: Vec<(String, u32)> = sres.iter().map(|s| (s.name.clone(), s.scale)).collect();
+            st_ref.dir.set_all(dir_entries.iter().map(|(n, sc)| (n.as_str(), *sc)));
+            st_fast.dir.set_all(dir_entries.iter().map(|(n, sc)| (n.as_str(), *sc)));
+            st_ref.tracks.sync(&st_ref.dir.names);
+            st_fast.tracks.sync(&st_fast.dir.names);
+
+            let qr = crate::proto::QueryResult { start: 1_700_000_000, step: 1, nb, tier: "raw".into(), series: sres };
+            let rf = crate::proto::RFrame::from_result(&qr);
+            let idx = rf.index();
+            let net_series = st_fast.phys_net_series(&idx);
+
+            for i in 0..nb {
+                let look = rf.at(i);
+                let a = st_ref.derive(&look);
+                let b = st_fast.derive_with_net(&idx.at(i), phys_net_at(&net_series, i));
+                assert_eq!(opt_bits(a.cpu), opt_bits(b.cpu), "case {ci} bucket {i} cpu");
+                assert_eq!(opt_bits(a.ram), opt_bits(b.ram), "case {ci} bucket {i} ram");
+                assert_eq!(opt_bits(a.watts), opt_bits(b.watts), "case {ci} bucket {i} watts");
+                assert_eq!(opt_bits(a.draw_watts), opt_bits(b.draw_watts), "case {ci} bucket {i} draw_watts");
+                assert_eq!((a.watts_charging, a.watts_est), (b.watts_charging, b.watts_est), "case {ci} bucket {i} flags");
+                assert_eq!(opt_bits(a.rx), opt_bits(b.rx), "case {ci} bucket {i} rx");
+                assert_eq!(opt_bits(a.tx), opt_bits(b.tx), "case {ci} bucket {i} tx");
+                for g in 0..MAX_GPUS {
+                    assert_eq!(opt_bits(a.gpu[g]), opt_bits(b.gpu[g]), "case {ci} bucket {i} gpu[{g}]");
+                }
+                st_ref.tracks.push(&look);
+            }
+            st_fast.tracks.push_frame(&idx, nb);
+            assert_eq!(st_ref.tracks.names, st_fast.tracks.names);
+            for (ti, (hr, hf)) in st_ref.tracks.hist.iter().zip(&st_fast.tracks.hist).enumerate() {
+                assert_eq!(hr.len(), hf.len(), "case {ci} track {ti} len");
+                for k in 0..nb {
+                    assert_eq!(hr.at(nb, k).map(f32::to_bits), hf.at(nb, k).map(f32::to_bits), "case {ci} track {ti} sample {k}");
+                }
+            }
+        }
     }
 }

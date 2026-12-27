@@ -65,6 +65,81 @@ impl Default for Zoom {
 }
 
 impl<'c> State<'c> {
+    pub(super) fn set_top_hist(&mut self, snaps: Vec<proto::top_procs::TopSnapshot>) {
+        self.top_hist = snaps;
+        self.top_hist_cache.clear();
+        self.top_hist_out = self.top_hist_out.saturating_sub(1);
+    }
+
+    pub(super) fn clear_top_hist(&mut self) -> bool {
+        let freed = self.top_hist.capacity() > 0;
+        self.top_hist = Vec::new();
+        self.top_hist_cache.clear();
+        freed
+    }
+
+    /// True when the zoomed view currently displays recorded `top_procs`
+    /// history (`BOX_PROCS` is visible in `View::Host`, not in `units_mode`,
+    /// and the daemon advertises `top-procs`).
+    pub(super) fn wants_top_procs(&self) -> bool {
+        if self.mode == Mode::Live || !self.info.serves_top_procs() || self.pv.units_mode || self.view != View::Host {
+            return false;
+        }
+        let has_power = self.has_power();
+        if let Some(solo) = self.active_focus_panel(has_power) {
+            return solo == btop::BOX_PROCS;
+        }
+        self.box_opts(has_power).visible()[btop::BOX_PROCS]
+    }
+
+    /// Fetch recorded `top_procs` on demand when zoomed and `BOX_PROCS` just
+    /// became visible (unhiding `6`, exiting solo/units) without having asked
+    /// for `top_procs` for the current zoom window.
+    pub(super) fn maybe_fetch_top_procs(&mut self) {
+        if self.top_hist_asked || self.z_dirty || self.prefill.is_some() || !self.wants_top_procs() {
+            return;
+        }
+        let (start, end) = self.z_req_window;
+        if end <= start {
+            return;
+        }
+        let mut b = Vec::new();
+        proto::top_procs::request_frame(&mut b, start, end);
+        if let Some(cn) = self.conn.as_mut()
+            && cn.send(&b).is_ok()
+        {
+            self.top_hist_asked = true;
+            self.top_hist_out = self.top_hist_out.saturating_add(1);
+        }
+    }
+
+    /// Return to `Mode::Live` and release zoom-only allocations (`tracks.z`,
+    /// `top_hist`, `marks`, and any oversized `frame_buf`).
+    pub(super) fn leave_zoom(&mut self) {
+        const LIVE_FRAME_BUF_KEEP: usize = 64 * 1024;
+        self.mode = Mode::Live;
+        self.offset = 0;
+        self.z.n = 0;
+        self.z_stale = false;
+        self.z_dirty = true;
+        self.top_hist_asked = false;
+        self.top_hist_out = 0;
+        self.z_req_window = (0, 0);
+        let mut freed = self.tracks.clear_zoom();
+        freed |= self.clear_top_hist();
+        if self.marks.capacity() > 0 {
+            self.marks = Vec::new();
+            freed = true;
+        }
+        if self.frame_buf.capacity() > LIVE_FRAME_BUF_KEEP {
+            self.frame_buf = Vec::new();
+            freed = true;
+        }
+        if freed {
+            sys::release_heap();
+        }
+    }
+
     pub(super) fn refresh_zoom(&mut self, scr_w: usize) {
         self.z_dirty = false;
         self.z_last_ns = sys::mono_ns();
@@ -89,23 +164,32 @@ impl<'c> State<'c> {
         }
         let span = self.mode.span();
         let end = sys::now() - self.offset;
+        let start = end - span;
+        self.z_req_window = (start, end);
         // braille graphs show two samples per cell
         let want = 2 * scr_w;
         let nb = want.clamp(8, ZMAX) as i64;
         let step = (span / nb).max(1) as u32;
         let mut b = Vec::new();
-        proto::query_frame(&mut b, end - span, end, step, &self.graph_names());
+        proto::query_frame(&mut b, start, end, step, &self.graph_names());
         if self.info.get("caps").is_some_and(|c| c.split(',').any(|c| c.trim() == proto::info::CAP_MARKS)) {
-            proto::marks::request_frame(&mut b, end - span, end);
+            proto::marks::request_frame(&mut b, start, end);
         }
-        if self.info.get("caps").is_some_and(|c| c.split(',').any(|c| c.trim() == proto::info::CAP_TOP_PROCS)) {
-            proto::top_procs::request_frame(&mut b, end - span, end);
+        let want_tp = self.wants_top_procs();
+        if want_tp {
+            proto::top_procs::request_frame(&mut b, start, end);
+        } else if self.clear_top_hist() {
+            sys::release_heap();
         }
         // the answer arrives through drain_frames -> on_result
         if let Some(cn) = self.conn.as_mut()
             && cn.send(&b).is_ok()
         {
             self.z_out = self.z_out.saturating_add(1);
+            self.top_hist_asked = want_tp;
+            if want_tp {
+                self.top_hist_out = self.top_hist_out.saturating_add(1);
+            }
         }
     }
 
@@ -175,6 +259,7 @@ impl<'c> State<'c> {
         for (name, zv) in self.tracks.names.iter().zip(self.tracks.z.iter_mut()) {
             zv.clear();
             let Some(sr) = idx.find(name) else { continue };
+            zv.reserve(n);
             zv.extend((0..n).map(|i| to(sr.avg(i))));
         }
         self.tracks.bump_z_rev();
@@ -339,10 +424,11 @@ impl<'c> State<'c> {
             self.hover = None;
             self.clear_zoom_notice();
         }
-        self.mode = next;
-        if self.mode == Mode::Live {
-            self.offset = 0;
+        if next == Mode::Live {
+            self.leave_zoom();
+            return;
         }
+        self.mode = next;
         self.window_changed();
     }
 
@@ -585,4 +671,99 @@ fn mark_columns_and_mark_at_match_naive_across_4096_marks_and_edges() {
     st.mode = Mode::Live;
     assert!(st.mark_columns(80).is_empty());
     assert!(st.mark_at(0, 80).is_none());
+}
+
+#[test]
+fn zoom_gates_top_procs_when_proc_panel_hidden_and_fetches_on_unhide() {
+    use std::io::Read as _;
+    let cfg = crate::config::Config::default();
+    let mut st = State::new(&cfg);
+    st.scr_w = 120;
+    st.scr_h = 40;
+    st.info.set(b"host=h\nos=linux\ncores=4\nprocs=cpu,mem\ncaps=marks,top-procs\n");
+    st.dir.set_all([("cpu", 10)].into_iter());
+    st.tracks.sync(&st.dir.names);
+    st.hist_asked = true;
+
+    let (a, mut b) = sys::LocalStream::pair().unwrap();
+    st.conn = Some(Conn::new(proto::Stream::Local(a)));
+    b.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
+
+    // Hide BOX_PROCS (`6`) before zooming: refresh_zoom must NOT send 'j' (TOP_PROCS).
+    assert!(st.toggle_panel(btop::BOX_PROCS));
+    assert!(!st.wants_top_procs());
+    st.mode = Mode::H1;
+    st.refresh_zoom(120);
+
+    let mut wire = Vec::new();
+    let mut tmp = [0u8; 4096];
+    while let Ok(n) = b.read(&mut tmp) {
+        if n == 0 {
+            break;
+        }
+        wire.extend_from_slice(&tmp[..n]);
+    }
+    let mut types = Vec::new();
+    let mut pos = 0;
+    while pos + 5 <= wire.len() {
+        let flen = u32::from_le_bytes(wire[pos..pos + 4].try_into().unwrap()) as usize;
+        types.push(wire[pos + 4]);
+        pos += 4 + flen;
+    }
+    assert!(types.contains(&proto::req::QUERY), "expected QUERY frame, got {types:?}");
+    assert!(!types.contains(&proto::req::TOP_PROCS), "TOP_PROCS must be skipped when BOX_PROCS is hidden: {types:?}");
+    assert!(!st.top_hist_asked);
+
+    // Unhiding BOX_PROCS (`6`) triggers an on-demand TOP_PROCS fetch immediately.
+    assert!(st.toggle_panel(btop::BOX_PROCS));
+    assert!(st.top_hist_asked && st.top_hist_out == 1);
+    let n = b.read(&mut tmp).unwrap();
+    assert!(n >= 5 && tmp[4] == proto::req::TOP_PROCS, "unhiding BOX_PROCS must send TOP_PROCS");
+}
+
+#[test]
+fn leave_zoom_releases_zoom_buffers_and_oversized_frame_buf() {
+    let cfg = crate::config::Config::default();
+    let mut st = State::new(&cfg);
+    st.dir.set_all([("cpu", 10), ("c.0", 10), ("c.1", 10)].into_iter());
+    st.tracks.sync(&st.dir.names);
+    st.mode = Mode::D1;
+    st.z.n = 200;
+    for zv in &mut st.tracks.z {
+        zv.resize(200, 1.0);
+    }
+    st.top_hist.push(proto::top_procs::TopSnapshot::new(1_700_000_000, vec![proto::top_procs::TopProc::new(1, "u", "p")]));
+    st.marks = proto::marks::parse(b"t=1700000000\n\n1700000000\tnote\tm\n").unwrap().marks;
+    st.frame_buf = Vec::with_capacity(512 * 1024);
+
+    st.leave_zoom();
+    assert_eq!((st.mode, st.offset, st.z.n), (Mode::Live, 0, 0));
+    assert!(st.tracks.z.iter().all(|v| v.capacity() == 0), "tracks.z capacity must be released");
+    assert_eq!(st.top_hist.capacity(), 0);
+    assert_eq!(st.marks.capacity(), 0);
+    assert!(st.frame_buf.capacity() <= 64 * 1024);
+}
+
+#[test]
+fn rapid_zoom_changes_keep_top_hist_out_loading_until_latest_reply() {
+    let cfg = crate::config::Config::default();
+    let mut st = State::new(&cfg);
+    st.scr_w = 120;
+    st.scr_h = 40;
+    st.info.set(b"host=h\nos=linux\ncores=4\nprocs=cpu,mem\ncaps=marks,top-procs\n");
+    st.dir.set_all([("cpu", 10)].into_iter());
+    let (a, _b) = sys::LocalStream::pair().unwrap();
+    st.conn = Some(Conn::new(proto::Stream::Local(a)));
+    st.mode = Mode::H1;
+    st.refresh_zoom(120);
+    assert_eq!(st.top_hist_out, 1);
+    st.mode = Mode::D1;
+    st.refresh_zoom(120);
+    assert_eq!(st.top_hist_out, 2);
+    // First (stale) reply arrives empty -> second request is still in flight.
+    st.set_top_hist(Vec::new());
+    assert_eq!(st.top_hist_out, 1);
+    // Second reply arrives -> counter reaches 0.
+    st.set_top_hist(Vec::new());
+    assert_eq!(st.top_hist_out, 0);
 }

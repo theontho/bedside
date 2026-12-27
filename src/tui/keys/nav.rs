@@ -343,6 +343,7 @@ impl<'c> State<'c> {
                 if self.focus_panel.take().is_some() {
                     self.hover = None;
                     self.vscroll = 0;
+                    self.maybe_fetch_top_procs();
                     true
                 } else {
                     false

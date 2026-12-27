@@ -201,6 +201,14 @@ pub(crate) struct State<'c> {
     marks: Vec<proto::marks::Mark>,
     /// recorded top-process snapshots of the zoomed window (`[top_procs]`, F-1)
     top_hist: Vec<proto::top_procs::TopSnapshot>,
+    /// cached summary/aggregate/sortedness for `top_hist`
+    top_hist_cache: panels::TopHistCache,
+    /// `(start, end)` Unix seconds of the active zoom query
+    z_req_window: (i64, i64),
+    /// whether `top_procs` has already been requested for `z_req_window`
+    top_hist_asked: bool,
+    /// number of `top_procs` replies currently in flight
+    top_hist_out: u32,
     hist_asked: bool,
     last_t: i64,
     status: String,
@@ -247,6 +255,8 @@ pub(crate) struct State<'c> {
     /// Config path to auto-persist `[btop]`/`[theme]` changes to (None in tests/--dump).
     persist_cfg: Option<std::path::PathBuf>,
     cache: Vec<Option<Box<HostCache>>>,
+    /// Monotonic counter breaking same-second `HostCache` eviction ties (oldest first).
+    cache_seq: u64,
     /// Host whose state is loaded (None before the first connect).
     loaded: Option<usize>,
     cache_ttl: i64,
@@ -416,6 +426,10 @@ impl<'c> State<'c> {
             hist_oldest: None,
             marks: Vec::new(),
             top_hist: Vec::new(),
+            top_hist_cache: panels::TopHistCache::default(),
+            z_req_window: (0, 0),
+            top_hist_asked: false,
+            top_hist_out: 0,
             hist_asked: false,
             last_t: 0,
             status: String::new(),
@@ -445,6 +459,7 @@ impl<'c> State<'c> {
             menu_page: 0,
             persist_cfg: None,
             cache: (0..MAX_CACHED).map(|_| None).collect(),
+            cache_seq: 0,
             loaded: None,
             cache_ttl: cfg.cache_ttl,
             have_data: false,
@@ -625,7 +640,7 @@ impl<'c> State<'c> {
         if self.local.is_some() || self.conn.is_none() && !self.connecting {
             return true;
         }
-        self.have_data && (!self.pv.want_procs || self.pv.have_procs) && (!self.pv.want_sensors || self.pv.have_sensors)
+        self.have_data && (!self.pv.wants_live_procs() || self.pv.have_procs) && (!self.pv.want_sensors || self.pv.have_sensors)
     }
 
     /// Frames are being held back after a switch (see `settle_until_ns`).
@@ -668,6 +683,7 @@ impl<'c> State<'c> {
             self.focus_panel = None;
             self.hover = None;
             self.vscroll = 0;
+            self.maybe_fetch_top_procs();
             return true;
         }
         let o = self.box_opts(self.has_power());
@@ -678,6 +694,7 @@ impl<'c> State<'c> {
         self.last_focus_panel = idx;
         self.hover = None;
         self.vscroll = 0;
+        self.maybe_fetch_top_procs();
         true
     }
 
@@ -691,6 +708,7 @@ impl<'c> State<'c> {
             self.focus_panel = None;
             self.hover = None;
             self.vscroll = 0;
+            self.maybe_fetch_top_procs();
             return true;
         }
         let avail = self.box_opts(self.has_power()).avail();
@@ -726,6 +744,7 @@ impl<'c> State<'c> {
         self.last_focus_panel = next;
         self.hover = None;
         self.vscroll = 0;
+        self.maybe_fetch_top_procs();
         true
     }
 
@@ -754,6 +773,7 @@ impl<'c> State<'c> {
         }
         if idx == btop::BOX_PROCS {
             self.pv.scroll = 0;
+            self.maybe_fetch_top_procs();
         }
         self.hover = None;
         self.save_panels();

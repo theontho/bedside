@@ -28,6 +28,10 @@ pub const SORT_KEYS: [u8; procs::KEY_COUNT] = *b"cmdneT";
 /// Seconds between inspector reads while the detail card is open.
 const INSPECT_EVERY_NS: u64 = 2_000_000_000;
 
+/// Coalesce rapid filter keystrokes on partial (>MAX_ROWS) hosts before querying
+/// the daemon; Enter fires immediately.
+const FILTER_DEBOUNCE_NS: u64 = 150_000_000;
+
 /// One display row derived from `PanelState::rows` after filter/sort/tree:
 /// the row itself, or its copy with a collapsed subtree's totals added.
 #[derive(Clone, Debug)]
@@ -111,6 +115,12 @@ pub struct PanelState {
     pub have_sensors: bool,
     pub p_req_ns: u64,
     pub s_req_ns: u64,
+    /// row count requested in the last `PROCS` fetch (prevents duplicate scroll requests in flight)
+    p_req_rows: usize,
+    /// deadline (monotonic ns) for a debounced filter query while typing on a partial host
+    pub p_debounce_ns: u64,
+    /// a filter-triggered refresh is due on the next `maybe_request` / `local_refresh`
+    p_filter_req: bool,
     /// set while drawing: the boxes are on screen (requests are made only then)
     pub want_procs: bool,
     pub want_sensors: bool,
@@ -249,6 +259,9 @@ impl PanelState {
         self.have_sensors = false;
         self.p_req_ns = 0;
         self.s_req_ns = 0;
+        self.p_req_rows = 0;
+        self.p_debounce_ns = 0;
+        self.p_filter_req = false;
         self.scroll = 0;
         self.hdr = procs::Header::default();
         self.selected_pid = None;
@@ -478,11 +491,37 @@ impl PanelState {
         self.have_sensors = true;
     }
 
+    /// True when the process box is on screen and displaying the live process
+    /// table (not `[cgroups]` units or zoomed recorded `top_procs` history).
+    #[inline]
+    pub fn wants_live_procs(&self) -> bool {
+        self.want_procs && !self.custom_view_len
+    }
+
+    /// Ask the daemon for more rows only when the view genuinely needs more
+    /// than what we already hold or already requested in flight.
+    pub(super) fn request_if_more_rows_needed(&mut self) {
+        if self.custom_view_len || self.partial_total_procs().is_none() {
+            return;
+        }
+        let want = self.want_rows();
+        if want > self.top_rows() && (self.p_req_ns == 0 || self.p_req_rows < want) {
+            self.p_req_ns = 0;
+        }
+    }
+
     fn want_rows(&self) -> usize {
         if !self.filter.is_empty() || self.scope_mine || self.hide_kernel || self.tree || self.grouped || self.reverse || self.selected_pid.is_some() {
             return MAX_ROWS;
         }
-        MAX_ROWS.min(40usize.max(self.scroll + self.visible + 20))
+        let need = 40usize.max(self.scroll + self.visible + 20);
+        if self.scroll == 0 {
+            MAX_ROWS.min(need)
+        } else {
+            // Page in 100-row chunks while scrolling so holding Down does not
+            // re-fetch the entire process table on every single row step.
+            MAX_ROWS.min(need.div_ceil(100) * 100)
+        }
     }
 
     /// Ask the daemon for what the visible boxes show: processes every
@@ -492,24 +531,49 @@ impl PanelState {
     /// box is never asked for it.
     pub fn maybe_request(&mut self, cn: &mut Conn, info: &Info, interval_s: u32) {
         let now = sys::mono_ns();
+        if self.p_debounce_ns != 0 && now >= self.p_debounce_ns {
+            self.p_debounce_ns = 0;
+            self.p_filter_req = true;
+        }
         // the first answer after a pause has no rates (window=0): ask again
         // in 1 s (the daemon rescans at most every `interval` s, so faster
         // gains nothing)
         let scan_s: u64 = if self.hdr.interval >= 1.0 && self.hdr.interval <= 60.0 { self.hdr.interval as u64 } else { 0 };
         let every = if self.have_procs && self.hdr.window == 0.0 { 1_000_000_000 } else { (interval_s as u64).max(2).max(scan_s) * 1_000_000_000 };
         let mut b = Vec::with_capacity(32);
-        if self.want_procs && !self.paused && supports_procs(info) && (self.p_req_ns == 0 || now.saturating_sub(self.p_req_ns) >= every) {
-            self.p_req_ns = now;
-            let key = crate::proto::procs::SortKey::from_name(self.key.name()).unwrap_or_default();
-            crate::proto::procs::request_frame(&mut b, key, self.want_rows() as u16);
-            // a selected process below the top rows is followed by its pid
-            if let Some(pid) = self.selected_pid.filter(|_| self.off_top) {
-                let _ = crate::proto::procs::request_pids_frame(&mut b, key, 1, &[pid as u32]);
-            }
+        if self.wants_live_procs() && !self.paused && supports_procs(info) {
             let cap = crate::proto::info::CAP_PROC_NAME;
             let can = info.get("caps").is_some_and(|c| c.split(',').any(|c| c == cap));
-            let name = self.names_wanted().filter(|_| can);
-            self.find_names = name.is_some_and(|n| crate::proto::procs::request_named_frame(&mut b, key, MAX_ROWS as u16, n).is_some());
+            let want = self.want_rows();
+            let full_due = self.p_req_ns == 0 || now.saturating_sub(self.p_req_ns) >= every;
+            let filter_due = std::mem::take(&mut self.p_filter_req);
+            let need_more_top = filter_due && self.partial_total_procs().is_some() && want > self.top_rows();
+            if full_due || need_more_top {
+                self.p_req_ns = now;
+                self.p_req_rows = want;
+                self.p_debounce_ns = 0;
+                let key = crate::proto::procs::SortKey::from_name(self.key.name()).unwrap_or_default();
+                crate::proto::procs::request_frame(&mut b, key, want as u16);
+                // a selected process below the top rows is followed by its pid
+                if let Some(pid) = self.selected_pid.filter(|_| self.off_top) {
+                    let _ = crate::proto::procs::request_pids_frame(&mut b, key, 1, &[pid as u32]);
+                }
+                let name = self.names_wanted().filter(|_| can);
+                self.find_names = name.is_some_and(|n| crate::proto::procs::request_named_frame(&mut b, key, MAX_ROWS as u16, n).is_some());
+            } else if filter_due {
+                let name = self.names_wanted().filter(|_| can);
+                if let Some(n) = name {
+                    let key = crate::proto::procs::SortKey::from_name(self.key.name()).unwrap_or_default();
+                    self.find_names = crate::proto::procs::request_named_frame(&mut b, key, MAX_ROWS as u16, n).is_some();
+                } else if self.find_names {
+                    self.find_names = false;
+                    let top = self.top_rows();
+                    let keep_sel = self.selected_pid.filter(|_| self.off_top);
+                    let mut extra = self.rows.split_off(top);
+                    extra.retain(|r| Some(r.pid) == keep_sel);
+                    self.add_below_top(extra);
+                }
+            }
         }
         if self.want_sensors && supports_sensors(info) && (self.s_req_ns == 0 || now.saturating_sub(self.s_req_ns) >= 5_000_000_000) {
             self.s_req_ns = now;
@@ -532,7 +596,7 @@ impl PanelState {
         cpu_w: Option<f64>,
     ) {
         let mut b = String::new();
-        if self.want_procs && !self.paused {
+        if self.wants_live_procs() && !self.paused {
             if self.key == Key::Net {
                 sc.want_net(sys::mono_ns());
             }
@@ -540,6 +604,10 @@ impl PanelState {
             // on hosts with many processes, re-sorting the last scan in
             // between when the key or the scroll position changed
             let now0 = sys::mono_ns();
+            if self.p_debounce_ns != 0 && now0 >= self.p_debounce_ns {
+                self.p_debounce_ns = 0;
+                self.p_filter_req = true;
+            }
             sc.tick_ledger(now0);
             let scan = sc.period_ns <= procs::PERIOD_SMALL_NS || sc.window_s == 0.0 || sc.due(now0, 100_000_000);
             if scan {
@@ -547,9 +615,12 @@ impl PanelState {
                 #[cfg(windows)]
                 sc.fill_win_gpu(col.generic_gpu(), col.npu());
             }
-            if scan || self.p_req_ns == 0 {
+            let filter_due = std::mem::take(&mut self.p_filter_req);
+            if scan || self.p_req_ns == 0 || filter_due {
                 self.p_req_ns = now0;
-                sc.write(&mut b, procs::Opts { key: self.key, n: self.want_rows(), args: true });
+                let want = self.want_rows();
+                self.p_req_rows = want;
+                sc.write(&mut b, procs::Opts { key: self.key, n: want, args: true });
                 self.on_procs(b.as_bytes());
                 if let Some(pid) = self.selected_pid.filter(|_| self.off_top) {
                     b.clear();
@@ -574,6 +645,24 @@ impl PanelState {
         }
     }
 
+    /// Clear active filter state and immediately prune any below-top rows
+    /// fetched for name-filter matching (keeping the selected off-top process,
+    /// if any).
+    fn clear_filter_state(&mut self) {
+        self.filter.clear();
+        self.scroll = 0;
+        self.p_debounce_ns = 0;
+        self.p_filter_req = false;
+        if self.find_names {
+            self.find_names = false;
+            let top = self.top_rows();
+            let mut extra = self.rows.split_off(top);
+            let sel = self.selected_pid.filter(|_| self.off_top);
+            extra.retain(|r| Some(r.pid) == sel);
+            self.add_below_top(extra);
+        }
+    }
+
     /// Handle key input while typing a process filter (`/`). Returns true when consumed.
     pub fn on_filter_key(&mut self, k: u8) -> bool {
         if !self.filter_edit {
@@ -584,23 +673,31 @@ impl PanelState {
             b'\r' | b'\n' => {
                 self.filter_edit = false;
                 self.scroll = 0;
-                self.p_req_ns = 0;
+                self.p_debounce_ns = 0;
+                if self.partial_total_procs().is_some() {
+                    self.p_filter_req = true;
+                }
             }
             0x1b => {
                 self.filter_edit = false;
-                self.filter.clear();
-                self.scroll = 0;
+                self.clear_filter_state();
             }
             8 | 127 => {
                 self.filter.pop();
                 self.scroll = 0;
-                self.p_req_ns = 0;
+                if self.filter.is_empty() {
+                    self.clear_filter_state();
+                } else if self.partial_total_procs().is_some() {
+                    self.p_debounce_ns = sys::mono_ns().saturating_add(FILTER_DEBOUNCE_NS).max(1);
+                }
             }
             _ => {
                 if let Some(c) = self.typed.push(k).filter(|c| self.filter.len() + c.len_utf8() <= 48) {
                     self.filter.push(c);
                     self.scroll = 0;
-                    self.p_req_ns = 0;
+                    if self.partial_total_procs().is_some() {
+                        self.p_debounce_ns = sys::mono_ns().saturating_add(FILTER_DEBOUNCE_NS).max(1);
+                    }
                 }
             }
         }
@@ -655,8 +752,7 @@ impl PanelState {
         }
         if self.filter_edit {
             self.filter_edit = false;
-            self.filter.clear();
-            self.scroll = 0;
+            self.clear_filter_state();
             return true;
         }
         if self.detail {
@@ -664,8 +760,7 @@ impl PanelState {
             return true;
         }
         if !self.filter.is_empty() {
-            self.filter.clear();
-            self.scroll = 0;
+            self.clear_filter_state();
             return true;
         }
         if self.grouped {
@@ -727,6 +822,7 @@ mod sensors;
 mod view;
 
 pub(crate) use detail::*;
+pub(crate) use history::TopHistCache;
 use history::*;
 pub use proc_box::*;
 
@@ -1765,5 +1861,215 @@ mod tests {
         st.pv.scroll = 1;
         let _ = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 90, 5);
         assert_eq!(st.pv.cg_cache.builds, 6, "scrolling while zoomed must reuse cgroups cache");
+    }
+
+    #[test]
+    fn scroll_and_filter_skip_redundant_procs_requests_and_page_partial_hosts() {
+        let mut info = Info::default();
+        info.set(b"procs=cpu,mem\ncaps=procs-name\n");
+        let (a, mut b) = sys::LocalStream::pair().unwrap();
+        let mut cn = Conn::new(crate::proto::Stream::Local(a));
+        b.set_read_timeout(Some(std::time::Duration::from_millis(30))).unwrap();
+        let mut buf = [0u8; 256];
+
+        // 1. Full list (all 80 readable procs already loaded): scrolling & filter typing send 0 requests.
+        let full_rows: Vec<(i32, i32, &str)> = (1..=80).map(|i| (i, 1, "worker")).collect();
+        let mut pv = with_rows(&full_rows, 80);
+        pv.want_procs = true;
+        pv.visible = 20;
+        pv.maybe_request(&mut cn, &info, 2);
+        let n0 = std::io::Read::read(&mut b, &mut buf).unwrap();
+        assert!(n0 > 0, "initial request sent");
+
+        for _ in 0..40 {
+            pv.scroll_by(1);
+            pv.maybe_request(&mut cn, &info, 2);
+        }
+        assert!(std::io::Read::read(&mut b, &mut buf).is_err(), "scrolling full list must not send PROCS requests");
+
+        assert!(pv.on_key(b'/', &info));
+        for ch in b"worker\r" {
+            assert!(pv.on_key(*ch, &info));
+            pv.maybe_request(&mut cn, &info, 2);
+        }
+        assert!(std::io::Read::read(&mut b, &mut buf).is_err(), "filtering full list must not send PROCS requests");
+
+        // 2. Partial host (1200 procs, only 40 loaded): scrolling past top_rows() pages in 100-row chunks
+        // and does not spam requests while the 100-row request is already in flight.
+        let partial_rows: Vec<(i32, i32, &str)> = (1..=40).map(|i| (i, 1, "worker")).collect();
+        let mut pv = with_rows(&partial_rows, 1200);
+        pv.want_procs = true;
+        pv.visible = 20;
+        pv.maybe_request(&mut cn, &info, 2);
+        let _ = std::io::Read::read(&mut b, &mut buf).unwrap();
+
+        // Down 1..20: only the first step crosses top_rows()=40 and requests 100 rows once.
+        pv.scroll_by(1);
+        pv.maybe_request(&mut cn, &info, 2);
+        let n1 = std::io::Read::read(&mut b, &mut buf).unwrap();
+        let mut want100 = Vec::new();
+        crate::proto::procs::request_frame(&mut want100, Default::default(), 100);
+        assert_eq!(&buf[..n1], want100, "first scroll past top_rows fetches 100-row chunk");
+
+        for _ in 0..20 {
+            pv.scroll_by(1);
+            pv.maybe_request(&mut cn, &info, 2);
+        }
+        assert!(std::io::Read::read(&mut b, &mut buf).is_err(), "subsequent scroll steps within requested chunk must not resend");
+
+        // 3. Partial host with 500/1200 loaded + procs-name: typing coalesces while Enter sends only named search.
+        let top500: Vec<(i32, i32, &str)> = (1..=500).map(|i| (i, 1, "worker")).collect();
+        let mut pv = with_rows(&top500, 1200);
+        pv.want_procs = true;
+        pv.visible = 20;
+        pv.maybe_request(&mut cn, &info, 2);
+        let _ = std::io::Read::read(&mut b, &mut buf).unwrap();
+
+        assert!(pv.on_key(b'/', &info));
+        for ch in b"worker_123" {
+            assert!(pv.on_key(*ch, &info));
+            pv.maybe_request(&mut cn, &info, 2);
+        }
+        assert!(std::io::Read::read(&mut b, &mut buf).is_err(), "rapid filter typing must be debounced");
+        assert!(pv.on_key(b'\r', &info));
+        pv.maybe_request(&mut cn, &info, 2);
+        let nf = std::io::Read::read(&mut b, &mut buf).unwrap();
+        let mut want_named = Vec::new();
+        crate::proto::procs::request_named_frame(&mut want_named, Default::default(), MAX_ROWS as u16, "worker_123").unwrap();
+        assert_eq!(&buf[..nf], want_named, "Enter sends only compact named query when top 500 are already loaded");
+    }
+
+    #[test]
+    fn proc_box_in_zoomed_history_and_units_mode_suppresses_live_procs_requests() {
+        let cfg = crate::config::Config::default();
+        let mut st = btop::tests::fake_state(&cfg, false);
+        st.info.set(b"host=z\nos=linux\ncores=4\nprocs=cpu,mem\ncaps=top-procs\ncg.svc=/system.slice/svc.service\n");
+        st.dir.set("cg.svc.cpu", 10, 100);
+        st.tracks.sync(&st.dir.names);
+        st.pv.on_procs(b"sort=cpu\nkeys=cpu,mem\nprocs=1200\nwindow=2.00\n\n10\tu\t5.0\t1000\t-\t-\t-\t-\t-\ta\t\t1\tS\t1\n");
+
+        // Zoomed history view sets want_procs (for keys/scroll) but suppresses live PROCS requests.
+        st.mode = crate::tui::Mode::H1;
+        let _ = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 80, 14);
+        assert!(st.pv.want_procs);
+        assert!(!st.pv.wants_live_procs(), "zoomed top_procs view must not request live PROCS");
+
+        let (a, mut b) = sys::LocalStream::pair().unwrap();
+        let mut cn = Conn::new(crate::proto::Stream::Local(a));
+        b.set_read_timeout(Some(std::time::Duration::from_millis(30))).unwrap();
+        st.pv.p_req_ns = 0;
+        st.pv.scroll_by(1);
+        st.pv.maybe_request(&mut cn, &st.info, 2);
+        let mut buf = [0u8; 64];
+        assert!(std::io::Read::read(&mut b, &mut buf).is_err(), "no live PROCS request while zoomed");
+
+        // Units mode in Live view also suppresses live PROCS requests.
+        st.mode = crate::tui::Mode::Live;
+        st.pv.units_mode = true;
+        let _ = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 80, 14);
+        assert!(st.pv.want_procs);
+        assert!(!st.pv.wants_live_procs(), "units view must not request live PROCS");
+        st.pv.p_req_ns = 0;
+        st.pv.maybe_request(&mut cn, &st.info, 2);
+        assert!(std::io::Read::read(&mut b, &mut buf).is_err(), "no live PROCS request in units mode");
+
+        // Leaving units mode restores live PROCS requests.
+        st.pv.units_mode = false;
+        let _ = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 80, 14);
+        assert!(st.pv.wants_live_procs());
+    }
+
+    #[test]
+    fn top_hist_cache_matches_linear_lookup_and_aggregate_across_sort_keys() {
+        use crate::proto::top_procs::{TopProc, TopSnapshot};
+        let snaps = vec![
+            TopSnapshot::new(
+                1000,
+                vec![
+                    TopProc::new(1, "alice", "app").with_cpu(20.0).with_mem(1000).with_rd(500).with_wr(100),
+                    TopProc::new(2, "bob", "db").with_cpu(10.0).with_mem(5000).with_rd(100).with_wr(200),
+                ],
+            ),
+            TopSnapshot::new(
+                1060,
+                vec![
+                    TopProc::new(1, "alice", "app").with_cpu(80.0).with_mem(2000).with_rd(100).with_wr(100),
+                    TopProc::new(3, "carol", "ml").with_cpu(5.0).with_mem(3000).with_gpu(75.0).with_gpu_mem(4096),
+                ],
+            ),
+            TopSnapshot::new(1120, vec![TopProc::new(2, "bob", "db").with_cpu(15.0).with_mem(9000).with_rd(4000).with_wr(3000)]),
+        ];
+        let mut cache = TopHistCache::default();
+
+        // Binary-search nearest_idx matches linear min_by_key for every timestamp including exact ties.
+        for ht in [900i64, 1000, 1029, 1030, 1031, 1060, 1090, 1120, 1200] {
+            let linear = snaps.iter().enumerate().min_by_key(|(_, sn)| sn.t.abs_diff(ht)).map(|(i, _)| i);
+            assert_eq!(cache.nearest_idx(&snaps, ht), linear, "nearest_idx mismatch at t={ht}");
+        }
+        assert!(cache.has_gpu(&snaps));
+
+        // Unsorted fallback matches linear min_by_key as well.
+        let unsorted = vec![snaps[2].clone(), snaps[0].clone(), snaps[1].clone()];
+        for ht in [999i64, 1030, 1060, 1120] {
+            let linear = unsorted.iter().enumerate().min_by_key(|(_, sn)| sn.t.abs_diff(ht)).map(|(i, _)| i);
+            assert_eq!(cache.nearest_idx(&unsorted, ht), linear, "unsorted nearest_idx mismatch at t={ht}");
+        }
+
+        // Cached aggregate matches exact peak values, peak_t, and ranking for all 4 sort keys.
+        let (by_cpu, has_gpu) = cache.aggregate(&snaps, 0);
+        assert!(has_gpu);
+        assert_eq!(by_cpu[0].name, "app");
+        assert_eq!((by_cpu[0].seen, by_cpu[0].cpu_peak, by_cpu[0].peak_t), (2, Some(80.0), 1060));
+
+        let (by_mem, _) = cache.aggregate(&snaps, 1);
+        assert_eq!(by_mem[0].name, "db");
+        assert_eq!((by_mem[0].seen, by_mem[0].mem_peak, by_mem[0].peak_t), (2, Some(9000), 1120));
+
+        let (by_disk, _) = cache.aggregate(&snaps, 2);
+        assert_eq!(by_disk[0].name, "db");
+        assert_eq!((by_disk[0].disk_peak, by_disk[0].peak_t), (Some(7000), 1120));
+
+        let (by_gpu, _) = cache.aggregate(&snaps, 3);
+        assert_eq!(by_gpu[0].name, "ml");
+        assert_eq!((by_gpu[0].gpu_peak, by_gpu[0].peak_t), (Some(75.0), 1060));
+    }
+
+    #[test]
+    fn esc_clears_find_names_and_prunes_below_top_named_rows_immediately() {
+        let mut pv = PanelState::new();
+        // Top-N response with 2 top rows on a partial host (procs=50).
+        let top_payload = b"sort=cpu\nkeys=cpu,mem\nprocs=50\nwindow=2.00\n\n\
+            1\troot\t40.0\t100\t-\t-\t-\t-\t-\ttop1\ttop1\n\
+            2\troot\t20.0\t100\t-\t-\t-\t-\t-\ttop2\ttop2\n";
+        pv.on_procs(top_payload);
+        assert_eq!(pv.rows.len(), 2);
+
+        // User filters for a below-top process ("nginx") and receives named matches.
+        pv.filter = "nginx".into();
+        pv.find_names = true;
+        let named_payload = b"sort=cpu\nkeys=cpu,mem\nprocs=50\nmatches=2\nwindow=2.00\n\n\
+            30\twww\t1.0\t50\t-\t-\t-\t-\t-\tnginx\tnginx\n\
+            31\twww\t0.5\t50\t-\t-\t-\t-\t-\tnginx-w\tnginx-w\n";
+        pv.on_procs(named_payload);
+        assert_eq!(pv.rows.len(), 4);
+        assert_eq!(pv.extra, 2);
+
+        // Pressing Esc clears filter, resets find_names, and prunes below-top named rows immediately.
+        assert!(pv.on_esc());
+        assert!(pv.filter.is_empty());
+        assert!(!pv.find_names);
+        assert_eq!(pv.rows.len(), 2, "below-top named rows must be pruned immediately on Esc");
+        assert_eq!(pv.extra, 0);
+
+        // Same when cancelling filter edit mode via Esc in on_filter_key.
+        pv.filter_edit = true;
+        pv.filter = "nginx".into();
+        pv.find_names = true;
+        pv.on_procs(named_payload);
+        assert_eq!(pv.rows.len(), 4);
+        assert!(pv.on_filter_key(0x1b));
+        assert!(!pv.filter_edit && pv.filter.is_empty() && !pv.find_names);
+        assert_eq!(pv.rows.len(), 2);
+        assert_eq!(pv.extra, 0);
     }
 }
