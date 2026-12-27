@@ -61,7 +61,7 @@ impl Linux {
         self.prof.mark(2, &mut pt);
         self.sample_amd(s, medium_tick);
         self.sample_intel(s, dt);
-        self.sample_adreno(s, now_ns, medium_tick, slow_tick);
+        self.sample_adreno(s, now_ns, medium_tick);
         self.prof.mark(3, &mut pt);
 
         if slow_tick {
@@ -86,28 +86,7 @@ impl Linux {
         let disks = &self.disks;
         let ios = |name: &str| disks.iter().find(|d| d.name == name)?.prev.map(|c| c.rd_ios.wrapping_add(c.wr_ios));
         sample_temps(&mut self.temps, slow_tick, now_ns, ios, s);
-        let mut cpu_multi_max = None;
-        if medium_tick && !self.qcom_core_temps.is_empty() {
-            let mut vals: [Option<i64>; 64] = [None; 64];
-            let n = self.cpu_multi_files.len();
-            let mut extra_vals = if n > vals.len() { vec![None; n] } else { Vec::new() };
-            let slice: &mut [Option<i64>] = if n > vals.len() { &mut extra_vals } else { &mut vals[..n] };
-            for (slot, f) in slice.iter_mut().zip(&self.cpu_multi_files) {
-                let t = read_temp(f).filter(|&t| t > -40 && t < 200 && t != 0);
-                *slot = t;
-                if let Some(v) = t {
-                    cpu_multi_max = Some(cpu_multi_max.map_or(v, |m: i64| m.max(v)));
-                }
-            }
-            for (_, _, idxs, last) in &mut self.qcom_core_temps {
-                *last = idxs.iter().filter_map(|&idx| slice.get(idx).copied().flatten()).max();
-            }
-        } else if self.cpu_multi_id.is_some() {
-            cpu_multi_max = max_temp(&self.cpu_multi_files);
-        }
-        if let (Some(id), Some(t)) = (self.cpu_multi_id, cpu_multi_max) {
-            s.set(id, t);
-        }
+        sample_cpu_multi_temps(&self.cpu_multi_files, self.cpu_multi_id, &mut self.cpu_multi_last, &mut self.qcom_core_temps, medium_tick, s);
         if medium_tick {
             self.npu_temp_last = max_temp(&self.npu_temps);
             self.adreno_temp_last = max_temp(&self.adreno_temps);
@@ -646,7 +625,7 @@ impl Linux {
         }
     }
 
-    pub(super) fn sample_adreno(&mut self, s: &mut Sample, now_ns: u64, medium_tick: bool, slow_tick: bool) {
+    pub(super) fn sample_adreno(&mut self, s: &mut Sample, now_ns: u64, medium_tick: bool) {
         let qcom_r = if self.qcom.mode != QcomMode::None { self.qcom.sample(now_ns, medium_tick) } else { Default::default() };
         if let (Some(id), Some(pct)) = (self.npu_u_id, qcom_r.npu_busy_pct) {
             s.set(id, pct.round() as i64);
@@ -654,11 +633,20 @@ impl Linux {
         if self.adreno.is_empty() {
             return;
         }
-        let msm = self.msm_scan.as_mut().map(|sc| sc.sample(now_ns, slow_tick));
         for (i, g) in self.adreno.iter_mut().enumerate() {
-            let temp = if i == 0 { self.adreno_temp_last } else { None };
-            let (m, gem) = if i == 0 { (msm, qcom_r.gem_res_bytes) } else { (None, None) };
-            sample_adreno_gpu(g, temp, m, gem, self.host_mem_bytes, s);
+            if i == 0 {
+                let ctx = AdrenoSampleCtx {
+                    temp: self.adreno_temp_last,
+                    gem_res_bytes: qcom_r.gem_res_bytes,
+                    host_mem_bytes: self.host_mem_bytes,
+                    now_ns,
+                    medium_tick,
+                };
+                sample_adreno_with_scan(g, self.msm_scan.as_mut(), ctx, s);
+            } else {
+                let pm = read_adreno_pm(g);
+                sample_adreno_gpu_with_pm(g, pm, None, None, None, self.host_mem_bytes, s);
+            }
         }
     }
 

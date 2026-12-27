@@ -456,6 +456,9 @@ impl Linux {
             if !self.cpu_multi_files.is_empty() && self.cpu_multi_id.is_none() {
                 self.cpu_multi_id = Some(reg.add("t.cpu", 1));
             }
+            if self.cpu_multi_files.is_empty() {
+                self.cpu_multi_last = None;
+            }
             for (cpu, paths) in build_qcom_core_map(Path::new("/sys/devices/system/cpu"), &found.cpu_multi) {
                 let idxs: Vec<usize> = paths.iter().filter_map(|p| path_to_idx.iter().find(|(k, _)| *k == p.as_str()).map(|&(_, idx)| idx)).collect();
                 if !idxs.is_empty() {
@@ -463,6 +466,8 @@ impl Linux {
                     self.qcom_core_temps.push((cpu, id, idxs, None));
                 }
             }
+        } else {
+            self.cpu_multi_last = None;
         }
         self.adreno_temps = found.gpu_multi.iter().filter_map(open).collect();
         self.npu_temps = found.npu_multi.iter().filter_map(open).collect();

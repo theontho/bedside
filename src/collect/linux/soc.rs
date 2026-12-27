@@ -171,6 +171,7 @@ pub(super) struct AdrenoState {
     pub(super) suspended_ms: Option<File>,
     pub(super) runtime_status: Option<File>,
     pub(super) prev_pm: Option<(u64, u64)>,
+    pub(super) mem_last_bytes: Option<u64>,
     pub(super) id_u: Option<u32>,
     pub(super) id_mem: Option<u32>,
     pub(super) id_memt: Option<u32>,
@@ -192,7 +193,21 @@ pub(super) fn open_adreno_gpu(p: &AdrenoPaths, idx: usize, has_temp: bool, reg: 
     let id_memt = (idx == 0).then(|| reg.add(&format!("q{idx}.memt"), 1));
     let id_sm = cur_freq.is_some().then(|| reg.add(&format!("q{idx}.sm"), 1));
     let id_t = has_temp.then(|| reg.add(&format!("q{idx}.t"), 1));
-    Some(AdrenoState { idx, name: p.name, cur_freq, active_ms, suspended_ms, runtime_status, prev_pm: None, id_u, id_mem, id_memt, id_sm, id_t })
+    Some(AdrenoState {
+        idx,
+        name: p.name,
+        cur_freq,
+        active_ms,
+        suspended_ms,
+        runtime_status,
+        prev_pm: None,
+        mem_last_bytes: None,
+        id_u,
+        id_mem,
+        id_memt,
+        id_sm,
+        id_t,
+    })
 }
 
 /// Active residency % from consecutive `(runtime_active_time, runtime_suspended_time)` ms pairs.
@@ -214,6 +229,104 @@ pub(super) fn max_temp(files: &[File]) -> Option<i64> {
     files.iter().filter_map(read_temp).filter(|&t| t > -40 && t < 200 && t != 0).max()
 }
 
+/// Refresh Qualcomm multi-zone CPU thermal files (`t.cpu` max and per-core
+/// `t.c.N` maxima) on `medium_tick` (5 s) and hold `cpu_multi_last` in between.
+pub(super) fn sample_cpu_multi_temps(
+    files: &[File],
+    cpu_multi_id: Option<u32>,
+    cpu_multi_last: &mut Option<i64>,
+    qcom_core_temps: &mut [(usize, u32, Vec<usize>, Option<i64>)],
+    medium_tick: bool,
+    s: &mut Sample,
+) {
+    if medium_tick {
+        if !qcom_core_temps.is_empty() {
+            let mut vals: [Option<i64>; 64] = [None; 64];
+            let n = files.len();
+            let mut extra_vals = if n > vals.len() { vec![None; n] } else { Vec::new() };
+            let slice: &mut [Option<i64>] = if n > vals.len() { &mut extra_vals } else { &mut vals[..n] };
+            let mut max_v = None;
+            for (slot, f) in slice.iter_mut().zip(files) {
+                let t = read_temp(f).filter(|&t| t > -40 && t < 200 && t != 0);
+                *slot = t;
+                if let Some(v) = t {
+                    max_v = Some(max_v.map_or(v, |m: i64| m.max(v)));
+                }
+            }
+            *cpu_multi_last = max_v;
+            for (_, _, idxs, last) in qcom_core_temps {
+                *last = idxs.iter().filter_map(|&idx| slice.get(idx).copied().flatten()).max();
+            }
+        } else if cpu_multi_id.is_some() {
+            *cpu_multi_last = max_temp(files);
+        }
+    }
+    if let (Some(id), Some(t)) = (cpu_multi_id, *cpu_multi_last) {
+        s.set(id, t);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct AdrenoPm {
+    pub(super) suspended: bool,
+    pub(super) pm_pct: Option<i64>,
+    /// True when a previous PM baseline exists and `runtime_active_time` did
+    /// not advance (`d_active_ms == 0`) with non-decreasing `runtime_suspended_time`.
+    pub(super) idle_since_prev: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct AdrenoSampleCtx {
+    pub(super) temp: Option<i64>,
+    pub(super) gem_res_bytes: Option<u64>,
+    pub(super) host_mem_bytes: u64,
+    pub(super) now_ns: u64,
+    pub(super) medium_tick: bool,
+}
+
+/// Read Adreno runtime-PM status and residency counters first (~3 us), updating
+/// `g.prev_pm`.
+pub(super) fn read_adreno_pm(g: &mut AdrenoState) -> AdrenoPm {
+    let suspended = g.runtime_status.as_ref().is_some_and(|f| {
+        let mut b = [0u8; 32];
+        pread_one(f, &mut b).is_some_and(|raw| text(raw).trim() == "suspended")
+    });
+    let (pm_pct, idle_since_prev) = if let (Some(act), Some(susp)) = (g.active_ms.as_ref().and_then(read_u64), g.suspended_ms.as_ref().and_then(read_u64)) {
+        let prev = g.prev_pm.replace((act, susp));
+        let pct = prev.and_then(|p| adreno_busy_pct(p, (act, susp)));
+        let idle = prev.is_some_and(|(pa, ps)| act == pa && susp >= ps);
+        (pct, idle)
+    } else {
+        g.prev_pm = None;
+        (None, false)
+    };
+    AdrenoPm { suspended, pm_pct, idle_since_prev }
+}
+
+/// Sample primary Adreno GPU: reads runtime-PM files first, skips `msm_scan`
+/// when the GPU is runtime-suspended with `d_active_ms == 0` on non-`medium_tick`
+/// ticks (and on `medium_tick` when `gem_res_bytes` is already available), and
+/// resumes full `fdinfo` scanning immediately whenever `d_active_ms > 0`.
+pub(super) fn sample_adreno_with_scan(g: &mut AdrenoState, msm_scan: Option<&mut MsmGpuScan>, ctx: AdrenoSampleCtx, s: &mut Sample) {
+    let pm = read_adreno_pm(g);
+    let suspended_idle = pm.suspended && pm.idle_since_prev;
+    let msm = msm_scan.map(|sc| {
+        if suspended_idle && (!ctx.medium_tick || ctx.gem_res_bytes.is_some()) {
+            sc.advance_idle_baseline(ctx.now_ns);
+            MsmGpuSample { util_pct: Some(0.0), mem_bytes: g.mem_last_bytes, clients: 0 }
+        } else {
+            let allow_discover = !pm.suspended;
+            let mut m = sc.sample_paced(ctx.now_ns, ctx.medium_tick, allow_discover, false);
+            if suspended_idle {
+                m.util_pct = Some(0.0);
+            }
+            m
+        }
+    });
+    sample_adreno_gpu_with_pm(g, pm, ctx.temp, msm, ctx.gem_res_bytes, ctx.host_mem_bytes, s);
+}
+
+#[cfg(test)]
 pub(super) fn sample_adreno_gpu(
     g: &mut AdrenoState,
     temp: Option<i64>,
@@ -222,23 +335,29 @@ pub(super) fn sample_adreno_gpu(
     host_mem_bytes: u64,
     s: &mut Sample,
 ) {
+    let pm = read_adreno_pm(g);
+    sample_adreno_gpu_with_pm(g, pm, temp, msm, gem_res_bytes, host_mem_bytes, s);
+}
+
+pub(super) fn sample_adreno_gpu_with_pm(
+    g: &mut AdrenoState,
+    pm: AdrenoPm,
+    temp: Option<i64>,
+    msm: Option<MsmGpuSample>,
+    gem_res_bytes: Option<u64>,
+    host_mem_bytes: u64,
+    s: &mut Sample,
+) {
     if let Some(id) = g.id_u {
-        // Keep runtime-PM baseline warm even when `msm` fdinfo supplies real GPU busy %.
-        let pm_pct = if let (Some(act), Some(susp)) = (g.active_ms.as_ref().and_then(read_u64), g.suspended_ms.as_ref().and_then(read_u64)) {
-            let pct = g.prev_pm.and_then(|prev| adreno_busy_pct(prev, (act, susp)));
-            g.prev_pm = Some((act, susp));
-            pct
-        } else {
-            g.prev_pm = None;
-            None
-        };
         if let Some(u) = msm.and_then(|m| m.util_pct) {
             s.set(id, u.round() as i64);
-        } else if let Some(pct) = pm_pct {
+        } else if let Some(pct) = pm.pm_pct {
             s.set(id, pct);
         }
     }
-    if let (Some(id), Some(bytes)) = (g.id_mem, gem_res_bytes.or_else(|| msm.and_then(|m| m.mem_bytes))) {
+    let mem_bytes = gem_res_bytes.or_else(|| msm.and_then(|m| m.mem_bytes));
+    g.mem_last_bytes = mem_bytes;
+    if let (Some(id), Some(bytes)) = (g.id_mem, mem_bytes) {
         s.set(id, (bytes >> 20) as i64);
     }
     if let Some(id) = g.id_memt
@@ -247,11 +366,7 @@ pub(super) fn sample_adreno_gpu(
         s.set(id, ((host_mem_bytes / 2) >> 20) as i64);
     }
     if let Some(id) = g.id_sm {
-        let suspended = g.runtime_status.as_ref().is_some_and(|f| {
-            let mut b = [0u8; 32];
-            pread_one(f, &mut b).is_some_and(|raw| text(raw).trim() == "suspended")
-        });
-        if suspended {
+        if pm.suspended {
             s.set(id, 0);
         } else if let Some(hz) = g.cur_freq.as_ref().and_then(read_u64) {
             s.set(id, ((hz.saturating_add(500_000)) / 1_000_000).min(i64::MAX as u64) as i64);
