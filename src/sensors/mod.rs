@@ -947,6 +947,50 @@ POWER_SUPPLY_CAPACITY=62\n";
         assert!(f2.read().is_none());
     }
 
+    #[test]
+    fn battery_file_keeps_fd_after_initial_empty_power_now_at_full() {
+        let root = crate::store::TmpDir::new("psupply-enodata");
+        let put = |p: &str, body: &str| {
+            let path = root.0.join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        // Laptop boots plugged in at 100% Full: power_now/current_now/temp exist
+        // in sysfs and open cleanly, but return empty/ENODATA until unplugged.
+        put("BAT0/type", "Battery\n");
+        put("BAT0/scope", "System\n");
+        put("BAT0/status", "Full\n");
+        put("BAT0/capacity", "100\n");
+        put("BAT0/voltage_now", "12600000\n");
+        put("BAT0/power_now", "");
+        put("BAT0/current_now", "");
+        put("BAT0/energy_now", "48450000\n");
+        put("BAT0/energy_full", "48450000\n");
+        put("BAT0/energy_full_design", "57000000\n");
+        put("BAT0/temp", "");
+
+        let r = root.0.to_string_lossy().into_owned();
+        let (f, b0) = BatteryFile::find_at(&r).unwrap();
+        assert_eq!(b0.state, "full");
+        assert_eq!(b0.pct, Some(100.0));
+        assert_eq!(b0.watts, None);
+        assert_eq!(b0.minutes, None);
+        assert_eq!(b0.temp, None);
+
+        // Unplugging populates power_now and temp in place: existing open FDs
+        // must report signed wattage, time remaining, and temperature.
+        put("BAT0/status", "Discharging\n");
+        put("BAT0/capacity", "95\n");
+        put("BAT0/power_now", "9500000\n");
+        put("BAT0/energy_now", "19000000\n");
+        put("BAT0/temp", "312\n");
+        let b1 = f.read().unwrap();
+        assert_eq!(b1.state, "discharging");
+        assert!((b1.watts.unwrap() + 9.5).abs() < 1e-9);
+        assert!((b1.minutes.unwrap() - 120.0).abs() < 1e-6);
+        assert!((b1.temp.unwrap() - 31.2).abs() < 1e-9);
+    }
+
     #[cfg(unix)]
     #[test]
     fn hwmon_single_pass_scan_with_temps_matches_temp_sources_and_scan() {

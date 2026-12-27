@@ -839,10 +839,11 @@ fn probe_f64(dir: &str, name: &str, div: f64) -> (Option<std::fs::File>, Option<
     let Ok(f) = std::fs::File::open(format!("{dir}/{name}")) else {
         return (None, None);
     };
-    match pread_f64(&f) {
-        Some(v) => (Some(f), Some(v / div)),
-        None => (None, None),
-    }
+    // Keep the opened handle even when the initial read returns ENODATA/empty
+    // (e.g., power_now/current_now/temp while at 100% Full on AC) so telemetry
+    // recovers as soon as the battery starts discharging or charging.
+    let val = pread_f64(&f).map(|v| v / div);
+    (Some(f), val)
 }
 
 /// A power_supply battery handle kept open and re-read with `pread` into
@@ -916,13 +917,10 @@ impl BatteryFile {
         let dir = format!("{root}/{name}");
         let mut sb = [0u8; 32];
         let (status_file, status_str) = match std::fs::File::open(format!("{dir}/status")) {
-            Ok(f) => match crate::sys::pread_one(&f, &mut sb) {
-                Some(raw) => {
-                    let s = std::str::from_utf8(raw).ok().map_or("", |s| s.trim_matches([' ', '\n', '\r']));
-                    (Some(f), s)
-                }
-                None => (None, ""),
-            },
+            Ok(f) => {
+                let s = crate::sys::pread_one(&f, &mut sb).and_then(|raw| std::str::from_utf8(raw).ok()).map_or("", |s| s.trim_matches([' ', '\n', '\r']));
+                (Some(f), s)
+            }
             Err(_) => (None, ""),
         };
         let (capacity_file, pct) = probe_f64(&dir, "capacity", 1.0);
@@ -933,7 +931,7 @@ impl BatteryFile {
             let (energy_now, en_now) = probe_f64(&dir, "energy_now", 1e6);
             // `charge_now` is only consulted when `energy_now` is unavailable;
             // skipping it when `energy_now` works avoids an extra ENODATA EC/PMIC RPC.
-            let (charge_now, ch_now) = if energy_now.is_none() { probe_f64(&dir, "charge_now", 1e3) } else { (None, None) };
+            let (charge_now, ch_now) = if en_now.is_none() { probe_f64(&dir, "charge_now", 1e3) } else { (None, None) };
             let (temp_file, temp) = probe_f64(&dir, "temp", 10.0);
 
             let full_wh = read_small_f64(&format!("{dir}/energy_full")).map(|v| v / 1e6);
