@@ -2,10 +2,9 @@
 //! data directory and socket): info, history, the daemon's errors as typed
 //! errors, live samples taken with next(), latest() and try_next(), and
 //! the child-process transport through the real `bedside connect --stdio`.
-mod common;
+use crate::common::{Scratch, bin, command, listening, read_frame, sock, start_daemon, start_daemon_on_port, start_daemon_ready, wait_sample_after};
 use bedside_client::proto::{self, req, resp};
 use bedside_client::{Client, ConnError, ServerError};
-use common::{Scratch, bin, command, listening, read_frame, sock, start_daemon, start_daemon_on_port, start_daemon_ready};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -26,7 +25,7 @@ fn now() -> i64 {
 }
 
 /// Requests, errors and live samples over one client.
-fn exercise(mut c: Client) {
+fn exercise(dir: &Path, mut c: Client) {
     let info = c.info().unwrap();
     assert!(info.host().is_some(), "{info:?}");
     assert_eq!(info.proto(), Some(proto::VERSION));
@@ -73,14 +72,23 @@ fn exercise(mut c: Client) {
 
     // latest() and try_next() never wait
     let t0 = Instant::now();
-    let _ = live.latest().unwrap();
+    let baseline = live.latest().unwrap().map_or_else(|| first.time(), |s| s.time());
     assert!(live.latest().unwrap().is_none(), "nothing new right after draining");
     assert!(live.try_next().unwrap().is_none());
     assert!(t0.elapsed() < Duration::from_millis(500), "{:?}", t0.elapsed());
 
-    // on a 2.5 s tick: the newest of the samples that came meanwhile
-    std::thread::sleep(Duration::from_millis(2500));
-    let newest = live.latest().unwrap().expect("samples arrived").to_owned();
+    // wait for a newer sample on the daemon, then take the newest buffered one
+    let target = wait_sample_after(dir, baseline, 15);
+    let until = Instant::now() + Duration::from_secs(10);
+    let newest = loop {
+        if let Some(s) = live.latest().unwrap()
+            && s.time() >= target
+        {
+            break s.to_owned();
+        }
+        assert!(Instant::now() < until, "samples did not reach client after {target}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
     assert!(newest.time() > first.time(), "{} after {}", newest.time(), first.time());
     assert!(live.latest().unwrap().is_none(), "all taken");
 
@@ -110,7 +118,7 @@ fn mark_without_a_daemon_explains_where_marks_are_kept() {
 fn client_on_the_local_socket() {
     let s = scratch("local");
     let _d = start_daemon(&s.0);
-    exercise(Client::open(&sock(&s.0), None).unwrap());
+    exercise(&s.0, Client::open(&sock(&s.0), None).unwrap());
 }
 
 /// A full daemon still answers status on its trusted local address. Other
@@ -172,7 +180,7 @@ fn status_names_holders_without_displacing_any_of_64_subscriptions() {
 fn client_over_connect_stdio() {
     let s = scratch("stdio");
     let _d = start_daemon(&s.0);
-    exercise(Client::over_command(stdio_command(&s.0)).unwrap());
+    exercise(&s.0, Client::over_command(stdio_command(&s.0)).unwrap());
     // the hello's answer is read before the first answer, whichever
     // request comes first
     let mut c = Client::over_command(stdio_command(&s.0)).unwrap();
@@ -238,8 +246,8 @@ fn requests_while_subscribed() {
     let mut live = c.subscribe().unwrap();
     live.set_timeout(Some(Duration::from_secs(10)));
     let mut times = vec![live.next().unwrap().time()];
-    // let samples pile up unread, then ask: they come after the answer
-    std::thread::sleep(Duration::from_millis(2500));
+    // let a sample pile up unread, then ask: it comes after the answer
+    wait_sample_after(&s.0, times[0], 15);
     for round in 0..3 {
         let t = now();
         let h = live.history(t - 60, t + 1, 1, &["cpu", "mem.used"]).unwrap();
@@ -418,17 +426,19 @@ fn changes_follow_a_cursor_across_restarts() {
     let d = start_daemon(&s.0);
     // wait for a sample in the store
     let until = Instant::now() + Duration::from_secs(10);
+    let mut delay = Duration::from_millis(10);
     let first = loop {
         let ch = ask(&Cursor::NONE);
         if ch.history_from.is_some() {
             break ch;
         }
         assert!(Instant::now() < until, "no history: {ch:?}");
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(50));
     };
     assert!(first.full, "{first:?}");
     assert!(first.history_from <= Some(first.t) && first.history_from == first.history_oldest.iter().flatten().min().copied(), "{first:?}");
-    std::thread::sleep(Duration::from_millis(2200));
+    wait_sample_after(&s.0, first.t, 15);
     let second = ask(&first.cursor);
     assert!(!second.full, "{second:?}");
     let from = second.history_from.unwrap();

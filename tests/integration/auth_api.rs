@@ -4,11 +4,9 @@
 //! tokens file that others can read.
 //!
 //! Needs the TCP API and the TUI (the `net` and `tui` features).
-#![cfg(all(feature = "net", feature = "tui"))]
-mod common;
-use common::{Daemon, Scratch, bin, chmod, frame, free_port, listening_on, read_frame, start_daemon_on_port};
+use crate::common::{self, Daemon, Scratch, bin, chmod, frame, free_port, listening_on, read_frame, start_daemon_on_port, wait_history_samples};
 #[cfg(unix)]
-use common::{spawn_daemon, wait_for};
+use crate::common::{spawn_daemon, wait_for};
 use std::io::Write;
 use std::net::TcpStream;
 #[cfg(unix)]
@@ -87,17 +85,9 @@ fn auth_required_daemon_over_tcp() {
 
     let (port, _d) = start_daemon_listening(dir, cfg);
     let (addr, addr6) = (format!("127.0.0.1:{port}"), format!("[::1]:{port}"));
-    // export and summary need two samples; the daemon takes one a second, later
-    // on a busy machine, so wait until an export shows them rather than sleeping
-    let until = Instant::now() + Duration::from_secs(30);
-    loop {
-        let o = bedside(dir, &["export", "--host", "box", "--metrics", "cpu,mem.used", "--csv", "--since", "5m"]);
-        if o.status.success() && String::from_utf8_lossy(&o.stdout).lines().count() >= 3 {
-            break;
-        }
-        assert!(Instant::now() < until, "no two samples after 30 s: {}", text(&o));
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    // export and summary need two samples strictly before now; wait via a
+    // local subscription instead of spawning repeated CLI exports
+    wait_history_samples(dir, &["cpu", "mem.used"], 2, 30);
 
     // requests before the hello (a client of protocol 3): an E frame
     // that says to upgrade, straight away, then EOF
@@ -119,57 +109,66 @@ fn auth_required_daemon_over_tcp() {
     assert_eq!(read_frame(&mut c), None, "closed after the error");
 
     let since = ["--since", "5m"];
-    // export, summary and the TUI with the token
-    let o = bedside(dir, &["export", "--host", "box", "--metrics", "cpu,mem.used", "--csv", since[0], since[1]]);
-    assert!(o.status.success(), "{}", text(&o));
-    assert!(String::from_utf8_lossy(&o.stdout).lines().count() >= 3, "{}", text(&o));
-    let o = bedside(dir, &["summary", "--host", "box", since[0], since[1]]);
-    assert!(o.status.success(), "{}", text(&o));
     let v6 = TcpStream::connect(&addr6).is_ok();
-    if v6 {
-        let o = bedside(dir, &["--host", "box6", "--dump", "100x30"]);
-        assert!(o.status.success(), "{}", text(&o));
-        let scr = String::from_utf8_lossy(&o.stdout);
-        assert!(!scr.contains("auth failed") && !scr.contains("cannot connect") && !scr.contains("loading"), "{scr}");
-    } else {
+    if !v6 {
         eprintln!("no IPv6 loopback: TUI checks skipped");
     }
-    // --token for a bare address
-    let keyspec = format!("file:{}", dir.join("key").display());
-    let o = bedside(dir, &["export", "--host", &addr, "--token", &keyspec, "--metrics", "cpu", "--csv", since[0], since[1]]);
-    assert!(o.status.success(), "{}", text(&o));
+    // Run the read-only --dump checks (each waits for two live ticks) in
+    // parallel so they share the same daemon ticks before token revocation.
+    let sock_str = sock.to_str().unwrap();
+    let (dump_box6, dump_fleet, dump_sock) = std::thread::scope(|sc| {
+        let box6 = v6.then(|| sc.spawn(|| bedside(dir, &["--host", "box6", "--dump", "100x30"])));
+        let fleet = v6.then(|| sc.spawn(|| bedside(dir, &["--fleet", "--dump", "160x50"])));
+        let local = sc.spawn(|| bedside(dir, &["--socket", sock_str, "--dump", "100x30"]));
 
-    // without a token, or with the wrong one: a clear auth failure
-    let wrong = format!("file:{}", dir.join("wrong").display());
-    for host in [vec!["--host", "bare"], vec!["--host", "box", "--token", &wrong]] {
-        let mut a = vec!["export"];
-        a.extend(&host);
-        a.extend(["--metrics", "cpu", "--csv", since[0], since[1]]);
-        let o = bedside(dir, &a);
-        assert!(!o.status.success(), "{}", text(&o));
-        assert!(String::from_utf8_lossy(&o.stderr).contains("auth failed"), "{}", text(&o));
-        let mut a = vec!["summary"];
-        a.extend(&host);
-        a.extend(since);
-        let o = bedside(dir, &a);
-        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("auth failed"), "{}", text(&o));
-    }
-    if v6 {
-        let o = bedside(dir, &["--host", "bare6", "--dump", "100x30"]);
-        let scr = String::from_utf8_lossy(&o.stdout);
-        assert!(scr.contains("auth failed"), "{}", text(&o));
+        // export and summary with the token
+        let o = bedside(dir, &["export", "--host", "box", "--metrics", "cpu,mem.used", "--csv", since[0], since[1]]);
+        assert!(o.status.success(), "{}", text(&o));
+        assert!(String::from_utf8_lossy(&o.stdout).lines().count() >= 3, "{}", text(&o));
+        let o = bedside(dir, &["summary", "--host", "box", since[0], since[1]]);
+        assert!(o.status.success(), "{}", text(&o));
+        // --token for a bare address
+        let keyspec = format!("file:{}", dir.join("key").display());
+        let o = bedside(dir, &["export", "--host", &addr, "--token", &keyspec, "--metrics", "cpu", "--csv", since[0], since[1]]);
+        assert!(o.status.success(), "{}", text(&o));
+
+        // without a token, or with the wrong one: a clear auth failure
+        let wrong = format!("file:{}", dir.join("wrong").display());
+        for host in [vec!["--host", "bare"], vec!["--host", "box", "--token", &wrong]] {
+            let mut a = vec!["export"];
+            a.extend(&host);
+            a.extend(["--metrics", "cpu", "--csv", since[0], since[1]]);
+            let o = bedside(dir, &a);
+            assert!(!o.status.success(), "{}", text(&o));
+            assert!(String::from_utf8_lossy(&o.stderr).contains("auth failed"), "{}", text(&o));
+            let mut a = vec!["summary"];
+            a.extend(&host);
+            a.extend(since);
+            let o = bedside(dir, &a);
+            assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("auth failed"), "{}", text(&o));
+        }
+        if v6 {
+            let o = bedside(dir, &["--host", "bare6", "--dump", "100x30"]);
+            let scr = String::from_utf8_lossy(&o.stdout);
+            assert!(scr.contains("auth failed"), "{}", text(&o));
+        }
+
+        // the Unix socket needs no token
+        let o = bedside(dir, &["export", "--socket", sock_str, "--metrics", "cpu", "--csv", since[0], since[1]]);
+        assert!(o.status.success(), "{}", text(&o));
+
+        (box6.map(|h| h.join().unwrap()), fleet.map(|h| h.join().unwrap()), local.join().unwrap())
+    });
+    if let (Some(o_box6), Some(o_fleet)) = (dump_box6, dump_fleet) {
+        assert!(o_box6.status.success(), "{}", text(&o_box6));
+        let scr = String::from_utf8_lossy(&o_box6.stdout);
+        assert!(!scr.contains("auth failed") && !scr.contains("cannot connect") && !scr.contains("loading"), "{scr}");
         // the fleet view: the host with a token is live, the bare one says auth failed
-        let o = bedside(dir, &["--fleet", "--dump", "160x50"]);
-        let scr = String::from_utf8_lossy(&o.stdout);
-        assert!(scr.contains("auth failed"), "{}", text(&o));
-        assert!(scr.contains("live"), "{}", text(&o));
+        let scr = String::from_utf8_lossy(&o_fleet.stdout);
+        assert!(scr.contains("auth failed"), "{}", text(&o_fleet));
+        assert!(scr.contains("live"), "{}", text(&o_fleet));
     }
-
-    // the Unix socket needs no token
-    let o = bedside(dir, &["export", "--socket", sock.to_str().unwrap(), "--metrics", "cpu", "--csv", since[0], since[1]]);
-    assert!(o.status.success(), "{}", text(&o));
-    let o = bedside(dir, &["--socket", sock.to_str().unwrap(), "--dump", "100x30"]);
-    assert!(o.status.success() && !String::from_utf8_lossy(&o.stdout).contains("auth failed"), "{}", text(&o));
+    assert!(dump_sock.status.success() && !String::from_utf8_lossy(&dump_sock.stdout).contains("auth failed"), "{}", text(&dump_sock));
 
     // revocation: the token stops working for new connections
     let o = bedside(dir, &["token", "revoke", "laptop"]);

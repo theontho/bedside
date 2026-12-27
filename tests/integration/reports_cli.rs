@@ -1,11 +1,9 @@
 //! The report commands and `status` as programs, against a daemon of this
 //! build on a store of its own: exit codes, the JSON forms, and `tail`
 //! across a daemon restart.
-#![cfg(all(unix, feature = "storage"))]
-mod common;
+use crate::common::{Daemon as Kill, Scratch, command as bedside, start_daemon, wait_for, wait_history_samples};
 use bedside_client::Client;
 use bedside_client::proto::json::{self, Value};
-use common::{Daemon as Kill, Scratch, command as bedside, start_daemon};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -62,12 +60,27 @@ fn tail_follows_a_restarted_daemon() {
     let (tx, rx) = mpsc::channel();
     let so = tail.0.stdout.take().unwrap();
     std::thread::spawn(move || BufReader::new(so).lines().map_while(Result::ok).all(|l| tx.send(unix(&parsed(&l))).is_ok()));
+    let (wait_tx, wait_rx) = mpsc::channel();
+    let se = tail.0.stderr.take().unwrap();
+    let err_thread = std::thread::spawn(move || {
+        let mut all = String::new();
+        let mut notified = false;
+        for line in BufReader::new(se).lines().map_while(Result::ok) {
+            if !notified && line.contains("waiting for it") {
+                let _ = wait_tx.send(());
+                notified = true;
+            }
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
+    });
     let next = || rx.recv_timeout(Duration::from_secs(30)).expect("a sample");
     let (a, b) = (next(), next());
     assert!(b > a);
     drop(d);
-    // long enough for tail to find it gone, and try again
-    std::thread::sleep(Duration::from_secs(3));
+    // wait until tail notices the daemon is gone and starts waiting for it
+    wait_rx.recv_timeout(Duration::from_secs(15)).expect("tail did not report waiting for it");
     while rx.try_recv().is_ok() {}
     let back = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let _d = start_daemon(&dir.0);
@@ -78,9 +91,9 @@ fn tail_follows_a_restarted_daemon() {
         last = t;
     }
     assert!(last >= back, "samples of the new daemon: {last} < {back}");
-    let mut err = String::new();
     let _ = tail.0.kill();
-    std::io::Read::read_to_string(&mut tail.0.stderr.take().unwrap(), &mut err).unwrap();
+    let _ = tail.0.wait();
+    let err = err_thread.join().unwrap();
     assert_eq!(err.matches("waiting for it").count(), 1, "{err}");
 }
 
@@ -97,10 +110,12 @@ fn files_of_numbers_are_recorded() {
     let sock = dir.0.join("sock").to_str().unwrap().to_string();
     let mut c = Client::open(&sock, None).unwrap();
     let until = Instant::now() + Duration::from_secs(30);
+    let mut delay = Duration::from_millis(10);
     let found = |r: &bedside_client::proto::sensors::Reading| r.label == "x.queue.depth" && r.number() == Some(12.5);
     while !c.sensors().unwrap().readings.iter().any(found) {
         assert!(Instant::now() < until, "{}", std::fs::read_to_string(dir.0.join("daemon.log")).unwrap_or_default());
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(50));
     }
     assert!(c.info().unwrap().serves_sensors());
     let log = std::fs::read_to_string(dir.0.join("daemon.log")).unwrap();
@@ -115,12 +130,13 @@ fn files_of_numbers_are_recorded() {
         let s = v.get("series").and_then(Value::as_arr).unwrap().first().cloned().unwrap();
         (s.get("name").and_then(Value::as_str).unwrap().to_string(), s.get("max").and_then(Value::as_f64).unwrap())
     };
-    // (a range ends before the second it is asked in)
-    std::thread::sleep(Duration::from_secs(2));
+    // wait until the sample is strictly before `now` (included in summary)
+    wait_history_samples(&dir.0, &["x.queue.depth"], 1, 15);
     assert_eq!(summary(), ("x.queue.depth".to_string(), 12.5));
     std::fs::remove_file(m.join("queue")).unwrap();
-    // (the daemon is killed: let it write the log first)
-    std::thread::sleep(Duration::from_secs(2));
+    // wait until the WAL has flushed the custom series before killing the daemon
+    let wal = dir.0.join("data/wal");
+    wait_for("wal flush of x.queue.depth", &dir.0, || std::fs::read(&wal).is_ok_and(|b| b.windows(b"x.queue.depth".len()).any(|w| w == b"x.queue.depth")), 15);
     drop((c, d));
     assert_eq!(summary().1, 12.5, "from the files");
     let _d = start_daemon(&dir.0);
@@ -164,7 +180,7 @@ fn marks_of_a_daemon() {
 fn reports_through_the_daemon() {
     let dir = Scratch::short("reports");
     let _d = start_daemon(&dir.0);
-    std::thread::sleep(Duration::from_secs(3));
+    wait_history_samples(&dir.0, &["cpu", "load1"], 2, 15);
     let ok = |args: &[&str]| {
         let out = run(&dir.0, args);
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
