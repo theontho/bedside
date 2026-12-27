@@ -72,10 +72,14 @@ impl Linux {
         self.scan_disks(reg, &blocks);
         self.scan_nets(reg);
         // hwmon: reopen every file only when a chip came, went or was
-        // re-created since the last scan
+        // re-created since the last scan, walking /sys/class/hwmon once for
+        // both temperature sources and the full hwmon sensor table.
         let hw_changed = hwmon_changed(&mut self.hw_sig, &self.hw.root);
         if hw_changed {
-            self.scan_temps(reg);
+            self.hw.set_core_labels(build_qcom_core_labels(Path::new("/sys/devices/system/cpu"), &self.core_tiers));
+            let found = self.hw.scan_with_temps();
+            self.hw.scan_ns = sys::mono_ns();
+            self.scan_temps(reg, found);
             self.ct_scanned = true; // coretemp inputs are fixed; map them once
         }
         if self.zram.is_empty() {
@@ -169,12 +173,9 @@ impl Linux {
     /// the Orin inputs give p.module and a battery gives batt.w. The rest of hwmon is read only for the panel.
     pub(super) fn scan_sensors(&mut self, reg: &mut Registry, hw_changed: bool) {
         if hw_changed {
-            self.hw.set_core_labels(build_qcom_core_labels(Path::new("/sys/devices/system/cpu"), &self.core_tiers));
-            self.hw.scan();
             self.module_ids =
                 self.hw.has_orin_power().then(|| ["p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v"].map(|name| reg.add(name, 10)));
             self.ina_power_id = (self.module_ids.is_none() && self.hw.has_ina_power()).then(|| reg.add("p.module", 10));
-            self.hw.scan_ns = sys::mono_ns();
             self.fan_ids.clear();
             let mut fans = 0;
             for (i, it) in self.hw.items.iter().enumerate() {
@@ -192,9 +193,15 @@ impl Linux {
                 self.truncate("fans", MAX_FANS);
             }
         }
-        // the open battery is kept while it answers; else look again
-        if self.batt_file.as_ref().is_none_or(|f| f.read().is_none()) {
-            self.batt_file = sensors::BatteryFile::find().map(|(f, _)| f);
+        // Only discover when no live battery reading is held: the 10 s
+        // `sample_battery_and_wifi` loop already detects removal and reopens,
+        // so 60 s rescans skip a redundant EC/PMIC liveness probe.
+        if (self.batt_file.is_none() || self.batt_last.is_none())
+            && let Some((f, b)) = sensors::BatteryFile::find()
+        {
+            self.batt_file = Some(f);
+            self.batt_last = Some(b);
+            self.batt_fresh = true;
         }
         if self.batt_id.is_none() && self.batt_file.is_some() {
             self.batt_id = Some(reg.add("batt.w", 10));
@@ -202,15 +209,22 @@ impl Linux {
         }
     }
 
-    /// The battery found at the last rescan, read with one pread of its open
-    /// uevent; searched for anew if it stops answering.
+    /// The battery found at the last rescan, read through its open sysfs
+    /// handles; searched for anew if it stops answering.
     pub(super) fn battery(&mut self) -> Option<sensors::Battery> {
         if let Some(b) = self.batt_file.as_ref().and_then(sensors::BatteryFile::read) {
             return Some(b);
         }
-        let (f, b) = sensors::BatteryFile::find()?;
-        self.batt_file = Some(f);
-        Some(b)
+        match sensors::BatteryFile::find() {
+            Some((f, b)) => {
+                self.batt_file = Some(f);
+                Some(b)
+            }
+            None => {
+                self.batt_file = None;
+                None
+            }
+        }
     }
 
     /// Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`).
@@ -263,8 +277,13 @@ impl Linux {
                 sensors::write_row(out, "gpu", &format!("{name} power"), "W", sval(pw_id), g.id_pl.and_then(sval));
             }
         }
-        if let Some(b) = self.battery() {
+        if let Some(b) = self.batt_last.as_ref() {
             b.write(out);
+        } else if self.batt_file.is_some() {
+            self.batt_last = self.battery();
+            if let Some(b) = self.batt_last.as_ref() {
+                b.write(out);
+            }
         }
         if let Some(v) = self.vcio_last.core_volts() {
             sensors::write_row(out, "voltage", "Core", "V", Some(v), None);
@@ -418,8 +437,7 @@ impl Linux {
         self.nets.push(NetState { name: name.to_string(), kind, ifindex, ids, prev: None, detail, prev_detail: None, seen: true });
     }
 
-    pub(super) fn scan_temps(&mut self, reg: &mut Registry) {
-        let mut found = sensors::temp_sources(&self.hw.root);
+    pub(super) fn scan_temps(&mut self, reg: &mut Registry, mut found: sensors::TempSources) {
         if !found.temps.iter().any(|(name, _)| name == "cpu")
             && let Some(path) = sensors::thermal_zone("/sys/class/thermal", "cpu-thermal")
         {

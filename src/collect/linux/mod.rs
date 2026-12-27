@@ -328,10 +328,13 @@ pub struct Linux {
     batt_id: Option<u32>,
     /// batt (%), ac (0/1) and batt.min (to empty, or to full when on AC)
     batt_ids: Option<[u32; 3]>,
-    /// the battery's uevent, kept open (see `battery`), and its reading
-    /// from the last slow tick
+    /// the battery's dynamic sysfs handles (or uevent fallback), kept open
+    /// (see `battery`), its reading from the last discovery or slow tick, and
+    /// whether `batt_last` was just captured at discovery (so the immediate
+    /// first `sample()` reuses it without a duplicate EC/PMIC read).
     batt_file: Option<sensors::BatteryFile>,
     batt_last: Option<sensors::Battery>,
+    batt_fresh: bool,
     /// `sensors::hwmon_sig` at the last rescan (None: not scanned yet)
     hw_sig: Option<Vec<(String, u64)>>,
     /// /proc/net/wireless: wifi.rssi and wifi.noise (dBm), registered once a
@@ -569,6 +572,7 @@ impl Linux {
             batt_ids: None,
             batt_file: None,
             batt_last: None,
+            batt_fresh: false,
             hw_sig: None,
             wifi: WifiState {
                 file: open("/proc/net/wireless"),
@@ -1823,6 +1827,62 @@ mod tests {
         assert!(out.contains("battery\tMX Master 3S 2\t%\t50"), "{out}");
         assert!(out.contains("battery\tHID device 1\t\tHigh"), "{out}");
         assert!(out.contains("power\tUSB-C PD\tW\t40"), "{out}");
+    }
+
+    #[test]
+    fn battery_discovery_cached_for_first_sample_rescan_and_sensor_list() {
+        let root = crate::store::TmpDir::new("linux-batt-cache");
+        let put = |p: &str, body: &str| {
+            let path = root.0.join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        put("BAT0/type", "Battery\n");
+        put("BAT0/scope", "System\n");
+        put("BAT0/status", "Discharging\n");
+        put("BAT0/capacity", "50\n");
+        put("BAT0/power_now", "10000000\n");
+        put("BAT0/energy_now", "25000000\n");
+        put("BAT0/energy_full", "50000000\n");
+        put("BAT0/energy_full_design", "50000000\n");
+
+        let mut reg = Registry::new();
+        let mut l = Linux::new(&mut reg).unwrap();
+        let (bf, initial) = sensors::BatteryFile::find_at(root.0.to_str().unwrap()).unwrap();
+        assert_eq!(initial.pct, Some(50.0));
+        l.batt_file = Some(bf);
+        l.batt_last = Some(initial);
+        l.batt_fresh = true;
+        if l.batt_id.is_none() {
+            l.batt_id = Some(reg.add("batt.w", 10));
+            l.batt_ids = Some([reg.add("batt", 1), reg.add("ac", 1), reg.add("batt.min", 1)]);
+        }
+        let [pct_id, ac_id, _] = l.batt_ids.unwrap();
+
+        // Change capacity on disk before the first sample(): it must reuse the
+        // discovery reading instead of performing a duplicate sysfs read.
+        put("BAT0/capacity", "77\n");
+        let mut s = Sample::new();
+        s.reset(reg.count(), sys::now());
+        l.sample_battery_and_wifi(&mut reg, &mut s, true);
+        assert_eq!(s.get(pct_id), 50);
+        assert_eq!(s.get(ac_id), 0);
+        assert!(!l.batt_fresh);
+
+        // 60 s rescan must not re-read the battery while `batt_last` is live.
+        l.scan_sensors(&mut reg, false);
+        assert_eq!(l.batt_last.as_ref().and_then(|b| b.pct), Some(50.0));
+
+        // Next 10 s slow_tick refreshes live from the dynamic sysfs files.
+        s.reset(reg.count(), sys::now());
+        l.sample_battery_and_wifi(&mut reg, &mut s, true);
+        assert_eq!(s.get(pct_id), 77);
+
+        // `sensor_list()` reuses `batt_last` instead of hitting sysfs again.
+        put("BAT0/capacity", "88\n");
+        let mut out = String::new();
+        l.sensor_list(&reg, &s, &mut out);
+        assert!(out.contains("battery\tCharge\t%\t77"), "{out}");
     }
 
     /// Live check on a real host: `cargo test sample_live -- --ignored --nocapture`.

@@ -186,9 +186,8 @@ impl App<'_> {
         self.st.connect_host();
         let mut next_local_ns = 0;
         let mut had_local = false;
-        // the first local sample's process scan (slow when cold) waits until
-        // its numbers are on screen
-        let mut first_local = false;
+        // the first local process/sensors scan waits until Frame 1's
+        // instantaneous gauges are flushed on screen
         let mut panels_due = false;
         let mut dirty = true;
         let mut last_draw_ns = 0u64;
@@ -248,6 +247,24 @@ impl App<'_> {
                 self.scr.invalidate();
                 dirty = true;
             }
+            // If an async local connect already finished while sizing the
+            // screen, send INFO+SUBSCRIBE (or start local sampling and paint
+            // Frame 1 immediately) before entering poll().
+            if self.st.finish_connect() {
+                dirty = true;
+            }
+            // local sampling just started (no daemon): Frame 1 renders
+            // instantaneous gauges from `start_local()` immediately, then
+            // refreshes procs/sensors; the first rate/delta tick follows
+            // after `FIRST_LOCAL_NS`.
+            if self.st.local.is_some() != had_local {
+                had_local = self.st.local.is_some();
+                panels_due = had_local;
+                if had_local {
+                    next_local_ns = sys::mono_ns() + FIRST_LOCAL_NS;
+                    dirty = true;
+                }
+            }
             if dirty && resize.is_none() {
                 // While settling on a brand-new connection before INFO or live
                 // data has arrived, a draw would only paint a throwaway
@@ -268,11 +285,6 @@ impl App<'_> {
                     dirty = true;
                     continue; // and draw them at once
                 }
-            }
-            // If an async local connect already finished while sizing the
-            // screen, send INFO+SUBSCRIBE right away before entering poll().
-            if self.st.finish_connect() {
-                dirty = true;
             }
             // ask for what the frame just drawn shows (the drawing decides
             // which boxes are on screen) before waiting: right after connecting
@@ -316,13 +328,6 @@ impl App<'_> {
                 f.set_sub(sub);
                 f.fds(&mut pfds);
                 timeout = timeout.min(f.timeout_ms());
-            }
-            // local sampling just started (no daemon): the first values
-            // with rates come from a short first interval, not a full one
-            if self.st.local.is_some() != had_local {
-                had_local = self.st.local.is_some();
-                next_local_ns = sys::mono_ns() + FIRST_LOCAL_NS;
-                first_local = had_local;
             }
             timeout = self.compute_poll_timeout(timeout, next_local_ns, resize, held_ns);
             crate::sys::poll(&mut pfds, timeout);
@@ -407,8 +412,7 @@ impl App<'_> {
                 dirty = true;
             }
             if had_local && self.st.local.is_some() && sys::mono_ns() >= next_local_ns {
-                panels_due = std::mem::take(&mut first_local);
-                self.st.local_sample(!panels_due);
+                self.st.local_sample(true);
                 let step_ns = if self.st.look.opts().update_ms > 0 {
                     self.st.look.opts().update_ms as u64 * 1_000_000
                 } else {

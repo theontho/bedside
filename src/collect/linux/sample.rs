@@ -192,11 +192,16 @@ impl Linux {
         }
     }
 
-    fn sample_battery_and_wifi(&mut self, reg: &mut Registry, s: &mut Sample, slow_tick: bool) {
-        // the battery every 10 s, like macOS: a uevent read evaluates the
-        // ACPI battery methods (embedded-controller transactions)
+    pub(super) fn sample_battery_and_wifi(&mut self, reg: &mut Registry, s: &mut Sample, slow_tick: bool) {
+        // the battery every 10 s, like macOS: sysfs reads still talk to the
+        // embedded controller / PMIC; reuse the reading just captured during
+        // discovery on the very first tick.
         if slow_tick && self.batt_id.is_some() {
-            self.batt_last = self.battery();
+            if std::mem::take(&mut self.batt_fresh) && self.batt_last.is_some() {
+                // Already freshly read by `scan_sensors()`.
+            } else {
+                self.batt_last = self.battery();
+            }
         }
         if let Some(bid) = self.batt_id
             && let Some(b) = &self.batt_last

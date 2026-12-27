@@ -88,53 +88,61 @@ impl Battery {
     }
 }
 
-/// Linux /sys/class/power_supply/<BAT>/uevent (POWER_SUPPLY_* lines).
-pub fn parse_uevent(text: &str) -> Battery {
-    let mut b = Battery::default();
-    let mut st = "";
-    let mut en_now = None;
-    let mut ch_now = None;
-    let mut cur = None;
-    let mut pw = None;
-    for line in text.split('\n') {
-        let Some((k, v)) = line.split_once('=') else { continue };
-        let Some(k) = k.strip_prefix("POWER_SUPPLY_") else { continue };
-        let num = || v.parse::<f64>().ok();
-        let div = |d: f64| num().map(|y| y / d);
-        match k {
-            "STATUS" => st = v,
-            "CAPACITY" => b.pct = num(),
-            "CYCLE_COUNT" => b.cycles = num(),
-            "ENERGY_FULL" => b.full_wh = div(1e6),
-            "ENERGY_FULL_DESIGN" => b.design_wh = div(1e6),
-            "ENERGY_NOW" => en_now = div(1e6),
-            "CHARGE_FULL" => b.full_mah = div(1e3),
-            "CHARGE_FULL_DESIGN" => b.design_mah = div(1e3),
-            "CHARGE_NOW" => ch_now = div(1e3),
-            "POWER_NOW" => pw = div(1e6),
-            "CURRENT_NOW" => cur = div(1e6),
-            "VOLTAGE_NOW" => b.volts = div(1e6),
-            "TEMP" => b.temp = div(10.0),
-            _ => {}
-        }
-    }
-    b.state = match st {
+/// Raw parsed fields from either `/sys/class/power_supply/<BAT>/uevent` or
+/// individual sysfs attribute files.
+#[derive(Default)]
+pub(super) struct RawBattery<'a> {
+    pub status: &'a str,
+    pub pct: Option<f64>,
+    pub cycles: Option<f64>,
+    pub full_wh: Option<f64>,
+    pub design_wh: Option<f64>,
+    pub en_now: Option<f64>,
+    pub full_mah: Option<f64>,
+    pub design_mah: Option<f64>,
+    pub ch_now: Option<f64>,
+    pub power_w: Option<f64>,
+    pub current_a: Option<f64>,
+    pub volts: Option<f64>,
+    pub temp: Option<f64>,
+}
+
+/// Assemble a `Battery` from parsed fields, returning `None` when the battery
+/// reports neither a charge percentage nor a recognized state.
+pub(super) fn build_battery(raw: RawBattery<'_>) -> Option<Battery> {
+    let state = match raw.status {
         "Charging" => "charging",
         "Discharging" => "discharging",
         "Full" => "full",
         "Not charging" => "not charging",
         _ => "",
     };
+    if state.is_empty() && raw.pct.is_none() {
+        return None;
+    }
+    let mut b = Battery {
+        pct: raw.pct,
+        state,
+        cycles: raw.cycles,
+        full_wh: raw.full_wh,
+        design_wh: raw.design_wh,
+        full_mah: raw.full_mah,
+        design_mah: raw.design_mah,
+        volts: raw.volts,
+        temp: raw.temp,
+        ..Battery::default()
+    };
     let sign = if b.state == "discharging" { -1.0 } else { 1.0 };
+    let mut pw = raw.power_w;
     if pw.is_none()
-        && let (Some(a), Some(v)) = (cur, b.volts)
+        && let (Some(a), Some(v)) = (raw.current_a, b.volts)
     {
         pw = Some(a * v);
     }
     if let Some(p) = pw {
         b.watts = Some(sign * f64::abs(p));
     }
-    if let Some(a) = cur {
+    if let Some(a) = raw.current_a {
         b.amps = Some(sign * f64::abs(a));
     }
     if let (Some(f), Some(d)) = (b.full_wh, b.design_wh)
@@ -150,20 +158,45 @@ pub fn parse_uevent(text: &str) -> Battery {
     if let Some(w) = b.watts
         && w.abs() > 0.05
     {
-        if let Some(e) = en_now {
+        if let Some(e) = raw.en_now {
             let full = b.full_wh.unwrap_or(e);
             b.minutes = Some(60.0 * (if w < 0.0 { e } else { (full - e).max(0.0) }) / w.abs());
-        } else if let (Some(q), Some(a)) = (ch_now, b.amps)
+        } else if let (Some(q), Some(a)) = (raw.ch_now, b.amps)
             && a.abs() > 0.001
         {
             let full = b.full_mah.unwrap_or(q);
             b.minutes = Some(60.0 * (if a < 0.0 { q } else { (full - q).max(0.0) }) / 1000.0 / a.abs());
         }
     }
-    if b.state.is_empty() && b.pct.is_none() {
-        return Battery::default();
+    Some(b)
+}
+
+/// Linux /sys/class/power_supply/<BAT>/uevent (POWER_SUPPLY_* lines).
+pub fn parse_uevent(text: &str) -> Battery {
+    let mut raw = RawBattery::default();
+    for line in text.split('\n') {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some(k) = k.strip_prefix("POWER_SUPPLY_") else { continue };
+        let num = || v.parse::<f64>().ok();
+        let div = |d: f64| num().map(|y| y / d);
+        match k {
+            "STATUS" => raw.status = v,
+            "CAPACITY" => raw.pct = num(),
+            "CYCLE_COUNT" => raw.cycles = num(),
+            "ENERGY_FULL" => raw.full_wh = div(1e6),
+            "ENERGY_FULL_DESIGN" => raw.design_wh = div(1e6),
+            "ENERGY_NOW" => raw.en_now = div(1e6),
+            "CHARGE_FULL" => raw.full_mah = div(1e3),
+            "CHARGE_FULL_DESIGN" => raw.design_mah = div(1e3),
+            "CHARGE_NOW" => raw.ch_now = div(1e3),
+            "POWER_NOW" => raw.power_w = div(1e6),
+            "CURRENT_NOW" => raw.current_a = div(1e6),
+            "VOLTAGE_NOW" => raw.volts = div(1e6),
+            "TEMP" => raw.temp = div(10.0),
+            _ => {}
+        }
     }
-    b
+    build_battery(raw).unwrap_or_default()
 }
 
 mod hwmon;
@@ -819,5 +852,144 @@ mod tests {
         assert_eq!(f("k10temp"), None);
         assert_eq!(f("nct6798"), None);
         assert_eq!(friendly_hwmon_label("nvme0", Some("Composite"), Kind::Temp, 1, &core_map), None);
+    }
+
+    #[test]
+    fn battery_file_dynamic_sysfs_matches_uevent_and_tracks_updates() {
+        let root = crate::store::TmpDir::new("psupply-dyn");
+        let put = |p: &str, body: &str| {
+            let path = root.0.join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let uevent_text = "\
+POWER_SUPPLY_NAME=BAT0\n\
+POWER_SUPPLY_TYPE=Battery\n\
+POWER_SUPPLY_STATUS=Discharging\n\
+POWER_SUPPLY_CYCLE_COUNT=412\n\
+POWER_SUPPLY_VOLTAGE_NOW=11800000\n\
+POWER_SUPPLY_POWER_NOW=9500000\n\
+POWER_SUPPLY_ENERGY_FULL_DESIGN=57000000\n\
+POWER_SUPPLY_ENERGY_FULL=48450000\n\
+POWER_SUPPLY_ENERGY_NOW=19000000\n\
+POWER_SUPPLY_CAPACITY=39\n\
+POWER_SUPPLY_TEMP=312\n";
+        put("BAT0/type", "Battery\n");
+        put("BAT0/scope", "System\n");
+        put("BAT0/status", "Discharging\n");
+        put("BAT0/capacity", "39\n");
+        put("BAT0/voltage_now", "11800000\n");
+        put("BAT0/power_now", "9500000\n");
+        put("BAT0/energy_now", "19000000\n");
+        put("BAT0/energy_full", "48450000\n");
+        put("BAT0/energy_full_design", "57000000\n");
+        put("BAT0/cycle_count", "412\n");
+        put("BAT0/temp", "312\n");
+        // Deliberately poison uevent with different values to prove dynamic
+        // sysfs reads do not touch uevent on normal ticks.
+        put("BAT0/uevent", "POWER_SUPPLY_STATUS=Full\nPOWER_SUPPLY_CAPACITY=100\n");
+
+        let r = root.0.to_string_lossy().into_owned();
+        let (f, b0) = BatteryFile::find_at(&r).unwrap();
+        let want = parse_uevent(uevent_text);
+        let b1 = f.read().unwrap();
+        assert_eq!(format!("{b0:?}"), format!("{want:?}"));
+        assert_eq!(format!("{b1:?}"), format!("{want:?}"));
+
+        // Live updates to dynamic sysfs files are reflected immediately while
+        // static metadata (health/cycles/full_wh) stays cached from discovery.
+        put("BAT0/status", "Charging\n");
+        put("BAT0/capacity", "42\n");
+        put("BAT0/power_now", "20000000\n");
+        put("BAT0/energy_now", "20450000\n");
+        let b2 = f.read().unwrap();
+        assert_eq!(b2.state, "charging");
+        assert_eq!(b2.pct, Some(42.0));
+        assert!((b2.watts.unwrap() - 20.0).abs() < 1e-9);
+        assert!((b2.health.unwrap() - 85.0).abs() < 1e-9);
+        assert_eq!(b2.cycles, Some(412.0));
+        // (48.45 - 20.45) Wh / 20 W * 60 = 84 min
+        assert!((b2.minutes.unwrap() - 84.0).abs() < 1e-6);
+
+        // Charge-based battery (charge_now + current_now, no energy_now/power_now).
+        let root2 = crate::store::TmpDir::new("psupply-charge");
+        let put2 = |p: &str, body: &str| {
+            let path = root2.0.join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let uevent_chg = "\
+POWER_SUPPLY_STATUS=Charging\n\
+POWER_SUPPLY_CURRENT_NOW=1500000\n\
+POWER_SUPPLY_VOLTAGE_NOW=12000000\n\
+POWER_SUPPLY_CHARGE_FULL=4000000\n\
+POWER_SUPPLY_CHARGE_FULL_DESIGN=5000000\n\
+POWER_SUPPLY_CHARGE_NOW=2500000\n\
+POWER_SUPPLY_CAPACITY=62\n";
+        put2("BAT1/type", "Battery\n");
+        put2("BAT1/status", "Charging\n");
+        put2("BAT1/capacity", "62\n");
+        put2("BAT1/current_now", "1500000\n");
+        put2("BAT1/voltage_now", "12000000\n");
+        put2("BAT1/charge_full", "4000000\n");
+        put2("BAT1/charge_full_design", "5000000\n");
+        put2("BAT1/charge_now", "2500000\n");
+        let r2 = root2.0.to_string_lossy().into_owned();
+        let (f2, bc0) = BatteryFile::find_at(&r2).unwrap();
+        let bc1 = f2.read().unwrap();
+        let want_chg = parse_uevent(uevent_chg);
+        assert_eq!(format!("{bc0:?}"), format!("{want_chg:?}"));
+        assert_eq!(format!("{bc1:?}"), format!("{want_chg:?}"));
+
+        // Battery reports unknown state and unreadable capacity -> None.
+        put2("BAT1/status", "Unknown\n");
+        put2("BAT1/capacity", "\n");
+        assert!(f2.read().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hwmon_single_pass_scan_with_temps_matches_temp_sources_and_scan() {
+        let root = crate::store::TmpDir::new("hwmon-single-pass");
+        let put = |p: &str, body: &str| {
+            let path = root.0.join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        put("hwmon0/name", "coretemp\n");
+        put("hwmon0/temp1_input", "51000\n");
+        put("hwmon0/temp1_label", "Package id 0\n");
+        put("hwmon0/temp1_crit", "100000\n");
+        put("hwmon1/name", "nvme\n");
+        put("hwmon1/temp1_input", "38000\n");
+        put("dev/nvme0/x", "");
+        std::os::unix::fs::symlink(root.0.join("dev/nvme0"), root.0.join("hwmon1/device")).unwrap();
+        put("hwmon2/name", "drivetemp\n");
+        put("hwmon2/temp1_input", "35000\n");
+        put("hwmon2/device/block/sda/size", "1\n");
+        put("hwmon3/name", "cpu_0_0_0_thermal\n");
+        put("hwmon3/temp1_input", "44000\n");
+        put("hwmon4/name", "gpu_0_0_thermal\n");
+        put("hwmon4/temp1_input", "41000\n");
+        put("hwmon5/name", "nsphvx_0_thermal\n");
+        put("hwmon5/temp1_input", "39000\n");
+        put("hwmon6/name", "rpi_volt\n");
+        put("hwmon7/name", "wsa884x\n");
+        put("hwmon7/temp1_input", "99000\n");
+
+        let r = root.0.to_string_lossy().into_owned();
+        let expected_temps = temp_sources(&r);
+        let mut hw = Hwmon { root: r, ..Default::default() };
+        let got_temps = hw.scan_with_temps();
+        assert_eq!(got_temps, expected_temps);
+        hw.refresh_all(10_000_000_000);
+        let labels: Vec<(&str, &str, Option<f64>)> = hw.items.iter().map(|i| (i.group, i.label.as_str(), i.max)).collect();
+        assert!(labels.contains(&("cpu", "coretemp Package id 0", Some(100.0))), "{labels:?}");
+        assert!(labels.contains(&("drives", "nvme0 temp1", None)), "{labels:?}");
+        assert!(labels.contains(&("drives", "sda temp1", None)), "{labels:?}");
+        assert!(labels.contains(&("cpu", "CPU Core 0.0", None)), "{labels:?}");
+        assert!(labels.contains(&("gpu", "GPU Core 0.1", None)), "{labels:?}");
+        assert!(labels.contains(&("npu", "NPU Vector 1", None)), "{labels:?}");
+        assert!(!labels.iter().any(|(_, l, _)| l.contains("wsa884") || *l == "Speaker Amp"));
     }
 }
