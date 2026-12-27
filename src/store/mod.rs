@@ -326,6 +326,7 @@ pub fn preserve_corrupt(dir: &Path, start: i64) {
 mod cache;
 mod fold;
 mod query;
+mod rebuild;
 mod rollup;
 
 pub use cache::*;
@@ -334,6 +335,7 @@ pub(crate) use fold::fold_raw_i32;
 use fold::*;
 pub(crate) use fold::{SlotWindow, slot_window};
 pub use query::*;
+pub use rebuild::rebuild_rollup;
 pub use rollup::*;
 
 // ---------------------------------------------------------------- series names
@@ -2345,9 +2347,9 @@ mod tests {
         // Rebuild 1m day chunk: direct (128 MiB budget) vs batch_cap=1 vs batch_cap=3
         let slots_1m = tiers.m1.slots() as usize;
         let per_1m = slots_1m * std::mem::size_of::<Agg>();
-        assert!(rollup::rebuild_rollup_with_budget(&mut sc, &direct.0, &tiers, &tiers.m1, day, 128 << 20).unwrap());
-        assert!(rollup::rebuild_rollup_with_budget(&mut sc, &batched_1.0, &tiers, &tiers.m1, day, 1).unwrap());
-        assert!(rollup::rebuild_rollup_with_budget(&mut sc, &batched_3.0, &tiers, &tiers.m1, day, per_1m * 3).unwrap());
+        assert!(rebuild::rebuild_rollup_with_budget(&mut sc, &direct.0, &tiers, &tiers.m1, day, 128 << 20).unwrap());
+        assert!(rebuild::rebuild_rollup_with_budget(&mut sc, &batched_1.0, &tiers, &tiers.m1, day, 1).unwrap());
+        assert!(rebuild::rebuild_rollup_with_budget(&mut sc, &batched_3.0, &tiers, &tiers.m1, day, per_1m * 3).unwrap());
         let d_m1 = read_chunk(&tier_dir(&direct.0, "1m"), day).unwrap();
         let b1_m1 = read_chunk(&tier_dir(&batched_1.0, "1m"), day).unwrap();
         let b3_m1 = read_chunk(&tier_dir(&batched_3.0, "1m"), day).unwrap();
@@ -2357,9 +2359,9 @@ mod tests {
         // Rebuild 15m week chunk (merges 1m pass then raw pass over existing `kept` + rescaled `s.00`)
         let slots_15m = tiers.m15.slots() as usize;
         let per_15m = slots_15m * std::mem::size_of::<Agg>();
-        assert!(rollup::rebuild_rollup_with_budget(&mut sc, &direct.0, &tiers, &tiers.m15, week, 128 << 20).unwrap());
-        assert!(rollup::rebuild_rollup_with_budget(&mut sc, &batched_1.0, &tiers, &tiers.m15, week, 1).unwrap());
-        assert!(rollup::rebuild_rollup_with_budget(&mut sc, &batched_3.0, &tiers, &tiers.m15, week, per_15m * 3).unwrap());
+        assert!(rebuild::rebuild_rollup_with_budget(&mut sc, &direct.0, &tiers, &tiers.m15, week, 128 << 20).unwrap());
+        assert!(rebuild::rebuild_rollup_with_budget(&mut sc, &batched_1.0, &tiers, &tiers.m15, week, 1).unwrap());
+        assert!(rebuild::rebuild_rollup_with_budget(&mut sc, &batched_3.0, &tiers, &tiers.m15, week, per_15m * 3).unwrap());
         let d_m15 = read_chunk(&tier_dir(&direct.0, "15m"), week).unwrap();
         let b1_m15 = read_chunk(&tier_dir(&batched_1.0, "15m"), week).unwrap();
         let b3_m15 = read_chunk(&tier_dir(&batched_3.0, "15m"), week).unwrap();
@@ -2367,6 +2369,6 @@ mod tests {
         assert_eq!(b3_m15, d_m15, "15m rebuild with batch_cap=3 must be byte-identical to direct");
 
         // Empty span returns false and writes nothing.
-        assert!(!rollup::rebuild_rollup_with_budget(&mut sc, &batched_1.0, &tiers, &tiers.m1, day - 10 * 86400, 1).unwrap());
+        assert!(!rebuild::rebuild_rollup_with_budget(&mut sc, &batched_1.0, &tiers, &tiers.m1, day - 10 * 86400, 1).unwrap());
     }
 }

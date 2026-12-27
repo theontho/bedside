@@ -25,6 +25,7 @@ mod daemon;
 mod db;
 mod energy;
 mod features;
+mod fsck;
 /// The fuzz targets' entry points (fuzz/, docs/FUZZING.md).
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]

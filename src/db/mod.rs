@@ -99,6 +99,7 @@ struct CachedScan {
     generation: store::Generation,
     dir_mtimes: [Option<std::time::SystemTime>; 3],
     now: i64,
+    last_used_ns: u64,
 }
 
 fn tier_dir_mtimes(root: &Path) -> [Option<std::time::SystemTime>; 3] {
@@ -552,6 +553,11 @@ impl Db {
         if ok {
             self.cache.record_chunk_names(&raw_dir, start, raw_names);
         }
+        // Keep `scan_cache` coherent with the bumped generation after `retention`.
+        if let Some(cached) = &mut self.scan_cache {
+            cached.generation = store::generation(&self.root);
+            cached.dir_mtimes = tier_dir_mtimes(&self.root);
+        }
     }
 
     /// Store a compact open hour directly from its `i32` columns when no
@@ -573,6 +579,7 @@ impl Db {
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => {
+                self.scan_cache = None;
                 self.retention(sys::now());
                 self.finish_store_cache(start, false, std::iter::empty());
                 return Err(e);
@@ -595,6 +602,7 @@ impl Db {
             hour.merge(old);
             let r = self.store_files_merged(&hour);
             if r.is_err() {
+                self.scan_cache = None;
                 self.retention(sys::now());
             }
             self.finish_store_cache(start, r.is_ok(), hour.series.iter().map(|s| s.name.as_str()));
@@ -602,6 +610,7 @@ impl Db {
         }
         let r = self.store_open_files(open);
         if r.is_err() {
+            self.scan_cache = None;
             self.retention(sys::now());
         }
         self.finish_store_cache(start, r.is_ok(), open.series.iter().map(|s| s.name.as_str()));
@@ -620,6 +629,7 @@ impl Db {
         self.fault("raw")?;
         sys::write_atomic(&dir, &store::chunk_name(start), &data)?;
         self.sealed += 1;
+        self.scan_cache = None;
         self.retention(sys::now());
         Ok(())
     }
@@ -681,11 +691,13 @@ impl Db {
     /// Return the cached `[budget::Cat; 3]` scan when `<data>/generation` and
     /// all three tier directory mtimes are unchanged; otherwise rescan disk.
     fn ensure_scan_cache(&mut self, now: i64) -> &mut CachedScan {
+        let now_ns = sys::mono_ns();
         let generation = store::generation(&self.root);
         let dir_mtimes = tier_dir_mtimes(&self.root);
         let valid = self.scan_cache.as_ref().is_some_and(|c| c.generation == generation && c.dir_mtimes == dir_mtimes);
         if valid {
             let cached = self.scan_cache.as_mut().expect("checked valid");
+            cached.last_used_ns = now_ns;
             for (cat, tier) in cached.cats.iter_mut().zip(self.tiers.all()) {
                 cat.retention = tier.retention;
             }
@@ -702,7 +714,19 @@ impl Db {
             self.scan_misses += 1;
         }
         let cats = crate::budget::scan(&self.root, &self.tiers, now);
-        self.scan_cache.insert(CachedScan { cats, generation, dir_mtimes, now })
+        self.scan_cache.insert(CachedScan { cats, generation, dir_mtimes, now, last_used_ns: now_ns })
+    }
+
+    /// Drop `scan_cache` when unused for at least `ttl_ns`, returning an
+    /// approximate byte count freed for heap-trim accounting.
+    pub fn evict_idle_scan_cache(&mut self, now_ns: u64, ttl_ns: u64) -> usize {
+        let Some(c) = &self.scan_cache else { return 0 };
+        if now_ns.saturating_sub(c.last_used_ns) < ttl_ns {
+            return 0;
+        }
+        let freed: usize = c.cats.iter().map(|cat| cat.files.capacity() * std::mem::size_of::<crate::budget::DataFile>()).sum();
+        self.scan_cache = None;
+        freed
     }
 
     /// Cached `[budget::Cat; 3]` scan of the store, updated for current tier
@@ -2077,5 +2101,13 @@ mod tests {
         assert_eq!(db.sealed, 1);
         assert_eq!(db.scan_cats(hour + 3600)[0].files.len(), 3);
         assert_eq!(db.scan_cats(hour + 3600)[1].files.len(), 1);
+
+        // Idle eviction keeps a fresh scan_cache and drops an expired one.
+        let now_ns = sys::mono_ns();
+        assert_eq!(db.evict_idle_scan_cache(now_ns, store::CACHE_IDLE_TTL_NS), 0);
+        assert!(db.scan_cache.is_some());
+        let future = now_ns.saturating_add(store::CACHE_IDLE_TTL_NS * 2);
+        let _ = db.evict_idle_scan_cache(future, store::CACHE_IDLE_TTL_NS);
+        assert!(db.scan_cache.is_none());
     }
 }

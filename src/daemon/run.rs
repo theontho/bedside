@@ -228,6 +228,7 @@ impl<'a> Daemon<'a> {
             if sweep_now.saturating_sub(self.cache_sweep_ns) >= CACHE_SWEEP_NS {
                 self.cache_sweep_ns = sweep_now;
                 let mut freed = self.db.cache.evict_idle(sweep_now, crate::store::CACHE_IDLE_TTL_NS);
+                freed = freed.saturating_add(self.db.evict_idle_scan_cache(sweep_now, crate::store::CACHE_IDLE_TTL_NS));
                 if self.db.cache.is_empty() {
                     self.db.shrink_query_scratch();
                 }
