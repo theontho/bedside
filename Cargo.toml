@@ -36,6 +36,21 @@ snow = { version = "0.10.3", default-features = false, features = ["std", "use-c
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
+# Strict Clippy lints enforced across the workspace. Kept at "warn" so
+# published crates and downstream builds never fail on new warnings, while
+# `cargo clippy -- -D warnings` promotes all of them to errors in CI and locally.
+[workspace.lints.clippy]
+perf = { level = "warn", priority = -1 }
+redundant_clone = "warn"
+large_stack_arrays = "warn"
+unnested_or_patterns = "warn"
+or_fun_call = "warn"
+inefficient_to_string = "warn"
+trivially_copy_pass_by_ref = "warn"
+cloned_instead_of_copied = "warn"
+flat_map_option = "warn"
+implicit_clone = "warn"
+
 [package]
 name = "bedside"
 version.workspace = true
@@ -128,8 +143,12 @@ inherits = "release"
 lto = "thin"
 codegen-units = 16
 
+# Inherited by [profile.test]. Line-tables-only debuginfo keeps file:line
+# panic backtraces while cutting DWARF/PDB size, link I/O, and target/debug
+# disk usage (stabilized in Rust 1.71, below rust-version = 1.88).
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [lints]
 workspace = true
