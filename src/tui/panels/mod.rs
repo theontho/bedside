@@ -168,6 +168,8 @@ pub struct PanelState {
     me: String,
     /// on-demand details of the selected local process: (pid, read at, data)
     pub insp: Option<(i32, u64, procs::Inspect)>,
+    /// background worker running `procs::inspect` off the UI thread in interactive TUI
+    inspect_worker: Option<view::InspectWorker>,
     /// idle wakeups per second from the last two inspections (macOS)
     pub wake_rate: Option<f64>,
     wake_prev: Option<(i32, u64, u64)>,
@@ -273,6 +275,9 @@ impl PanelState {
         self.extra = 0;
         self.find_names = false;
         self.insp = None;
+        if let Some(w) = self.inspect_worker.as_mut() {
+            w.cancel();
+        }
         self.wake_prev = None;
         self.wake_rate = None;
         self.collapsed.clear();

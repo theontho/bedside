@@ -306,25 +306,7 @@ impl PanelState {
         &self.me
     }
 
-    /// The inspector refresh for the detail card: local host only, every
-    /// 2 s while the card is open; dropped otherwise.
-    pub fn refresh_inspect(&mut self, local: bool) {
-        if self.grouped {
-            self.insp = None;
-            return;
-        }
-        let pid = match self.selected_pid {
-            Some(p) if self.detail && local => p,
-            _ => {
-                self.insp = None;
-                return;
-            }
-        };
-        let now = sys::mono_ns();
-        if self.insp.as_ref().is_some_and(|(p, t, _)| *p == pid && now.saturating_sub(*t) < INSPECT_EVERY_NS) {
-            return;
-        }
-        let d = procs::inspect(pid);
+    fn apply_inspect(&mut self, pid: i32, now: u64, d: procs::Inspect) {
         self.wake_rate = None;
         if let Some(w) = d.idle_wakeups {
             if let Some((pp, pw, pt)) = self.wake_prev
@@ -337,6 +319,64 @@ impl PanelState {
             self.wake_prev = Some((pid, w, now));
         }
         self.insp = Some((pid, now, d));
+    }
+
+    /// The inspector refresh for the detail card: local host only, every
+    /// 2 s while the card is open; dropped otherwise.
+    ///
+    /// When `wake` is `Some` (interactive TUI), `procs::inspect` runs on a
+    /// single lightweight background worker thread so `draw()` never stalls
+    /// on high-FD processes; when `None` (`--dump` and unit tests), it runs
+    /// synchronously for deterministic output.
+    pub fn refresh_inspect(&mut self, local: bool, wake: Option<&sys::LocalStream>) {
+        if self.grouped {
+            self.insp = None;
+            if let Some(w) = self.inspect_worker.as_mut() {
+                w.cancel();
+            }
+            return;
+        }
+        let pid = match self.selected_pid {
+            Some(p) if self.detail && local => p,
+            _ => {
+                self.insp = None;
+                if let Some(w) = self.inspect_worker.as_mut() {
+                    w.cancel();
+                }
+                return;
+            }
+        };
+        let now = sys::mono_ns();
+        let Some(wake) = wake else {
+            if self.insp.as_ref().is_some_and(|(p, t, _)| *p == pid && now.saturating_sub(*t) < INSPECT_EVERY_NS) {
+                return;
+            }
+            let d = procs::inspect(pid);
+            self.apply_inspect(pid, now, d);
+            return;
+        };
+        if self.insp.as_ref().is_some_and(|(p, _, _)| *p != pid) {
+            self.insp = None;
+            self.wake_rate = None;
+        }
+        if self.inspect_worker.is_none() {
+            self.inspect_worker = InspectWorker::spawn(Some(wake));
+        }
+        let Some(w) = self.inspect_worker.as_mut() else {
+            if self.insp.as_ref().is_some_and(|(p, t, _)| *p == pid && now.saturating_sub(*t) < INSPECT_EVERY_NS) {
+                return;
+            }
+            let d = procs::inspect(pid);
+            self.apply_inspect(pid, now, d);
+            return;
+        };
+        if let Some((at_ns, d)) = w.poll(pid) {
+            self.apply_inspect(pid, at_ns, d);
+        }
+        let fresh = self.insp.as_ref().is_some_and(|(p, t, _)| *p == pid && now.saturating_sub(*t) < INSPECT_EVERY_NS);
+        if !fresh && let Some(w) = self.inspect_worker.as_mut() {
+            w.request(pid);
+        }
     }
 
     #[cfg(test)]
@@ -700,4 +740,231 @@ pub(super) fn add_usage(sum: &mut procs::Row, r: &procs::Row) {
 /// other systems' processes.
 pub(super) fn is_kernel_thread(r: &procs::Row) -> bool {
     (r.pid == 2 || r.ppid == 2) && r.mem.unwrap_or(0.0) == 0.0 && r.args.is_empty()
+}
+
+/// Wake byte written by [`InspectWorker`] on completion (distinct from
+/// `opener::WAKE = b'c'` so `app::run_loop` triggers a redraw on arrival).
+const WAKE_INSPECT: u8 = b'i';
+
+struct InspectReq {
+    pid: i32,
+    seq: u64,
+}
+
+struct InspectRes {
+    pid: i32,
+    seq: u64,
+    at_ns: u64,
+    data: procs::Inspect,
+}
+
+/// Lightweight single-thread background worker for [`PanelState::refresh_inspect`].
+/// Tagged with `(pid, seq)` so stale results from a previously selected or
+/// closed process are always discarded cleanly. [`Drop`] detaches the worker
+/// by closing `tx` without calling `join()`, so quitting never hangs on a
+/// process stuck in uninterruptible kernel `D` state (e.g. hung NFS/FUSE).
+pub(super) struct InspectWorker {
+    tx: Option<std::sync::mpsc::Sender<InspectReq>>,
+    rx: std::sync::mpsc::Receiver<InspectRes>,
+    #[cfg(test)]
+    handle: Option<std::thread::JoinHandle<()>>,
+    seq: u64,
+    in_flight: Option<(i32, u64)>,
+}
+
+impl InspectWorker {
+    pub(super) fn spawn(wake: Option<&sys::LocalStream>) -> Option<Self> {
+        Self::spawn_with(wake, procs::inspect)
+    }
+
+    pub(super) fn spawn_with<F>(wake: Option<&sys::LocalStream>, f: F) -> Option<Self>
+    where
+        F: Fn(i32) -> procs::Inspect + Send + 'static,
+    {
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<InspectReq>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<InspectRes>();
+        let mut wake = wake.and_then(|w| w.try_clone().ok());
+        let handle = std::thread::Builder::new()
+            .name("inspect".into())
+            .stack_size(512 << 10)
+            .spawn(move || {
+                while let Ok(mut req) = req_rx.recv() {
+                    // Coalesce burst selections straight to the latest requested PID.
+                    while let Ok(newer) = req_rx.try_recv() {
+                        req = newer;
+                    }
+                    let data = f(req.pid);
+                    let at_ns = sys::mono_ns();
+                    if res_tx.send(InspectRes { pid: req.pid, seq: req.seq, at_ns, data }).is_err() {
+                        break;
+                    }
+                    if let Some(ref mut w) = wake {
+                        let _ = std::io::Write::write(w, &[WAKE_INSPECT]);
+                    }
+                }
+            })
+            .ok()?;
+        #[cfg(not(test))]
+        let _ = handle;
+        Some(InspectWorker {
+            tx: Some(req_tx),
+            rx: res_rx,
+            #[cfg(test)]
+            handle: Some(handle),
+            seq: 0,
+            in_flight: None,
+        })
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        self.in_flight = None;
+        while self.rx.try_recv().is_ok() {}
+    }
+
+    /// Drain completed results, returning only one matching `(pid, self.seq)`.
+    pub(super) fn poll(&mut self, pid: i32) -> Option<(u64, procs::Inspect)> {
+        let mut matched = None;
+        while let Ok(res) = self.rx.try_recv() {
+            if res.pid == pid && res.seq == self.seq {
+                self.in_flight = None;
+                matched = Some((res.at_ns, res.data));
+            }
+        }
+        matched
+    }
+
+    /// Queue `pid` unless an identical `(pid, seq)` request is already in flight.
+    pub(super) fn request(&mut self, pid: i32) -> bool {
+        if self.in_flight == Some((pid, self.seq)) {
+            return true;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        if let Some(ref tx) = self.tx
+            && tx.send(InspectReq { pid, seq }).is_ok()
+        {
+            self.in_flight = Some((pid, seq));
+            return true;
+        }
+        self.in_flight = None;
+        false
+    }
+    #[cfg(test)]
+    fn join(mut self) {
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for InspectWorker {
+    fn drop(&mut self) {
+        self.tx.take();
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    use std::io::Read as _;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn inspect_worker_rejects_stale_pid_wakes_and_drops_cleanly() {
+        let (mut wake_r, wake_w) = sys::LocalStream::pair().unwrap();
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let started_bg = Arc::clone(&started);
+        let release_bg = Arc::clone(&release);
+        let mut w = InspectWorker::spawn_with(Some(&wake_w), move |pid| {
+            if pid == 100 {
+                // Signal that PID 100 is actively executing, then hold until
+                // the caller switches selection to PID 200.
+                started_bg.wait();
+                release_bg.wait();
+            }
+            procs::Inspect { fds: Some(pid as usize), ..Default::default() }
+        })
+        .unwrap();
+
+        assert!(w.request(100));
+        // Duplicate request for the same PID while in flight does not bump seq.
+        let seq1 = w.seq;
+        assert!(w.request(100));
+        assert_eq!(w.seq, seq1);
+
+        // Wait until the worker is mid-inspect of PID 100, then switch to PID 200.
+        started.wait();
+        assert!(w.request(200));
+        assert_ne!(w.seq, seq1);
+        // Release PID 100 so both 100 (stale) and 200 (current) complete.
+        release.wait();
+
+        // Wait for wake bytes until PID 200 arrives; PID 100 must be rejected.
+        let deadline = sys::mono_ns() + 5_000_000_000;
+        let mut got = None;
+        let mut buf = [0u8; 8];
+        while sys::mono_ns() < deadline {
+            let n = wake_r.read(&mut buf).unwrap();
+            assert!(buf[..n].contains(&WAKE_INSPECT));
+            if let Some((_, d)) = w.poll(200) {
+                got = Some(d);
+                break;
+            }
+        }
+        let d = got.expect("PID 200 result");
+        assert_eq!(d.fds, Some(200));
+
+        // Cancel invalidates any further results and join() exits the worker cleanly.
+        w.cancel();
+        assert!(w.poll(200).is_none());
+        w.join();
+    }
+
+    #[test]
+    fn inspect_worker_drop_detaches_without_blocking_on_stuck_inspect() {
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let started_bg = Arc::clone(&started);
+        let release_bg = Arc::clone(&release);
+        let mut w = InspectWorker::spawn_with(None, move |_pid| {
+            started_bg.wait();
+            release_bg.wait();
+            procs::Inspect::default()
+        })
+        .unwrap();
+        let handle = w.handle.take().unwrap();
+        assert!(w.request(42));
+        started.wait();
+
+        // Dropping while inspect is stuck (simulating kernel D-state) must not block.
+        let t0 = std::time::Instant::now();
+        drop(w);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(200), "Drop blocked: {:?}", t0.elapsed());
+
+        release.wait();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn refresh_inspect_async_populates_and_clears_on_close() {
+        let (mut wake_r, wake_w) = sys::LocalStream::pair().unwrap();
+        let mut pv = PanelState::new();
+        pv.selected_pid = Some(std::process::id() as i32);
+        pv.detail = true;
+        // First call dispatches async without blocking.
+        pv.refresh_inspect(true, Some(&wake_w));
+        let mut b = [0u8; 4];
+        let n = wake_r.read(&mut b).unwrap();
+        assert!(b[..n].contains(&WAKE_INSPECT));
+        // Second call drains the completed result into `pv.insp`.
+        pv.refresh_inspect(true, Some(&wake_w));
+        assert_eq!(pv.insp.as_ref().map(|(p, _, _)| *p), Some(std::process::id() as i32));
+        // Closing detail clears `insp` and cancels worker cleanly.
+        pv.detail = false;
+        pv.refresh_inspect(true, Some(&wake_w));
+        assert!(pv.insp.is_none());
+    }
 }

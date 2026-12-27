@@ -114,15 +114,57 @@ fn parse_sgr_mouse(params: &[u8], fin: u8) -> Option<Mouse> {
     Some(Mouse::decode(v[0], v[1] as usize, v[2] as usize, fin == b'm'))
 }
 
-/// True when the bytes are mouse moves only, no button, wheel or key: such
-/// a redraw (the graph crosshair) can wait a few milliseconds.
-pub fn only_moves(mut b: &[u8]) -> bool {
-    let some = !b.is_empty();
+/// How a batch of terminal input bytes may be frame-paced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputPace {
+    /// Mouse moves only (graph hover crosshair): pace at `HOVER_NS` (33 ms).
+    Hover,
+    /// Pure scroll/navigation events (wheel, drag, arrows, PgUp/PgDn, or
+    /// moves): the first event draws immediately; consecutive burst events
+    /// coalesce onto the next `SCROLL_NS` (16 ms) tick.
+    Scroll,
+    /// Any action key, click, quit, Escape, or incomplete/other byte: draw
+    /// immediately with zero delay.
+    Immediate,
+}
+
+/// True when `k` is a pure scroll/navigation event (never a quit, Escape,
+/// click, or typed character).
+fn is_scroll_key(k: Key<'_>) -> bool {
+    matches!(
+        k,
+        Key::Mouse(Mouse { ev: Ev::WheelUp | Ev::WheelDown | Ev::Drag | Ev::Move, .. })
+            | Key::Csi { params: b"", fin: b'A' | b'B' | b'C' | b'D' }
+            | Key::Csi { params: b"1;2", fin: b'A' | b'B' }
+            | Key::Csi { params: b"5" | b"6" | b"5;2" | b"6;2", fin: b'~' }
+            | Key::Ss3(b'A' | b'B' | b'C' | b'D')
+    )
+}
+
+/// Classify a complete slice of input bytes for redraw pacing.
+pub fn pace_of(mut b: &[u8]) -> InputPace {
+    if b.is_empty() {
+        return InputPace::Immediate;
+    }
+    let mut all_moves = true;
     while !b.is_empty() {
-        let (Key::Mouse(Mouse { ev: Ev::Move, .. }), n) = parse_key(b) else { return false };
+        let (k, n) = parse_key(b);
+        if !matches!(k, Key::Mouse(Mouse { ev: Ev::Move, .. })) {
+            all_moves = false;
+            if !is_scroll_key(k) {
+                return InputPace::Immediate;
+            }
+        }
         b = &b[n..];
     }
-    some
+    if all_moves { InputPace::Hover } else { InputPace::Scroll }
+}
+
+/// True when the bytes are mouse moves only, no button, wheel or key: such
+/// a redraw (the graph crosshair) can wait a few milliseconds.
+#[cfg(test)]
+pub fn only_moves(b: &[u8]) -> bool {
+    pace_of(b) == InputPace::Hover
 }
 
 /// The next key in `b` (non-empty) and its length in bytes. Complete CSI and
@@ -604,6 +646,36 @@ mod tests {
         assert!(only_moves(b"\x1b[<35;12;5M\x1b[<35;13;5M"));
         for other in [&b""[..], b"q", b"\x1b[<35;12;5Mq", b"\x1b[<0;12;5M", b"\x1b[<35;12"] {
             assert!(!only_moves(other), "{other:?}");
+        }
+        assert_eq!(pace_of(b"\x1b[<35;12;5M\x1b[<35;13;5M"), InputPace::Hover);
+        for scroll in [
+            &b"\x1b[<65;10;5M"[..],
+            b"\x1b[<64;10;5M\x1b[<65;10;5M",
+            b"\x1b[<35;10;5M\x1b[<65;10;5M",
+            b"\x1b[<32;3;8M",
+            b"\x1b[A\x1b[B\x1b[C\x1b[D",
+            b"\x1b[1;2A\x1b[1;2B",
+            b"\x1b[5~\x1b[6~\x1b[5;2~\x1b[6;2~",
+            b"\x1bOA\x1bOB",
+        ] {
+            assert_eq!(pace_of(scroll), InputPace::Scroll, "{scroll:?}");
+        }
+        for imm in [
+            &b""[..],
+            b"q",
+            b"\x1b",
+            b"\x03",
+            b"\r",
+            b"j",
+            b"\x1b[H",
+            b"\x1b[F",
+            b"\x1b[<65;10;5Mq",
+            b"\x1b[B\x1b",
+            b"\x1b[B\x03",
+            b"\x1b[<0;10;5M",
+            b"\x1b[<65;10",
+        ] {
+            assert_eq!(pace_of(imm), InputPace::Immediate, "{imm:?}");
         }
         assert_eq!(mouse(b"\x1b[<2;3;8m").ev, Ev::Release); // right button
         // coordinates past 223 (where legacy reports end)

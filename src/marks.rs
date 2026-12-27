@@ -32,10 +32,14 @@ const START_AGAIN: i64 = 60;
 pub struct Marks {
     /// None: kept in memory only
     path: Option<PathBuf>,
+    /// kept open for appending lines without reopening on every `add`
+    file: Option<std::fs::File>,
     /// in the order of their times
     list: Vec<Mark>,
     /// the file lacks something: write it whole next time
     stale: bool,
+    /// bytes have been written to `file` since the last `fsync` / rewrite
+    dirty: bool,
     /// a failed write was logged
     said: bool,
 }
@@ -43,7 +47,8 @@ pub struct Marks {
 impl Marks {
     /// The marks of the file at `path` (None: in memory only).
     pub fn open(path: Option<PathBuf>) -> Marks {
-        let mut m = Marks { path, ..Marks::default() };
+        let mut m = Marks::default();
+        m.path = path;
         let Some(p) = &m.path else { return m };
         match read(p) {
             Ok((list, whole)) => (m.list, m.stale) = (list, !whole),
@@ -147,21 +152,76 @@ impl Marks {
         Some(m)
     }
 
+    /// Flush buffered mark appends to durable storage (`fsync`) and release the
+    /// append handle so idle daemons hold zero marks FDs and never pin unlinked
+    /// inodes. No-op when nothing has been appended since the last sync or
+    /// atomic rewrite.
+    pub fn sync(&mut self) {
+        if !self.dirty {
+            self.file = None;
+            return;
+        }
+        let Some(p) = &self.path else {
+            self.file = None;
+            self.dirty = false;
+            return;
+        };
+        let r = match self.file.take() {
+            Some(f) => sys::fsync(&f),
+            None => sys::open_append(p).and_then(|f| sys::fsync(&f)),
+        };
+        match r {
+            Ok(()) => {
+                self.dirty = false;
+                self.said = false;
+            }
+            Err(e) => {
+                self.stale = true;
+                self.dirty = false;
+                if !self.said {
+                    elog!("{}: {e}; trying again at the next mark", p.display());
+                    self.said = true;
+                }
+            }
+        }
+    }
+
     /// Bring the file up to date: `line` is what it lacks, unless it is
-    /// stale. One that cannot be written is written whole the next time.
+    /// stale. Appends go directly to the open handle (immediately visible in
+    /// the OS page cache across process crashes) and defer `fsync` to
+    /// [`Marks::sync`] (called once per daemon tick and on clean shutdown).
+    /// One that cannot be written is written whole the next time.
     fn write(&mut self, line: Option<&str>) {
         let Some(p) = &self.path else { return };
         let r = match line {
-            Some(l) if !self.stale => sys::open_append(p).and_then(|mut f| {
-                f.write_all(l.as_bytes())?;
-                sys::fsync(&f)
-            }),
+            Some(l) if !self.stale => {
+                let res = match self.file.as_mut() {
+                    Some(f) => f.write_all(l.as_bytes()),
+                    None => sys::open_append(p).and_then(|mut f| {
+                        f.write_all(l.as_bytes())?;
+                        self.file = Some(f);
+                        Ok(())
+                    }),
+                };
+                if res.is_ok() {
+                    self.dirty = true;
+                } else {
+                    self.file = None;
+                    self.dirty = false;
+                }
+                res
+            }
             _ => {
+                // Close any append handle before atomic rename (required on
+                // Windows, and ensures future appends open the new inode).
+                self.file = None;
                 let mut s = HEADER.to_string();
                 self.list.iter().for_each(|m| marks::write_line(&mut s, m));
                 let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or(FILE);
-                sys::write_atomic(dir, name, s.as_bytes())
+                let res = sys::write_atomic(dir, name, s.as_bytes());
+                self.dirty = false;
+                res
             }
         };
         self.stale = r.is_err();
@@ -173,6 +233,12 @@ impl Marks {
             Err(_) => {}
             Ok(()) => self.said = false,
         }
+    }
+}
+
+impl Drop for Marks {
+    fn drop(&mut self) {
+        self.sync();
     }
 }
 
@@ -402,5 +468,44 @@ mod tests {
         assert_eq!(got[0].text, "two");
         let (list4, _) = read(&dir.0.join(FILE)).unwrap();
         assert_eq!(list4, vec![n1, n2, s2]);
+    }
+
+    #[test]
+    fn buffered_append_sync_trim_reopen_and_drop_flush() {
+        let dir = TmpDir::new("marks-sync");
+        let p = dir.0.join(FILE);
+        let mut m = Marks::open(Some(p.clone()));
+        // First mark creates the file atomically (clean, no open append handle yet).
+        m.add(Mark::new(T, MarkKind::Note).with_text("first"));
+        assert!(!m.dirty && m.file.is_none());
+
+        // Subsequent marks reuse one open append handle and defer fsync until sync().
+        for i in 1..=20 {
+            m.add(Mark::new(T + i, MarkKind::Note).with_text(&format!("note-{i}")));
+        }
+        assert!(m.dirty && m.file.is_some());
+        // Already visible on disk (OS page cache) before sync().
+        assert_eq!(Marks::open(Some(p.clone())).list, m.list);
+        m.sync();
+        assert!(!m.dirty && m.file.is_none(), "sync() must close the append FD so idle daemons hold 0 marks FDs");
+        // Second sync is a no-op; subsequent append reopens cleanly.
+        m.sync();
+        assert!(!m.dirty && m.file.is_none());
+        m.add(Mark::new(T + 21, MarkKind::Note).with_text("after-sync"));
+        assert!(m.dirty && m.file.is_some());
+        m.sync();
+        assert!(!m.dirty && m.file.is_none());
+
+        // Atomic trim (exceeding MAX_MARKS) closes old handle, rewrites atomically,
+        // and the next append reopens the new inode cleanly.
+        m.list = (0..MAX_MARKS as i64).map(|i| Mark::new(T + i, MarkKind::Boot)).collect();
+        m.add(Mark::new(T + 10_000, MarkKind::Note).with_text("after-trim"));
+        assert!(!m.dirty && m.file.is_none());
+        m.add(Mark::new(T + 10_001, MarkKind::Note).with_text("reopened-inode"));
+        assert!(m.dirty && m.file.is_some());
+        let expected = m.list.clone();
+        // Dropping `m` flushes pending dirty writes cleanly.
+        drop(m);
+        assert_eq!(Marks::open(Some(p)).list, expected);
     }
 }

@@ -313,11 +313,54 @@ impl Drop for DirGuard {
     }
 }
 
+/// Combine a capped `readdir` FD count with `stat("/proc/<pid>/fd").st_size`.
+/// On Linux >= 6.2 procfs reports the exact total open FD count in `st_size`
+/// in O(1); older kernels report `0` and non-procfs directories (synthetic
+/// test fixtures) report filesystem byte sizes, both falling back to `counted`.
+#[cfg(unix)]
+pub(super) fn resolve_fd_total(is_procfs: bool, st_size: i64, counted: usize) -> usize {
+    if is_procfs
+        && st_size > 0
+        && let Ok(sz) = usize::try_from(st_size)
+    {
+        return sz.max(counted);
+    }
+    counted
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn proc_fd_total(dfd: libc::c_int, counted: usize) -> usize {
+    // SAFETY: zeroed kernel structs populated by `fstatfs` and `fstat` for open `dfd`.
+    unsafe {
+        let mut sfs: libc::statfs = std::mem::zeroed();
+        if libc::fstatfs(dfd, &mut sfs) != 0 {
+            return counted;
+        }
+        let is_procfs = (sfs.f_type as u64) == (libc::PROC_SUPER_MAGIC as u64);
+        if !is_procfs {
+            return counted;
+        }
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(dfd, &mut st) != 0 {
+            return counted;
+        }
+        resolve_fd_total(true, st.st_size as i64, counted)
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(super) fn proc_fd_total(_dfd: libc::c_int, counted: usize) -> usize {
+    counted
+}
+
 #[cfg(unix)]
 /// Linux inspector reading `<root>/<pid>/…` (tests use a fake root).
 /// Walks `fd/` with `opendir` + `readlinkat` into a 16-byte stack buffer so
 /// inspecting a process with thousands of FDs does zero `PathBuf` allocations
-/// and avoids repeated full-path VFS lookups.
+/// and avoids repeated full-path VFS lookups. When the per-FD walk hits
+/// [`INSPECT_MAX_FDS`], queries `fstat(dfd).st_size` on procfs to report the
+/// true total FD count in O(1) on Linux >= 6.2 (falling back cleanly on older
+/// kernels and non-procfs test fixtures).
 pub fn inspect_linux_at(root: &str, pid: i32, out: &mut Inspect) {
     if let Ok(t) = std::fs::read_to_string(format!("{root}/{pid}/status")) {
         parse_status_detail(&t, out);
@@ -357,7 +400,7 @@ pub fn inspect_linux_at(root: &str, pid: i32, out: &mut Inspect) {
             _ => {}
         }
     }
-    out.fds = Some(n);
+    out.fds = Some(if n == INSPECT_MAX_FDS { proc_fd_total(dfd, n) } else { n });
 }
 
 /// Read the inspector fields of local process `pid`.

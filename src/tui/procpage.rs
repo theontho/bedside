@@ -375,14 +375,63 @@ mod linux {
         Ok(parse_stat(&stat).ok_or(GONE)?.start)
     }
 
+    struct DirGuard(std::ptr::NonNull<libc::DIR>);
+
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` came from opendir and is closed once here.
+            unsafe { libc::closedir(self.0.as_ptr()) };
+        }
+    }
+
+    fn open_dir(path: &str) -> Result<DirGuard, String> {
+        let cpath = std::ffi::CString::new(path).map_err(|_| GONE.to_string())?;
+        // SAFETY: `cpath` is NUL-terminated.
+        let raw = unsafe { libc::opendir(cpath.as_ptr()) };
+        std::ptr::NonNull::new(raw).map(DirGuard).ok_or_else(|| unreadable(std::io::Error::last_os_error()))
+    }
+
+    fn parse_ascii_u64(b: &[u8]) -> Option<u64> {
+        if b.is_empty() {
+            return None;
+        }
+        let mut v = 0u64;
+        for &c in b {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            v = v.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
+        }
+        Some(v)
+    }
+
     pub fn threads_at(root: &str, pid: i32, hz: f64) -> Result<Vec<String>, String> {
-        let dir = format!("{root}/{pid}/task");
+        let dir = open_dir(&format!("{root}/{pid}/task"))?;
+        // SAFETY: `dir.0` is a live DIR*.
+        let dfd = unsafe { libc::dirfd(dir.0.as_ptr()) };
+        if dfd < 0 {
+            return Err(GONE.into());
+        }
         let mut v = Vec::new();
-        for e in std::fs::read_dir(&dir).map_err(unreadable)?.flatten().take(MAX_LINES) {
-            let Some(tid) = e.file_name().to_str().and_then(|n| n.parse::<u64>().ok()) else { continue };
-            // one that ended meanwhile has no stat
-            let Ok(stat) = std::fs::read(e.path().join("stat")) else { continue };
-            let Some(f) = parse_stat(&stat) else { continue };
+        let mut stat_buf = [0u8; 1024];
+        let mut seen = 0usize;
+        while seen < MAX_LINES {
+            // SAFETY: `dir.0` is a live DIR*; returned pointer is valid until next readdir/closedir.
+            let ent = unsafe { libc::readdir(dir.0.as_ptr()) };
+            if ent.is_null() {
+                break;
+            }
+            // SAFETY: `d_name` is NUL-terminated inside dirent.
+            let bytes = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            seen += 1;
+            let Some(tid) = parse_ascii_u64(bytes) else { continue };
+            // one that ended meanwhile has no stat; openat + single pread avoids
+            // per-thread PathBuf allocations and extra fstat/EOF read syscalls
+            let Some(n) = crate::procs::read_at_parts(dfd, bytes, b"/stat", &mut stat_buf) else { continue };
+            let Some(f) = parse_stat(&stat_buf[..n]) else { continue };
             let state = match f.state {
                 b'R' => "running",
                 b'S' => "sleeping",
@@ -394,18 +443,58 @@ mod linux {
             };
             v.push((tid, thread_line(tid, state, f.ticks as f64 / hz, &String::from_utf8_lossy(f.comm))));
         }
-        v.sort();
+        v.sort_unstable_by_key(|(tid, _)| *tid);
         Ok(v.into_iter().map(|(_, l)| l).collect())
     }
 
     pub fn files_at(root: &str, pid: i32) -> Result<Vec<String>, String> {
-        let mut v = Vec::new();
-        for e in std::fs::read_dir(format!("{root}/{pid}/fd")).map_err(unreadable)?.flatten().take(MAX_LINES) {
-            let Some(fd) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
-            let Ok(to) = std::fs::read_link(e.path()) else { continue };
-            v.push((fd, format!("{fd:>4}  {}", to.to_string_lossy())));
+        let dir = open_dir(&format!("{root}/{pid}/fd"))?;
+        // SAFETY: `dir.0` is a live DIR*.
+        let dfd = unsafe { libc::dirfd(dir.0.as_ptr()) };
+        if dfd < 0 {
+            return Err(GONE.into());
         }
-        v.sort();
+        let mut v = Vec::new();
+        let mut link_buf = [0u8; 512];
+        let mut big_buf: Vec<u8> = Vec::new();
+        let mut seen = 0usize;
+        while seen < MAX_LINES {
+            // SAFETY: `dir.0` is a live DIR*; returned pointer is valid until next readdir/closedir.
+            let ent = unsafe { libc::readdir(dir.0.as_ptr()) };
+            if ent.is_null() {
+                break;
+            }
+            // SAFETY: `d_name` is NUL-terminated inside dirent.
+            let dname = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+            let bytes = dname.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            seen += 1;
+            let Some(fd) = parse_ascii_u64(bytes).and_then(|x| u32::try_from(x).ok()) else { continue };
+            // SAFETY: `dfd` is an open directory fd, `dname` is NUL-terminated, `link_buf` is valid for its len.
+            let r = unsafe { libc::readlinkat(dfd, dname.as_ptr(), link_buf.as_mut_ptr().cast(), link_buf.len()) };
+            if r < 0 {
+                continue;
+            }
+            let r = r as usize;
+            let target: &[u8] = if r < link_buf.len() {
+                &link_buf[..r]
+            } else {
+                // Rare >511-byte symlink target: retry with a 4 KiB buffer.
+                if big_buf.len() < 4096 {
+                    big_buf.resize(4096, 0);
+                }
+                // SAFETY: `dfd` is open, `dname` is NUL-terminated, `big_buf` is valid for its len.
+                let r2 = unsafe { libc::readlinkat(dfd, dname.as_ptr(), big_buf.as_mut_ptr().cast(), big_buf.len()) };
+                if r2 < 0 {
+                    continue;
+                }
+                &big_buf[..r2 as usize]
+            };
+            v.push((fd, format!("{fd:>4}  {}", String::from_utf8_lossy(target))));
+        }
+        v.sort_unstable_by_key(|(fd, _)| *fd);
         Ok(v.into_iter().map(|(_, l)| l).collect())
     }
 
@@ -745,6 +834,12 @@ mod tests {
         for (fd, to) in [("10", "/var/log/x"), ("3", "socket:[99]")] {
             std::os::unix::fs::symlink(to, p.join("fd").join(fd)).unwrap();
         }
+        // Long symlink target (>512 bytes) exercises the readlinkat heap fallback,
+        // and non-numeric entries in task/ and fd/ are skipped cleanly.
+        let long_path = format!("/tmp/{}", "a".repeat(600));
+        std::os::unix::fs::symlink(&long_path, p.join("fd/25")).unwrap();
+        std::fs::write(p.join("fd/not_an_fd"), b"").unwrap();
+        std::fs::create_dir_all(p.join("task/not_a_tid")).unwrap();
         let r = dir.0.to_str().unwrap();
         // SAFETY: geteuid cannot fail.
         let me = unsafe { libc::geteuid() };
@@ -753,8 +848,10 @@ mod tests {
         assert_eq!(linux::own_start_at(r, 41, me), Err(GONE.into()));
         let t = linux::threads_at(r, 42, 100.0).unwrap();
         assert_eq!(t, ["      42  sleeping       0:02.00  srv", "      43  sleeping       0:02.00  wor) ker"]);
-        assert_eq!(linux::files_at(r, 42).unwrap(), ["   3  socket:[99]", "  10  /var/log/x"]);
+        assert_eq!(linux::files_at(r, 42).unwrap(), ["   3  socket:[99]", "  10  /var/log/x", &format!("  25  {long_path}")]);
         assert_eq!(linux::env_at(r, 42).unwrap(), ["A=1", "B=2"]);
+        assert_eq!(linux::threads_at(r, 99999, 100.0).unwrap_err(), GONE);
+        assert_eq!(linux::files_at(r, 99999).unwrap_err(), GONE);
     }
 }
 
