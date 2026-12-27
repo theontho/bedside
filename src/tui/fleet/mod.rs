@@ -700,28 +700,43 @@ impl Fleet {
         (t / 1_000_000 + 1) as i32
     }
 
+    /// True while headless `gather` still needs to wait on host `hi`.
+    fn host_gather_pending(&self, hi: usize) -> bool {
+        let h = &self.hosts[hi];
+        if h.dup || h.is_disconnected() || matches!(h.state, HostState::Down | HostState::Disconnected | HostState::AuthFailed | HostState::Version(_)) {
+            return false;
+        }
+        if h.conn.is_none() && !h.opener.busy() {
+            return false;
+        }
+        // A multi-boot sibling of an already-live host is paused standby:
+        // do not stall headless dumps waiting for the inactive OS to time out.
+        if !h.is_live() && h.conn.is_none() && self.sibling_online(hi).is_some() {
+            return false;
+        }
+        !(h.live_seen && h.filled)
+    }
+
     /// Headless: wait until every visible host has a live frame (or failed),
     /// at most `ms`.
     pub fn gather(&mut self, ms: u64) {
         let until = sys::mono_ns() + ms * 1_000_000;
         let mut pfds = Vec::new();
         while sys::mono_ns() < until {
-            let mut done = true;
-            let mut opening = false;
             for hi in 0..self.hosts.len() {
                 let sibling_live = self.sibling_online(hi).is_some();
                 let h = &mut self.hosts[hi];
                 if !h.is_disconnected() {
                     h.finish_connect(sibling_live);
                 }
-                if !h.dup
-                    && !h.is_disconnected()
-                    && (!h.live_seen || !h.filled)
-                    && !matches!(h.state, HostState::Down | HostState::Disconnected | HostState::AuthFailed | HostState::Version(_))
-                {
+            }
+            let mut done = true;
+            let mut opening = false;
+            for hi in 0..self.hosts.len() {
+                if self.host_gather_pending(hi) {
                     done = false;
+                    opening |= self.hosts[hi].opener.busy();
                 }
-                opening |= h.opener.busy();
             }
             if done {
                 break;
@@ -731,7 +746,8 @@ impl Fleet {
             if pfds.is_empty() && !opening {
                 break;
             }
-            sys::poll(&mut pfds, if opening { 5 } else { 100 });
+            let left_ms = (until.saturating_sub(sys::mono_ns()) / 1_000_000).min(100) as i32;
+            sys::poll(&mut pfds, if opening { left_ms.clamp(1, 5) } else { left_ms.max(1) });
             self.handle(&pfds);
         }
     }
@@ -2582,5 +2598,102 @@ pub(crate) mod tests {
         let tbl = s.frame_text();
         assert!(tbl.contains("!DSK") && !tbl.contains("full-nas") && !tbl.contains("healthy-nas"), "{tbl}");
         assert!(tbl.find("host 2").unwrap() < tbl.find("host 1").unwrap(), "!DSK host sorts ahead of healthy:\n{tbl}");
+    }
+
+    #[test]
+    fn fleet_gather_exits_early_once_live_hosts_report_and_standby_or_failed_hosts_settle() {
+        #[cfg(unix)]
+        let (standby_dir, standby_sock, standby_hold) = {
+            let dir = crate::store::TmpDir::new("fleet-standby");
+            let sock = dir.0.join("standby.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let handle = std::thread::spawn(move || {
+                if let Ok((_conn, _)) = listener.accept() {
+                    let _ = rx.recv();
+                }
+            });
+            (dir, sock.to_string_lossy().into_owned(), (tx, handle))
+        };
+        #[cfg(not(unix))]
+        let standby_sock = "/nonexistent-1".to_string();
+
+        let hs = vec![
+            CfgHost { name: "box-linux".into(), addr: "/nonexistent-0".into(), machine: "box".into(), ..Default::default() },
+            CfgHost { name: "box-win".into(), addr: standby_sock, machine: "box".into(), ..Default::default() },
+            CfgHost { name: "auth-bad".into(), addr: "/nonexistent-2".into(), ..Default::default() },
+            CfgHost { name: "offline".into(), addr: "/nonexistent-3".into(), ..Default::default() },
+            CfgHost { name: "manual-off".into(), addr: "/nonexistent-4".into(), disconnected: true, ..Default::default() },
+            CfgHost { name: "idle-host".into(), addr: "/nonexistent-5".into(), ..Default::default() },
+        ];
+        let mut f = Fleet::new(&hs);
+        f.open = true;
+        let (client, server) = LocalStream::pair().unwrap();
+        let cn = Conn::new(proto::Stream::Local(client));
+        let mut peer = Conn::new(proto::Stream::Local(server));
+        f.hosts[0].established(cn);
+        // Multi-boot standby sibling actively dialing while box-linux comes live.
+        #[cfg(unix)]
+        f.hosts[1].start_connect(None);
+        #[cfg(not(unix))]
+        {
+            f.hosts[1].state = HostState::Connecting;
+        }
+        f.hosts[2].state = HostState::AuthFailed;
+        f.hosts[3].state = HostState::Down;
+        f.hosts[4].state = HostState::Disconnected;
+        f.hosts[5].state = HostState::Idle;
+
+        let now = sys::now();
+        let responder = std::thread::spawn(move || {
+            // Send INFO + DIRECTORY + LIVE right away, then answer the prefill QUERY.
+            let mut w = Vec::new();
+            let at = proto::begin(&mut w, resp::INFO);
+            w.extend_from_slice(b"host=box-linux\nos=linux\ninterval=1\n");
+            proto::end(&mut w, at);
+            let at = proto::begin(&mut w, resp::DIRECTORY);
+            w.extend_from_slice(&1u32.to_le_bytes());
+            w.extend_from_slice(&1u16.to_le_bytes());
+            proto::str16(&mut w, "cpu");
+            w.extend_from_slice(&10u32.to_le_bytes());
+            proto::end(&mut w, at);
+            proto::live_frame(&mut w, now * 1000, [320i32].into_iter());
+            peer.send(&w).unwrap();
+
+            let mut p = Vec::new();
+            let deadline = sys::mono_ns() + 1_000_000_000;
+            while sys::mono_ns() < deadline {
+                if let Ok(Some(ty)) = peer.poll_frame_into(&mut p) {
+                    if ty == proto::req::QUERY {
+                        let q = proto::decode_query(&p).unwrap();
+                        let res = proto::QueryResult::new(&["cpu"], q.start, q.stop, q.step.max(1), "raw");
+                        let mut reply = Vec::new();
+                        proto::history_frame(&mut reply, &res, None).unwrap();
+                        peer.send(&reply).unwrap();
+                        break;
+                    }
+                    continue;
+                }
+                if !matches!(peer.fill(proto::ms(50)), Ok(Fill::Ready)) {
+                    break;
+                }
+            }
+        });
+
+        let t0 = std::time::Instant::now();
+        f.gather(3000);
+        let elapsed = t0.elapsed();
+        responder.join().unwrap();
+        #[cfg(unix)]
+        {
+            assert!(f.hosts[1].opener.busy(), "standby sibling opener was genuinely still in flight");
+            drop(standby_hold.0);
+            standby_hold.1.join().unwrap();
+            drop(standby_dir);
+        }
+        assert!(f.hosts[0].is_live() && f.hosts[0].filled, "live host should receive live frame and prefill");
+        assert!(!f.host_gather_pending(1), "standby multi-boot sibling should not stall gather");
+        assert!(!f.host_gather_pending(5), "idle host with no opener/conn should not stall gather");
+        assert!(elapsed < std::time::Duration::from_millis(500), "gather should exit early instead of sitting until 3 s: {elapsed:?}");
     }
 }

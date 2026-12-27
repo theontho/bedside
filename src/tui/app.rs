@@ -437,10 +437,14 @@ impl App<'_> {
             return;
         }
         if st.local.is_some() {
-            st.local_panels();
-            if st.pv.want_procs {
-                std::thread::sleep(std::time::Duration::from_secs(1)); // a second scan: rates
+            let need_procs = st.pv.want_procs && (!st.pv.have_procs || st.pv.hdr.window == 0.0);
+            let need_sensors = st.pv.want_sensors && !st.pv.have_sensors;
+            if need_procs || need_sensors {
                 st.local_panels();
+                if st.pv.want_procs && st.pv.hdr.window == 0.0 {
+                    std::thread::sleep(std::time::Duration::from_nanos(FIRST_LOCAL_NS)); // a second scan: rates
+                    st.local_panels();
+                }
             }
         } else if let Some(cn) = st.conn.as_mut() {
             st.pv.maybe_request(cn, &st.info, st.interval_s);
@@ -498,6 +502,33 @@ impl App<'_> {
         }
     }
 
+    /// True once `--dump`'s initial gather loop has everything needed to draw.
+    pub(super) fn dump_gather_ready(st: &State, n0: u32) -> bool {
+        if st.conn.is_none() && st.local.is_none() {
+            // auth failed, version mismatch, disconnected, or unreachable: nothing more comes
+            return true;
+        }
+        if st.view == View::Ports {
+            // ports view does not render live graphs; `gather_asked` fetches `LISTENING`
+            return st.local.is_some() || !st.info.as_str().is_empty();
+        }
+        if st.local.is_some() {
+            return st.live_n.saturating_sub(n0) >= 2;
+        }
+        // Live daemon connection: `SUBSCRIBE` immediately pushes `DIRECTORY` and the
+        // daemon's latest cached rate-bearing `L` frame (`live_n - n0 == 1`). Wait
+        // for a second sample only if a brand-new daemon sent a priming frame before
+        // its first rate-bearing tick (`cpu` registered in directory but still missing).
+        if st.prefill.is_some() || st.info.as_str().is_empty() {
+            return false;
+        }
+        let got = st.live_n.saturating_sub(n0);
+        if got >= 2 {
+            return true;
+        }
+        got >= 1 && (!st.dir.has("cpu") || st.dir.get("cpu").is_some())
+    }
+
     /// Render one frame as text (tests and screenshots).
     fn dump(&mut self, spec: &str, ansi: bool, keys: Option<&[u8]>, scroll: usize) -> io::Result<()> {
         let (w, h) = dump_size(spec).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad --dump size '{spec}' (want WxH)")))?;
@@ -516,13 +547,19 @@ impl App<'_> {
         } else {
             let n0 = st.live_n;
             st.connect_host();
-            // gather 2 samples, at most 2.5 s
+            // gather until ready, at most 2.5 s
             let until = sys::mono_ns() + 2_500_000_000;
-            while sys::mono_ns() < until && st.live_n - n0 < 2 {
+            while sys::mono_ns() < until && !Self::dump_gather_ready(st, n0) {
                 if st.local.is_some() {
-                    st.local_sample(true);
-                    if st.live_n - n0 < 2 {
-                        std::thread::sleep(std::time::Duration::from_secs(st.interval_s as u64));
+                    if st.live_n.saturating_sub(n0) == 0 {
+                        st.local_sample(false);
+                        // Draw once before the short rate window so visible process
+                        // and sensor panels prime during the same 100 ms wait.
+                        st.draw(&mut self.scr);
+                        st.local_panels();
+                        std::thread::sleep(std::time::Duration::from_nanos(FIRST_LOCAL_NS));
+                    } else {
+                        st.local_sample(true);
                     }
                 } else if let Some(cn) = st.conn.as_mut() {
                     let gone = matches!(cn.fill(proto::ms(200)), Ok(Fill::Eof) | Err(_));

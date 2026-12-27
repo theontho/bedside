@@ -983,3 +983,113 @@ fn corrupt_gap_prefill_fails_and_info_updates_interval_safely() {
     assert!(st.prefill.is_none());
     assert!(st.hist_upto.is_none(), "corrupt gap prefill must clear hist_upto via fail_prefill()");
 }
+
+#[test]
+fn dump_gather_ready_ports_view_skips_live_sample_wait() {
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Default::default() });
+    st.view = View::Ports;
+    // Disconnected / auth-failed host does not wait.
+    assert!(App::dump_gather_ready(&st, 0));
+
+    // Connected ports view waits only for INFO, never for a live sample tick.
+    let (mut peer, _) = attach_host_pipe(&mut st);
+    assert!(!App::dump_gather_ready(&st, 0), "wait until INFO arrives");
+
+    let mut w = Vec::new();
+    let at = proto::begin(&mut w, resp::INFO);
+    w.extend_from_slice(b"host=testbox\nos=linux\ninterval=1\n");
+    proto::end(&mut w, at);
+    peer.send(&w).unwrap();
+    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+    assert_eq!(st.live_n, 0, "no live sample arrived");
+    assert!(App::dump_gather_ready(&st, 0), "ports view should exit gather as soon as INFO arrives");
+}
+
+#[test]
+fn dump_gather_ready_accepts_cached_live_sample_and_waits_for_priming_rates() {
+    let cfg = Config::default();
+    let new_state = || {
+        let mut st = State::new(&cfg);
+        st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Default::default() });
+        st
+    };
+    let now = sys::now();
+
+    // 1. Running daemon: SUBSCRIBE immediately pushes cached rate-bearing LIVE frame.
+    let mut st = new_state();
+    let (mut peer, _) = attach_host_pipe(&mut st);
+    let n0 = st.live_n;
+    send_host_greeting(&mut st, &mut peer, "testbox", Some(250), now);
+    assert!(st.prefill.is_some());
+    assert!(!App::dump_gather_ready(&st, n0), "wait until prefill finishes");
+    let (s0, e0, step0) = recv_query(&mut peer).expect("prefill query");
+    send_history(&mut st, &mut peer, s0, e0, step0, 200);
+    assert!(st.prefill.is_none());
+    assert_eq!(st.live_n - n0, 1);
+    assert_eq!(st.dir.get("cpu"), Some(25.0));
+    assert!(App::dump_gather_ready(&st, n0), "cached rate-bearing live frame should exit immediately");
+
+    // 2. Brand-new daemon sending a priming frame (cpu=NONE): wait for first rate-bearing tick.
+    let mut st = new_state();
+    let (mut peer, _) = attach_host_pipe(&mut st);
+    let n0 = st.live_n;
+    send_host_greeting(&mut st, &mut peer, "testbox", Some(proto::NONE), now);
+    let (s0, e0, step0) = recv_query(&mut peer).expect("prefill query");
+    send_history(&mut st, &mut peer, s0, e0, step0, 200);
+    assert_eq!(st.live_n - n0, 1);
+    assert_eq!(st.dir.get("cpu"), None, "priming frame leaves cpu missing");
+    assert!(!App::dump_gather_ready(&st, n0), "must wait for rate-bearing tick when cpu is missing");
+
+    let mut w = Vec::new();
+    proto::live_frame(&mut w, (now + 1) * 1000, [310i32, 310i32].into_iter());
+    peer.send(&w).unwrap();
+    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+    assert_eq!(st.live_n - n0, 2);
+    assert_eq!(st.dir.get("cpu"), Some(31.0));
+    assert!(App::dump_gather_ready(&st, n0), "second frame with rates satisfies gather");
+
+    // 3. Daemon with sample.t == 0 (no LIVE frame on SUBSCRIBE): wait for first tick, then exit.
+    let mut st = new_state();
+    let (mut peer, _) = attach_host_pipe(&mut st);
+    let n0 = st.live_n;
+    send_host_greeting(&mut st, &mut peer, "testbox", None, now);
+    let (s0, e0, step0) = recv_query(&mut peer).expect("prefill query");
+    send_history(&mut st, &mut peer, s0, e0, step0, 200);
+    assert_eq!(st.live_n - n0, 0);
+    assert!(!App::dump_gather_ready(&st, n0), "must wait until at least 1 live frame arrives");
+    let mut w = Vec::new();
+    proto::live_frame(&mut w, (now + 2) * 1000, [180i32, 180i32].into_iter());
+    peer.send(&w).unwrap();
+    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+    assert_eq!(st.live_n - n0, 1);
+    assert!(App::dump_gather_ready(&st, n0), "first rate-bearing tick exits without waiting for a second");
+
+    // 4. Synthetic daemon with no `cpu` series in directory exits on the first live frame.
+    let mut st = new_state();
+    let (mut peer, _) = attach_host_pipe(&mut st);
+    let n0 = st.live_n;
+    let mut w = Vec::new();
+    let at = proto::begin(&mut w, resp::INFO);
+    w.extend_from_slice(b"host=custom\nos=linux\ninterval=1\n");
+    proto::end(&mut w, at);
+    let at = proto::begin(&mut w, resp::DIRECTORY);
+    w.extend_from_slice(&1u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    proto::str16(&mut w, "custom.val");
+    w.extend_from_slice(&10u32.to_le_bytes());
+    proto::end(&mut w, at);
+    proto::live_frame(&mut w, (now + 3) * 1000, [420i32].into_iter());
+    peer.send(&w).unwrap();
+    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+    let (s0, e0, step0) = recv_query(&mut peer).expect("prefill query");
+    send_history(&mut st, &mut peer, s0, e0, step0, 0);
+    assert_eq!(st.live_n - n0, 1);
+    assert!(!st.dir.has("cpu"));
+    assert!(App::dump_gather_ready(&st, n0));
+}
