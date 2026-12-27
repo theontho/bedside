@@ -1,7 +1,8 @@
 name: fuzz
 
 # The cargo-fuzz targets in fuzz/ (docs/FUZZING.md). Every night each target
-# `cargo fuzz list` names runs for 10 minutes, one job per target, from the
+# `cargo fuzz list` names runs for 10 minutes across 3 parallel batched jobs
+# (5 targets each, sharing one VM and build directory per batch), from the
 # corpus the last night kept (a cache) and fuzz/seeds/. A pull request that
 # touches a decoder gets a smoke run instead: one job, 30 s per target. A
 # crash, hang or out-of-memory fails the job and its input is uploaded as an
@@ -87,33 +88,15 @@ jobs:
           path: fuzz/artifacts/
           if-no-files-found: ignore
 
-  list:
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      targets: ${{ steps.list.outputs.targets }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
-        with:
-          tool: cargo-fuzz
-      - id: list
-        run: |
-          set -euo pipefail
-          targets=$(cargo fuzz list | jq -Rnc '[inputs | select(. != "")]')
-          echo "$targets"
-          [ "$targets" != "[]" ]
-          echo "targets=$targets" >> "$GITHUB_OUTPUT"
-
   nightly:
-    needs: list
+    if: github.event_name != 'pull_request'
+    name: nightly (batch ${{ matrix.batch }}/3)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJSON(needs.list.outputs.targets) }}
+        batch: [1, 2, 3]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
@@ -122,37 +105,100 @@ jobs:
       - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-fuzz
+      - name: Select targets
+        id: select
+        env:
+          BATCH: ${{ matrix.batch }}
+          TOTAL_BATCHES: "3"
+        run: |
+          set -euo pipefail
+          mapfile -t all_targets < <(cargo fuzz list | sed '/^$/d' | LC_ALL=C sort)
+          if [ "${#all_targets[@]}" -eq 0 ]; then
+            echo "::error::cargo fuzz list returned no targets"
+            exit 1
+          fi
+          batch_targets=()
+          for i in "${!all_targets[@]}"; do
+            if [ $(( (i % TOTAL_BATCHES) + 1 )) -eq "$BATCH" ]; then
+              batch_targets+=("${all_targets[$i]}")
+            fi
+          done
+          echo "Batch $BATCH/$TOTAL_BATCHES (${#batch_targets[@]} of ${#all_targets[@]} targets): ${batch_targets[*]}"
+          echo "targets=${batch_targets[*]}" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
-          # the build is the same for every target
+          # the dependency build is the same for every batch
           shared-key: fuzz
-          save-if: ${{ matrix.target == 'frames' }}
+          save-if: ${{ matrix.batch == 1 }}
+          cache-on-failure: true
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: fuzz/corpus/${{ matrix.target }}
-          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
-          restore-keys: fuzz-corpus-${{ matrix.target }}-
+          path: fuzz/corpus
+          key: fuzz-corpus-batch-${{ matrix.batch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-batch-${{ matrix.batch }}-
+      - name: Prune stale corpora
+        env:
+          TARGETS: ${{ steps.select.outputs.targets }}
+        run: |
+          set -euo pipefail
+          [ -d fuzz/corpus ] || exit 0
+          for dir in fuzz/corpus/*; do
+            [ -e "$dir" ] || continue
+            name=$(basename "$dir")
+            case " $TARGETS " in
+              *" $name "*) ;;
+              *) rm -rf -- "$dir" ;;
+            esac
+          done
       - name: Build
-        run: cargo fuzz build -O --target "$TRIPLE" ${{ matrix.target }}
-      - name: Fuzz
+        env:
+          TARGETS: ${{ steps.select.outputs.targets }}
+        run: |
+          set -euo pipefail
+          for t in $TARGETS; do
+            echo "::group::build $t"
+            cargo fuzz build -O --target "$TRIPLE" "$t"
+            echo "::endgroup::"
+          done
+      - name: Fuzz and minimize
+        id: fuzz
         env:
           SECONDS_PER_TARGET: ${{ inputs.seconds || '600' }}
-          TARGET: ${{ matrix.target }}
+          TARGETS: ${{ steps.select.outputs.targets }}
+          BATCH: ${{ matrix.batch }}
         run: |
-          mkdir -p "fuzz/corpus/$TARGET"
-          cargo fuzz run -O --target "$TRIPLE" "$TARGET" "fuzz/corpus/$TARGET" "fuzz/seeds/$TARGET" -- -max_total_time="$SECONDS_PER_TARGET" $LIBFUZZER_ARGS
-      - name: Minimize the corpus
-        if: success()
-        run: cargo fuzz cmin -O --target "$TRIPLE" ${{ matrix.target }} "fuzz/corpus/${{ matrix.target }}"
+          set -euo pipefail
+          failed=()
+          for t in $TARGETS; do
+            echo "::group::fuzz $t"
+            mkdir -p "fuzz/corpus/$t"
+            if cargo fuzz run -O --target "$TRIPLE" "$t" "fuzz/corpus/$t" "fuzz/seeds/$t" -- -max_total_time="$SECONDS_PER_TARGET" $LIBFUZZER_ARGS; then
+              echo "::endgroup::"
+              echo "::group::cmin $t"
+              if ! cargo fuzz cmin -O --target "$TRIPLE" "$t" "fuzz/corpus/$t"; then
+                echo "::error::corpus minimization failed for target '$t'"
+                failed+=("$t (cmin)")
+              fi
+              echo "::endgroup::"
+            else
+              echo "::error::fuzz target '$t' failed"
+              failed+=("$t")
+              echo "::endgroup::"
+            fi
+          done
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "Failed targets in batch $BATCH/3: ${failed[*]}"
+            exit 1
+          fi
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        if: always()
+        if: always() && (steps.fuzz.outcome == 'success' || steps.fuzz.outcome == 'failure')
         with:
-          path: fuzz/corpus/${{ matrix.target }}
-          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          path: fuzz/corpus
+          key: fuzz-corpus-batch-${{ matrix.batch }}-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
-          name: fuzz-crashes-${{ matrix.target }}
-          path: fuzz/artifacts/${{ matrix.target }}/
+          name: fuzz-crashes-batch-${{ matrix.batch }}
+          path: fuzz/artifacts/
           if-no-files-found: ignore
