@@ -123,7 +123,7 @@ impl<'a> Daemon<'a> {
                 }
             }
         }
-        self.db.sync();
+        self.db.close();
         Ok(())
     }
 
@@ -198,6 +198,8 @@ impl<'a> Daemon<'a> {
     }
 
     fn tick_housekeeping(&mut self) {
+        #[cfg(feature = "storage")]
+        self.db.poll_seals();
         self.marks.expire(self.db.kept_from());
         #[cfg(feature = "storage")]
         if sys::mono_ns().saturating_sub(self.replan_ns) >= REPLAN_NS {

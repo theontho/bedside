@@ -60,6 +60,7 @@ impl Default for Tiers {
 }
 
 impl Tiers {
+    #[cfg(any(test, fuzzing))]
     pub fn rollups(&self) -> [Tier; 2] {
         [self.m1, self.m15]
     }

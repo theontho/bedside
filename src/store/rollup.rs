@@ -128,6 +128,27 @@ impl Hour {
         let iv = gcd(self.interval, old.interval);
         self.regrid(iv);
         old.regrid(iv);
+        if self.series.len() > 16 {
+            let mut idx: std::collections::HashMap<String, usize, sys::FastBuildHasher> =
+                std::collections::HashMap::with_capacity_and_hasher(self.series.len(), sys::FastBuildHasher::default());
+            for (i, s) in self.series.iter().enumerate() {
+                idx.entry(s.name.clone()).or_insert(i);
+            }
+            for o in old.series {
+                if let Some(&i) = idx.get(&o.name) {
+                    let s = &mut self.series[i];
+                    for (v, &ov) in s.vals.iter_mut().zip(&o.vals) {
+                        if *v == MISSING && ov != MISSING {
+                            *v = rescale(ov, o.scale, s.scale);
+                        }
+                    }
+                } else {
+                    idx.insert(o.name.clone(), self.series.len());
+                    self.series.push(o);
+                }
+            }
+            return;
+        }
         for o in old.series {
             match self.series.iter_mut().find(|s| s.name == o.name) {
                 Some(s) => {
@@ -490,6 +511,262 @@ pub fn rebuild_rollup(scratch: &mut Scratch, root: &Path, tiers: &Tiers, tier: &
             res.series.iter().zip(&buckets).zip(&secs).map(|((s, b), sc)| Pulled { name: &s.name, scale: s.scale, first: 0, b, secs: sc }).collect();
         found |= src.iter().any(RollupSource::has_data);
         merge_pulled(scratch, root, tier, cstart, &src)?;
+    }
+    Ok(found)
+}
+
+// ---------------------------------------------------------------- deferred 15m rollups
+
+/// One 15m rollup bucket computed directly from a raw hour (`n == 0` = empty).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bucket15m {
+    pub n: i64,
+    pub min: i64,
+    pub avg: i64,
+    pub max: i64,
+    pub secs: i64,
+}
+
+/// One series's 15m buckets for a single sealed hour.
+pub struct Hour15mSeries {
+    pub name: std::sync::Arc<str>,
+    pub scale: u32,
+    pub buckets: Box<[Bucket15m]>,
+}
+
+/// Exact 15m rollup buckets of one sealed raw hour, buffered in memory until
+/// the UTC day boundary or clean shutdown so the weekly 15m chunk is rewritten
+/// once per day instead of 24 times per day.
+pub struct Hour15m {
+    pub start: i64,
+    pub interval: u32,
+    pub series: Vec<Hour15mSeries>,
+    index: std::collections::HashMap<std::sync::Arc<str>, usize, sys::FastBuildHasher>,
+}
+
+impl Hour15m {
+    /// Compute the exact 15m buckets for `hour` using the same rounding and
+    /// covered-seconds math as [`bucketize`].
+    pub fn from_hour(hour: &Hour, m15: &Tier) -> Self {
+        let iv = m15.interval.max(1) as i64;
+        let per_hour = (HOUR / m15.interval.max(1)).max(1) as usize;
+        let riv = hour.interval.max(1) as i64;
+        let mut series = Vec::with_capacity(hour.series.len());
+        let mut index = std::collections::HashMap::with_capacity_and_hasher(hour.series.len(), sys::FastBuildHasher::default());
+        for s in &hour.series {
+            let mut buckets = vec![Bucket15m::default(); per_hour].into_boxed_slice();
+            let mut any = false;
+            let mut i = 0usize;
+            while i < s.vals.len() {
+                let off = i as i64 * riv;
+                let b = off.div_euclid(iv);
+                let b_end = (b + 1) * iv;
+                let (mut n, mut lo, mut hi, mut sum) = (0i64, i64::MAX, i64::MIN, 0i128);
+                while i < s.vals.len() && (i as i64) * riv < b_end {
+                    let v = s.vals[i];
+                    i += 1;
+                    if v == MISSING {
+                        continue;
+                    }
+                    n += 1;
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                    sum += v as i128;
+                }
+                if b < 0 || b as usize >= per_hour || n == 0 {
+                    continue;
+                }
+                let avg = (sum * 2 + n as i128).div_euclid(2 * n as i128) as i64;
+                let secs = n.saturating_mul(riv).min(iv.max(riv));
+                buckets[b as usize] = Bucket15m { n, min: lo, avg, max: hi, secs };
+                any = true;
+            }
+            if any {
+                let name: std::sync::Arc<str> = std::sync::Arc::from(s.name.as_str());
+                let pos = series.len();
+                index.entry(std::sync::Arc::clone(&name)).or_insert(pos);
+                series.push(Hour15mSeries { name, scale: s.scale.max(1), buckets });
+            }
+        }
+        Hour15m { start: hour.start, interval: m15.interval, series, index }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.series.is_empty()
+    }
+
+    /// Fold this hour's buffered 15m buckets into `res`, unless `self.start`
+    /// is in `skip_hours` (sorted; hours currently served directly from open,
+    /// in-flight sealing, or pending raw data).
+    pub fn fold_into(&self, res: &mut QueryResult, skip_hours: &[i64]) {
+        if self.series.is_empty() || skip_hours.binary_search(&self.start).is_ok() {
+            return;
+        }
+        let per_hour = (HOUR / self.interval.max(1)).max(1) as usize;
+        let Some(w) = slot_window(self.start, self.interval, per_hour, res, res.start, res.end()) else {
+            return;
+        };
+        for sr in &mut res.series {
+            let Some(&idx) = self.index.get(sr.name.as_str()) else { continue };
+            let hs = &self.series[idx];
+            if sr.scale == 0 {
+                sr.scale = hs.scale;
+            }
+            let to_scale = sr.scale;
+            let same_scale = hs.scale == to_scale;
+            let mut b = w.b0;
+            let mut rem = w.rem0;
+            for i in w.i_start..w.i_end {
+                if b >= w.nb {
+                    break;
+                }
+                let bk = hs.buckets[i];
+                if bk.n > 0 {
+                    sr.aggs[b].add_secs(bk.secs);
+                    if same_scale {
+                        sr.aggs[b].add_rollup(bk.n, bk.min, bk.avg, bk.max);
+                    } else {
+                        sr.aggs[b].add_rollup(
+                            bk.n,
+                            rescale(bk.min, hs.scale, to_scale),
+                            rescale(bk.avg, hs.scale, to_scale),
+                            rescale(bk.max, hs.scale, to_scale),
+                        );
+                    }
+                }
+                w.advance(&mut b, &mut rem);
+            }
+        }
+    }
+}
+
+struct Buffered15mSeries<'a> {
+    name: &'a str,
+    scale: u32,
+    /// `(week_slot, bucket)` pairs in chronological order (later overwrites earlier)
+    buckets: Vec<(usize, Bucket15m)>,
+}
+
+impl RollupSource for Buffered15mSeries<'_> {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn scale(&self) -> u32 {
+        self.scale
+    }
+    fn has_data(&self) -> bool {
+        !self.buckets.is_empty()
+    }
+    fn fill(&self, cols: &mut Cols, to: u32, _tier_iv: i64) {
+        let from = self.scale.max(1);
+        for &(slot, bk) in &self.buckets {
+            if slot >= cols.slots || bk.n <= 0 {
+                continue;
+            }
+            cols.col(COL_N)[slot] = bk.n;
+            cols.col(COL_MIN)[slot] = rescale(bk.min, from, to);
+            cols.col(COL_AVG)[slot] = rescale(bk.avg, from, to);
+            cols.col(COL_MAX)[slot] = rescale(bk.max, from, to);
+            cols.col(COL_SECS)[slot] = bk.secs;
+        }
+    }
+}
+
+/// Merge a batch of buffered `Hour15m`s belonging to `week_start` into the
+/// weekly 15m rollup chunk in a single atomic rewrite, preserving exact series
+/// order and scale as if each hour had been rolled up individually.
+pub fn flush_15m_hours(scratch: &mut Scratch, root: &Path, m15: &Tier, week_start: i64, hours: &[std::sync::Arc<Hour15m>]) -> io::Result<()> {
+    if hours.is_empty() {
+        return Ok(());
+    }
+    let iv = m15.interval.max(1) as i64;
+    let week_slots = m15.slots() as usize;
+    let mut batch: Vec<Buffered15mSeries<'_>> = Vec::new();
+    let mut idx: std::collections::HashMap<&str, usize, sys::FastBuildHasher> = std::collections::HashMap::with_hasher(sys::FastBuildHasher::default());
+    for h in hours {
+        let base_slot = (h.start - week_start).div_euclid(iv);
+        for s in &h.series {
+            let entry = match idx.get(s.name.as_ref()).copied() {
+                Some(i) => &mut batch[i],
+                None => {
+                    let i = batch.len();
+                    idx.insert(s.name.as_ref(), i);
+                    batch.push(Buffered15mSeries { name: s.name.as_ref(), scale: s.scale.max(1), buckets: Vec::with_capacity(s.buckets.len()) });
+                    &mut batch[i]
+                }
+            };
+            let to = entry.scale;
+            let from = s.scale.max(1);
+            for (k, &bk) in s.buckets.iter().enumerate() {
+                if bk.n <= 0 {
+                    continue;
+                }
+                let slot = base_slot + k as i64;
+                if slot < 0 || slot as usize >= week_slots {
+                    continue;
+                }
+                let bk = if from == to {
+                    bk
+                } else {
+                    Bucket15m { n: bk.n, min: rescale(bk.min, from, to), avg: rescale(bk.avg, from, to), max: rescale(bk.max, from, to), secs: bk.secs }
+                };
+                entry.buckets.push((slot as usize, bk));
+            }
+        }
+    }
+    merge_rollup(scratch, root, m15, week_start, &batch)
+}
+
+/// Crash-recovery helper for deferred 15m rollups: rebuild the 15m buckets for
+/// `[day_start, day_start + m1.chunk_secs)` from `1m/<day_start>.vch` (only for
+/// hours missing from `raw/`) and `raw/<h>.vch` (exact, wins), merging into the
+/// weekly `15m` chunk.
+pub fn rebuild_15m_day(scratch: &mut Scratch, root: &Path, tiers: &Tiers, day_start: i64) -> io::Result<bool> {
+    let day_end = day_start.saturating_add(tiers.m1.chunk_secs as i64);
+    let week_start = tiers.m15.chunk_start(day_start);
+    let raw_dir = tier_dir(root, tiers.raw.name);
+    let raw_hours: Vec<i64> = list_chunks(&raw_dir).into_iter().filter(|&h| h >= day_start && h < day_end).collect();
+    let mut found = false;
+
+    // Fallback to 1m/<day_start>.vch only for hours no longer present in raw/.
+    let hours_per_day = (tiers.m1.chunk_secs / HOUR) as usize;
+    if raw_hours.len() < hours_per_day
+        && let Ok(m1_data) = read_chunk(&tier_dir(root, tiers.m1.name), day_start)
+    {
+        let mut names = Names::default();
+        names.add_chunk(&m1_data);
+        if !names.list.is_empty() {
+            let name_refs: Vec<&str> = names.list.iter().map(String::as_str).collect();
+            let mut res = QueryResult::new(&name_refs, day_start, day_end, tiers.m15.interval, tiers.m1.name);
+            let mut sess = FileQuerySession::new(root, tiers.m1, &name_refs).without_hours(raw_hours.clone());
+            sess.fold_chunk(&m1_data, &mut res);
+            let first = ((day_start - week_start).div_euclid(tiers.m15.interval as i64)) as usize;
+            let buckets: Vec<Vec<bedside_proto::Bucket>> = res.series.iter().map(|s| s.aggs.iter().map(bedside_proto::Bucket::of).collect()).collect();
+            let secs: Vec<Vec<u32>> = res.series.iter().map(|s| s.aggs.iter().map(|a| a.secs.clamp(0, u32::MAX as i64) as u32).collect()).collect();
+            let src: Vec<Pulled> =
+                res.series.iter().zip(&buckets).zip(&secs).map(|((s, b), sc)| Pulled { name: &s.name, scale: s.scale, first, b, secs: sc }).collect();
+            if src.iter().any(RollupSource::has_data) {
+                found = true;
+                merge_pulled(scratch, root, &tiers.m15, week_start, &src)?;
+            }
+        }
+    }
+
+    // Exact 15m buckets from every raw hour of the day, merged in one write.
+    let mut hour15ms = Vec::with_capacity(raw_hours.len());
+    for h in raw_hours {
+        if let Ok(data) = read_chunk(&raw_dir, h)
+            && let Ok(hour) = Hour::decode(&data, h)
+        {
+            let h15 = Hour15m::from_hour(&hour, &tiers.m15);
+            if !h15.is_empty() {
+                hour15ms.push(std::sync::Arc::new(h15));
+            }
+        }
+    }
+    if !hour15ms.is_empty() {
+        found = true;
+        flush_15m_hours(scratch, root, &tiers.m15, week_start, &hour15ms)?;
     }
     Ok(found)
 }

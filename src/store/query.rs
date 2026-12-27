@@ -111,6 +111,7 @@ impl<'a> FileQuerySession<'a> {
     /// (the caller has them whole elsewhere).
     pub fn without_hours(mut self, mut hours: Vec<i64>) -> Self {
         hours.sort_unstable();
+        hours.dedup();
         self.without = hours;
         self
     }

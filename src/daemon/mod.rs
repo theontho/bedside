@@ -280,6 +280,8 @@ impl<'a> Daemon<'a> {
         let mut db = Db::new(&cfg.data_dir, cfg.tiers)?;
         db.sync_every_ns = cfg.fsync_seconds as u64 * 1_000_000_000;
         db.budgets = cfg.budgets;
+        #[cfg(feature = "storage")]
+        db.enable_async_seal();
         let mut reg = Registry::new();
         let col = Collector::new(&mut reg)?;
         // a daemon without storage keeps nothing on disk: its journal
