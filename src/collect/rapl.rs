@@ -7,7 +7,7 @@
 //! about once a minute: one stat of each candidate file, and a new spawn only
 //! when a file changed (installed, replaced, or `setcap` changed its ctime).
 //! A helper that dies is restarted with a doubling backoff.
-use super::helper::{HelperRetry, LineHelper, helper_paths};
+use super::helper::{HelperRetry, LineHelper, has_elevated_privs, helper_paths};
 use super::parse::{
     RaplDomain, RaplDomains, RaplWatts, RaplZonePath, discover_amd_energy_zones, discover_powercap_zones, parse_rapl_helper_v2_into, parse_u64_trimmed,
     rapl_watts_from_deltas,
@@ -39,6 +39,7 @@ pub struct Rapl {
     /// reusable parse buffer for v2 helper replies
     v2_scratch: Vec<(RaplDomain, Option<u64>, u64)>,
     prev_ns: u64,
+    check_privs: bool,
     retry: HelperRetry,
 }
 
@@ -61,6 +62,7 @@ impl Rapl {
             cur: Vec::new(),
             v2_scratch: Vec::new(),
             prev_ns: 0,
+            check_privs: false,
             retry: HelperRetry::new(),
         }
     }
@@ -103,11 +105,17 @@ impl Rapl {
 
     /// Probe powercap, `amd_energy`/`zenergy` hwmon, then the helper.
     pub fn new(now_ns: u64) -> Rapl {
-        Self::new_at(Path::new("/sys/class/powercap"), Path::new("/sys/class/hwmon"), helper_paths("bedside-read"), now_ns)
+        Self::new_at_checked(Path::new("/sys/class/powercap"), Path::new("/sys/class/hwmon"), helper_paths("bedside-read"), now_ns, true)
     }
 
+    #[cfg(test)]
     pub(crate) fn new_at(powercap_root: &Path, hwmon_root: &Path, helper_candidates: Vec<PathBuf>, now_ns: u64) -> Rapl {
+        Self::new_at_checked(powercap_root, hwmon_root, helper_candidates, now_ns, false)
+    }
+
+    fn new_at_checked(powercap_root: &Path, hwmon_root: &Path, helper_candidates: Vec<PathBuf>, now_ns: u64, check_privs: bool) -> Rapl {
         let mut r = Rapl::new_inactive();
+        r.check_privs = check_privs;
         let pc = discover_powercap_zones(powercap_root);
         if r.try_open_direct(&pc) {
             return r;
@@ -129,7 +137,13 @@ impl Rapl {
 
     /// Read through the helper found among `paths`, now or by `retry` later.
     fn use_helpers(&mut self, paths: Vec<PathBuf>, now_ns: u64) {
-        if let Some(h) = self.retry.init(paths, now_ns, |p| Self::probe_helper(p, &mut self.v2_scratch)) {
+        let check_privs = self.check_privs;
+        if let Some(h) = self.retry.init(paths, now_ns, |p| {
+            if check_privs && !has_elevated_privs(p) {
+                return None;
+            }
+            Self::probe_helper(p, &mut self.v2_scratch)
+        }) {
             self.install_helper(h);
         } else {
             self.problem = NO_HELPER;
@@ -143,7 +157,13 @@ impl Rapl {
     /// when CPU power has just become available.
     pub fn retry(&mut self, now_ns: u64) -> bool {
         let running = self.mode != Mode::None;
-        if let Some(h) = self.retry.retry(now_ns, running, "CPU power", |p| Self::probe_helper(p, &mut self.v2_scratch)) {
+        let check_privs = self.check_privs;
+        if let Some(h) = self.retry.retry(now_ns, running, "CPU power", |p| {
+            if check_privs && !has_elevated_privs(p) {
+                return None;
+            }
+            Self::probe_helper(p, &mut self.v2_scratch)
+        }) {
             self.install_helper(h);
             return true;
         }
@@ -323,5 +343,24 @@ mod tests {
         assert_eq!(w2.core, Some(1.0));
         assert_eq!(w2.dram, None);
         assert_eq!(w2.psys, None);
+    }
+
+    #[test]
+    fn priv_check_skips_spawning_unprivileged_helper() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = crate::store::TmpDir::new("rapl-priv");
+        let pc = tmp.0.join("powercap");
+        let hw = tmp.0.join("hwmon");
+        std::fs::create_dir_all(pc.join("intel-rapl:0")).unwrap();
+        std::fs::write(pc.join("intel-rapl:0/name"), "package-0\n").unwrap();
+        // Missing energy_uj forces fallback from direct mode to helper probing.
+        let marker = tmp.0.join("was-spawned");
+        let script = write_test_script(&tmp.0, "unpriv-read", &format!("#!/bin/sh\ntouch {}\necho \"v2 pkg:1000:10000\"\n", marker.display()));
+        let r = Rapl::new_at_checked(&pc, &hw, vec![script], 0, true);
+        assert_eq!(r.mode, Mode::None);
+        assert!(!marker.exists(), "unprivileged helper must not be spawned when check_privs is enabled");
     }
 }

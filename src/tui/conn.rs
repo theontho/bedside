@@ -433,6 +433,19 @@ impl<'c> State<'c> {
         }
         let _ = write!(ib, "baseline_watts={}\npsu_efficiency={}\n", self.cfg.baseline_watts, self.cfg.psu_efficiency);
         self.info.set(ib.as_bytes());
+        // Seed `dir` immediately with the instantaneous gauges already read in
+        // sample 0 (memory, swap, load, temps, battery, filesystems, clocks,
+        // GPU) so Frame 1 renders live data instead of blank boxes while
+        // `FIRST_LOCAL_NS` waits for the first rate/delta tick. Leave `live_n`
+        // untouched so `--dump` still waits for full delta samples (CPU%).
+        self.dir.set_all(l.reg.list.iter().map(|s| (s.name.as_str(), s.scale)));
+        self.tracks.sync(&self.dir.names);
+        for (slot, &v) in self.dir.vals.iter_mut().zip(&l.sample.vals) {
+            *slot = v;
+        }
+        self.have_data = true;
+        self.cached_at = 0;
+        self.last_t = l.sample.t;
         self.local = Some(l);
     }
 
@@ -870,5 +883,26 @@ mod tests {
         assert!(lp.live_since > 2, "expected gap + point counted in live_since, got {}", lp.live_since);
         assert!(st.h_cpu.len() > 2);
         assert_eq!(st.h_cpu.at(st.h_cpu.len(), st.h_cpu.len() - 1), Some(75.0));
+    }
+
+    #[test]
+    fn start_local_seeds_instantaneous_gauges_for_frame_one_without_advancing_live_n() {
+        let cfg = Config::default();
+        let mut st = State::new(&cfg);
+        st.hosts.push(Host::new("local", "/nonexistent"));
+        st.start_local();
+        assert!(st.local.is_some());
+        assert!(st.have_data, "Frame 1 must immediately render instantaneous gauges");
+        assert_eq!(st.live_n, 0, "--dump must still wait for full delta samples");
+        assert!(!st.dir.names.is_empty());
+        assert!(st.dir.get("mem.total").is_some_and(|v| v > 0.0), "mem.total should be populated on sample 0");
+        assert!(st.dir.get("mem.used").is_some(), "mem.used should be populated on sample 0");
+        #[cfg(unix)]
+        assert!(st.dir.get("load1").is_some(), "load1 should be populated on sample 0");
+        let mut scr = Screen::default();
+        scr.resize(120, 40);
+        st.draw(&mut scr);
+        let frame: String = scr.back.iter().map(|c| c.ch).collect();
+        assert!(frame.contains("mem") && (frame.contains("GiB") || frame.contains("MiB") || frame.contains("G") || frame.contains("M")), "{frame}");
     }
 }

@@ -426,9 +426,66 @@ pub fn is_skipped_hwmon_chip(name: &str) -> bool {
     name.starts_with("qcom_battmgr_") || name.starts_with("qcom-battmgr-") || name.starts_with("ucsi_source_psy_") || name.starts_with("wsa884")
 }
 
+/// Resolve the backing device/block name for `nvme` or `drivetemp` hwmon chips
+/// once so both `TempSources` and `Hwmon` reuse the result.
+fn resolve_drive_name(root: &str, hw: &str, name: &str) -> (Option<String>, Option<String>) {
+    if name == "nvme" {
+        let dev = std::fs::read_link(format!("{root}/{hw}/device")).ok().and_then(|t| t.file_name().and_then(|s| s.to_str()).map(str::to_string));
+        (dev, None)
+    } else if name == "drivetemp" {
+        let disk = crate::sys::list_dir(format!("{root}/{hw}/device/block")).into_iter().next();
+        (None, disk)
+    } else {
+        (None, None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_temp_source(
+    root: &str,
+    hw: &str,
+    name: &str,
+    nvme_dev: Option<&str>,
+    drivetemp_disk: Option<&str>,
+    packages: &std::collections::HashMap<String, String>,
+    nvme_n: &mut usize,
+    out: &mut TempSources,
+) {
+    let base = format!("{root}/{hw}");
+    let input = format!("{base}/temp1_input");
+    match name {
+        // ARM SoCs: the thermal zone's hwmon (Raspberry Pi
+        // "cpu_thermal", Rockchip "soc_thermal", ...)
+        "k10temp" | "zenpower" => out.temps.push((packages[hw].clone(), input)),
+        "cpu_thermal" | "cpu-thermal" | "soc_thermal" | "soc-thermal" | "cpu0_thermal" => out.temps.push(("cpu".into(), input)),
+        "rpi_volt" if out.rpi_volt.is_none() => out.rpi_volt = Some(base),
+        "coretemp" => {
+            out.temps.push((packages[hw].clone(), input));
+            out.coretemp.push(hw.to_string());
+        }
+        "nvme" => {
+            let key = match nvme_dev {
+                Some(dev) if dev.starts_with("nvme") => dev.to_string(),
+                _ => format!("nvme{}", *nvme_n),
+            };
+            *nvme_n += 1;
+            out.temps.push((key, input));
+        }
+        "drivetemp" => {
+            let Some(disk) = drivetemp_disk else { return };
+            out.temps.push((disk.to_string(), input));
+        }
+        _ if is_qcom_cpu_thermal(name) => out.cpu_multi.push((name.to_string(), input)),
+        _ if is_qcom_gpu_thermal(name) => out.gpu_multi.push(input),
+        _ if is_qcom_npu_thermal(name) => out.npu_multi.push(input),
+        _ => {}
+    }
+}
+
 /// The temperature sources an hwmon tree (/sys/class/hwmon) offers now.
 /// A device that went away is not listed; one that came back under a new
 /// hwmonN is listed with its new path.
+#[cfg(test)]
 pub fn temp_sources(root: &str) -> TempSources {
     let mut out = TempSources::default();
     let mut nvme_n = 0;
@@ -439,34 +496,8 @@ pub fn temp_sources(root: &str) -> TempSources {
         .collect();
     let packages = cpu_packages(root, &chips);
     for (name, hw) in chips {
-        let base = format!("{root}/{hw}");
-        let input = format!("{base}/temp1_input");
-        match name.as_str() {
-            // ARM SoCs: the thermal zone's hwmon (Raspberry Pi
-            // "cpu_thermal", Rockchip "soc_thermal", ...)
-            "k10temp" | "zenpower" => out.temps.push((packages[&hw].clone(), input)),
-            "cpu_thermal" | "cpu-thermal" | "soc_thermal" | "soc-thermal" | "cpu0_thermal" => out.temps.push(("cpu".into(), input)),
-            "rpi_volt" if out.rpi_volt.is_none() => out.rpi_volt = Some(base),
-            "coretemp" => {
-                out.temps.push((packages[&hw].clone(), input));
-                out.coretemp.push(hw);
-            }
-            "nvme" => {
-                let target = std::fs::read_link(format!("{base}/device")).ok();
-                let dev = target.as_ref().and_then(|t| t.file_name()).and_then(|s| s.to_str()).unwrap_or("");
-                let key = if dev.starts_with("nvme") { dev.to_string() } else { format!("nvme{nvme_n}") };
-                nvme_n += 1;
-                out.temps.push((key, input));
-            }
-            "drivetemp" => {
-                let Some(disk) = crate::sys::list_dir(format!("{base}/device/block")).into_iter().next() else { continue };
-                out.temps.push((disk, input));
-            }
-            _ if is_qcom_cpu_thermal(&name) => out.cpu_multi.push((name, input)),
-            _ if is_qcom_gpu_thermal(&name) => out.gpu_multi.push(input),
-            _ if is_qcom_npu_thermal(&name) => out.npu_multi.push(input),
-            _ => {}
-        }
+        let (nvme_dev, drivetemp_disk) = resolve_drive_name(root, &hw, &name);
+        collect_temp_source(root, &hw, &name, nvme_dev.as_deref(), drivetemp_disk.as_deref(), &packages, &mut nvme_n, &mut out);
     }
     out
 }
@@ -511,49 +542,62 @@ impl Hwmon {
     }
 
     pub fn scan(&mut self) {
+        let _ = self.scan_with_temps();
+    }
+
+    /// Scan all hwmon chips and collect [`TempSources`] in a single directory
+    /// walk over `self.root`, reading each chip's `name` and drive symlinks
+    /// once instead of twice.
+    pub fn scan_with_temps(&mut self) -> TempSources {
         self.items.clear();
         self.orin = None;
         self.ina_power = None;
+        let mut out = TempSources::default();
+        let mut nvme_n = 0;
         // hwmonN in numeric order, so the list order is stable
-        for hw in hwmon_dirs(&self.root) {
-            self.scan_chip(&hw);
+        let chips: Vec<(String, String)> = hwmon_dirs(&self.root)
+            .into_iter()
+            .filter_map(|hw| Some((crate::sys::read_small(format!("{}/{hw}/name", self.root))?, hw)))
+            .filter(|(name, _)| !is_skipped_hwmon_chip(name))
+            .collect();
+        let packages = cpu_packages(&self.root, &chips);
+        for (chip_raw, hw) in chips {
+            let (nvme_dev, drivetemp_disk) = resolve_drive_name(&self.root, &hw, &chip_raw);
+            collect_temp_source(&self.root, &hw, &chip_raw, nvme_dev.as_deref(), drivetemp_disk.as_deref(), &packages, &mut nvme_n, &mut out);
+            self.scan_chip_with(&hw, &chip_raw, nvme_dev.as_deref(), drivetemp_disk.as_deref());
         }
+        out
     }
 
-    pub(super) fn scan_chip(&mut self, hw: &str) {
+    fn scan_chip_with(&mut self, hw: &str, chip_raw: &str, nvme_dev: Option<&str>, drivetemp_disk: Option<&str>) {
         let root = self.root.as_str();
-        let Some(chip_raw) = crate::sys::read_small(format!("{root}/{hw}/name")) else { return };
-        if is_skipped_hwmon_chip(&chip_raw) {
-            return;
-        }
-        let mut chip = crate::sys::str_prefix(&chip_raw, 64).to_string();
+        let mut chip = crate::sys::str_prefix(chip_raw, 64).to_string();
         let group = chip_group(&chip);
         // a drive's sensors are named after the drive (nvme0, sda)
         if chip == "nvme" {
-            if let Ok(t) = std::fs::read_link(format!("{root}/{hw}/device")) {
-                let t = t.to_string_lossy().into_owned();
-                let base = t.rsplit('/').next().unwrap_or(&t);
-                if base.starts_with("nvme") {
-                    chip = crate::sys::str_prefix(base, 64).to_string();
-                }
+            if let Some(base) = nvme_dev
+                && base.starts_with("nvme")
+            {
+                chip = crate::sys::str_prefix(base, 64).to_string();
             }
         } else if chip == "drivetemp"
-            && let Some(disk) = crate::sys::list_dir(format!("{root}/{hw}/device/block")).into_iter().next()
+            && let Some(disk) = drivetemp_disk
         {
-            chip = crate::sys::str_prefix(&disk, 64).to_string();
+            chip = crate::sys::str_prefix(disk, 64).to_string();
         }
         let dir = format!("{root}/{hw}");
         // Jetson's tachometer calls its sole fan input "rpm".
         let input = |f: &str| if chip == "pwm_tach" && f == "rpm" { Some((Kind::Fan, 1)) } else { hwmon_file(f) };
-        let mut files: Vec<(String, Kind, u32, bool)> = crate::sys::list_dir(&dir)
-            .into_iter()
+        let entries = crate::sys::list_dir(&dir);
+        let mut files: Vec<(String, Kind, u32, bool)> = entries
+            .iter()
             .filter_map(|f| {
                 if f.len() >= 24 {
                     return None;
                 }
-                let (kind, n) = input(&f)?;
+                let (kind, n) = input(f)?;
                 let is_input = f.ends_with("_input");
-                Some((f, kind, n, is_input))
+                Some((f.clone(), kind, n, is_input))
             })
             .take(128)
             .collect();
@@ -576,7 +620,8 @@ impl Hwmon {
             };
             let board = group == "board" && kind == Kind::Temp;
             let pre = KIND_PREFIX[kind as usize];
-            let raw_label = crate::sys::read_small(format!("{dir}/{pre}{n}_label"));
+            let label_name = format!("{pre}{n}_label");
+            let raw_label = entries.iter().any(|e| e == &label_name).then(|| crate::sys::read_small(format!("{dir}/{label_name}"))).flatten();
             let label = if let Some(nice) = friendly_hwmon_label(&chip, raw_label.as_deref(), kind, n, &self.core_labels) {
                 nice
             } else {
@@ -592,7 +637,12 @@ impl Hwmon {
                 Kind::Fan | Kind::In | Kind::Curr => "max",
                 Kind::Power => "cap",
             };
-            let max = crate::sys::read_small(format!("{dir}/{pre}{n}_{max_name}"))
+            let max_file = format!("{pre}{n}_{max_name}");
+            let max = entries
+                .iter()
+                .any(|e| e == &max_file)
+                .then(|| crate::sys::read_small(format!("{dir}/{max_file}")))
+                .flatten()
                 .and_then(|m| m.parse::<f64>().ok())
                 .filter(|&m| m > 0.0)
                 .map(|m| m / KIND_DIV[kind as usize]);
@@ -740,24 +790,195 @@ pub fn battery_from_uevent(raw: &[u8]) -> Option<Battery> {
     (b.pct.is_some() || !b.state.is_empty()).then_some(b)
 }
 
-/// A power_supply battery's uevent, kept open and re-read with pread into
-/// a stack buffer (sysfs regenerates the text on every read at offset 0).
+#[derive(Clone, Copy, Default)]
+struct BatteryStatic {
+    cycles: Option<f64>,
+    full_wh: Option<f64>,
+    design_wh: Option<f64>,
+    full_mah: Option<f64>,
+    design_mah: Option<f64>,
+}
+
+struct BatteryDyn {
+    status: Option<std::fs::File>,
+    capacity: Option<std::fs::File>,
+    voltage_now: Option<std::fs::File>,
+    power_now: Option<std::fs::File>,
+    current_now: Option<std::fs::File>,
+    energy_now: Option<std::fs::File>,
+    charge_now: Option<std::fs::File>,
+    temp: Option<std::fs::File>,
+    meta: BatteryStatic,
+    uevent: Option<std::fs::File>,
+}
+
+enum BatterySource {
+    /// Persistent open handles to only the dynamic sysfs attributes (`status`,
+    /// `capacity`, `voltage_now`, `power_now`/`current_now`, `energy_now`/
+    /// `charge_now`, `temp`) so reads avoid forcing firmware/EC drivers to
+    /// evaluate 15+ static/unused `uevent` properties on every tick.
+    Dyn(Box<BatteryDyn>),
+    /// Fallback for synthetic fixtures or unusual drivers that only expose
+    /// `uevent` without individual attribute files.
+    Uevent(std::fs::File),
+}
+
+fn pread_f64(f: &std::fs::File) -> Option<f64> {
+    let mut b = [0u8; 32];
+    let raw = crate::sys::pread_one(f, &mut b)?;
+    crate::collect::parse::parse_i64_bytes(raw)
+        .map(|x| x as f64)
+        .or_else(|| std::str::from_utf8(raw).ok().and_then(|s| s.trim_matches([' ', '\n', '\r']).parse::<f64>().ok()))
+}
+
+fn read_small_f64(path: &str) -> Option<f64> {
+    crate::sys::read_small(path)?.parse::<f64>().ok()
+}
+
+fn probe_f64(dir: &str, name: &str, div: f64) -> (Option<std::fs::File>, Option<f64>) {
+    let Ok(f) = std::fs::File::open(format!("{dir}/{name}")) else {
+        return (None, None);
+    };
+    // Keep the opened handle even when the initial read returns ENODATA/empty
+    // (e.g., power_now/current_now/temp while at 100% Full on AC) so telemetry
+    // recovers as soon as the battery starts discharging or charging.
+    let val = pread_f64(&f).map(|v| v / div);
+    (Some(f), val)
+}
+
+/// A power_supply battery handle kept open and re-read with `pread` into
+/// stack buffers (sysfs regenerates the text on every read at offset 0).
 pub struct BatteryFile {
-    pub(super) file: std::fs::File,
+    source: BatterySource,
 }
 
 impl BatteryFile {
-    /// The battery now, None when the read fails (battery gone) or it
+    /// The battery now, `None` when the read fails (battery gone) or it
     /// reports neither a charge nor a state.
     pub fn read(&self) -> Option<Battery> {
-        let mut buf = [0u8; 4096];
-        battery_from_uevent(crate::sys::pread_one(&self.file, &mut buf)?)
+        match &self.source {
+            BatterySource::Uevent(file) => {
+                let mut buf = [0u8; 4096];
+                battery_from_uevent(crate::sys::pread_one(file, &mut buf)?)
+            }
+            BatterySource::Dyn(d) => {
+                let mut sb = [0u8; 32];
+                let mut any_ok = false;
+                let status = match d.status.as_ref().and_then(|f| crate::sys::pread_one(f, &mut sb)) {
+                    Some(raw) => {
+                        any_ok = true;
+                        std::str::from_utf8(raw).ok().map_or("", |s| s.trim_matches([' ', '\n', '\r']))
+                    }
+                    None => "",
+                };
+                let mut rd = |f: &Option<std::fs::File>, div: f64| -> Option<f64> {
+                    let v = pread_f64(f.as_ref()?)?;
+                    any_ok = true;
+                    Some(v / div)
+                };
+                let pct = rd(&d.capacity, 1.0);
+                let volts = rd(&d.voltage_now, 1e6);
+                let power_w = rd(&d.power_now, 1e6);
+                let current_a = rd(&d.current_now, 1e6);
+                let en_now = rd(&d.energy_now, 1e6);
+                let ch_now = if en_now.is_none() { rd(&d.charge_now, 1e3) } else { None };
+                let temp = rd(&d.temp, 10.0);
+                if !any_ok {
+                    if let Some(u) = &d.uevent {
+                        let mut buf = [0u8; 4096];
+                        return battery_from_uevent(crate::sys::pread_one(u, &mut buf)?);
+                    }
+                    return None;
+                }
+                build_battery(RawBattery {
+                    status,
+                    pct,
+                    cycles: d.meta.cycles,
+                    full_wh: d.meta.full_wh,
+                    design_wh: d.meta.design_wh,
+                    en_now,
+                    full_mah: d.meta.full_mah,
+                    design_mah: d.meta.design_mah,
+                    ch_now,
+                    power_w,
+                    current_a,
+                    volts,
+                    temp,
+                })
+            }
+        }
     }
 
-    /// Open the uevent of power_supply `name` under `root`.
-    pub fn open_at(root: &str, name: &str) -> Option<BatteryFile> {
-        let file = std::fs::File::open(format!("{root}/{name}/uevent")).ok()?;
-        Some(BatteryFile { file })
+    /// Open `power_supply` `name` under `root` and capture its initial reading
+    /// in one pass (no duplicate read at discovery). Prefers persistent handles
+    /// to the dynamic sysfs attributes and falls back to `uevent` when those
+    /// are absent.
+    fn open_and_read(root: &str, name: &str) -> Option<(BatteryFile, Option<Battery>)> {
+        let dir = format!("{root}/{name}");
+        let mut sb = [0u8; 32];
+        let (status_file, status_str) = match std::fs::File::open(format!("{dir}/status")) {
+            Ok(f) => {
+                let s = crate::sys::pread_one(&f, &mut sb).and_then(|raw| std::str::from_utf8(raw).ok()).map_or("", |s| s.trim_matches([' ', '\n', '\r']));
+                (Some(f), s)
+            }
+            Err(_) => (None, ""),
+        };
+        let (capacity_file, pct) = probe_f64(&dir, "capacity", 1.0);
+        if status_file.is_some() || capacity_file.is_some() {
+            let (voltage_now, volts) = probe_f64(&dir, "voltage_now", 1e6);
+            let (power_now, power_w) = probe_f64(&dir, "power_now", 1e6);
+            let (current_now, current_a) = probe_f64(&dir, "current_now", 1e6);
+            let (energy_now, en_now) = probe_f64(&dir, "energy_now", 1e6);
+            // `charge_now` is only consulted when `energy_now` is unavailable;
+            // skipping it when `energy_now` works avoids an extra ENODATA EC/PMIC RPC.
+            let (charge_now, ch_now) = if en_now.is_none() { probe_f64(&dir, "charge_now", 1e3) } else { (None, None) };
+            let (temp_file, temp) = probe_f64(&dir, "temp", 10.0);
+
+            let full_wh = read_small_f64(&format!("{dir}/energy_full")).map(|v| v / 1e6);
+            let design_wh = read_small_f64(&format!("{dir}/energy_full_design")).map(|v| v / 1e6);
+            let (full_mah, design_mah) = if full_wh.is_none() && design_wh.is_none() {
+                (read_small_f64(&format!("{dir}/charge_full")).map(|v| v / 1e3), read_small_f64(&format!("{dir}/charge_full_design")).map(|v| v / 1e3))
+            } else {
+                (None, None)
+            };
+            let cycles = read_small_f64(&format!("{dir}/cycle_count"));
+            let meta = BatteryStatic { cycles, full_wh, design_wh, full_mah, design_mah };
+            let reading = build_battery(RawBattery {
+                status: status_str,
+                pct,
+                cycles: meta.cycles,
+                full_wh: meta.full_wh,
+                design_wh: meta.design_wh,
+                en_now,
+                full_mah: meta.full_mah,
+                design_mah: meta.design_mah,
+                ch_now,
+                power_w,
+                current_a,
+                volts,
+                temp,
+            });
+            let uevent = std::fs::File::open(format!("{dir}/uevent")).ok();
+            let bf = BatteryFile {
+                source: BatterySource::Dyn(Box::new(BatteryDyn {
+                    status: status_file,
+                    capacity: capacity_file,
+                    voltage_now,
+                    power_now,
+                    current_now,
+                    energy_now,
+                    charge_now,
+                    temp: temp_file,
+                    meta,
+                    uevent,
+                })),
+            };
+            return Some((bf, reading));
+        }
+        let file = std::fs::File::open(format!("{dir}/uevent")).ok()?;
+        let bf = BatteryFile { source: BatterySource::Uevent(file) };
+        let reading = bf.read();
+        Some((bf, reading))
     }
 
     /// The first system power_supply of type Battery under `root` that reports a
@@ -774,9 +995,8 @@ impl BatteryFile {
             if crate::sys::read_small(format!("{root}/{name}/scope")).as_deref() == Some("Device") {
                 return None;
             }
-            let f = BatteryFile::open_at(root, &name)?;
-            let b = f.read()?;
-            Some((f, b))
+            let (f, b) = BatteryFile::open_and_read(root, &name)?;
+            Some((f, b?))
         })
     }
 

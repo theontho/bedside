@@ -37,6 +37,39 @@ pub fn file_sig(p: &Path) -> Option<FileSig> {
     Some(FileSig { dev: m.dev(), ino: m.ino(), mode: m.mode(), size: m.size(), mtime: (m.mtime(), m.mtime_nsec()), ctime: (m.ctime(), m.ctime_nsec()) })
 }
 
+/// True when running `path` can gain privileges beyond our current unprivileged
+/// process: we are already root (`euid == 0`), the file has setuid/setgid bits,
+/// or (on Linux) it carries a `security.capability` extended attribute.
+///
+/// Used to skip doomed `bedside-read` spawns when direct root-only sysfs/debugfs
+/// opens already failed. Not used for `bedside-smart` or `bedside-vcio`, which
+/// can also succeed via `disk`/`video` supplementary group membership.
+pub fn has_elevated_privs(path: &Path) -> bool {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return true;
+    }
+    use std::os::unix::fs::MetadataExt;
+    if std::fs::metadata(path).is_ok_and(|m| m.mode() & 0o6000 != 0) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: cpath and attr name are valid NUL-terminated C strings;
+        // a null buffer with size 0 queries the attribute length.
+        let n = unsafe { libc::getxattr(cpath.as_ptr(), c"security.capability".as_ptr(), std::ptr::null_mut(), 0) };
+        n > 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Candidate install paths for a helper binary (`bin` beside our exe, then
 /// `/usr/local/bin/<bin>`, then `/usr/bin/<bin>`).
 pub fn helper_paths(bin: &str) -> Vec<PathBuf> {
@@ -147,11 +180,18 @@ impl LineHelper {
         };
         // SAFETY: the pid is our own unreaped child.
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        for _ in 0..STOP_MS / 2 {
+        let deadline = crate::sys::mono_ns().saturating_add(STOP_MS * 1_000_000);
+        let mut wait_us = 50u64;
+        loop {
             if !matches!(child.try_wait(), Ok(None)) {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            let rem_ns = deadline.saturating_sub(crate::sys::mono_ns());
+            if rem_ns == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_nanos((wait_us * 1_000).min(rem_ns)));
+            wait_us = (wait_us * 2).min(2_000);
         }
         let _ = child.kill();
         let _ = std::thread::Builder::new().name(self.reap_name.into()).spawn(move || child.wait());
@@ -325,6 +365,12 @@ mod tests {
         drop(h);
         // SAFETY: signal 0 only probes whether the child PID still exists.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+
+        // Regular unprivileged executable has no elevated privileges when non-root.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(!has_elevated_privs(&echo));
+        }
 
         // Stuck child ignoring SIGTERM is killed without holding up the caller.
         let stuck = write_test_script(&tmp.0, "stuck-helper", "#!/bin/sh\ntrap '' TERM\necho ready\nwhile :; do sleep 1; done\n");

@@ -7,7 +7,7 @@
 //! minute by stat signature and spawns only when a candidate binary appears or
 //! changes (e.g. `setcap`). A helper that dies restarts with doubling backoff.
 
-use super::helper::{HelperRetry, LineHelper, helper_paths};
+use super::helper::{HelperRetry, LineHelper, has_elevated_privs, helper_paths};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -153,6 +153,7 @@ pub struct QcomDebug {
     helper_gem: bool,
     prev_cdsp: Option<(u64, u64)>,
     gem_res_bytes: Option<u64>,
+    check_privs: bool,
     retry: HelperRetry,
 }
 
@@ -170,6 +171,7 @@ impl QcomDebug {
             helper_gem: false,
             prev_cdsp: None,
             gem_res_bytes: None,
+            check_privs: false,
             retry: HelperRetry::new(),
         }
     }
@@ -180,11 +182,17 @@ impl QcomDebug {
         if !has_qcom {
             return Self::new_inactive();
         }
-        Self::new_at(Path::new("/sys/kernel/debug/qcom_stats/cdsp"), Path::new("/sys/kernel/debug/dri"), helper_paths("bedside-read"), now_ns)
+        Self::new_at_checked(Path::new("/sys/kernel/debug/qcom_stats/cdsp"), Path::new("/sys/kernel/debug/dri"), helper_paths("bedside-read"), now_ns, true)
     }
 
+    #[cfg(test)]
     pub(crate) fn new_at(cdsp_path: &Path, dri_root: &Path, helper_candidates: Vec<PathBuf>, now_ns: u64) -> Self {
+        Self::new_at_checked(cdsp_path, dri_root, helper_candidates, now_ns, false)
+    }
+
+    fn new_at_checked(cdsp_path: &Path, dri_root: &Path, helper_candidates: Vec<PathBuf>, now_ns: u64, check_privs: bool) -> Self {
         let mut q = Self::new_inactive();
+        q.check_privs = check_privs;
         let cdsp_file = File::open(cdsp_path).ok().filter(|f| read_direct_cdsp(f).is_some());
         let gem_file = discover_msm_gem(dri_root).and_then(|p| File::open(p).ok()).and_then(|mut f| read_direct_gem(&mut f).is_some().then_some(f));
         q.has_cdsp = cdsp_file.is_some();
@@ -206,7 +214,13 @@ impl QcomDebug {
     fn use_helpers(&mut self, paths: Vec<PathBuf>, now_ns: u64) {
         let need_cdsp = self.cdsp_file.is_none();
         let need_gem = self.gem_file.is_none();
-        if let Some(found) = self.retry.init(paths, now_ns, |p| Self::probe_helper(p, need_cdsp, need_gem)) {
+        let check_privs = self.check_privs;
+        if let Some(found) = self.retry.init(paths, now_ns, |p| {
+            if check_privs && !has_elevated_privs(p) {
+                return None;
+            }
+            Self::probe_helper(p, need_cdsp, need_gem)
+        }) {
             self.install_helper(found, now_ns);
         } else if self.mode == Mode::None {
             self.problem = NO_HELPER;
@@ -254,7 +268,13 @@ impl QcomDebug {
         let running = self.helper.is_some();
         let need_cdsp = self.cdsp_file.is_none();
         let need_gem = self.gem_file.is_none();
-        if let Some(found) = self.retry.retry(now_ns, running, "Qualcomm debugfs", |p| Self::probe_helper(p, need_cdsp, need_gem)) {
+        let check_privs = self.check_privs;
+        if let Some(found) = self.retry.retry(now_ns, running, "Qualcomm debugfs", |p| {
+            if check_privs && !has_elevated_privs(p) {
+                return None;
+            }
+            Self::probe_helper(p, need_cdsp, need_gem)
+        }) {
             self.install_helper(found, now_ns);
             return true;
         }
@@ -429,5 +449,19 @@ mod tests {
         let r2 = q.sample(2_000_000_000, false);
         assert!((r2.npu_busy_pct.unwrap() - 50.0).abs() < 0.01, "{:?}", r2.npu_busy_pct);
         assert_eq!(r2.gem_res_bytes, Some(512_000_000));
+    }
+
+    #[test]
+    fn priv_check_skips_spawning_unprivileged_helper() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = crate::store::TmpDir::new("qcom-priv");
+        let marker = tmp.0.join("was-spawned");
+        let script = write_test_script(&tmp.0, "unpriv-qcom", &format!("#!/bin/sh\ntouch {}\necho \"v1 cdsp:100 gem_res:200\"\n", marker.display()));
+        let q = QcomDebug::new_at_checked(&tmp.0.join("missing"), &tmp.0.join("nodri"), vec![script], 1_000_000_000, true);
+        assert_eq!(q.mode, Mode::None);
+        assert!(!marker.exists(), "unprivileged helper must not be spawned when check_privs is enabled");
     }
 }
