@@ -166,6 +166,54 @@ pub fn to256(r: u8, g: u8, b: u8) -> u8 {
     if dg < dc { (232 + gi) as u8 } else { cube }
 }
 
+/// Quantized ink in the active terminal colour mode, so `Screen::flush`
+/// diffs on emitted ANSI codes rather than unquantized 24-bit RGB values.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EmitInk {
+    Default,
+    /// Standard 16-colour ANSI index (0..7 normal, 8..15 bright).
+    Ansi16(u8),
+    /// xterm-256 palette index.
+    Idx256(u8),
+    /// 24-bit RGB.
+    Rgb(u8, u8, u8),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct EmitStyle {
+    fg: EmitInk,
+    bg: EmitInk,
+    bold: bool,
+    dim: bool,
+}
+
+impl EmitStyle {
+    const PLAIN: EmitStyle = EmitStyle { fg: EmitInk::Default, bg: EmitInk::Default, bold: false, dim: false };
+}
+
+#[inline]
+fn quantize_ink(ink: Ink, truecolor: bool, low_color: bool, no_color: bool) -> EmitInk {
+    if no_color {
+        return EmitInk::Default;
+    }
+    match ink {
+        Ink::Default => EmitInk::Default,
+        Ink::Ansi(c) => {
+            let n = c as u8;
+            if n == 0 { EmitInk::Default } else { EmitInk::Ansi16(n) }
+        }
+        Ink::Rgb(r, g, b) => {
+            if low_color {
+                EmitInk::Ansi16(to16(r, g, b))
+            } else if truecolor {
+                EmitInk::Rgb(r, g, b)
+            } else {
+                EmitInk::Idx256(to256(r, g, b))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Cell {
     pub ch: char,
@@ -375,30 +423,21 @@ impl Screen {
     }
 
     #[inline]
-    fn ink_sgr(out: &mut Vec<u8>, ink: Ink, bg: bool, truecolor: bool, low_color: bool) {
+    fn emit_ink_sgr(out: &mut Vec<u8>, ink: EmitInk, bg: bool) {
         match ink {
-            Ink::Default => {}
-            Ink::Ansi(c) => {
-                let n = c as u8;
-                if n != 0 {
-                    out.push(b';');
-                    Self::push_u8(out, if bg { 40 } else { 30 } + n);
-                }
+            EmitInk::Default => {}
+            EmitInk::Ansi16(idx) => Self::ansi16_sgr(out, idx, bg),
+            EmitInk::Idx256(idx) => {
+                out.extend_from_slice(if bg { b";48;5;" } else { b";38;5;" });
+                Self::push_u8(out, idx);
             }
-            Ink::Rgb(r, g, b) => {
-                if low_color {
-                    Self::ansi16_sgr(out, to16(r, g, b), bg);
-                } else if truecolor {
-                    out.extend_from_slice(if bg { b";48;2;" } else { b";38;2;" });
-                    Self::push_u8(out, r);
-                    out.push(b';');
-                    Self::push_u8(out, g);
-                    out.push(b';');
-                    Self::push_u8(out, b);
-                } else {
-                    out.extend_from_slice(if bg { b";48;5;" } else { b";38;5;" });
-                    Self::push_u8(out, to256(r, g, b));
-                }
+            EmitInk::Rgb(r, g, b) => {
+                out.extend_from_slice(if bg { b";48;2;" } else { b";38;2;" });
+                Self::push_u8(out, r);
+                out.push(b';');
+                Self::push_u8(out, g);
+                out.push(b';');
+                Self::push_u8(out, b);
             }
         }
     }
@@ -413,17 +452,18 @@ impl Screen {
         if st.dim {
             out.extend_from_slice(b";2");
         }
-        Self::ink_sgr(out, st.fg, false, truecolor, low_color);
-        Self::ink_sgr(out, st.bg, true, truecolor, low_color);
+        Self::emit_ink_sgr(out, quantize_ink(st.fg, truecolor, low_color, false), false);
+        Self::emit_ink_sgr(out, quantize_ink(st.bg, truecolor, low_color, false), true);
         out.push(b'm');
     }
 
-    /// The SGR sequence from style `cur` to `to`: only what differs.
-    fn sgr_diff(out: &mut Vec<u8>, cur: Style, to: Style, truecolor: bool, low_color: bool) {
-        if to == Style::PLAIN {
+    /// The SGR sequence from quantized style `cur` to `to`: only what differs.
+    fn sgr_diff(out: &mut Vec<u8>, cur: EmitStyle, to: EmitStyle) {
+        if to == EmitStyle::PLAIN {
             out.extend_from_slice(b"\x1b[0m");
             return;
         }
+        out.push(0x1b);
         let at = out.len();
         // 22 ends bold and dim alike
         let off = (cur.bold && !to.bold) || (cur.dim && !to.dim);
@@ -440,17 +480,18 @@ impl Screen {
             if was == ink {
                 continue;
             }
-            if ink.is_default() {
+            if ink == EmitInk::Default {
                 out.extend_from_slice(if bg { b";49" } else { b";39" });
             } else {
-                Self::ink_sgr(out, ink, bg, truecolor, low_color);
+                Self::emit_ink_sgr(out, ink, bg);
             }
         }
         if out.len() > at {
-            // "\x1b[" in place of the first ';'
+            // '[' in place of the first ';'
             out[at] = b'[';
-            out.insert(at, 0x1b);
             out.push(b'm');
+        } else {
+            out.pop();
         }
     }
 
@@ -469,7 +510,7 @@ impl Screen {
         let low_color = LOW_COLOR.load(Ordering::Relaxed);
         let no_color = NO_COLOR.load(Ordering::Relaxed);
         // every frame ends with a reset, so each starts plain
-        let mut cur = Style::PLAIN;
+        let mut cur = EmitStyle::PLAIN;
         let (mut cx, mut cy) = (usize::MAX, usize::MAX);
         let width = self.w;
         for y in 0..self.h {
@@ -496,19 +537,24 @@ impl Screen {
                     Self::push_usize(&mut o, x + 1);
                     o.push(b'H');
                 }
-                let mut st = b.st;
-                if no_color {
-                    (st.fg, st.bg) = (Ink::Default, Ink::Default);
-                }
-                // a blank shows its background only
-                if b.ch == ' ' {
-                    st = Style { bg: st.bg, ..cur };
-                }
+                // a blank shows its background only; quantize to the active
+                // colour mode before diffing so 256/16-colour gradients never
+                // re-emit identical SGR codes on consecutive cells
+                let st = if b.ch == ' ' {
+                    EmitStyle { bg: quantize_ink(b.st.bg, truecolor, low_color, no_color), ..cur }
+                } else {
+                    EmitStyle {
+                        fg: quantize_ink(b.st.fg, truecolor, low_color, no_color),
+                        bg: quantize_ink(b.st.bg, truecolor, low_color, no_color),
+                        bold: b.st.bold,
+                        dim: b.st.dim,
+                    }
+                };
                 if cur != st {
-                    Self::sgr_diff(&mut o, cur, st, truecolor, low_color);
+                    Self::sgr_diff(&mut o, cur, st);
                     cur = st;
                 }
-                if b.ch == ' ' && WIN_FILL && st.bg != Ink::Default {
+                if b.ch == ' ' && WIN_FILL && st.bg != EmitInk::Default {
                     // Windows' console host skips plain spaces it thinks are
                     // blank and clears with erase sequences, which terminals
                     // without "background colour erase" (bce) leave in their
@@ -530,7 +576,7 @@ impl Screen {
         let (n, ok) = if o.len() == empty {
             (0, true)
         } else {
-            if cur != Style::PLAIN {
+            if cur != EmitStyle::PLAIN {
                 o.extend_from_slice(b"\x1b[0m");
             }
             o.extend_from_slice(SYNC_OFF);
@@ -1011,5 +1057,65 @@ mod tests {
         assert_eq!(sgr(Style { fg: Ink::rgb(0, 170, 0), bg: Ink::rgb(0, 0, 0), bold: false, dim: false }), "\x1b[0;32;40m");
         set_low_color(false);
         set_truecolor(saved);
+    }
+
+    #[test]
+    fn flush_deduplicates_quantized_sgr_in_256_and_16_color_modes() {
+        let _g = COLOUR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_tc = TRUECOLOR.load(Ordering::Relaxed);
+        let saved_lc = LOW_COLOR.load(Ordering::Relaxed);
+        let saved_nc = NO_COLOR.load(Ordering::Relaxed);
+        set_no_color(false);
+
+        // 256-color mode: distinct RGBs mapping to the same 256 index emit SGR once.
+        assert_eq!(to256(250, 0, 0), 196);
+        assert_eq!(to256(255, 0, 0), 196);
+        assert_eq!(to256(0, 250, 0), 46);
+        set_truecolor(false);
+        set_low_color(false);
+        let mut s = Screen::default();
+        s.resize(5, 1);
+        s.clear();
+        flushed(&mut s);
+        s.put(0, 0, 'a', Style { fg: Ink::rgb(250, 0, 0), bg: Ink::rgb(250, 0, 0), bold: false, dim: false });
+        s.put(1, 0, 'b', Style { fg: Ink::rgb(255, 0, 0), bg: Ink::rgb(255, 0, 0), bold: false, dim: false });
+        s.put(2, 0, ' ', Style { fg: Ink::rgb(0, 250, 0), bg: Ink::rgb(252, 0, 0), bold: true, dim: false });
+        s.put(3, 0, 'c', Style { fg: Ink::rgb(0, 250, 0), bg: Ink::rgb(255, 0, 0), bold: false, dim: false });
+        s.put(4, 0, 'd', Style { fg: Ink::Ansi(Color::Default), bg: Ink::Default, bold: false, dim: false });
+        let out256 = flushed(&mut s);
+        assert_eq!(out256.matches("38;5;196").count(), 1, "256-color fg emitted once: {out256:?}");
+        assert_eq!(out256.matches("48;5;196").count(), 1, "256-color bg emitted once across cells & blank: {out256:?}");
+        assert_eq!(out256.matches("38;5;46").count(), 1, "new 256-color fg emitted once: {out256:?}");
+        assert!(out256.contains("\x1b[0md"), "Color::Default resets cleanly: {out256:?}");
+
+        // 16-color mode: distinct RGBs and matching Ink::Ansi quantize to the same ANSI-16 SGR.
+        assert_eq!(to16(170, 170, 0), 3);
+        assert_eq!(to16(165, 165, 5), 3);
+        set_low_color(true);
+        s.clear();
+        s.invalidate();
+        s.put(0, 0, 'a', Style::ink(Ink::rgb(170, 170, 0)));
+        s.put(1, 0, 'b', Style::ink(Ink::rgb(165, 165, 5)));
+        s.put(2, 0, 'c', Style::fg(Color::Yellow));
+        s.put(3, 0, 'd', Style::ink(Ink::rgb(255, 85, 85)));
+        s.put(4, 0, 'e', Style::ink(Ink::rgb(250, 80, 80)));
+        let out16 = flushed(&mut s);
+        assert_eq!(out16.matches("\x1b[33m").count(), 1, "16-color yellow deduplicated across RGB and Ansi: {out16:?}");
+        assert_eq!(out16.matches("\x1b[91m").count(), 1, "16-color bright red deduplicated: {out16:?}");
+        assert!(out16.contains("\x1b[33mabc\x1b[91mde"), "{out16:?}");
+
+        // Truecolor mode: distinct RGBs stay distinct (exact byte parity).
+        set_low_color(false);
+        set_truecolor(true);
+        s.clear();
+        s.invalidate();
+        s.put(0, 0, 'a', Style::ink(Ink::rgb(250, 0, 0)));
+        s.put(1, 0, 'b', Style::ink(Ink::rgb(255, 0, 0)));
+        let out_tc = flushed(&mut s);
+        assert!(out_tc.contains("\x1b[38;2;250;0;0ma\x1b[38;2;255;0;0mb"), "{out_tc:?}");
+
+        set_no_color(saved_nc);
+        set_low_color(saved_lc);
+        set_truecolor(saved_tc);
     }
 }

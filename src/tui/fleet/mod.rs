@@ -449,15 +449,53 @@ impl Fleet {
         health_alert(self.hosts.get(idx)?)
     }
 
+    /// First live non-dup host index per non-empty `machine` group, computed in
+    /// one O(N) pass so bulk status summaries avoid O(N²) `sibling_online` scans.
+    pub(crate) fn live_machines(&self) -> std::collections::HashMap<&str, usize, sys::FastBuildHasher> {
+        let mut map: std::collections::HashMap<&str, usize, sys::FastBuildHasher> = std::collections::HashMap::default();
+        for (oi, o) in self.hosts.iter().enumerate() {
+            if !o.dup && !o.machine.is_empty() && o.is_live() {
+                map.entry(o.machine.as_str()).or_insert(oi);
+            }
+        }
+        map
+    }
+
     /// Status summary `(text, is_live, is_warn)` for the Hosts settings overlay.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn host_status_summary(&self, idx: usize, privacy: u8) -> (String, bool, bool) {
+        let sib = self.hosts.get(idx).filter(|h| !h.is_disconnected() && !h.is_live()).and_then(|_| self.sibling_online(idx));
+        self.host_status_summary_inner(idx, privacy, sib)
+    }
+
+    /// Status summary using a precomputed `live_machines` map (O(1) per host).
+    pub(crate) fn host_is_live(&self, idx: usize) -> bool {
+        self.hosts.get(idx).is_some_and(|h| h.is_live())
+    }
+
+    pub(crate) fn host_status_summary_with_live(
+        &self,
+        idx: usize,
+        privacy: u8,
+        live_machines: &std::collections::HashMap<&str, usize, sys::FastBuildHasher>,
+    ) -> (String, bool, bool) {
+        let sib = self.hosts.get(idx).and_then(|h| {
+            if h.is_disconnected() || h.is_live() || h.machine.is_empty() {
+                return None;
+            }
+            live_machines.get(h.machine.as_str()).copied().filter(|&si| si != idx)
+        });
+        self.host_status_summary_inner(idx, privacy, sib)
+    }
+
+    fn host_status_summary_inner(&self, idx: usize, privacy: u8, sibling: Option<usize>) -> (String, bool, bool) {
         let Some(h) = self.hosts.get(idx) else {
             return ("unknown".into(), false, false);
         };
         if h.is_disconnected() {
             return ("disconnected".into(), false, false);
         }
-        if let Some(si) = (!h.is_live()).then(|| self.sibling_online(idx)).flatten() {
+        if let Some(si) = sibling {
             let sib = self.hosts[si].config_label(privacy);
             return (format!("standby ({sib})"), false, false);
         }
@@ -2844,5 +2882,35 @@ pub(crate) mod tests {
         f.hosts[0].top_followup_at_ns = 1;
         f.hosts[0].reconnect_at_ns = 1;
         assert!(f.timeout_ms() >= 1000, "dup host with stale timers must not spin: {}", f.timeout_ms());
+    }
+
+    #[test]
+    fn live_machines_status_summary_matches_sibling_online() {
+        let hs = vec![
+            CfgHost { name: "local".into(), addr: "/nonexistent".into(), ..Default::default() },
+            CfgHost { name: "arch".into(), addr: "127.0.0.1:1".into(), machine: "ws".into(), ..Default::default() },
+            CfgHost { name: "win".into(), addr: "127.0.0.1:2".into(), machine: "ws".into(), disconnected: true, ..Default::default() },
+            CfgHost { name: "ubu".into(), addr: "127.0.0.1:3".into(), machine: "ws".into(), ..Default::default() },
+            CfgHost { name: "dup-ubu".into(), addr: "127.0.0.1:4".into(), machine: "ws".into(), ..Default::default() },
+            CfgHost { name: "lone-off".into(), addr: "127.0.0.1:5".into(), machine: "box2".into(), ..Default::default() },
+            CfgHost { name: "solo-live".into(), addr: "127.0.0.1:6".into(), ..Default::default() },
+        ];
+        let mut f = Fleet::new(&hs);
+        fake_host(&mut f, 0, b'n');
+        fake_host(&mut f, 3, b'g');
+        fake_host(&mut f, 4, b'g');
+        f.hosts[4].dup = true;
+        f.hosts[1].state = HostState::Down;
+        f.hosts[5].state = HostState::Down;
+        fake_host(&mut f, 6, b'n');
+
+        let lm = f.live_machines();
+        assert_eq!(lm.get("ws"), Some(&3));
+        assert_eq!(lm.get("box2"), None);
+        for privacy in 0..=2 {
+            for idx in 0..=f.hosts.len() {
+                assert_eq!(f.host_status_summary_with_live(idx, privacy, &lm), f.host_status_summary(idx, privacy), "mismatch at idx={idx}, privacy={privacy}");
+            }
+        }
     }
 }

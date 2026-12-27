@@ -34,15 +34,14 @@ impl<'c> State<'c> {
                 if self.hosts_view.is_editing() {
                     return false;
                 }
-                let rows = self.hosts_rows(self.privacy);
                 match a {
-                    b'A' => self.hosts_view.select(-1, &rows),
-                    b'B' => self.hosts_view.select(1, &rows),
+                    b'A' => self.hosts_select_step(-1),
+                    b'B' => self.hosts_select_step(1),
                     b'H' => {
-                        self.hosts_view.nav(Nav::Home, &rows);
+                        self.hosts_nav(Nav::Home);
                     }
                     b'F' => {
-                        self.hosts_view.nav(Nav::End, &rows);
+                        self.hosts_nav(Nav::End);
                     }
                     _ => return false,
                 }
@@ -127,8 +126,7 @@ impl<'c> State<'c> {
             if self.hosts_view.is_editing() {
                 return false;
             }
-            let rows = self.hosts_rows(self.privacy);
-            return self.hosts_view.nav(n, &rows);
+            return self.hosts_nav(n);
         }
         if self.overlay == Overlay::Proc {
             return self.proc_page.as_mut().is_some_and(|p| p.nav(n));
@@ -197,8 +195,7 @@ impl<'c> State<'c> {
                     if self.hosts_view.is_editing() {
                         return false;
                     }
-                    let rows = self.hosts_rows(self.privacy);
-                    self.hosts_view.select(if up { -1 } else { 1 }, &rows);
+                    self.hosts_select_step(if up { -1 } else { 1 });
                     return true;
                 }
                 if self.overlay == Overlay::Help {

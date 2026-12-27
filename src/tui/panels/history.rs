@@ -321,6 +321,117 @@ pub(super) fn draw_top_history_box(st: &mut State, cx: &btop::Ctx, s: &mut Scree
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CgCacheKey {
+    dir_rev: u64,
+    val_rev: u64,
+    info_rev: u64,
+    z_rev: u64,
+    tracks_len: usize,
+    z_n: usize,
+    z_start: i64,
+    z_end: i64,
+    zoomed: bool,
+    sort: u8,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CgRow {
+    label: String,
+    cpu: Option<f64>,
+    mem: Option<f64>,
+    disk: Option<f64>,
+    path: String,
+    cpu_track: Option<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct CgCache {
+    key: Option<CgCacheKey>,
+    rows: Vec<CgRow>,
+    #[cfg(test)]
+    pub(super) builds: usize,
+}
+
+impl CgCache {
+    pub(super) fn clear(&mut self) {
+        self.key = None;
+        self.rows.clear();
+    }
+}
+
+fn build_cg_rows(st: &State, zoomed: bool, sort: u8) -> Vec<CgRow> {
+    struct CgAccum<'a> {
+        label: &'a str,
+        cpu: Option<f64>,
+        mem: Option<f64>,
+        rd: Option<f64>,
+        wr: Option<f64>,
+        path: Option<&'a str>,
+        cpu_track: Option<usize>,
+    }
+
+    let mut by_lbl: HashMap<&str, usize, sys::FastBuildHasher> = HashMap::default();
+    let mut acc: Vec<CgAccum<'_>> = Vec::new();
+
+    for (di, name) in st.dir.names.iter().enumerate() {
+        let Some(rest) = name.strip_prefix("cg.") else { continue };
+        let Some((lbl, suffix)) = rest.rsplit_once('.') else { continue };
+        let idx = *by_lbl.entry(lbl).or_insert_with(|| {
+            let idx = acc.len();
+            acc.push(CgAccum { label: lbl, cpu: None, mem: None, rd: None, wr: None, path: None, cpu_track: None });
+            idx
+        });
+        let row = &mut acc[idx];
+        match suffix {
+            "cpu" => {
+                let ti = st.tracks.find(name);
+                row.cpu_track = ti;
+                row.cpu = if zoomed { ti.and_then(|ti| super::super::last_z(&st.tracks.z[ti])) } else { st.dir.val_at(di) };
+            }
+            "mem" => {
+                row.mem = if zoomed { st.tracks.find(name).and_then(|ti| super::super::last_z(&st.tracks.z[ti])) } else { st.dir.val_at(di) };
+            }
+            "r" => {
+                row.rd = if zoomed { st.tracks.find(name).and_then(|ti| super::super::last_z(&st.tracks.z[ti])) } else { st.dir.val_at(di) };
+            }
+            "w" => {
+                row.wr = if zoomed { st.tracks.find(name).and_then(|ti| super::super::last_z(&st.tracks.z[ti])) } else { st.dir.val_at(di) };
+            }
+            _ => {}
+        }
+    }
+
+    if !acc.is_empty() {
+        for (k, v) in st.info.iter() {
+            if let Some(lbl) = k.strip_prefix("cg.")
+                && let Some(&idx) = by_lbl.get(lbl)
+                && acc[idx].path.is_none()
+            {
+                acc[idx].path = Some(v);
+            }
+        }
+    }
+
+    let mut rows: Vec<CgRow> = acc
+        .into_iter()
+        .map(|a| {
+            let disk = if a.rd.is_some() || a.wr.is_some() { Some(a.rd.unwrap_or(0.0) + a.wr.unwrap_or(0.0)) } else { None };
+            CgRow { label: a.label.to_string(), cpu: a.cpu, mem: a.mem, disk, path: a.path.unwrap_or("").to_string(), cpu_track: a.cpu_track }
+        })
+        .collect();
+
+    rows.sort_by(|a, b| {
+        let key_val = |r: &CgRow| match sort {
+            1 => r.mem.unwrap_or(-1.0),
+            2 => r.disk.unwrap_or(-1.0),
+            _ => r.cpu.unwrap_or(-1.0),
+        };
+        key_val(b).total_cmp(&key_val(a)).then_with(|| a.label.cmp(&b.label))
+    });
+    rows
+}
+
 /// F-6: Render `[cgroups]` per-unit/per-cgroup historical series inside the process box.
 pub(super) fn draw_cgroups_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, in_: Reg, col: Ink) {
     let mut left_end = 10usize;
@@ -355,56 +466,40 @@ pub(super) fn draw_cgroups_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r
     if in_.r.w < 14 || in_.r.h < 2 {
         return;
     }
-    let mut labels: Vec<&str> = Vec::new();
-    for name in &st.dir.names {
-        let Some(rest) = name.strip_prefix("cg.") else { continue };
-        let Some((lbl, _)) = rest.rsplit_once('.') else { continue };
-        if !labels.contains(&lbl) {
-            labels.push(lbl);
+    let zoomed = st.zoomed();
+    let sort = match st.pv.hist_sort {
+        1 => 1,
+        2 => 2,
+        _ => 0,
+    };
+    let key = CgCacheKey {
+        dir_rev: st.dir.rev(),
+        val_rev: st.dir.val_rev(),
+        info_rev: st.info.rev(),
+        z_rev: st.tracks.z_rev(),
+        tracks_len: st.tracks.names.len(),
+        z_n: st.z.n,
+        z_start: st.z.start,
+        z_end: st.z.end,
+        zoomed,
+        sort,
+    };
+    if st.pv.cg_cache.key != Some(key) {
+        st.pv.cg_cache.rows = build_cg_rows(st, zoomed, sort);
+        st.pv.cg_cache.key = Some(key);
+        #[cfg(test)]
+        {
+            st.pv.cg_cache.builds += 1;
         }
     }
 
-    struct CgRow {
-        label: String,
-        cpu: Option<f64>,
-        mem: Option<f64>,
-        disk: Option<f64>,
-        path: String,
-    }
-    let zoomed = st.zoomed();
-    let mut rows: Vec<CgRow> = labels
-        .into_iter()
-        .map(|label| {
-            let val_of = |suffix: &str| -> Option<f64> {
-                let sname = sf!(64, "cg.{label}.{suffix}");
-                if zoomed { st.tracks.find(&sname).and_then(|ti| super::super::last_z(&st.tracks.z[ti])) } else { st.dir.get(&sname) }
-            };
-            let cpu = val_of("cpu");
-            let mem = val_of("mem");
-            let rd = val_of("r");
-            let wr = val_of("w");
-            let disk = if rd.is_some() || wr.is_some() { Some(rd.unwrap_or(0.0) + wr.unwrap_or(0.0)) } else { None };
-            let path = st.info.get2("cg.", label).unwrap_or("").to_string();
-            CgRow { label: label.to_string(), cpu, mem, disk, path }
-        })
-        .collect();
-
-    rows.sort_by(|a, b| {
-        let key_val = |r: &CgRow| match st.pv.hist_sort {
-            1 => r.mem.unwrap_or(-1.0),
-            2 => r.disk.unwrap_or(-1.0),
-            _ => r.cpu.unwrap_or(-1.0),
-        };
-        key_val(b).total_cmp(&key_val(a)).then_with(|| a.label.cmp(&b.label))
-    });
-
     st.pv.custom_view_len = true;
     st.pv.visible = in_.r.h - 1;
-    st.pv.view_len = rows.len();
+    st.pv.view_len = st.pv.cg_cache.rows.len();
     if st.pv.scroll > st.pv.max_scroll() {
         st.pv.scroll = st.pv.max_scroll();
     }
-    if rows.is_empty() {
+    if st.pv.cg_cache.rows.is_empty() {
         in_.text_mid(s, "no cgroup series recorded", cx.inactive());
         return;
     }
@@ -442,15 +537,19 @@ pub(super) fn draw_cgroups_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r
     }
 
     let z_len = st.z.n;
-    for (ri, rrow) in rows.iter().skip(st.pv.scroll).take(h_).enumerate() {
+    for (ri, rrow) in st.pv.cg_cache.rows.iter().skip(st.pv.scroll).take(h_).enumerate() {
         let y = 1 + ri;
         let mut rx = 0;
         let lbl = cx.cgroup(&rrow.label);
         in_.text(s, rx, y, cut(&lbl, lw.saturating_sub(1)), PLAIN);
         rx += lw;
         if show_spark {
-            let src = btop::track(st, &sf!(64, "cg.{}.cpu", rrow.label));
-            let n = if st.zoomed() { z_len.max(spark_w) } else { spark_w };
+            let src = match rrow.cpu_track {
+                Some(ti) if zoomed => btop::BSrc::Zoom(&st.tracks.z[ti]),
+                Some(ti) => btop::BSrc::Hist(&st.tracks.hist[ti]),
+                None => btop::BSrc::None,
+            };
+            let n = if zoomed { z_len.max(spark_w) } else { spark_w };
             let top = src.max(n).max(100.0);
             for c in 0..spark_w {
                 let sample_i = if n <= spark_w { c } else { c * n / spark_w };

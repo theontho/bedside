@@ -204,7 +204,8 @@ impl State<'_> {
                 s.text(0, 2, &lm, Style::DIM, s.w);
                 return true;
             }
-            let (host, conn) = (self.host_name(), self.conn.is_some() || self.local.is_some());
+            let host = self.host_name().into_owned();
+            let conn = self.conn.is_some() || self.local.is_some();
             above_dock(s, |s| self.ports.draw(cx, s, &host, conn));
             if sub_dock(s) {
                 btop::draw_subview_dock(cx, s, "b", "BACK", b'b', &mut self.hits);
@@ -233,7 +234,7 @@ impl State<'_> {
             storageview::draw(&self.storage, cx, s, &mut hits, &self.host_name(), figs, sys::now());
         } else if self.overlay == Overlay::Hosts {
             let rows = self.hosts_rows(cx.privacy);
-            self.hosts_view.sync_sel(&rows);
+            self.sync_hosts_view(&rows);
             hostsview::draw(&mut self.hosts_view, &rows, cx, s, &mut hits);
         } else if self.overlay == Overlay::Help {
             self.help_rows = btop::draw_help_overlay(self, cx, s, &mut hits);

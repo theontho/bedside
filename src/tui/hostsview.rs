@@ -7,6 +7,8 @@ use super::draw::ListScroll;
 use super::input::{Act, Hits, Nav};
 use super::term::{Screen, Style};
 use super::{cut, sf, ulen};
+use crate::sys;
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub(crate) struct View {
@@ -15,6 +17,14 @@ pub(crate) struct View {
     /// liveness changes that reorder a multi-boot cluster never silently shift
     /// selection or actions onto a different host before redraw.
     pub sel_host: Option<usize>,
+    /// Visual-row-to-`State::hosts`-index map from the last `sync_sel` / draw,
+    /// so keyboard/wheel navigation moves selection in O(1) without rebuilding
+    /// all `RowInfo` strings on every keypress.
+    last_row_idxs: Vec<usize>,
+    /// Ordering fingerprint for `last_row_idxs` (hosts count, disconnect/live
+    /// state, and machine groups) so background liveness changes or toggles
+    /// never navigate along a stale pre-reorder visual list.
+    last_order_sig: u64,
     pub scroll: ListScroll,
     pub msg: String,
     /// Active inline `machine` group editor: `(host_idx, draft_text)`.
@@ -32,9 +42,29 @@ impl View {
         self.edit_machine = None;
         self.typed = Default::default();
     }
+
+    pub(crate) fn last_row_count(&self) -> usize {
+        self.last_row_idxs.len()
+    }
+
+    pub(crate) fn invalidate_rows(&mut self) {
+        self.last_row_idxs.clear();
+        self.last_order_sig = 0;
+    }
+
+    pub(crate) fn order_sig(&self) -> u64 {
+        self.last_order_sig
+    }
+
+    pub(crate) fn set_order_sig(&mut self, sig: u64) {
+        self.last_order_sig = sig;
+    }
+
     /// Reconcile visual index `sel` to match `sel_host` against `rows` (if set
     /// and present), clamping `sel` and refreshing `sel_host`.
     pub(crate) fn sync_sel(&mut self, rows: &[RowInfo]) {
+        self.last_row_idxs.clear();
+        self.last_row_idxs.extend(rows.iter().map(|r| r.idx));
         if rows.is_empty() {
             self.sel = 0;
             self.sel_host = None;
@@ -48,6 +78,25 @@ impl View {
         }
         self.sel = self.sel.min(rows.len() - 1);
         self.sel_host = Some(rows[self.sel].idx);
+    }
+
+    fn sync_sel_cached(&mut self) {
+        if self.last_row_idxs.is_empty() {
+            self.sel = 0;
+            self.sel_host = None;
+            return;
+        }
+        if let Some(hid) = self.sel_host {
+            if self.last_row_idxs.get(self.sel) == Some(&hid) {
+                return;
+            }
+            if let Some(pos) = self.last_row_idxs.iter().position(|&idx| idx == hid) {
+                self.sel = pos;
+                return;
+            }
+        }
+        self.sel = self.sel.min(self.last_row_idxs.len() - 1);
+        self.sel_host = Some(self.last_row_idxs[self.sel]);
     }
 
     fn sync_scroll(&mut self, len: usize) {
@@ -65,25 +114,25 @@ impl View {
         self.scroll.first = first;
     }
 
-    pub(crate) fn select(&mut self, delta: isize, rows: &[RowInfo]) {
-        if rows.is_empty() {
+    pub(crate) fn select_cached(&mut self, delta: isize) {
+        if self.last_row_idxs.is_empty() {
             self.sel = 0;
             self.sel_host = None;
             return;
         }
-        self.sync_sel(rows);
-        let len = rows.len();
+        self.sync_sel_cached();
+        let len = self.last_row_idxs.len();
         self.sel = (self.sel as isize + delta).rem_euclid(len as isize) as usize;
-        self.sel_host = Some(rows[self.sel].idx);
+        self.sel_host = Some(self.last_row_idxs[self.sel]);
         self.sync_scroll(len);
     }
 
-    pub(crate) fn nav(&mut self, n: Nav, rows: &[RowInfo]) -> bool {
-        if rows.is_empty() {
+    pub(crate) fn nav_cached(&mut self, n: Nav) -> bool {
+        if self.last_row_idxs.is_empty() {
             return false;
         }
-        self.sync_sel(rows);
-        let len = rows.len();
+        self.sync_sel_cached();
+        let len = self.last_row_idxs.len();
         let old = self.sel;
         let page = self.scroll.room().max(1);
         self.sel = match n {
@@ -94,9 +143,15 @@ impl View {
             Nav::Home => 0,
             Nav::End => len - 1,
         };
-        self.sel_host = Some(rows[self.sel].idx);
+        self.sel_host = Some(self.last_row_idxs[self.sel]);
         self.sync_scroll(len);
         self.sel != old
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select(&mut self, delta: isize, rows: &[RowInfo]) {
+        self.sync_sel(rows);
+        self.select_cached(delta);
     }
 }
 
@@ -133,53 +188,66 @@ pub(crate) struct RowInfo {
 /// place with `ClusterPos::None` and `cluster_len = 0` so no dangling bracket
 /// is ever drawn.
 pub(crate) fn cluster_rows(rows: Vec<RowInfo>) -> Vec<RowInfo> {
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for r in &rows {
-        if !r.machine.is_empty() {
-            *counts.entry(r.machine.clone()).or_insert(0) += 1;
+    let n = rows.len();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    {
+        let mut by_machine: HashMap<&str, usize, sys::FastBuildHasher> = HashMap::default();
+        for (i, r) in rows.iter().enumerate() {
+            if r.machine.is_empty() {
+                continue;
+            }
+            if let Some(&gi) = by_machine.get(r.machine.as_str()) {
+                groups[gi].push(i);
+            } else {
+                let gi = groups.len();
+                by_machine.insert(r.machine.as_str(), gi);
+                groups.push(vec![i]);
+            }
+        }
+    }
+    let mut anchor_group: Vec<Option<usize>> = vec![None; n];
+    for (gi, idxs) in groups.iter().enumerate() {
+        if idxs.len() >= 2 {
+            anchor_group[idxs[0]] = Some(gi);
         }
     }
     let mut slots: Vec<Option<RowInfo>> = rows.into_iter().map(Some).collect();
-    let mut out = Vec::with_capacity(slots.len());
-    for i in 0..slots.len() {
-        let Some(first) = slots[i].take() else { continue };
-        let group_n = if first.machine.is_empty() { 0 } else { counts.get(&first.machine).copied().unwrap_or(0) };
-        if group_n < 2 {
-            out.push(RowInfo { cluster: ClusterPos::None, cluster_len: 0, ..first });
-            continue;
-        }
-        let machine = first.machine.clone();
-        let mut group = vec![first];
-        for slot in &mut slots[i + 1..] {
-            if slot.as_ref().is_some_and(|r| r.machine == machine)
-                && let Some(r) = slot.take()
-            {
-                group.push(r);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        if let Some(gi) = anchor_group[i] {
+            let idxs = &groups[gi];
+            let mut group: Vec<RowInfo> = Vec::with_capacity(idxs.len());
+            for &idx in idxs {
+                if let Some(r) = slots[idx].take() {
+                    group.push(r);
+                }
             }
-        }
-        group.sort_by_key(|r| {
-            let prio: u8 = if r.is_local {
-                0
-            } else if r.live {
-                1
-            } else if !r.disconnected {
-                2
-            } else {
-                3
-            };
-            (prio, r.idx)
-        });
-        let len = group.len();
-        for (pos, mut r) in group.into_iter().enumerate() {
-            r.cluster_len = len;
-            r.cluster = if pos == 0 {
-                ClusterPos::First
-            } else if pos + 1 == len {
-                ClusterPos::Last
-            } else {
-                ClusterPos::Mid
-            };
-            out.push(r);
+            group.sort_by_key(|r| {
+                let prio: u8 = if r.is_local {
+                    0
+                } else if r.live {
+                    1
+                } else if !r.disconnected {
+                    2
+                } else {
+                    3
+                };
+                (prio, r.idx)
+            });
+            let len = group.len();
+            for (pos, mut r) in group.into_iter().enumerate() {
+                r.cluster_len = len;
+                r.cluster = if pos == 0 {
+                    ClusterPos::First
+                } else if pos + 1 == len {
+                    ClusterPos::Last
+                } else {
+                    ClusterPos::Mid
+                };
+                out.push(r);
+            }
+        } else if let Some(r) = slots[i].take() {
+            out.push(RowInfo { cluster: ClusterPos::None, cluster_len: 0, ..r });
         }
     }
     out
@@ -993,5 +1061,53 @@ mod tests {
         draw(&mut v, &rows, &Ctx::DEFAULT, &mut s, &mut hits);
         assert_eq!(v.sel, 5);
         assert_eq!(v.scroll.first, first_at_6);
+    }
+
+    #[test]
+    fn cluster_rows_linear_ordering_and_cached_navigation() {
+        let input = vec![
+            row(0, "local", "/tmp/s", "", "local", false, true, true),
+            row(1, "ws-disc", "10.0.0.1:7777", "ws", "disconnected", true, false, false),
+            row(2, "solo", "10.0.0.2:7777", "lone", "live", false, false, true),
+            row(3, "box-off", "10.0.0.3:7777", "box", "standby (box-live)", false, false, false),
+            row(4, "ws-live", "10.0.0.4:7777", "ws", "live", false, false, true),
+            row(5, "nas", "10.0.0.5:7777", "", "live", false, false, true),
+            row(6, "ws-stby", "10.0.0.6:7777", "ws", "standby (ws-live)", false, false, false),
+            row(7, "box-live", "10.0.0.7:7777", "box", "live", false, false, true),
+        ];
+        let rows = cluster_rows(input);
+        let summary: Vec<(usize, ClusterPos, usize)> = rows.iter().map(|r| (r.idx, r.cluster, r.cluster_len)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0, ClusterPos::None, 0),
+                (4, ClusterPos::First, 3),
+                (6, ClusterPos::Mid, 3),
+                (1, ClusterPos::Last, 3),
+                (2, ClusterPos::None, 0),
+                (7, ClusterPos::First, 2),
+                (3, ClusterPos::Last, 2),
+                (5, ClusterPos::None, 0),
+            ]
+        );
+
+        let mut v = View::default();
+        v.sync_sel(&rows);
+        assert_eq!(v.last_row_count(), rows.len());
+        assert_eq!((v.sel, v.sel_host), (0, Some(0)));
+
+        // Stepping forward/backward and Home/End follow clustered visual order via cached indices.
+        v.select_cached(1);
+        assert_eq!((v.sel, v.sel_host), (1, Some(4)));
+        v.select_cached(2);
+        assert_eq!((v.sel, v.sel_host), (3, Some(1)));
+        assert!(v.nav_cached(Nav::End));
+        assert_eq!((v.sel, v.sel_host), (7, Some(5)));
+        v.select_cached(1); // wraps to 0
+        assert_eq!((v.sel, v.sel_host), (0, Some(0)));
+        v.select_cached(-1); // wraps to end
+        assert_eq!((v.sel, v.sel_host), (7, Some(5)));
+        assert!(v.nav_cached(Nav::Home));
+        assert_eq!((v.sel, v.sel_host), (0, Some(0)));
     }
 }

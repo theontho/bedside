@@ -319,6 +319,47 @@ impl<'c> State<'c> {
         self.storage.msg = msg;
     }
 
+    /// Zero-allocation fingerprint of the inputs that determine `hosts_rows`
+    /// ordering (`hosts.len()`, per-host `disconnected`, `live`, and `machine`).
+    pub(super) fn hosts_order_sig(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |b: u8| {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        for b in (self.hosts.len() as u64).to_le_bytes() {
+            mix(b);
+        }
+        let in_fleet = self.view == View::Fleet;
+        for (idx, host) in self.hosts.iter().enumerate() {
+            let live = if idx == 0 {
+                true
+            } else if host.disconnected {
+                false
+            } else if in_fleet
+                && let Some(f) = self.fleet.as_ref()
+                && idx < f.hosts_len()
+            {
+                f.host_is_live(idx)
+            } else if idx == self.host_i {
+                self.conn.is_some() && self.have_data
+            } else {
+                false
+            };
+            mix(u8::from(host.disconnected) | (u8::from(live) << 1));
+            for &b in host.machine.as_bytes() {
+                mix(b);
+            }
+            mix(0xff);
+        }
+        h.max(1)
+    }
+
+    pub(super) fn sync_hosts_view(&mut self, rows: &[hostsview::RowInfo]) {
+        self.hosts_view.sync_sel(rows);
+        self.hosts_view.set_order_sig(self.hosts_order_sig());
+    }
+
     /// Open the Hosts settings overlay (`H` in `?` help or fleet view).
     pub(super) fn open_hosts(&mut self) {
         self.overlay = Overlay::Hosts;
@@ -326,7 +367,7 @@ impl<'c> State<'c> {
         self.hosts_view.msg.clear();
         self.hosts_view.cancel_edit();
         let rows = self.hosts_rows(self.privacy);
-        self.hosts_view.sync_sel(&rows);
+        self.sync_hosts_view(&rows);
         // Default selection to the first remote host when opening on a local row.
         if rows.get(self.hosts_view.sel).is_some_and(|r| r.is_local)
             && let Some(pos) = rows.iter().position(|r| !r.is_local)
@@ -354,12 +395,33 @@ impl<'c> State<'c> {
     pub(super) fn hosts_select_host(&mut self, host_idx: usize) {
         self.hosts_view.sel_host = Some(host_idx);
         let rows = self.hosts_rows(self.privacy);
-        self.hosts_view.sync_sel(&rows);
+        self.sync_hosts_view(&rows);
+    }
+
+    /// Move `hosts_view` selection by `delta` using the cached row order from
+    /// the last open/draw, avoiding a full `hosts_rows` rebuild per keypress.
+    pub(super) fn hosts_select_step(&mut self, delta: isize) {
+        if self.hosts_view.last_row_count() != self.hosts.len() || self.hosts_view.order_sig() != self.hosts_order_sig() {
+            let rows = self.hosts_rows(self.privacy);
+            self.sync_hosts_view(&rows);
+        }
+        self.hosts_view.select_cached(delta);
+    }
+
+    /// Navigate `hosts_view` (`Up`/`Down`/`PgUp`/`PgDn`/`Home`/`End`) using the
+    /// cached row order from the last open/draw.
+    pub(super) fn hosts_nav(&mut self, n: Nav) -> bool {
+        if self.hosts_view.last_row_count() != self.hosts.len() || self.hosts_view.order_sig() != self.hosts_order_sig() {
+            let rows = self.hosts_rows(self.privacy);
+            self.sync_hosts_view(&rows);
+        }
+        self.hosts_view.nav_cached(n)
     }
 
     /// Build the rows shown by `Overlay::Hosts`, clustering multi-boot siblings
     /// sharing a non-empty `machine` group directly beside each other.
     pub(super) fn hosts_rows(&self, privacy: u8) -> Vec<hostsview::RowInfo> {
+        let live_machines = if self.view == View::Fleet { self.fleet.as_ref().map(|f| f.live_machines()) } else { None };
         let raw = self
             .hosts
             .iter()
@@ -386,11 +448,11 @@ impl<'c> State<'c> {
                     }
                 } else if h.disconnected {
                     ("disconnected".into(), false, false)
-                } else if self.view == View::Fleet
+                } else if let Some(ref lm) = live_machines
                     && let Some(f) = self.fleet.as_ref()
                     && idx < f.hosts_len()
                 {
-                    f.host_status_summary(idx, privacy)
+                    f.host_status_summary_with_live(idx, privacy, lm)
                 } else if idx == self.host_i {
                     if self.conn.is_some() && self.have_data {
                         match fleet::health_alert_of(&self.info, &self.dir) {
@@ -452,6 +514,11 @@ impl<'c> State<'c> {
         self.hosts[idx].disconnected = disc;
         if let Some(f) = self.fleet.as_mut() {
             f.set_disconnected(idx, disc);
+        }
+        if self.overlay == Overlay::Hosts {
+            self.hosts_select_host(idx);
+        } else {
+            self.hosts_view.invalidate_rows();
         }
         if self.host_i == idx {
             if disc {
