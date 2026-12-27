@@ -393,19 +393,17 @@ impl Fleet {
         let was_live = h.is_live();
         h.disconnected = disc;
         if disc {
-            h.conn = None;
+            h.drop_conn();
             h.opener.stop();
             h.reconnect_at_ns = 0;
             h.backoff_ms = 0;
-            h.top_followup_at_ns = 0;
-            h.top_retry_armed = false;
             h.state = HostState::Disconnected;
             h.why.clear();
             if was_live {
                 self.wake_standby_siblings(idx);
             }
         } else {
-            h.conn = None;
+            h.drop_conn();
             h.opener.stop();
             h.backoff_ms = 0;
             h.reconnect_at_ns = 0;
@@ -510,6 +508,7 @@ impl Fleet {
             if h.is_disconnected() {
                 h.state = HostState::Disconnected;
                 h.reconnect_at_ns = 0;
+                h.clear_top_followup();
                 continue;
             }
             h.backoff_ms = 0;
@@ -524,11 +523,9 @@ impl Fleet {
     pub fn close(&mut self) {
         self.open = false;
         for h in &mut self.hosts {
-            h.conn = None;
+            h.drop_conn();
             h.opener.stop();
             h.reconnect_at_ns = 0;
-            h.top_followup_at_ns = 0;
-            h.top_retry_armed = false;
             h.state = if h.disconnected { HostState::Disconnected } else { HostState::Idle };
         }
     }
@@ -582,8 +579,7 @@ impl Fleet {
             }
             Ok(Fill::Eof) | Err(_) => {
                 let sibling_live = self.sibling_online(hi).is_some();
-                self.hosts[hi].conn = None;
-                self.hosts[hi].info_req_ns = 0;
+                self.hosts[hi].drop_conn();
                 self.hosts[hi].schedule_with_sibling(sibling_live);
                 if was_live {
                     self.wake_standby_siblings(hi);
@@ -618,6 +614,7 @@ impl Fleet {
                 // Drain any stopped in-flight opener so a late connection is
                 // dropped and closed promptly instead of sitting in the channel.
                 self.hosts[hi].opener.poll();
+                self.hosts[hi].clear_top_followup();
                 continue;
             }
             let sibling_live = self.sibling_online(hi).is_some();
@@ -625,11 +622,9 @@ impl Fleet {
             {
                 let h = &mut self.hosts[hi];
                 changed |= h.conn.is_none() && h.finish_connect(sibling_live);
-                if !shows_top {
-                    h.top_followup_at_ns = 0;
-                    h.top_retry_armed = false;
-                }
-                if shows_top && h.have && h.state == HostState::Live && h.info.get("procs").is_some_and(|v| !v.is_empty()) {
+                if !shows_top || !h.can_poll_top() {
+                    h.clear_top_followup();
+                } else {
                     let followup = h.top_followup_at_ns != 0 && now >= h.top_followup_at_ns;
                     let regular = h.top_followup_at_ns == 0 && (h.top_req_ns == 0 || now.saturating_sub(h.top_req_ns) >= TOP_EVERY_NS);
                     if (followup || regular)
@@ -657,8 +652,7 @@ impl Fleet {
                     let quiet = (3 * h.interval_s as u64 * 1_000_000_000).max(10_000_000_000);
                     if now.saturating_sub(h.last_frame_ns) > quiet {
                         dropped_live = h.is_live();
-                        h.conn = None;
-                        h.info_req_ns = 0;
+                        h.drop_conn();
                         h.schedule_with_sibling(sibling_live);
                         changed = true;
                     }
@@ -688,12 +682,16 @@ impl Fleet {
             return 1000;
         }
         let now = sys::mono_ns();
+        let shows_top = self.shows_top();
         let mut t: u64 = 1_000_000_000;
         for h in &self.hosts {
-            if h.reconnect_at_ns != 0 {
+            if h.dup || h.is_disconnected() {
+                continue;
+            }
+            if h.conn.is_none() && h.state == HostState::Down && h.reconnect_at_ns != 0 {
                 t = t.min(h.reconnect_at_ns.saturating_sub(now));
             }
-            if h.top_followup_at_ns != 0 {
+            if shows_top && h.can_poll_top() && h.top_followup_at_ns != 0 {
                 t = t.min(h.top_followup_at_ns.saturating_sub(now));
             }
         }
@@ -821,7 +819,7 @@ impl Fleet {
                 // hidden for good: drop its connection, and a reconnect in
                 // progress (its info is kept from the last connection)
                 h.dup = true;
-                h.conn = None;
+                h.drop_conn();
                 h.opener.stop();
                 h.reconnect_at_ns = 0;
                 h.state = HostState::Idle;
@@ -2700,5 +2698,151 @@ pub(crate) mod tests {
         assert!(!f.host_gather_pending(1), "standby multi-boot sibling should not stall gather");
         assert!(!f.host_gather_pending(5), "idle host with no opener/conn should not stall gather");
         assert!(elapsed < std::time::Duration::from_millis(500), "gather should exit early instead of sitting until 3 s: {elapsed:?}");
+    }
+
+    #[test]
+    fn fleet_top_followup_never_spins_after_disconnect_timeout_dedup_or_state_change() {
+        use std::io::Read;
+
+        let make_live = |f: &mut Fleet, hi: usize, host_name: &str| -> crate::sys::LocalStream {
+            let (a, peer) = crate::sys::LocalStream::pair().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let h = &mut f.hosts[hi];
+            h.conn = Some(Conn::new(proto::Stream::Local(a)));
+            h.info.set(format!("host={host_name}\nprocs=cpu,mem\ninterval=1\n").as_bytes());
+            h.have = true;
+            h.live_seen = true;
+            h.state = HostState::Live;
+            h.last_frame_ns = sys::mono_ns();
+            peer
+        };
+
+        // 1. Cold PROCS reply followed by EOF disconnect clears top_followup_at_ns
+        //    and never causes timeout_ms() to return 1 ms.
+        let mut f = Fleet::new(&hosts(&[("flaky", "/x"), ("healthy", "/y")]));
+        f.open = true;
+        let peer0 = make_live(&mut f, 0, "flaky");
+        let mut peer1 = make_live(&mut f, 1, "healthy");
+        f.hosts[0].top_retry_armed = true;
+        f.hosts[0].on_top(b"sort=cpu\nwindow=0.00\n\n");
+        assert_ne!(f.hosts[0].top_followup_at_ns, 0);
+        // Drop peer -> read_host sees EOF -> transitions to Down with backoff >= 2 s.
+        drop(peer0);
+        assert!(f.read_host(0, 0));
+        assert_eq!(f.hosts[0].state, HostState::Down);
+        assert_eq!(f.hosts[0].top_followup_at_ns, 0, "EOF disconnect must clear top_followup_at_ns");
+        assert!(!f.hosts[0].top_retry_armed);
+        assert!(f.timeout_ms() >= 1000, "EOF disconnect must not spin timeout_ms: {}", f.timeout_ms());
+
+        // Healthy live host with armed top_followup_at_ns still wakes promptly and sends follow-up PROCS.
+        f.hosts[1].top_req_ns = sys::mono_ns().max(1);
+        f.hosts[1].top_retry_armed = true;
+        f.hosts[1].on_top(b"sort=cpu\nwindow=0.00\n\n");
+        assert_ne!(f.hosts[1].top_followup_at_ns, 0);
+        f.hosts[1].top_followup_at_ns = sys::mono_ns() + 80_000_000;
+        assert!(f.timeout_ms() <= 130, "healthy live host must still wake promptly: {}", f.timeout_ms());
+        f.hosts[1].top_followup_at_ns = 1;
+        f.tick();
+        let mut buf = [0u8; 32];
+        let n = peer1.read(&mut buf).unwrap_or(0);
+        assert_eq!(&buf[..n], &[6, 0, 0, 0, b'p', 0, 1, 0, 0, 0], "healthy live host must send follow-up PROCS");
+        assert_eq!(f.hosts[1].top_followup_at_ns, 0);
+
+        // 2. Silent timeout in tick() clears top_followup_at_ns.
+        let mut f = Fleet::new(&hosts(&[("silent", "/x")]));
+        f.open = true;
+        let _peer = make_live(&mut f, 0, "silent");
+        f.hosts[0].top_req_ns = sys::mono_ns().max(1);
+        f.hosts[0].top_retry_armed = true;
+        f.hosts[0].on_top(b"sort=cpu\nwindow=0.00\n\n");
+        assert_ne!(f.hosts[0].top_followup_at_ns, 0);
+        f.hosts[0].last_frame_ns = sys::mono_ns().saturating_sub(20_000_000_000);
+        assert!(f.tick());
+        assert_eq!(f.hosts[0].state, HostState::Down);
+        assert_eq!(f.hosts[0].top_followup_at_ns, 0, "silent timeout must clear top_followup_at_ns");
+        assert!(f.timeout_ms() >= 1000, "silent timeout must not spin: {}", f.timeout_ms());
+
+        // 3. mark_dups() clears top_followup_at_ns (and reconnect_at_ns).
+        let mut f = Fleet::new(&hosts(&[("local", "/x"), ("alias", "/y")]));
+        f.open = true;
+        let _p0 = make_live(&mut f, 0, "same-box");
+        let _p1 = make_live(&mut f, 1, "same-box");
+        f.hosts[1].top_followup_at_ns = 1;
+        f.hosts[1].top_retry_armed = true;
+        f.hosts[1].reconnect_at_ns = 1;
+        f.mark_dups();
+        assert!(f.hosts[1].dup);
+        assert_eq!(f.hosts[1].top_followup_at_ns, 0);
+        assert!(!f.hosts[1].top_retry_armed);
+        assert_eq!(f.hosts[1].reconnect_at_ns, 0);
+        assert!(f.timeout_ms() >= 1000, "dup host must not spin: {}", f.timeout_ms());
+
+        // 4. AuthFailed, Version, and Disconnected clear top_followup_at_ns and never spin.
+        let mut f = Fleet::new(&hosts(&[("auth", "/x"), ("ver", "/y"), ("disc", "/z")]));
+        f.open = true;
+        let _pa = make_live(&mut f, 0, "auth");
+        let _pv = make_live(&mut f, 1, "ver");
+        let _pd = make_live(&mut f, 2, "disc");
+        f.hosts[0].top_followup_at_ns = 1;
+        f.hosts[0].auth_failed(&AuthError::Rejected);
+        assert_eq!(f.hosts[0].state, HostState::AuthFailed);
+        assert_eq!(f.hosts[0].top_followup_at_ns, 0);
+
+        f.hosts[1].top_followup_at_ns = 1;
+        let (tx, rx) = std::sync::mpsc::channel();
+        f.hosts[1].opener = Opener::fake(rx);
+        tx.send(Err(ConnError::Version { daemon: 99 })).unwrap();
+        assert!(f.hosts[1].finish_connect(false));
+        assert_eq!(f.hosts[1].state, HostState::Version(99));
+        assert_eq!(f.hosts[1].top_followup_at_ns, 0);
+
+        f.hosts[2].top_followup_at_ns = 1;
+        f.set_disconnected(2, true);
+        assert_eq!(f.hosts[2].state, HostState::Disconnected);
+        assert_eq!(f.hosts[2].top_followup_at_ns, 0);
+        assert!(f.timeout_ms() >= 1000, "AuthFailed/Version/Disconnected must not spin: {}", f.timeout_ms());
+
+        // 5. INFO update dropping `procs=` clears top_followup_at_ns.
+        let mut f = Fleet::new(&hosts(&[("noprocs", "/x")]));
+        f.open = true;
+        let _pn = make_live(&mut f, 0, "noprocs");
+        f.hosts[0].top_followup_at_ns = 1;
+        f.hosts[0].on_info(b"host=noprocs\ninterval=1\n", false);
+        assert_eq!(f.hosts[0].top_followup_at_ns, 0);
+        assert!(f.timeout_ms() >= 1000);
+
+        // 6. !shows_top() (table / period / Layout::Table) ignores top_followup_at_ns even before tick().
+        let mut f = Fleet::new(&hosts(&[("cards", "/x")]));
+        f.open = true;
+        let _pc = make_live(&mut f, 0, "cards");
+        f.hosts[0].top_followup_at_ns = 1;
+        f.table_on = true;
+        assert!(f.timeout_ms() >= 1000, "table_on must not spin: {}", f.timeout_ms());
+        f.table_on = false;
+        f.period_on = true;
+        assert!(f.timeout_ms() >= 1000, "period_on must not spin: {}", f.timeout_ms());
+        f.period_on = false;
+        f.layout = table::Layout::Table;
+        assert!(f.timeout_ms() >= 1000, "Layout::Table must not spin: {}", f.timeout_ms());
+
+        // 7. Defensive timeout_ms() guards: even if stale expired timers were somehow
+        //    present on ineligible hosts, timeout_ms() never returns 1 ms.
+        f.layout = table::Layout::Cards;
+        for state in [HostState::Idle, HostState::Connecting, HostState::Down, HostState::Disconnected, HostState::AuthFailed, HostState::Version(1)] {
+            f.hosts[0].conn = None;
+            f.hosts[0].state = state;
+            f.hosts[0].top_followup_at_ns = 1;
+            f.hosts[0].reconnect_at_ns = if state == HostState::Down { 0 } else { 1 };
+            assert!(f.timeout_ms() >= 1000, "stale timer on {state:?} must not spin: {}", f.timeout_ms());
+        }
+        // Connected host with stale reconnect_at_ns=1 or dup=true with expired timers must not spin.
+        let _pc2 = make_live(&mut f, 0, "cards");
+        f.hosts[0].top_followup_at_ns = 0;
+        f.hosts[0].reconnect_at_ns = 1;
+        assert!(f.timeout_ms() >= 1000, "connected host with stale reconnect_at_ns must not spin: {}", f.timeout_ms());
+        f.hosts[0].dup = true;
+        f.hosts[0].top_followup_at_ns = 1;
+        f.hosts[0].reconnect_at_ns = 1;
+        assert!(f.timeout_ms() >= 1000, "dup host with stale timers must not spin: {}", f.timeout_ms());
     }
 }

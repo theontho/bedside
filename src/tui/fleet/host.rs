@@ -151,8 +151,33 @@ impl FHost {
         self.disconnected || self.state == HostState::Disconnected
     }
 
+    /// Cancel any pending cold-start top-process follow-up timer.
+    pub(super) fn clear_top_followup(&mut self) {
+        self.top_followup_at_ns = 0;
+        self.top_retry_armed = false;
+    }
+
+    /// Drop the active connection and its per-connection timers.
+    pub(super) fn drop_conn(&mut self) {
+        self.conn = None;
+        self.info_req_ns = 0;
+        self.clear_top_followup();
+    }
+
+    /// True when this host is eligible for top-process polls (and follow-ups)
+    /// while the cards view is shown.
+    pub(super) fn can_poll_top(&self) -> bool {
+        !self.dup
+            && !self.is_disconnected()
+            && self.have
+            && self.state == HostState::Live
+            && self.conn.is_some()
+            && self.info.get("procs").is_some_and(|v| !v.is_empty())
+    }
+
     pub(super) fn schedule_with_sibling(&mut self, sibling_live: bool) {
         self.why.clear();
+        self.clear_top_followup();
         if sibling_live {
             // Paused standby: another OS on this physical machine is live, so
             // do not schedule background dials. Dropping the active sibling
@@ -177,15 +202,14 @@ impl FHost {
     }
 
     pub(super) fn lost(&mut self) {
-        self.conn = None;
-        self.info_req_ns = 0;
+        self.drop_conn();
         self.schedule_with_sibling(false);
     }
 
     /// The daemon refused the handshake: tried again after a long wait when
     /// that can help, else shown as failed until the view is reopened.
     pub(super) fn auth_failed(&mut self, e: &AuthError) {
-        self.conn = None;
+        self.drop_conn();
         self.why = refusal(e);
         if retryable(e) {
             self.backoff_ms = refused_wait_ms(self.backoff_ms, e);
@@ -201,6 +225,9 @@ impl FHost {
         self.info.set(p);
         if let Some(iv) = self.info.num("interval") {
             self.interval_s = iv.clamp(1.0, 3600.0) as u32;
+        }
+        if self.info.get("procs").is_none_or(str::is_empty) {
+            self.clear_top_followup();
         }
         self.find_zone(own_zone);
     }
@@ -222,8 +249,7 @@ impl FHost {
         self.prefilled = false;
         self.filled = false;
         self.reconnect_at_ns = 0;
-        self.top_followup_at_ns = 0;
-        self.top_retry_armed = false;
+        self.clear_top_followup();
         self.last_frame_ns = sys::mono_ns();
         if cn.send(&b).is_err() {
             return self.lost();
@@ -235,6 +261,8 @@ impl FHost {
     }
 
     pub(super) fn start_connect(&mut self, wake: Option<&LocalStream>) {
+        self.reconnect_at_ns = 0;
+        self.clear_top_followup();
         self.state = HostState::Connecting;
         self.opener.start(&self.addr, &self.token, wake);
     }
@@ -246,6 +274,7 @@ impl FHost {
             Some(Ok(cn)) => self.established(cn),
             Some(Err(ConnError::Auth(e))) => self.auth_failed(&e),
             Some(Err(ConnError::Version { daemon })) => {
+                self.drop_conn();
                 self.reconnect_at_ns = 0;
                 self.state = HostState::Version(daemon);
             }
