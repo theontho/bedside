@@ -274,7 +274,7 @@ fn format_chunk_name(buf: &mut [u8; 28], start: i64) -> &str {
     std::str::from_utf8(&buf[..n]).expect("ascii chunk name")
 }
 
-fn chunk_path_into(dir: &Path, start: i64, out: &mut PathBuf) {
+pub(crate) fn chunk_path_into(dir: &Path, start: i64, out: &mut PathBuf) {
     out.clear();
     out.push(dir);
     let mut nb = [0u8; 28];
@@ -282,7 +282,7 @@ fn chunk_path_into(dir: &Path, start: i64, out: &mut PathBuf) {
 }
 
 /// Read a chunk at `path` into a reusable buffer (failing if > 256 MiB).
-fn read_chunk_path_into(path: &Path, buf: &mut Vec<u8>) -> io::Result<()> {
+pub(crate) fn read_chunk_path_into(path: &Path, buf: &mut Vec<u8>) -> io::Result<()> {
     read_chunk_path_stamped(path, buf).map(|_| ())
 }
 
@@ -293,10 +293,14 @@ fn read_chunk_path_stamped(path: &Path, buf: &mut Vec<u8>) -> io::Result<FileSta
     const MAX: usize = 256 << 20;
     let mut f = std::fs::File::open(path)?;
     let m = f.metadata()?;
+    if m.is_file() && m.len() > MAX as u64 {
+        return Err(io::Error::other("file too large"));
+    }
     let stamp = FileStamp::of(&m);
     buf.clear();
-    // +1 avoids read_to_end doubling the Vec on its final 0-byte EOF probe.
-    let want = (m.len() as usize).min(MAX).saturating_add(1);
+    // +32 keeps spare capacity >= default_read_to_end's 32-byte probe
+    // threshold after reading the whole file, avoiding a trailing realloc.
+    let want = (m.len() as usize).min(MAX).saturating_add(32);
     if buf.capacity() < want {
         buf.reserve(want - buf.len());
     }
@@ -2268,5 +2272,101 @@ mod tests {
         }
         assert_eq!(uncapped.chunk_opens, 1, "uncapped session should reuse ActiveChunk");
         assert_eq!(capped.chunk_opens, 4, "capped session must not retain oversized ActiveChunk");
+    }
+
+    /// Streaming batched `rebuild_rollup` (forced via small agg_budget) must
+    /// produce byte-for-byte identical rollup chunks to single-pass direct
+    /// rebuild for both `1m` (from `raw`) and `15m` (from `1m` + `raw`),
+    /// including merging over pre-existing series and differing scales.
+    #[test]
+    fn rebuild_rollup_batched_matches_direct_bit_for_bit() {
+        let tiers = Tiers::default();
+        let week: i64 = 1_796_601_600; // Monday 00:00 UTC
+        let day = week;
+
+        let build_store = |tag: &str| {
+            let root = TmpDir::new(tag);
+            let r = &root.0;
+            let raw_dir = tier_dir(r, "raw");
+            sys::mkdirp(&raw_dir).unwrap();
+            let mut s = Scratch::new();
+            // 3 raw hours with 10 series, varying series presence and values across hours
+            for h in 0..3i64 {
+                let start = day + h * 3600;
+                let mut w = ChunkWriter::new(Kind::Raw, start, 1, 3600);
+                for si in 0..10usize {
+                    if h == 0 && si == 9 {
+                        continue; // introduced in hour 1
+                    }
+                    let name = format!("s.{si:02}");
+                    let scale = if si % 3 == 0 { 10 } else { 1 };
+                    let vals: Vec<i64> =
+                        (0..3600).map(|k| if (k + si) % 17 == 0 { MISSING } else { ((h * 100 + si as i64 * 13 + k as i64) % 500) * scale as i64 }).collect();
+                    w.add_series(&mut s, &name, scale, &[&vals]).unwrap();
+                }
+                sys::write_atomic(&raw_dir, &chunk_name(start), &w.finish()).unwrap();
+            }
+            // Also seed a 1m chunk for day+1 (only in 1m, not in raw) so 15m rebuild exercises both 1m + raw passes.
+            let m1_vals: Vec<i64> = (0..3600).map(|k| 100 + (k % 50)).collect();
+            let raws: Vec<RawSeries> = (0..6)
+                .map(|si| RawSeries {
+                    name: match si {
+                        0 => "s.00",
+                        1 => "s.02",
+                        2 => "s.04",
+                        3 => "only1m.a",
+                        4 => "only1m.b",
+                        _ => "s.09",
+                    },
+                    scale: 1,
+                    vals: &m1_vals,
+                })
+                .collect();
+            rollup_into(&mut s, r, &tiers.m1, day + 86400, 1, &raws).unwrap();
+            // Seed a pre-existing 15m chunk with one kept series and one series at a different scale
+            let keep_vals = vec![77i64; 3600];
+            rollup_into(
+                &mut s,
+                r,
+                &tiers.m15,
+                day + 2 * 86400,
+                1,
+                &[RawSeries { name: "kept", scale: 1, vals: &keep_vals }, RawSeries { name: "s.00", scale: 100, vals: &keep_vals }],
+            )
+            .unwrap();
+            root
+        };
+
+        let direct = build_store("rb-direct");
+        let batched_1 = build_store("rb-batch1");
+        let batched_3 = build_store("rb-batch3");
+
+        let mut sc = Scratch::new();
+        // Rebuild 1m day chunk: direct (128 MiB budget) vs batch_cap=1 vs batch_cap=3
+        let slots_1m = tiers.m1.slots() as usize;
+        let per_1m = slots_1m * std::mem::size_of::<Agg>();
+        assert!(rollup::rebuild_rollup_with_budget(&mut sc, &direct.0, &tiers, &tiers.m1, day, 128 << 20).unwrap());
+        assert!(rollup::rebuild_rollup_with_budget(&mut sc, &batched_1.0, &tiers, &tiers.m1, day, 1).unwrap());
+        assert!(rollup::rebuild_rollup_with_budget(&mut sc, &batched_3.0, &tiers, &tiers.m1, day, per_1m * 3).unwrap());
+        let d_m1 = read_chunk(&tier_dir(&direct.0, "1m"), day).unwrap();
+        let b1_m1 = read_chunk(&tier_dir(&batched_1.0, "1m"), day).unwrap();
+        let b3_m1 = read_chunk(&tier_dir(&batched_3.0, "1m"), day).unwrap();
+        assert_eq!(b1_m1, d_m1, "1m rebuild with batch_cap=1 must be byte-identical to direct");
+        assert_eq!(b3_m1, d_m1, "1m rebuild with batch_cap=3 must be byte-identical to direct");
+
+        // Rebuild 15m week chunk (merges 1m pass then raw pass over existing `kept` + rescaled `s.00`)
+        let slots_15m = tiers.m15.slots() as usize;
+        let per_15m = slots_15m * std::mem::size_of::<Agg>();
+        assert!(rollup::rebuild_rollup_with_budget(&mut sc, &direct.0, &tiers, &tiers.m15, week, 128 << 20).unwrap());
+        assert!(rollup::rebuild_rollup_with_budget(&mut sc, &batched_1.0, &tiers, &tiers.m15, week, 1).unwrap());
+        assert!(rollup::rebuild_rollup_with_budget(&mut sc, &batched_3.0, &tiers, &tiers.m15, week, per_15m * 3).unwrap());
+        let d_m15 = read_chunk(&tier_dir(&direct.0, "15m"), week).unwrap();
+        let b1_m15 = read_chunk(&tier_dir(&batched_1.0, "15m"), week).unwrap();
+        let b3_m15 = read_chunk(&tier_dir(&batched_3.0, "15m"), week).unwrap();
+        assert_eq!(b1_m15, d_m15, "15m rebuild with batch_cap=1 must be byte-identical to direct");
+        assert_eq!(b3_m15, d_m15, "15m rebuild with batch_cap=3 must be byte-identical to direct");
+
+        // Empty span returns false and writes nothing.
+        assert!(!rollup::rebuild_rollup_with_budget(&mut sc, &batched_1.0, &tiers, &tiers.m1, day - 10 * 86400, 1).unwrap());
     }
 }

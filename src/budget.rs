@@ -90,7 +90,7 @@ pub fn fmt_size(b: u64) -> String {
 
 // ---------------------------------------------------------------- files
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DataFile {
     pub name: String,
     /// span covered, Unix seconds [start, end)
@@ -127,6 +127,14 @@ fn mark_keep(files: &mut [DataFile], now: i64) {
             f.keep = true;
         }
     }
+}
+
+/// Recompute `keep` flags on a cached file list for a new `now`.
+pub fn refresh_keep(files: &mut [DataFile], now: i64) {
+    for f in files.iter_mut() {
+        f.keep = false;
+    }
+    mark_keep(files, now);
 }
 
 /// The files of one tier under `root` (a store, or a collector's copy).
@@ -184,13 +192,24 @@ fn next_deletable(cat: &Cat, from: &mut usize) -> Option<usize> {
 
 /// Delete whole files until every category fits its budget and all of them
 /// fit `total` (rule in the module comment). Run after time retention.
+#[cfg(test)]
 pub fn enforce(root: &Path, tiers: &Tiers, b: &Budgets, now: i64) -> Trimmed {
+    if !b.any() {
+        return Trimmed::default();
+    }
+    let mut cats = scan(root, tiers, now);
+    enforce_cats(&mut cats, b, now)
+}
+
+/// Like [`enforce`], operating on an already-scanned `[Cat; 3]` and removing
+/// deleted files from `cats` in place so callers can reuse the updated scan.
+pub fn enforce_cats(cats: &mut [Cat; 3], b: &Budgets, now: i64) -> Trimmed {
     let mut out = Trimmed::default();
     if !b.any() {
         return out;
     }
-    let cats = scan(root, tiers, now);
-    plan_cats(&cats, &b.cat, b.total, now, |c, f| {
+    let mut removed = [Vec::new(), Vec::new(), Vec::new()];
+    plan_cats(cats, &b.cat, b.total, now, |c, f| {
         let file = &cats[c].files[f];
         // a file already gone (time retention racing us) still counts as freed
         match std::fs::remove_file(cats[c].dir.join(&file.name)) {
@@ -200,8 +219,26 @@ pub fn enforce(root: &Path, tiers: &Tiers, b: &Budgets, now: i64) -> Trimmed {
         }
         out.files[c] += 1;
         out.bytes[c] += file.size;
+        removed[c].push(f);
         true
     });
+    for (c, del) in removed.into_iter().enumerate() {
+        if del.is_empty() {
+            continue;
+        }
+        // `plan_cats` visits files in strictly increasing index order per category.
+        let mut di = 0;
+        let mut idx = 0;
+        cats[c].files.retain(|_| {
+            let drop_it = di < del.len() && del[di] == idx;
+            if drop_it {
+                di += 1;
+            }
+            idx += 1;
+            !drop_it
+        });
+        refresh_keep(&mut cats[c].files, now);
+    }
     out
 }
 
@@ -293,6 +330,7 @@ fn per_day(cat: &Cat, now: i64) -> Option<f64> {
 }
 
 /// Use of the three categories, then the total (its `retention` is unused).
+#[cfg(test)]
 pub fn usage(root: &Path, tiers: &Tiers, b: &Budgets, now: i64) -> [Usage; 4] {
     usage_of(&scan(root, tiers, now), b, now)
 }
@@ -369,8 +407,9 @@ pub fn projection_line(name: &str, u: &Usage, steady_total: Option<f64>) -> Stri
 
 // ---------------------------------------------------------------- info lines
 
-/// `store.<cat>=bytes,per_day,retention_s,budget,files` lines (budget and
-/// per_day empty when none) for the daemon's info answer; the total is
+/// `store.<cat>=bytes,per_day,retention_s,budget,files[,oldest]` lines
+/// (budget and per_day empty when none; 6th field `oldest` emitted for
+/// non-empty tiers) for the daemon's info answer; the total is
 /// `store.total=bytes,per_day,,budget,files`.
 pub fn info_lines(u: &[Usage; 4], out: &mut String) {
     for (i, x) in u.iter().enumerate() {
@@ -378,11 +417,16 @@ pub fn info_lines(u: &[Usage; 4], out: &mut String) {
         let pd = x.per_day.map(|d| format!("{}", d.round() as u64)).unwrap_or_default();
         let ret = if i == 3 { String::new() } else { x.retention.to_string() };
         let b = x.budget.map(|b| b.to_string()).unwrap_or_default();
-        let _ = writeln!(out, "store.{name}={},{pd},{ret},{b},{}", x.bytes, x.files);
+        if i < 3 && x.files > 0 {
+            let _ = writeln!(out, "store.{name}={},{pd},{ret},{b},{},{}", x.bytes, x.files, x.oldest);
+        } else {
+            let _ = writeln!(out, "store.{name}={},{pd},{ret},{b},{}", x.bytes, x.files);
+        }
     }
 }
 
-/// One `store.<cat>` value back into a Usage (oldest is not sent).
+/// One `store.<cat>` value back into a Usage (the optional 6th field carries
+/// `oldest` in Unix seconds; 0 when omitted by older daemons or empty tiers).
 pub fn parse_info(v: &str) -> Option<Usage> {
     let mut f = v.split(',');
     let bytes = f.next()?.parse().ok()?;
@@ -391,7 +435,8 @@ pub fn parse_info(v: &str) -> Option<Usage> {
     let retention = opt(f.next()).unwrap_or(0) as i64;
     let budget = opt(f.next());
     let files = opt(f.next()).unwrap_or(0) as usize;
-    Some(Usage { files, bytes, oldest: 0, per_day, retention, budget })
+    let oldest = f.next().filter(|s| !s.is_empty()).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    Some(Usage { files, bytes, oldest, per_day, retention, budget })
 }
 
 #[cfg(test)]
@@ -560,17 +605,49 @@ mod tests {
         assert_eq!(projection_line("raw", &small, st), "raw   70.3 KiB, ~23.4 KiB/day, 30 d → ~703.1 KiB steady; budget 488.3 KiB holds ~20 d");
         assert_eq!(projection_line("1m", &u[1], st), "1m    0 B, 2 y retention (no complete files yet); no budget");
         assert_eq!(projection_line("total", &u[3], st), "total 70.3 KiB, ~23.4 KiB/day → ~703.1 KiB steady; budget 1.0 GiB, fits");
-        // the info lines carry the same figures
+        // the info lines carry the same figures (plus optional 6th `oldest` for non-empty tiers)
         let mut s = String::new();
         info_lines(&u, &mut s);
         let lines: Vec<&str> = s.lines().collect();
-        assert_eq!(lines[0], "store.raw=72010,24000,2592000,10485760,73");
+        let oldest_raw = NOW0 - 3600;
+        assert_eq!(lines[0], format!("store.raw=72010,24000,2592000,10485760,73,{oldest_raw}"));
         assert_eq!(lines[1], "store.1m=0,,63072000,,0");
         assert_eq!(lines[3], "store.total=72010,24000,,1073741824,73");
         let back = parse_info(lines[0].split_once('=').unwrap().1).unwrap();
-        assert_eq!((back.bytes, back.per_day, back.retention, back.budget, back.files), (72_010, Some(24_000.0), 30 * DAY, Some(10 << 20), 73));
+        assert_eq!(
+            (back.bytes, back.per_day, back.retention, back.budget, back.files, back.oldest),
+            (72_010, Some(24_000.0), 30 * DAY, Some(10 << 20), 73, oldest_raw)
+        );
+        // Backwards-compatible 5-field parsing (older daemons omit oldest)
+        let legacy = parse_info("72010,24000,2592000,10485760,73").unwrap();
+        assert_eq!(
+            (legacy.bytes, legacy.per_day, legacy.retention, legacy.budget, legacy.files, legacy.oldest),
+            (72_010, Some(24_000.0), 30 * DAY, Some(10 << 20), 73, 0)
+        );
         assert_eq!(parse_info("12,,,,").unwrap().budget, None);
         assert!(parse_info("x").is_none());
+    }
+
+    #[test]
+    fn enforce_cats_updates_cached_cats_in_place() {
+        let root = TmpDir::new("budget-enforce-cats");
+        let r = &root.0;
+        let tiers = Tiers::default();
+        let now = NOW0 + 1800;
+        for h in 0..12 {
+            put(r, "raw", &store::chunk_name(NOW0 - 12 * 3600 + h * 3600), 100);
+        }
+        let b = Budgets { cat: [Some(400), None, None], total: None };
+        let mut cats = scan(r, &tiers, now);
+        let t = enforce_cats(&mut cats, &b, now);
+        assert_eq!(t.files, [8, 0, 0]);
+        assert_eq!(t.bytes[0], 800);
+        // Cached `cats` matches a fresh disk scan exactly.
+        let fresh = scan(r, &tiers, now);
+        assert_eq!(cats[0].files, fresh[0].files);
+        assert_eq!(cats[0].bytes(), 400);
+        assert!(cats[0].files.last().unwrap().keep);
+        assert_eq!(enforce_cats(&mut cats, &b, now).count(), 0);
     }
 
     /// The rule over more than three categories; a file that cannot be

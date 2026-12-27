@@ -219,45 +219,9 @@ impl Input {
     }
 
     /// The `V` answer for this input.
+    #[cfg(test)]
     pub fn to_facts(&self) -> wire::Facts {
-        let mut f = wire::Facts::default();
-        f.now = self.now;
-        f.data_dir.clone_from(&self.data_dir);
-        f.config.clone_from(&self.config);
-        if let Some(fs) = &self.fs {
-            f.mount.clone_from(&fs.mount);
-            f.fs_size = Some(fs.size);
-            f.fs_free = Some(fs.free);
-        }
-        let cat = |u: &Usage, total: bool| {
-            let mut c = wire::Category::default();
-            c.bytes = u.bytes;
-            c.per_day = u.per_day.map(|d| d.round() as u64);
-            c.retention = if total { 0 } else { u.retention };
-            c.budget = u.budget;
-            c.files = u.files as u64;
-            c
-        };
-        f.categories = std::array::from_fn(|i| cat(&self.usage[i], false));
-        f.total = cat(&self.usage[3], true);
-        f.auto = self.marks.budget;
-        f.retention_auto = self.marks.retention;
-        f.total_auto = self.marks.total;
-        f.interval_ms = (self.raw_every > 0.0).then(|| (self.raw_every * 1000.0).round() as u64);
-        if let Some(cats) = &self.cats {
-            for (i, c) in cats.iter().enumerate() {
-                for x in &c.files {
-                    let mut w = wire::File::default();
-                    w.category = i;
-                    w.start = x.start;
-                    w.end = x.end;
-                    w.size = x.size;
-                    w.keep = x.keep;
-                    f.files.push(w);
-                }
-            }
-        }
-        f
+        build_facts(self.now, &self.data_dir, &self.config, self.fs.as_ref(), &self.usage, self.cats.as_ref(), self.marks, self.raw_every)
     }
 
     /// A `V` answer as an input.
@@ -308,6 +272,72 @@ impl Input {
     }
 }
 
+/// Build a `V` answer directly from a borrowed `[Cat; 3]` scan without
+/// cloning per-file metadata.
+pub fn facts_from_cats(data_dir: &Path, config: &Path, st: &Storage, marks: StorageAuto, cats: &[Cat; 3], raw_every: f64, now: i64) -> wire::Facts {
+    let mut usage = budget::usage_of(cats, &st.budgets, now);
+    for (u, ret) in usage[..3].iter_mut().zip(st.retention) {
+        u.retention = ret;
+    }
+    let fs = sys::fs_space(data_dir).map(|(mount, size, free)| Fs { mount, size, free });
+    let data_s = data_dir.to_string_lossy();
+    let cfg_s = config.to_string_lossy();
+    build_facts(now, &data_s, &cfg_s, fs.as_ref(), &usage, Some(cats), marks, raw_every)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_facts(
+    now: i64,
+    data_dir: &str,
+    config: &str,
+    fs: Option<&Fs>,
+    usage: &[Usage; 4],
+    cats: Option<&[Cat; 3]>,
+    marks: StorageAuto,
+    raw_every: f64,
+) -> wire::Facts {
+    let mut f = wire::Facts::default();
+    f.now = now;
+    f.data_dir.push_str(data_dir);
+    f.config.push_str(config);
+    if let Some(fs) = fs {
+        f.mount.clone_from(&fs.mount);
+        f.fs_size = Some(fs.size);
+        f.fs_free = Some(fs.free);
+    }
+    let cat = |u: &Usage, total: bool| {
+        let mut c = wire::Category::default();
+        c.bytes = u.bytes;
+        c.per_day = u.per_day.map(|d| d.round() as u64);
+        c.retention = if total { 0 } else { u.retention };
+        c.budget = u.budget;
+        c.files = u.files as u64;
+        c
+    };
+    f.categories = std::array::from_fn(|i| cat(&usage[i], false));
+    f.total = cat(&usage[3], true);
+    f.auto = marks.budget;
+    f.retention_auto = marks.retention;
+    f.total_auto = marks.total;
+    f.interval_ms = (raw_every > 0.0).then(|| (raw_every * 1000.0).round() as u64);
+    if let Some(cats) = cats {
+        let total_files: usize = cats.iter().map(|c| c.files.len()).sum();
+        f.files.reserve(total_files);
+        for (i, c) in cats.iter().enumerate() {
+            for x in &c.files {
+                let mut w = wire::File::default();
+                w.category = i;
+                w.start = x.start;
+                w.end = x.end;
+                w.size = x.size;
+                w.keep = x.keep;
+                f.files.push(w);
+            }
+        }
+    }
+    f
+}
+
 /// The settings a daemon applies, from its config's `conf` and `marks`:
 /// the files under `data_dir` measured, the planner's settings planned
 /// ([`plan`]). The input comes back with them as the settings in use.
@@ -319,6 +349,31 @@ pub fn resolve(data_dir: &Path, config: &Path, conf: &Storage, marks: StorageAut
     input.set_current(&st);
     let r = Resolved { st, time: p.time(), auto: marks, rec: recommend(&input) };
     (input, r)
+}
+
+/// Like [`resolve`], reusing an already-scanned `[Cat; 3]` without re-scanning
+/// disk or cloning per-file metadata.
+pub fn resolve_from_cats(data_dir: &Path, config: &Path, conf: &Storage, marks: StorageAuto, cats: &[Cat; 3], now: i64) -> Resolved {
+    let mut usage = budget::usage_of(cats, &conf.budgets, now);
+    for (u, ret) in usage[..3].iter_mut().zip(conf.retention) {
+        u.retention = ret;
+    }
+    let fs = sys::fs_space(data_dir).map(|(mount, size, free)| Fs { mount, size, free });
+    let mut input = Input {
+        now,
+        data_dir: data_dir.to_string_lossy().into_owned(),
+        config: config.to_string_lossy().into_owned(),
+        fs,
+        usage,
+        cats: None,
+        marks,
+        raw_every: 0.0,
+    };
+    let choice = Choice::configured(conf, marks);
+    let p = plan(&input, &choice);
+    let st = p.effective();
+    input.set_current(&st);
+    Resolved { st, time: p.time(), auto: marks, rec: recommend(&input) }
 }
 
 /// What [`resolve`] gives a daemon.
@@ -533,40 +588,49 @@ pub struct Deleted {
 /// would: files past its time retention ([`Plan::time`]), then whole
 /// files by the budget rule (crate::budget::plan). None without the files.
 pub fn deletions(input: &Input, p: &Plan) -> Option<[Deleted; 3]> {
-    let now_del = run_deletions(input, &input.current(), &input.current_time())?;
+    let cats = input.cats.as_ref()?;
+    let now_del = run_deletions(cats, input.now, &input.current(), &input.current_time());
+    let mut now_set = std::collections::HashSet::with_capacity_and_hasher(now_del.len(), sys::FastBuildHasher::default());
+    for (c, idx) in now_del {
+        now_set.insert((c, &cats[c].files[idx]));
+    }
     let mut out = [Deleted::default(); 3];
     // by file, not by count: a different file can go instead of one
-    for (c, f) in run_deletions(input, &p.effective(), &p.time())?.into_iter().filter(|g| !now_del.contains(g)) {
-        out[c].files += 1;
-        out[c].bytes += f.size;
-        out[c].before = out[c].before.max(f.end);
+    for (c, idx) in run_deletions(cats, input.now, &p.effective(), &p.time()) {
+        let f = &cats[c].files[idx];
+        if !now_set.contains(&(c, f)) {
+            out[c].files += 1;
+            out[c].bytes += f.size;
+            out[c].before = out[c].before.max(f.end);
+        }
     }
     Some(out)
 }
 
-/// The files `st` deletes with time retention `time`: (category, file).
-fn run_deletions(input: &Input, st: &Storage, time: &[i64; 3]) -> Option<Vec<(usize, DataFile)>> {
-    let cats = input.cats.as_ref()?;
-    let now = input.now;
+/// The files `st` deletes with time retention `time`: `(category, index in cats[c].files)`.
+fn run_deletions(cats: &[Cat; 3], now: i64, st: &Storage, time: &[i64; 3]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
-    let gone = |out: &mut Vec<(usize, DataFile)>, c: usize, f: &DataFile| out.push((c, f.clone()));
-    let mut left: [Cat; 3] = cats.clone();
-    for (c, cat) in left.iter_mut().enumerate() {
-        cat.retention = st.retention[c];
+    let mut kept_idx: [Vec<usize>; 3] = Default::default();
+    let left: [Cat; 3] = std::array::from_fn(|c| {
+        let cat = &cats[c];
         let cutoff = now.saturating_sub(time[c]);
-        // the tiers drop a chunk whose end is at or before the cutoff (store::apply_retention)
-        let (old, keep): (Vec<DataFile>, Vec<DataFile>) = cat.files.drain(..).partition(|f| f.end <= cutoff);
-        for f in &old {
-            gone(&mut out, c, f);
+        let mut keep = Vec::with_capacity(cat.files.len());
+        let mut orig = Vec::with_capacity(cat.files.len());
+        for (idx, f) in cat.files.iter().enumerate() {
+            // the tiers drop a chunk whose end is at or before the cutoff (store::apply_retention)
+            if f.end <= cutoff {
+                out.push((c, idx));
+            } else {
+                // `budget::plan` never inspects `name` or `dir`, so avoid cloning filenames
+                keep.push(DataFile { name: String::new(), start: f.start, end: f.end, size: f.size, keep: f.keep });
+                orig.push(idx);
+            }
         }
-        cat.files = keep;
-    }
-    let mut del = Vec::new();
-    budget::plan(&left, &st.budgets, now, |c, f| del.push((c, f)));
-    for (c, f) in del {
-        gone(&mut out, c, &left[c].files[f]);
-    }
-    Some(out)
+        kept_idx[c] = orig;
+        Cat { dir: PathBuf::new(), span: cat.span, retention: st.retention[c], files: keep }
+    });
+    budget::plan(&left, &st.budgets, now, |c, f| out.push((c, kept_idx[c][f])));
+    out
 }
 
 /// "deletes 4.2 MiB older than 12 d" (empty when nothing).
@@ -1381,5 +1445,53 @@ mod tests {
         assert!(p.rows.iter().all(|r| r.proj.is_finite() && r.days.is_finite()), "{:?}", p.rows);
         assert_eq!(p.rows[0].retention, 0);
         assert_eq!(p.rows[0].proj, 0.0);
+    }
+
+    #[test]
+    fn from_cats_helpers_match_full_scan_and_deletions_handles_large_sets() {
+        let dir = crate::store::TmpDir::new("sp-cats");
+        let raw = dir.0.join("raw");
+        sys::mkdirp(&raw).unwrap();
+        let hour = NOW - NOW.rem_euclid(3600);
+        for h in 1..=20 {
+            std::fs::write(raw.join(crate::store::chunk_name(hour - h * 3600)), vec![0u8; 4096]).unwrap();
+        }
+        let cfg = dir.0.join("config.toml");
+        let st = Storage::of(&crate::config::Config::default());
+        let marks = StorageAuto::default();
+        let (mut input, r_full) = resolve(&dir.0, &cfg, &st, marks, NOW);
+        input.raw_every = 1.0;
+        let tiers = crate::store::Tiers::default();
+        let cats = budget::scan(&dir.0, &tiers, NOW);
+        let r_cached = resolve_from_cats(&dir.0, &cfg, &st, marks, &cats, NOW);
+        assert_eq!(r_cached, r_full);
+        let f_full = input.to_facts();
+        let mut f_cached = facts_from_cats(&dir.0, &cfg, &r_full.st, marks, &cats, 1.0, NOW);
+        // Parallel tests share `/tmp`, so `fs_free` can drift slightly between calls.
+        assert!(f_cached.fs_free.is_some());
+        f_cached.fs_free = f_full.fs_free;
+        assert_eq!(f_cached, f_full);
+
+        // Large synthetic deletion diff: 5,000 raw files where current settings
+        // already delete the oldest 2,000 and the tighter plan deletes 4,500.
+        let mut big = host(None);
+        big.usage[0].retention = 125 * DAY; // keeps 3,000 hours, drops 2,000
+        big.marks = StorageAuto { total: false, budget: [false; 3], retention: [false; 3] };
+        let files: Vec<DataFile> = (0..5000)
+            .rev()
+            .map(|h| DataFile { name: format!("{}.vch", hour - (h + 1) * 3600), start: hour - (h + 1) * 3600, end: hour - h * 3600, size: 1000, keep: h == 0 })
+            .collect();
+        big.cats = Some([
+            Cat { dir: PathBuf::new(), span: 3600, retention: 125 * DAY, files },
+            Cat { dir: PathBuf::new(), span: DAY, retention: 730 * DAY, files: Vec::new() },
+            Cat { dir: PathBuf::new(), span: 7 * DAY, retention: 3650 * DAY, files: Vec::new() },
+        ]);
+        let mut ch = Choice::current(&big);
+        ch.retention[0] = Some(21 * DAY); // keeps ~504 hours -> 2,496 additional files deleted
+        let d = deletions(&big, &plan(&big, &ch)).unwrap();
+        assert_eq!(d[0].files, 2496);
+        assert_eq!(d[0].bytes, 2_496_000);
+        assert_eq!(d[1].files, 0);
+        assert_eq!(d[2].files, 0);
     }
 }

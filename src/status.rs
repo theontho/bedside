@@ -535,12 +535,47 @@ struct InUse {
 
 impl InUse {
     fn of(cfg: &Config, now: i64, daemon_info: Option<&str>) -> InUse {
-        let (_, r) = crate::storageplan::resolve(&cfg.data_dir, &cfg.config_path, &crate::config::Storage::of(cfg), cfg.storage_auto, now);
-        let mut st = r.st;
         let get = |k: &str| daemon_info?.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
+        // the stored spacing: a sub-second sampling period stores one a second
+        let every =
+            get("interval").and_then(|v| v.trim().parse::<f64>().ok()).filter(|&v| v > 0.0).map_or_else(|| crate::storageplan::raw_every(cfg), |v| v.max(1.0));
+        // When the daemon reports all four `store.*` lines, reuse its cached
+        // usage directly (0 `statx` calls). Older daemons omit the 6th `oldest`
+        // field, which we can recover from directory listings without statting.
+        let from_daemon = (|| -> Option<[budget::Usage; 4]> {
+            Some([
+                budget::parse_info(get("store.raw")?)?,
+                budget::parse_info(get("store.1m")?)?,
+                budget::parse_info(get("store.15m")?)?,
+                budget::parse_info(get("store.total")?)?,
+            ])
+        })();
+        if let Some(mut usage) = from_daemon {
+            if usage[..3].iter().any(|u| u.files > 0 && u.oldest == 0) {
+                let oldest = store::oldest_chunks(&cfg.data_dir, &cfg.tiers);
+                for (u, o) in usage[..3].iter_mut().zip(oldest) {
+                    if u.files > 0 && u.oldest == 0 {
+                        u.oldest = o.unwrap_or(0);
+                    }
+                }
+            }
+            let st = crate::config::Storage {
+                retention: [usage[0].retention, usage[1].retention, usage[2].retention],
+                budgets: budget::Budgets { cat: [usage[0].budget, usage[1].budget, usage[2].budget], total: usage[3].budget },
+            };
+            let mut auto = cfg.storage_auto;
+            if let Some(l) = get("store.limit") {
+                auto.total = l == "auto";
+            }
+            return InUse { auto: auto.total, usage, set: crate::storageplan::Choice::configured(&st, auto).set, every };
+        }
+        let (mut input, r) = crate::storageplan::resolve(&cfg.data_dir, &cfg.config_path, &crate::config::Storage::of(cfg), cfg.storage_auto, now);
+        let mut st = r.st;
         let mut auto = r.auto;
+        let mut overridden = false;
         for (i, name) in budget::NAMES.iter().chain(&["total"]).enumerate() {
             let Some(u) = get(&format!("store.{name}")).and_then(budget::parse_info) else { continue };
+            overridden = true;
             if i == 3 {
                 st.budgets.total = u.budget;
             } else {
@@ -548,23 +583,18 @@ impl InUse {
                 st.budgets.cat[i] = u.budget;
             }
         }
+        if overridden {
+            input.set_current(&st);
+        }
         if let Some(l) = get("store.limit") {
             auto.total = l == "auto";
         }
-        let mut tiers = cfg.tiers;
-        for (t, ret) in [&mut tiers.raw, &mut tiers.m1, &mut tiers.m15].into_iter().zip(st.retention) {
-            t.retention = ret;
-        }
         InUse {
             auto: auto.total,
-            usage: budget::usage(&cfg.data_dir, &tiers, &st.budgets, now),
+            usage: input.usage,
             // whose each row is, in the storage page's words
             set: crate::storageplan::Choice::configured(&st, auto).set,
-            // the stored spacing: a sub-second sampling period stores one a second
-            every: get("interval")
-                .and_then(|v| v.trim().parse::<f64>().ok())
-                .filter(|&v| v > 0.0)
-                .map_or_else(|| crate::storageplan::raw_every(cfg), |v| v.max(1.0)),
+            every,
         }
     }
 }
@@ -645,6 +675,130 @@ pub struct ChunkHeader {
     pub kind: store::Kind,
 }
 
+/// Verify one chunk file of `t` at `s`, reusing caller-supplied buffers.
+/// Returns `Ok(nseries)` when sound, or `Err((readable, why))` when damaged.
+fn check_tier_chunk(
+    dir: &std::path::Path,
+    t: &store::Tier,
+    s: i64,
+    path: &mut std::path::PathBuf,
+    buf: &mut Vec<u8>,
+    cols: &mut Vec<i64>,
+    u: &mut Vec<u64>,
+) -> Result<usize, (bool, String)> {
+    store::chunk_path_into(dir, s, path);
+    if let Err(e) = store::read_chunk_path_into(path, buf) {
+        return Err((false, format!("cannot be read: {e}")));
+    }
+    match check_chunk(buf, cols, u) {
+        Err(why) => Err((true, why)),
+        Ok((h, _)) if h.start != s => Err((true, format!("its header says it starts at {}", h.start))),
+        Ok((h, _)) if (h.kind == store::Kind::Raw) != (t.name == "raw") => Err((true, "it belongs to another tier".to_string())),
+        Ok((h, _)) if h.slots.checked_mul(h.interval) != Some(t.chunk_secs) || (t.name != "raw" && h.interval != t.interval) => {
+            Err((true, format!("its header has {} slots of {}s, not a {} file's", h.slots, h.interval, t.name)))
+        }
+        Ok((_, n)) => Ok(n),
+    }
+}
+
+struct ChunkProblem {
+    start: i64,
+    readable: bool,
+    why: String,
+}
+
+/// Target ceiling on simultaneous raw chunk buffers held by parallel `fsck`
+/// workers: keeps 1 MiB chunk stores at full concurrency (16 threads) while
+/// preventing multi-MiB wide-store chunks from ballooning peak RSS.
+const FSCK_BUF_BUDGET: usize = 16 << 20;
+
+/// Verify all chunks in `starts` across up to `max_threads` worker threads,
+/// returning `(total_series, sorted_problems)` in deterministic timestamp order.
+fn check_tier_chunks(dir: &std::path::Path, t: &store::Tier, starts: &[i64], max_threads: usize) -> (usize, Vec<ChunkProblem>) {
+    let sample_bytes = starts.first().and_then(|&s| sys::file_size(dir.join(store::chunk_name(s)))).unwrap_or(0) as usize;
+    let mem_cap = FSCK_BUF_BUDGET.checked_div(sample_bytes).map_or(max_threads, |n| n.max(1));
+    let workers = max_threads.min(starts.len()).min(mem_cap);
+    if starts.len() < 4 || workers <= 1 {
+        let mut path = std::path::PathBuf::with_capacity(dir.as_os_str().len() + 32);
+        let (mut buf, mut cols, mut u) = (Vec::new(), Vec::new(), Vec::new());
+        let mut series = 0;
+        let mut problems = Vec::new();
+        for &s in starts {
+            match check_tier_chunk(dir, t, s, &mut path, &mut buf, &mut cols, &mut u) {
+                Ok(n) => series += n,
+                Err((readable, why)) => problems.push(ChunkProblem { start: s, readable, why }),
+            }
+        }
+        return (series, problems);
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<(usize, Vec<ChunkProblem>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut path = std::path::PathBuf::with_capacity(dir.as_os_str().len() + 32);
+                    let (mut buf, mut cols, mut u) = (Vec::new(), Vec::new(), Vec::new());
+                    let mut series = 0;
+                    let mut problems = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&s) = starts.get(idx) else { break };
+                        match check_tier_chunk(dir, t, s, &mut path, &mut buf, &mut cols, &mut u) {
+                            Ok(n) => series += n,
+                            Err((readable, why)) => problems.push(ChunkProblem { start: s, readable, why }),
+                        }
+                    }
+                    (series, problems)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("fsck worker panicked")).collect()
+    });
+    let mut series = 0;
+    let mut problems = Vec::new();
+    for (s, p) in results {
+        series += s;
+        problems.extend(p);
+    }
+    problems.sort_unstable_by_key(|p| p.start);
+    (series, problems)
+}
+
+/// Rebuild multiple independent moved-aside rollup chunks of one tier in
+/// parallel, returning outcomes in the exact ascending order of `aside`.
+fn rebuild_aside_rollups(cfg: &Config, t: &store::Tier, aside: &[i64], max_threads: usize) -> Vec<io::Result<bool>> {
+    let workers = max_threads.min(aside.len());
+    if aside.len() < 2 || workers <= 1 {
+        let mut sc = codec::Scratch::new();
+        return aside.iter().map(|&s| store::rebuild_rollup(&mut sc, &cfg.data_dir, &cfg.tiers, t, s)).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut outcomes: Vec<Option<io::Result<bool>>> = (0..aside.len()).map(|_| None).collect();
+    let results: Vec<Vec<(usize, io::Result<bool>)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut sc = codec::Scratch::new();
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&s) = aside.get(idx) else { break };
+                        local.push((idx, store::rebuild_rollup(&mut sc, &cfg.data_dir, &cfg.tiers, t, s)));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("fsck repair worker panicked")).collect()
+    });
+    for local in results {
+        for (idx, res) in local {
+            outcomes[idx] = Some(res);
+        }
+    }
+    outcomes.into_iter().map(|r| r.expect("every aside chunk processed")).collect()
+}
+
 /// `fsck`: decode every chunk file of every tier, checking its checksum,
 /// that its header matches the tier and the file's name, and that every
 /// series decodes. A raw chunk has its own interval (the one it was sampled
@@ -656,6 +810,13 @@ pub struct ChunkHeader {
 /// from the finer tiers as far as those go back. Returns those still
 /// damaged.
 pub fn fsck(cfg: &Config, repair: bool) -> io::Result<usize> {
+    let n_threads = std::thread::available_parallelism().map(usize::from).unwrap_or(1).min(16);
+    let (bad, o) = fsck_with_threads(cfg, repair, n_threads)?;
+    print(&o)?;
+    Ok(bad)
+}
+
+fn fsck_with_threads(cfg: &Config, repair: bool, max_threads: usize) -> io::Result<(usize, String)> {
     let _lock = match repair.then(|| crate::daemon::lock_data_dir(cfg)).transpose() {
         Ok(l) => l,
         Err(e) => {
@@ -668,57 +829,49 @@ pub fn fsck(cfg: &Config, repair: bool) -> io::Result<usize> {
     let mut fixed = 0;
     let mut o = String::new();
     let (mut bad, mut total) = (0, 0);
-    let (mut cols, mut u) = (Vec::new(), Vec::new());
     // raw first: rollups are rebuilt from sound files only
     for t in cfg.tiers.all() {
         let dir = store::tier_dir(&cfg.data_dir, t.name);
         let starts = store::list_chunks(&dir);
-        let (mut series, mut tier_bad) = (0, 0);
+        let (series, found_problems) = check_tier_chunks(&dir, &t, &starts, max_threads);
+        let mut tier_bad = 0;
         let mut problems = String::new();
-        for &s in &starts {
-            let mut readable = true;
-            let problem = match store::read_chunk(&dir, s) {
-                Err(e) => {
-                    readable = false;
-                    Some(format!("cannot be read: {e}"))
-                }
-                Ok(data) => match check_chunk(&data, &mut cols, &mut u) {
-                    Err(why) => Some(why),
-                    Ok((h, _)) if h.start != s => Some(format!("its header says it starts at {}", h.start)),
-                    Ok((h, _)) if (h.kind == store::Kind::Raw) != (t.name == "raw") => Some("it belongs to another tier".to_string()),
-                    Ok((h, _)) if h.slots.checked_mul(h.interval) != Some(t.chunk_secs) || (t.name != "raw" && h.interval != t.interval) => {
-                        Some(format!("its header has {} slots of {}s, not a {} file's", h.slots, h.interval, t.name))
-                    }
-                    Ok((_, n)) => {
-                        series += n;
-                        None
-                    }
-                },
-            };
-            if let Some(why) = problem {
-                let file = dir.join(store::chunk_name(s));
-                let _ = writeln!(problems, "  {}: {why}", file.display());
-                if repair && readable {
-                    std::fs::rename(&file, dir.join(format!("{s}.vch.bad")))?;
-                    fixed += 1;
-                } else {
-                    tier_bad += 1;
-                }
+        for p in found_problems {
+            let file = dir.join(store::chunk_name(p.start));
+            let _ = writeln!(problems, "  {}: {}", file.display(), p.why);
+            if repair && p.readable {
+                std::fs::rename(&file, dir.join(format!("{}.vch.bad", p.start)))?;
+                fixed += 1;
+            } else {
+                tier_bad += 1;
             }
         }
         let mut aside: Vec<i64> = sys::list_dir(&dir).iter().filter_map(|n| store::parse_chunk_name(n.strip_suffix(".bad")?)).collect();
         aside.sort_unstable();
-        for s in aside {
-            let what = match t.name {
-                "raw" => "moved aside",
-                _ if !repair => "moved aside (--repair rebuilds it)",
-                _ if store::rebuild_rollup(&mut codec::Scratch::new(), &cfg.data_dir, &cfg.tiers, &t, s)? => {
+        if repair && t.name != "raw" {
+            if !aside.is_empty() {
+                // Return worker-thread arena pages before rebuilding rollups.
+                sys::release_heap();
+            }
+            // Cap parallel rollup rebuilds at 4 workers to bound combined RSS.
+            let rebuilt = rebuild_aside_rollups(cfg, &t, &aside, max_threads.min(4));
+            for (s, res) in aside.into_iter().zip(rebuilt) {
+                let what = if res? {
                     fixed += 1;
                     "moved aside; rebuilt from the finer tiers as far as they go back"
-                }
-                _ => "moved aside; no finer data to rebuild it from",
-            };
-            let _ = writeln!(problems, "  {}.bad: {what}", dir.join(store::chunk_name(s)).display());
+                } else {
+                    "moved aside; no finer data to rebuild it from"
+                };
+                let _ = writeln!(problems, "  {}.bad: {what}", dir.join(store::chunk_name(s)).display());
+            }
+        } else {
+            for s in aside {
+                let what = match t.name {
+                    "raw" => "moved aside",
+                    _ => "moved aside (--repair rebuilds it)",
+                };
+                let _ = writeln!(problems, "  {}.bad: {what}", dir.join(store::chunk_name(s)).display());
+            }
         }
         total += starts.len();
         bad += tier_bad;
@@ -741,8 +894,7 @@ pub fn fsck(cfg: &Config, repair: bool) -> io::Result<usize> {
             let _ = writeln!(o, "{bad} of {total} chunk files are damaged");
         }
     }
-    print(&o)?;
-    Ok(bad)
+    Ok((bad, o))
 }
 
 struct ChunkSummary {
@@ -1265,5 +1417,84 @@ mod tests {
         // Single missing path returns an error directly.
         let missing = dir.0.join("missing.vch");
         assert!(chunk_stats_report(&[missing.as_path()]).is_err());
+    }
+
+    /// `InUse::of` trusts daemon `INFO` `store.*` lines directly without
+    /// scanning the data directory, and recovers `oldest` from directory
+    /// listings when talking to an older daemon that omits the 6th field.
+    #[test]
+    fn in_use_reads_daemon_info_without_scanning_disk() {
+        let dir = store::TmpDir::new("inuse-info");
+        let raw_dir = dir.0.join("raw");
+        sys::mkdirp(&raw_dir).unwrap();
+        let oldest_disk: i64 = 1_796_500_800;
+        std::fs::write(raw_dir.join(store::chunk_name(oldest_disk)), b"x").unwrap();
+        let cfg = Config { data_dir: dir.0.clone(), ..Config::default() };
+        let now = 1_796_601_600;
+        // 6-field info: uses daemon's exact bytes/files/oldest (not disk's 1-byte file!)
+        let info6 = "host=h\ninterval=2\nstore.raw=999999,12345,2592000,10485760,42,1796510000\nstore.1m=0,,63072000,,0\nstore.15m=4096,500,315360000,,3,1796000000\nstore.total=1004095,12845,,268435456,45\nstore.limit=auto\n";
+        let u = InUse::of(&cfg, now, Some(info6));
+        assert!(u.auto);
+        assert_eq!(u.every, 2.0);
+        assert_eq!((u.usage[0].files, u.usage[0].bytes, u.usage[0].oldest, u.usage[0].per_day), (42, 999_999, 1_796_510_000, Some(12345.0)));
+        assert_eq!((u.usage[1].files, u.usage[1].oldest), (0, 0));
+        assert_eq!((u.usage[2].files, u.usage[2].oldest), (3, 1_796_000_000));
+        assert_eq!((u.usage[3].files, u.usage[3].bytes, u.usage[3].budget), (45, 1_004_095, Some(268_435_456)));
+
+        // Legacy 5-field info (older daemon): keeps daemon bytes/files, recovers oldest via list_chunks.
+        let info5 = "host=h\nstore.raw=999999,12345,2592000,10485760,42\nstore.1m=0,,63072000,,0\nstore.15m=0,,315360000,,0\nstore.total=999999,12345,,268435456,42\nstore.limit=set\n";
+        let u5 = InUse::of(&cfg, now, Some(info5));
+        assert!(!u5.auto);
+        assert_eq!((u5.usage[0].files, u5.usage[0].bytes, u5.usage[0].oldest), (42, 999_999, oldest_disk));
+    }
+
+    /// Parallel `fsck` produces byte-for-byte identical deterministic output to
+    /// sequential `fsck` across mixed sound, corrupted, truncated, and
+    /// misnamed chunks, and parallel `--repair` rebuilds multiple rollup days.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn parallel_fsck_is_deterministic_and_repairs_multiple_rollups() {
+        let data = store::TmpDir::new("fsck-par");
+        let raw_dir = data.0.join("raw");
+        let m1_dir = data.0.join("1m");
+        sys::mkdirp(&raw_dir).unwrap();
+        sys::mkdirp(&m1_dir).unwrap();
+        let base_day: i64 = 1_796_601_600;
+        let mut sc = codec::Scratch::new();
+        let vals = vec![42i64; 3600];
+        // Write 12 raw chunks across 3 days (4 per day) + 3 damaged chunks.
+        for d in 0..3i64 {
+            for h in 0..4i64 {
+                let s = base_day + d * 86400 + h * 3600;
+                let mut w = store::ChunkWriter::new(store::Kind::Raw, s, 1, 3600);
+                w.add_series(&mut sc, "cpu", 10, &[&vals]).unwrap();
+                std::fs::write(raw_dir.join(store::chunk_name(s)), w.finish()).unwrap();
+            }
+            // Broken 1m chunks for all 3 days
+            std::fs::write(m1_dir.join(store::chunk_name(base_day + d * 86400)), b"corrupt-rollup").unwrap();
+        }
+        // Corrupt raw chunk #2 (bad CRC), truncate #5, wrong start on #9
+        let c2 = raw_dir.join(store::chunk_name(base_day + 2 * 3600));
+        let mut bytes2 = std::fs::read(&c2).unwrap();
+        bytes2[30] ^= 0xFF;
+        std::fs::write(&c2, &bytes2).unwrap();
+        let c5 = raw_dir.join(store::chunk_name(base_day + 86400 + 3600));
+        std::fs::write(&c5, b"short").unwrap();
+        let good0 = std::fs::read(raw_dir.join(store::chunk_name(base_day))).unwrap();
+        std::fs::write(raw_dir.join(store::chunk_name(base_day + 2 * 86400 + 3600)), &good0).unwrap();
+
+        let cfg = Config { data_dir: data.0.clone(), ..Config::default() };
+        let (bad1, out1) = fsck_with_threads(&cfg, false, 1).unwrap();
+        let (bad4, out4) = fsck_with_threads(&cfg, false, 4).unwrap();
+        assert_eq!(bad1, 6);
+        assert_eq!(bad4, bad1);
+        assert_eq!(out4, out1, "parallel fsck output must match sequential output byte-for-byte");
+
+        // Repair with 4 threads: moves damaged raw + 1m aside and rebuilds all 3 1m days in parallel.
+        let (bad_rep, out_rep) = fsck_with_threads(&cfg, true, 4).unwrap();
+        assert_eq!(bad_rep, 0, "{out_rep}");
+        assert_eq!(store::list_chunks(&m1_dir).len(), 3);
+        let (bad_after, _) = fsck_with_threads(&cfg, false, 4).unwrap();
+        assert_eq!(bad_after, 0);
     }
 }

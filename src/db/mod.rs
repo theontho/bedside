@@ -74,6 +74,10 @@ pub struct Db {
     pub cache: store::ChunkCache,
     /// Reusable decode/I/O scratch buffers kept across `query` calls
     query_scratch: store::QueryScratch,
+    /// Cached `budget::scan` result, validated against `<data>/generation` and
+    /// tier directory mtimes so startup (`replan`, `retention`, `build_info`)
+    /// and `storage_facts` share one scan instead of repeated `statx` storms.
+    scan_cache: Option<CachedScan>,
     /// the daemon's change journal (`y`): each sample's time, and each
     /// hour stored late (it was neither open nor in the files meanwhile),
     /// noted before it is written
@@ -86,6 +90,19 @@ pub struct Db {
     /// Steps that fail as on a full disk (see `fault`)
     #[cfg(test)]
     pub(crate) faults: Vec<&'static str>,
+    #[cfg(test)]
+    pub(crate) scan_misses: u64,
+}
+
+struct CachedScan {
+    cats: [crate::budget::Cat; 3],
+    generation: store::Generation,
+    dir_mtimes: [Option<std::time::SystemTime>; 3],
+    now: i64,
+}
+
+fn tier_dir_mtimes(root: &Path) -> [Option<std::time::SystemTime>; 3] {
+    crate::budget::NAMES.map(|n| std::fs::metadata(store::tier_dir(root, n)).ok().and_then(|m| m.modified().ok()))
 }
 
 /// More sealed hours than this waiting to be stored: the oldest leaves
@@ -175,10 +192,13 @@ impl Db {
             reopened: false,
             cache: store::ChunkCache::new(store::CACHE_BYTES),
             query_scratch: store::QueryScratch::default(),
+            scan_cache: None,
             changes: None,
             fresh_seal: i64::MIN,
             #[cfg(test)]
             faults: Vec::new(),
+            #[cfg(test)]
+            scan_misses: 0,
         }
     }
 
@@ -619,6 +639,7 @@ impl Db {
         }
         let r = self.store_files(hour);
         if r.is_err() {
+            self.scan_cache = None;
             self.retention(sys::now());
         }
         self.finish_store_cache(start, r.is_ok(), hour.series.iter().map(|s| s.name.as_str()));
@@ -651,9 +672,50 @@ impl Db {
         self.fault("raw")?;
         sys::write_atomic(&dir, &store::chunk_name(start), &data)?;
         self.sealed += 1;
+        self.scan_cache = None;
         // time retention and budgets, counting this newly written chunk
         self.retention(sys::now());
         Ok(())
+    }
+
+    /// Return the cached `[budget::Cat; 3]` scan when `<data>/generation` and
+    /// all three tier directory mtimes are unchanged; otherwise rescan disk.
+    fn ensure_scan_cache(&mut self, now: i64) -> &mut CachedScan {
+        let generation = store::generation(&self.root);
+        let dir_mtimes = tier_dir_mtimes(&self.root);
+        let valid = self.scan_cache.as_ref().is_some_and(|c| c.generation == generation && c.dir_mtimes == dir_mtimes);
+        if valid {
+            let cached = self.scan_cache.as_mut().expect("checked valid");
+            for (cat, tier) in cached.cats.iter_mut().zip(self.tiers.all()) {
+                cat.retention = tier.retention;
+            }
+            if cached.now != now {
+                for cat in &mut cached.cats {
+                    crate::budget::refresh_keep(&mut cat.files, now);
+                }
+                cached.now = now;
+            }
+            return cached;
+        }
+        #[cfg(test)]
+        {
+            self.scan_misses += 1;
+        }
+        let cats = crate::budget::scan(&self.root, &self.tiers, now);
+        self.scan_cache.insert(CachedScan { cats, generation, dir_mtimes, now })
+    }
+
+    /// Cached `[budget::Cat; 3]` scan of the store, updated for current tier
+    /// retentions and `now`.
+    pub fn scan_cats(&mut self, now: i64) -> &[crate::budget::Cat; 3] {
+        &self.ensure_scan_cache(now).cats
+    }
+
+    /// Cached `[budget::Cat; 3]` scan together with `&self.root` (avoids
+    /// splitting borrows at callers that also pass the store root).
+    pub fn root_and_scan_cats(&mut self, now: i64) -> (&Path, &[crate::budget::Cat; 3]) {
+        self.ensure_scan_cache(now);
+        (&self.root, &self.scan_cache.as_ref().expect("populated above").cats)
     }
 
     /// Time retention per tier, then the size budgets. Returns what the
@@ -662,7 +724,12 @@ impl Db {
     /// the new time.
     pub fn retention(&mut self, now: i64) -> crate::budget::Trimmed {
         let mut removed = 0;
-        let mut hours = store::list_chunks(&self.root.join("raw"));
+        let generation = store::generation(&self.root);
+        let dir_mtimes = tier_dir_mtimes(&self.root);
+        let mut hours: Vec<i64> = match &self.scan_cache {
+            Some(c) if c.generation == generation && c.dir_mtimes == dir_mtimes => c.cats[0].files.iter().map(|f| f.start).collect(),
+            _ => store::list_chunks(&self.root.join("raw")),
+        };
         hours.extend(self.pending.iter().map(|p| p.start));
         hours.sort_unstable();
         hours.dedup();
@@ -679,15 +746,28 @@ impl Db {
             self.kept_from = self.kept_from.min(trusted.saturating_sub(t.retention));
             removed += store::apply_retention(&self.root, &t, trusted);
         }
-        let t = crate::budget::enforce(&self.root, &self.tiers, &self.budgets, now);
-        self.oldest = None;
+        if removed > 0 {
+            self.scan_cache = None;
+        }
+        let t = if self.budgets.any() {
+            let budgets = self.budgets;
+            let cached = self.ensure_scan_cache(now);
+            crate::budget::enforce_cats(&mut cached.cats, &budgets, now)
+        } else {
+            crate::budget::Trimmed::default()
+        };
         if t.count() > 0 && !self.quiet {
             elog!("storage budget: {}", t.describe());
         }
         // deleted files are no longer listed, so nothing to forget
         if removed + t.count() > 0 {
             self.cache.changed(&self.root, &[]);
+            if let Some(cached) = &mut self.scan_cache {
+                cached.generation = store::generation(&self.root);
+                cached.dir_mtimes = tier_dir_mtimes(&self.root);
+            }
         }
+        self.oldest = self.scan_cache.as_ref().map(|c| c.cats.each_ref().map(|cat| cat.files.first().map(|f| f.start)));
         t
     }
 
@@ -1954,5 +2034,48 @@ mod tests {
             assert_eq!(live, ["cpu"]);
             let _ = &mut reg;
         }
+    }
+
+    /// `scan_cats` reuses one directory scan across repeated reads and
+    /// budget enforcement, and invalidates cleanly on seals and time retention.
+    #[test]
+    fn scan_cache_reuses_and_invalidates_on_deletions_and_seals() {
+        let root = TmpDir::new("scancache");
+        let (mut db, mut reg) = fresh_db(&root.0);
+        let now = sys::now();
+        let hour = db.tiers.raw.chunk_start(now);
+        let raw = root.0.join("raw");
+        for h in 1..=10 {
+            std::fs::write(raw.join(store::chunk_name(hour - h * 3600)), vec![0u8; 1000]).unwrap();
+        }
+        // First scan populates cache (miss 1).
+        assert_eq!(db.scan_cats(now)[0].files.len(), 10);
+        assert_eq!(db.scan_misses, 1);
+        // Repeated scan hits cache (still miss 1).
+        assert_eq!(db.scan_cats(now)[0].bytes(), 10_000);
+        assert_eq!(db.scan_misses, 1);
+        // Budget enforcement reuses cached scan and updates it in place (still miss 1!).
+        db.budgets.cat[0] = Some(4_000);
+        let trimmed = db.retention(now);
+        assert_eq!(trimmed.files[0], 6);
+        assert_eq!(db.scan_misses, 1);
+        assert_eq!(db.scan_cats(now)[0].files.len(), 4);
+        assert_eq!(db.scan_cats(now)[0].bytes(), 4_000);
+        assert_eq!(db.scan_misses, 1);
+        // Time retention deletion invalidates cache; next scan sees updated count.
+        db.budgets.cat[0] = None;
+        db.tiers.raw.retention = 2 * 3600;
+        db.retention(now);
+        assert_eq!(db.scan_cats(now)[0].files.len(), 2);
+        assert_eq!(db.scan_misses, 2);
+        // Sealing a new hour invalidates cache and reflects the new raw+rollup chunks.
+        db.tiers.raw.retention = 30 * 86400;
+        db.recover(&mut reg, hour).unwrap();
+        reg.add("cpu", 10);
+        db.append(&mut reg, hour + 10, &[42]).unwrap();
+        db.append(&mut reg, hour + 3600, &[43]).unwrap();
+        assert_eq!(db.sealed, 1);
+        assert_eq!(db.scan_cats(hour + 3600)[0].files.len(), 3);
+        assert_eq!(db.scan_cats(hour + 3600)[1].files.len(), 1);
     }
 }

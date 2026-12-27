@@ -492,8 +492,10 @@ impl<'a> Daemon<'a> {
     /// and daily; a change of the total or of a retention is logged.
     #[cfg(feature = "storage")]
     fn replan(&mut self) {
+        let now = sys::now();
         let (st, marks) = self.storage_conf;
-        let (_, r) = crate::storageplan::resolve(&self.db.root, &self.cfg.config_path, &st, marks, sys::now());
+        let (root, cats) = self.db.root_and_scan_cats(now);
+        let r = crate::storageplan::resolve_from_cats(root, &self.cfg.config_path, &st, marks, cats, now);
         let old = self.resolved.replace(r);
         match old {
             None if !self.db.quiet => elog!("storage: total {}; retention {}", r.total_text(), r.retention_text()),
@@ -598,7 +600,10 @@ impl<'a> Daemon<'a> {
             self.store_info.clear();
             #[cfg(feature = "storage")]
             {
-                let u = budget::usage(&self.db.root, &self.db.tiers, &self.db.budgets, sys::now());
+                let now = sys::now();
+                let budgets = self.db.budgets;
+                let cats = self.db.scan_cats(now);
+                let u = budget::usage_of(cats, &budgets, now);
                 budget::info_lines(&u, &mut self.store_info);
                 // whose the total is: the planner's, none, or set
                 let a = &self.storage_conf.1;
@@ -674,12 +679,14 @@ impl<'a> Daemon<'a> {
     /// What the storage planner needs (`v`): the files, their filesystem
     /// and the settings in use, with the config file's auto marks.
     #[cfg(feature = "storage")]
-    pub fn storage_facts(&self) -> proto::storage::Facts {
-        let t = &self.db.tiers;
+    pub fn storage_facts(&mut self) -> proto::storage::Facts {
+        let now = sys::now();
+        let t = self.db.tiers;
         let st = crate::config::Storage { retention: [t.raw.retention, t.m1.retention, t.m15.retention], budgets: self.db.budgets };
-        let mut i = crate::storageplan::Input::gather(&self.db.root, &self.cfg.config_path, &st, self.storage_conf.1, sys::now());
-        i.raw_every = crate::storageplan::raw_every(self.cfg);
-        i.to_facts()
+        let marks = self.storage_conf.1;
+        let raw_every = crate::storageplan::raw_every(self.cfg);
+        let (root, cats) = self.db.root_and_scan_cats(now);
+        crate::storageplan::facts_from_cats(root, &self.cfg.config_path, &st, marks, cats, raw_every, now)
     }
 
     /// Write `[retention]` and `[budget]` keys into the config file (`u`),
@@ -1223,6 +1230,33 @@ interval=0.25
             let c = Config { subsec_ms: ms, ..cfg.clone() };
             assert_eq!(interval_text(&c), txt);
         }
+    }
+
+    #[cfg(feature = "storage")]
+    #[test]
+    fn startup_and_storage_facts_share_one_budget_scan() {
+        let (root, mut cfg) = test_cfg("dsinglescan");
+        cfg.config_path = root.0.join("none.toml");
+        let now = sys::now();
+        let hour = now - now.rem_euclid(3600);
+        let raw = root.0.join("raw");
+        sys::mkdirp(&raw).unwrap();
+        for h in 1..=20 {
+            std::fs::write(raw.join(crate::store::chunk_name(hour - h * 3600)), vec![0u8; 4096]).unwrap();
+        }
+        let mut d = test_daemon(&cfg);
+        assert_eq!(d.db.scan_misses, 1, "replan() did one scan");
+        d.db.retention(now);
+        assert_eq!(d.db.scan_misses, 1, "retention() reused the cached scan");
+        d.build_info();
+        assert_eq!(d.db.scan_misses, 1, "build_info() reused the cached scan");
+        let f = d.storage_facts();
+        assert_eq!(d.db.scan_misses, 1, "storage_facts() reused the cached scan");
+        assert_eq!(f.categories[0].files, 20);
+        assert_eq!(f.categories[0].bytes, 20 * 4096);
+        let info = String::from_utf8_lossy(&d.info);
+        let oldest = hour - 20 * 3600;
+        assert!(info.contains(&format!(",{oldest}\n")), "INFO emits 6th oldest field: {info}");
     }
 
     pub(super) fn pair_stream() -> (LocalStream, proto::Stream) {
