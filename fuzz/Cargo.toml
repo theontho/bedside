@@ -27,7 +27,7 @@ bench = false
 [features]
 default = ["tui", "net", "storage", "collector"]
 tui = []
-net = ["bedside-client/remote"]
+net = ["bedside-client/default"]
 storage = []
 collector = ["storage"]
 

@@ -106,7 +106,7 @@ tui = []
 # an encrypted session: a Noise handshake keyed by the token, then
 # ChaCha20-Poly1305 records (the snow crate and its X25519 and
 # ChaCha20-Poly1305)
-net = ["bedside-client/remote"]
+net = ["bedside-client/default"]
 # the on-disk store: chunks, WAL, rollups, budgets, the query cache, and
 # reading the files without a daemon. Without it the daemon keeps a short
 # history in memory (src/live.rs)
