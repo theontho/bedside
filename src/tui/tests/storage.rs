@@ -370,8 +370,9 @@ fn storage_modal_async_open_apply_and_stale_cancellation() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let dir = crate::store::TmpDir::new("tui-storage-async");
-    let sock = dir.0.join("slow.sock");
+    // Keep the socket path short for macOS's 104-byte `SUN_LEN` limit under `$TMPDIR`.
+    let dir = crate::store::TmpDir::new("sa");
+    let sock = dir.0.join("s.sock");
     let listener = UnixListener::bind(&sock).unwrap();
     listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -392,6 +393,8 @@ fn storage_modal_async_open_apply_and_stale_cancellation() {
                 Ok((mut cli, _)) => {
                     let payload = storage_payload.clone();
                     std::thread::spawn(move || {
+                        // macOS/BSD inherit `O_NONBLOCK` from the listening socket.
+                        let _ = cli.set_nonblocking(false);
                         let _ = cli.set_read_timeout(Some(std::time::Duration::from_millis(500)));
                         let mut hdr = [0u8; 5];
                         while cli.read_exact(&mut hdr).is_ok() {

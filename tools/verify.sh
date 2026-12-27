@@ -110,7 +110,8 @@ if [ -n "$remote_host" ]; then
     "$here/" "$remote_host:$rsync_dest/"
 
   echo "==> remote verify on $remote_host"
-  ssh -o BatchMode=yes "$remote_host" sh -s -- "$remote_dir" "$remote_target_dir" "$with_features" "$with_targets" <<'REMOTE_EOF'
+  ssh -o BatchMode=yes "$remote_host" \
+    "sh -s -- $(sh_quote "$remote_dir") $(sh_quote "$remote_target_dir") $(sh_quote "$with_features") $(sh_quote "$with_targets")" <<'REMOTE_EOF'
 set -eu
 rdir=$1
 rtarget=$2

@@ -1463,7 +1463,10 @@ mod tests {
         input.raw_every = 1.0;
         let tiers = crate::store::Tiers::default();
         let cats = budget::scan(&dir.0, &tiers, NOW);
-        let r_cached = resolve_from_cats(&dir.0, &cfg, &st, marks, &cats, NOW);
+        let mut r_cached = resolve_from_cats(&dir.0, &cfg, &st, marks, &cats, NOW);
+        // Parallel tests share temp-volume free space, so `rec.cap` can drift slightly between calls.
+        assert_eq!(r_cached.rec.cap.is_some(), r_full.rec.cap.is_some());
+        r_cached.rec.cap = r_full.rec.cap;
         assert_eq!(r_cached, r_full);
         let f_full = input.to_facts();
         let mut f_cached = facts_from_cats(&dir.0, &cfg, &r_full.st, marks, &cats, 1.0, NOW);
