@@ -118,9 +118,10 @@ impl<'a> Daemon<'a> {
                 revents: 0,
             }));
             let now_ns = sys::mono_ns();
+            let awake_ns = sys::awake_ns();
             let held = self.held_ms(now_ns);
-            let ms = (wait_ns / 1_000_000 + 1).min(1000) as i32;
-            let n = sys::poll(&mut pfds, held.map_or(ms, |h| h.min(ms)));
+            let ms = self.poll_timeout_ms(wait_ns, now_ns, awake_ns, held);
+            let n = sys::poll(&mut pfds, ms);
             let now = sys::mono_ns();
             let end = self.listeners.len() + self.clients.len();
             let (refusals, diagnostic) = pfds[end..].split_at(self.refusals.len());
@@ -145,6 +146,57 @@ impl<'a> Daemon<'a> {
         self.db.sync();
         self.marks.sync();
         Ok(())
+    }
+
+    /// Compute the `poll(2)` timeout in milliseconds from the time remaining
+    /// until the next sampling tick (`wait_ns`) and every active client,
+    /// refusal, and diagnostic deadline.
+    ///
+    /// On Unix, `SIGTERM`/`SIGINT`/`SIGHUP` interrupt `poll(2)` immediately
+    /// with `EINTR`, so we do not impose an artificial 1,000 ms wake-up cap
+    /// when no timer is due sooner. On Windows, console/service stop events
+    /// set `STOP` asynchronously without waking `WSAPoll`, so the 1,000 ms cap
+    /// is kept there.
+    pub(super) fn poll_timeout_ms(&self, wait_ns: i128, now_ns: u64, awake_ns: u64, held: Option<i32>) -> i32 {
+        let mut ms = (wait_ns.max(0) / 1_000_000 + 1).min(i128::from(i32::MAX)) as i32;
+        #[cfg(windows)]
+        {
+            ms = ms.min(1000);
+        }
+        if let Some(h) = held {
+            ms = ms.min(h);
+        }
+        let mut clamp_deadline = |deadline_ns: u64, base_ns: u64| {
+            let rem = if deadline_ns <= base_ns { 0 } else { ((deadline_ns - base_ns) / 1_000_000 + 1).min(i32::MAX as u64) as i32 };
+            ms = ms.min(rem);
+        };
+        for c in &self.clients {
+            if c.dead {
+                continue;
+            }
+            if c.pending() > 0 {
+                let since = c.stalled_since.unwrap_or(awake_ns);
+                clamp_deadline(since.saturating_add(conn::IDLE_NS), awake_ns);
+            }
+            if !c.subscribed && !c.out_paused {
+                clamp_deadline(c.active_ns.saturating_add(conn::IDLE_NS), now_ns);
+            }
+            if c.gate != conn::Gate::Open {
+                clamp_deadline(c.born_ns.saturating_add(conn::AUTH_DEADLINE_NS), now_ns);
+            }
+            if c.closing {
+                clamp_deadline(c.close_at_ns, now_ns);
+            }
+        }
+        for c in &self.refusals {
+            if !c.dead {
+                clamp_deadline(c.close_at_ns, now_ns);
+            }
+        }
+        if let Some(c) = &self.diagnostic {
+            clamp_deadline(c.born_ns.saturating_add(conn::DIAGNOSTIC_NS), now_ns);
+        }
+        ms
     }
 
     /// The marks of this start, and of the host's boot when no daemon has
@@ -455,4 +507,92 @@ pub fn run_with_ready(cfg: &Config, on_ready: impl FnOnce()) -> io::Result<()> {
     d.run(on_ready)?;
     elog!("stopping after {} samples (avg {} us/sample)", d.ticks, d.sample_ns_total.checked_div(d.ticks).unwrap_or(0) / 1000);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::tests::{attach, attach_hello, test_cfg, test_daemon};
+
+    #[test]
+    fn poll_timeout_skips_1s_cap_on_unix_and_respects_all_client_timers() {
+        let (_root, cfg) = test_cfg("poll-timeout");
+        let mut d = test_daemon(&cfg);
+        let now = 100_000_000_000u64;
+        let awake = 100_000_000_000u64;
+
+        // Idle daemon with 10 s and 60 s until next tick: no artificial 1,000 ms clamp on Unix.
+        let ms_10s = d.poll_timeout_ms(10_000_000_000, now, awake, None);
+        let ms_60s = d.poll_timeout_ms(60_000_000_000, now, awake, None);
+        #[cfg(unix)]
+        {
+            assert_eq!(ms_10s, 10_001);
+            assert_eq!(ms_60s, 60_001);
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(ms_10s, 1_000);
+            assert_eq!(ms_60s, 1_000);
+        }
+
+        // Quiet subscribed open client has no idle timer -> still sleeps full tick interval on Unix.
+        let _sub_peer = attach(&mut d);
+        d.clients[0].subscribed = true;
+        d.clients[0].active_ns = now;
+        #[cfg(unix)]
+        assert_eq!(d.poll_timeout_ms(60_000_000_000, now, awake, None), 60_001);
+
+        // Stalled subscribed client with unread output clamps to IDLE_NS via awake_ns.
+        d.clients[0].out.push(b'L');
+        d.clients[0].stalled_since = Some(awake - 5_000_000_000);
+        #[cfg(unix)]
+        assert_eq!(d.poll_timeout_ms(60_000_000_000, now, awake, None), 25_001);
+        d.clients[0].out.clear();
+        d.clients[0].stalled_since = None;
+
+        // Non-subscribed open client clamps to IDLE_NS (30 s).
+        let _idle_peer = attach(&mut d);
+        d.clients[1].active_ns = now;
+        #[cfg(unix)]
+        assert_eq!(d.poll_timeout_ms(60_000_000_000, now, awake, None), 30_001);
+
+        // Non-subscribed stalled client with unread output clamps to stalled_since + IDLE_NS
+        // even when active_ns is fresh.
+        d.clients[1].out.push(b'Q');
+        d.clients[1].stalled_since = Some(awake - 10_000_000_000);
+        #[cfg(unix)]
+        assert_eq!(d.poll_timeout_ms(60_000_000_000, now, awake, None), 20_001);
+        d.clients[1].out.clear();
+        d.clients[1].stalled_since = None;
+
+        // Non-subscribed out_paused client is exempt from active_ns idle expiry (matches
+        // sweep_at) so waiting past IDLE_NS never busy-spins with ms = 0.
+        d.clients[1].out_paused = true;
+        d.clients[1].active_ns = now - conn::IDLE_NS - 1_000_000_000;
+        #[cfg(unix)]
+        assert_eq!(d.poll_timeout_ms(60_000_000_000, now, awake, None), 60_001);
+        d.clients[1].out_paused = false;
+        d.clients[1].active_ns = now;
+
+        // Unauthenticated client clamps to AUTH_DEADLINE_NS (10 s).
+        let _hello_peer = attach_hello(&mut d);
+        d.clients[2].born_ns = now;
+        #[cfg(unix)]
+        assert_eq!(d.poll_timeout_ms(60_000_000_000, now, awake, None), 10_001);
+
+        // Closing client / refusal clamps to LINGER_NS (2 s).
+        d.clients[2].close(now);
+        #[cfg(unix)]
+        assert_eq!(d.poll_timeout_ms(60_000_000_000, now, awake, None), 2_001);
+
+        // Diagnostic overflow client clamps to DIAGNOSTIC_NS (2 s).
+        let (_a, b) = sys::LocalStream::pair().unwrap();
+        let mut diag = Client::new(proto::Stream::Local(b), false, now - 1_500_000_000);
+        diag.born_ns = now - 1_500_000_000;
+        d.diagnostic = Some(diag);
+        assert_eq!(d.poll_timeout_ms(60_000_000_000, now, awake, None), 501);
+
+        // Held client request clamps to `held`.
+        assert_eq!(d.poll_timeout_ms(60_000_000_000, now, awake, Some(25)), 25);
+    }
 }

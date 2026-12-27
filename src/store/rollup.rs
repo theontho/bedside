@@ -137,16 +137,38 @@ impl Hour {
         let iv = gcd(self.interval, old.interval);
         self.regrid(iv);
         old.regrid(iv);
-        for o in old.series {
-            match self.series.iter_mut().find(|s| s.name == o.name) {
-                Some(s) => {
-                    for (v, &ov) in s.vals.iter_mut().zip(&o.vals) {
-                        if *v == MISSING && ov != MISSING {
-                            *v = rescale(ov, o.scale, s.scale);
-                        }
+        if old.series.is_empty() {
+            return;
+        }
+        let orig_len = self.series.len();
+        let mut next = orig_len;
+        let targets: Vec<usize> = {
+            let mut idx = std::collections::HashMap::with_capacity_and_hasher(orig_len + old.series.len(), sys::FastBuildHasher::default());
+            for (i, s) in self.series.iter().enumerate() {
+                idx.entry(s.name.as_str()).or_insert(i);
+            }
+            old.series
+                .iter()
+                .map(|o| {
+                    *idx.entry(o.name.as_str()).or_insert_with(|| {
+                        let i = next;
+                        next += 1;
+                        i
+                    })
+                })
+                .collect()
+        };
+        self.series.reserve(next - orig_len);
+        for (o, target) in old.series.into_iter().zip(targets) {
+            if target == self.series.len() {
+                self.series.push(o);
+            } else {
+                let s = &mut self.series[target];
+                for (v, &ov) in s.vals.iter_mut().zip(&o.vals) {
+                    if *v == MISSING && ov != MISSING {
+                        *v = rescale(ov, o.scale, s.scale);
                     }
                 }
-                None => self.series.push(o),
             }
         }
     }
@@ -574,4 +596,65 @@ pub fn hours_with_data(data: &[u8]) -> Vec<i64> {
 pub fn hours_with_data_into(data: &[u8], max_hour: i64, hours: &mut std::collections::BTreeSet<i64>) {
     let found = scan_hours(data, max_hour, |h| hours.contains(&h));
     hours.extend(found);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hour_merge_matches_overlap_disjoint_rescale_regrid_and_duplicates() {
+        let mut newer = Hour {
+            start: 3600,
+            interval: 2,
+            series: vec![
+                OwnedSeries { name: "cpu".into(), scale: 10, vals: vec![MISSING, 200, MISSING] },
+                OwnedSeries { name: "only_new".into(), scale: 1, vals: vec![7, 8, 9] },
+            ],
+        };
+        let older = Hour {
+            start: 3600,
+            interval: 2,
+            series: vec![
+                // Overlapping with different scale (1 -> 10): fills MISSING slots only.
+                OwnedSeries { name: "cpu".into(), scale: 1, vals: vec![10, 99, 30] },
+                // Disjoint series appended in order.
+                OwnedSeries { name: "only_old".into(), scale: 10, vals: vec![MISSING, 50, MISSING] },
+                // Duplicate in `old` merges into the newly appended "only_old".
+                OwnedSeries { name: "only_old".into(), scale: 1, vals: vec![4, 99, 6] },
+            ],
+        };
+        newer.merge(older);
+        assert_eq!(newer.series.len(), 3);
+        assert_eq!(newer.series[0].name, "cpu");
+        assert_eq!(newer.series[0].vals, vec![100, 200, 300]);
+        assert_eq!(newer.series[1].name, "only_new");
+        assert_eq!(newer.series[1].vals, vec![7, 8, 9]);
+        assert_eq!(newer.series[2].name, "only_old");
+        assert_eq!(newer.series[2].vals, vec![40, 50, 60]);
+
+        // Also test scale-up with 3,000 overlapping + disjoint series (O(S) path).
+        let n = 3_000usize;
+        let mut a = Hour {
+            start: 7200,
+            interval: 1,
+            series: (0..n).map(|i| OwnedSeries { name: format!("s.{i:04}"), scale: 10, vals: vec![if i % 2 == 0 { i as i64 } else { MISSING }; 4] }).collect(),
+        };
+        let b = Hour {
+            start: 7200,
+            interval: 1,
+            series: (0..n)
+                .map(|i| {
+                    let name = if i < n / 2 { format!("s.{:04}", i * 2) } else { format!("old.{i:04}") };
+                    OwnedSeries { name, scale: 10, vals: vec![(i + 1) as i64; 4] }
+                })
+                .collect(),
+        };
+        a.merge(b);
+        assert_eq!(a.series.len(), n + n / 2);
+        assert_eq!(a.series[0].vals, vec![0; 4]); // newer wins over older
+        assert_eq!(a.series[1].vals, vec![MISSING; 4]); // untouched odd series
+        assert_eq!(a.series[n].name, format!("old.{:04}", n / 2));
+        assert_eq!(a.series[n].vals, vec![(n / 2 + 1) as i64; 4]);
+    }
 }
