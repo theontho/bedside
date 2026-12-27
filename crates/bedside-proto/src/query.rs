@@ -161,34 +161,61 @@ impl QueryResult {
         if self.nb == 0 || interval == 0 {
             return;
         }
-        let (rstart, step, nb) = (self.start, self.step as i64, self.nb as i64);
+        let rstart = self.start;
         let end = self.end();
         if start >= end {
             return;
         }
+        let iv128 = interval as i128;
+        let skip: usize = if start >= rstart {
+            0
+        } else {
+            let diff = rstart as i128 - start as i128;
+            let k = (diff + iv128 - 1) / iv128;
+            let Ok(k) = usize::try_from(k) else { return };
+            k
+        };
+        let t0 = start as i128 + skip as i128 * iv128;
+        if t0 >= end as i128 {
+            return;
+        }
+        let take = usize::try_from((end as i128 - t0 + iv128 - 1) / iv128).unwrap_or(usize::MAX);
+        let step = self.step.max(1) as i64;
+        let off0 = t0 - rstart as i128;
+        let b0_128 = off0 / step as i128;
+        if b0_128 >= self.nb as i128 {
+            return;
+        }
+        let mut b = b0_128 as usize;
+        let mut rem = (off0 % step as i128) as i64;
+        let mut it = vals.skip(skip).take(take);
+        let Some(first) = it.next() else { return };
+
+        let nb = self.nb;
+        let iv = interval as i64;
+        let q = (iv / step) as usize;
+        let r = iv % step;
         let s = &mut self.series[si];
         if s.scale == 0 {
             s.scale = scale;
         }
         let same_scale = scale == s.scale;
         let to_scale = s.scale;
-        let iv = interval as i64;
-        for (i, v) in vals.enumerate() {
-            let t = start.saturating_add((i as i64).saturating_mul(iv));
-            if t >= end {
-                break;
-            }
-            if v == MISSING || v == i32::MIN as i64 || t < rstart {
-                continue;
-            }
-            let Some(off) = t.checked_sub(rstart) else { continue };
-            let b = off / step;
+        for v in std::iter::once(first).chain(it) {
             if b >= nb {
                 break;
             }
-            let a = &mut s.aggs[b as usize];
-            a.add_raw(if same_scale { v } else { rescale(v, scale, to_scale) });
-            a.add_secs(iv);
+            if v != MISSING && v != i32::MIN as i64 {
+                let a = &mut s.aggs[b];
+                a.add_raw(if same_scale { v } else { rescale(v, scale, to_scale) });
+                a.add_secs(iv);
+            }
+            b = b.saturating_add(q);
+            rem += r;
+            if rem >= step {
+                rem -= step;
+                b = b.saturating_add(1);
+            }
         }
     }
 }

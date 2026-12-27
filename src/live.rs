@@ -118,10 +118,62 @@ impl Db {
         [first; 3]
     }
 
+    /// Slot indices whose timestamp lies in `[start, end)`, sorted by timestamp ascending.
+    fn slots_in(&self, start: i64, end: i64) -> Vec<usize> {
+        if start >= end {
+            return Vec::new();
+        }
+        let iv = self.interval as i64;
+        let q_lo = start.div_euclid(iv);
+        let q_hi = (end - 1).div_euclid(iv);
+        let q_count = q_hi as i128 - q_lo as i128 + 1;
+        if q_lo >= 0 && q_count < self.slots as i128 {
+            // Narrow window: every q in [q_lo, q_hi] maps to a distinct ring slot,
+            // and valid timestamps in [start, end) are guaranteed strictly increasing.
+            let slots = self.slots as u64;
+            let mut out = Vec::with_capacity(q_count as usize);
+            let mut slot = (q_lo as u64 % slots) as usize;
+            for _ in 0..q_count as usize {
+                let t = self.times[slot];
+                if t != 0 && t >= start && t < end {
+                    out.push(slot);
+                }
+                slot += 1;
+                if slot == self.slots {
+                    slot = 0;
+                }
+            }
+            return out;
+        }
+        // Full-window (or negative timestamp) scan: start right after `last_t`'s slot
+        // so the common monotonic ring is already sorted without needing a sort.
+        let last_slot = (self.last_t.div_euclid(iv) as u64 % self.slots as u64) as usize;
+        let start_slot = if last_slot + 1 == self.slots { 0 } else { last_slot + 1 };
+        let mut out = Vec::with_capacity(self.slots);
+        let mut prev_t = i64::MIN;
+        let mut sorted = true;
+        for slot in (start_slot..self.slots).chain(0..start_slot) {
+            let t = self.times[slot];
+            if t != 0 && t >= start && t < end {
+                if t < prev_t {
+                    sorted = false;
+                }
+                prev_t = t;
+                out.push(slot);
+            }
+        }
+        if !sorted {
+            out.sort_unstable_by_key(|&i| self.times[i]);
+        }
+        out
+    }
+
     /// The series with a value in [start, end).
     pub fn names_in(&mut self, reg: &Registry, start: i64, end: i64) -> Vec<String> {
-        let start = start.max(self.last_t - self.slots as i64 * self.interval as i64 + 1);
-        let slots: Vec<usize> = (0..self.slots).filter(|&i| self.times[i] != 0 && self.times[i] >= start && self.times[i] < end.min(self.last_t + 1)).collect();
+        let span = self.slots as i64 * self.interval as i64;
+        let start = start.max(self.last_t.saturating_sub(span).saturating_add(1));
+        let end = end.min(self.last_t.saturating_add(1));
+        let slots = self.slots_in(start, end);
         let has = |c: &Option<Box<[i32]>>| c.as_ref().is_some_and(|c| slots.iter().any(|&i| c[i] != NONE32));
         reg.list.iter().zip(&self.cols).filter(|(_, c)| has(c)).map(|(s, _)| s.name.clone()).collect()
     }
@@ -129,23 +181,116 @@ impl Db {
     /// The samples in [start, end) bucketed by `step`, from memory.
     pub fn query_into(&mut self, reg: &Registry, names: &[&str], start: i64, end: i64, step: u32, res: &mut QueryResult) {
         res.reuse(names, start, end, step, "raw");
-        if res.nb == 0 {
+        if res.nb == 0 || res.series.is_empty() {
             return;
         }
         // only the window before the last sample, whatever older slots hold
         let span = self.slots as i64 * self.interval as i64;
-        let (start, end) = (start.max(self.last_t - span + 1), res.end().min(self.last_t + 1));
-        // oldest first, so a series' first value sets its scale as from files
-        let mut order: Vec<usize> = (0..self.slots).filter(|&i| self.times[i] != 0 && self.times[i] >= start && self.times[i] < end).collect();
-        order.sort_unstable_by_key(|&i| self.times[i]);
+        let (start, end) = (start.max(self.last_t.saturating_sub(span).saturating_add(1)), res.end().min(self.last_t.saturating_add(1)));
+        let order = self.slots_in(start, end);
+        if order.is_empty() {
+            return;
+        }
+        // Precompute bucket runs once across all series (oldest first so every
+        // series folds in ascending time order without per-sample divisions).
+        enum LiveRun {
+            SameBucket { b: usize, s0: usize, s1: usize },
+            OneToOne { b0: usize, s0: usize, len: usize },
+        }
+        let rstart = res.start as i128;
+        let step128 = res.step.max(1) as i128;
+        let nb = res.nb;
+        let mut runs: Vec<LiveRun> = Vec::new();
+        let mut cur_b: usize = 0;
+        let mut bucket_end: i128 = i128::MIN;
+        for s in order {
+            let t = self.times[s] as i128;
+            let b = if t < bucket_end {
+                cur_b
+            } else if t < bucket_end + step128 {
+                cur_b += 1;
+                bucket_end += step128;
+                cur_b
+            } else {
+                let off = t - rstart;
+                if off < 0 {
+                    continue;
+                }
+                let b128 = off / step128;
+                if b128 >= nb as i128 {
+                    break;
+                }
+                cur_b = b128 as usize;
+                bucket_end = rstart + (b128 + 1) * step128;
+                cur_b
+            };
+            if b >= nb {
+                break;
+            }
+            match runs.last_mut() {
+                Some(LiveRun::SameBucket { b: pb, s1, .. }) if *pb == b && s == *s1 => {
+                    *s1 += 1;
+                }
+                Some(last @ LiveRun::SameBucket { .. }) => {
+                    if let LiveRun::SameBucket { b: pb, s0, s1 } = *last
+                        && s1 - s0 == 1
+                        && b == pb + 1
+                        && s == s1
+                    {
+                        *last = LiveRun::OneToOne { b0: pb, s0, len: 2 };
+                    } else {
+                        runs.push(LiveRun::SameBucket { b, s0: s, s1: s + 1 });
+                    }
+                }
+                Some(LiveRun::OneToOne { b0, s0, len }) if b == *b0 + *len && s == *s0 + *len => {
+                    *len += 1;
+                }
+                _ => runs.push(LiveRun::SameBucket { b, s0: s, s1: s + 1 }),
+            }
+        }
+        if runs.is_empty() {
+            return;
+        }
+        let iv = self.interval as i64;
         for si in 0..res.series.len() {
             let Some(id) = reg.find(&res.series[si].name) else { continue };
             let Some(Some(c)) = self.cols.get(id as usize) else { continue };
-            let scale = reg.get(id).scale;
-            for &i in &order {
-                if c[i] != NONE32 {
-                    res.add_raw_slots(si, self.times[i], self.interval, std::iter::once(c[i] as i64), scale);
+            let sr = &mut res.series[si];
+            let aggs = &mut sr.aggs;
+            let mut any = false;
+            for run in &runs {
+                match *run {
+                    LiveRun::SameBucket { b, s0, s1 } => {
+                        let agg = &mut aggs[b];
+                        let (mut cnt, mut lo, mut hi, mut sum) = (agg.n, agg.min, agg.max, agg.sum);
+                        for &raw in &c[s0..s1] {
+                            if raw != NONE32 {
+                                let v = raw as i64;
+                                cnt += 1;
+                                lo = lo.min(v);
+                                hi = hi.max(v);
+                                sum += v as f64;
+                            }
+                        }
+                        if cnt != agg.n {
+                            let secs = agg.secs.saturating_add((cnt - agg.n).saturating_mul(iv));
+                            *agg = crate::store::Agg { n: cnt, min: lo, max: hi, sum, secs };
+                            any = true;
+                        }
+                    }
+                    LiveRun::OneToOne { b0, s0, len } => {
+                        for (&raw, agg) in c[s0..s0 + len].iter().zip(&mut aggs[b0..b0 + len]) {
+                            if raw != NONE32 {
+                                agg.add_raw(raw as i64);
+                                agg.add_secs(iv);
+                                any = true;
+                            }
+                        }
+                    }
                 }
+            }
+            if any && sr.scale == 0 {
+                sr.scale = reg.get(id).scale;
             }
         }
     }
@@ -217,5 +362,91 @@ mod tests {
         let res = db.query(&reg, &["cpu"], t0 - 3600, back + 60, 60);
         let vals: Vec<i64> = res.series[0].aggs.iter().filter(|a| a.n > 0).map(|a| a.max).collect();
         assert_eq!(vals, [3]);
+    }
+
+    #[test]
+    fn query_into_matches_naive_across_wrap_tail_gaps_and_steps() {
+        fn naive_query(db: &Db, reg: &Registry, names: &[&str], start: i64, end: i64, step: u32) -> QueryResult {
+            let mut res = QueryResult::new(names, start, end, step, "raw");
+            if res.nb == 0 {
+                return res;
+            }
+            let span = db.slots as i64 * db.interval as i64;
+            let (s0, e0) = (start.max(db.last_t.saturating_sub(span).saturating_add(1)), res.end().min(db.last_t.saturating_add(1)));
+            let mut order: Vec<usize> = (0..db.slots).filter(|&i| db.times[i] != 0 && db.times[i] >= s0 && db.times[i] < e0).collect();
+            order.sort_unstable_by_key(|&i| db.times[i]);
+            for si in 0..res.series.len() {
+                let Some(id) = reg.find(&res.series[si].name) else { continue };
+                let Some(Some(c)) = db.cols.get(id as usize) else { continue };
+                let scale = reg.get(id).scale;
+                for &i in &order {
+                    if c[i] != NONE32 {
+                        res.add_raw_slots(si, db.times[i], db.interval, std::iter::once(c[i] as i64), scale);
+                    }
+                }
+            }
+            res
+        }
+
+        for interval in [1u32, 60] {
+            let mut tiers = Tiers::default();
+            tiers.raw.interval = interval;
+            let mut db = Db::new(Path::new("/nonexistent"), tiers).unwrap();
+            let mut reg = Registry::new();
+            let id_cpu = reg.add("cpu", 10) as usize;
+            let id_sparse = reg.add("d.nvme0.u", 100) as usize;
+            let id_empty = reg.add("empty", 1) as usize;
+            let t0: i64 = 1_800_000_000;
+            let iv = interval as i64;
+            // Write more than one full ring so the circular buffer wraps, with a
+            // short sampling gap and sparse missing values.
+            let total = db.slots as i64 + (db.slots as i64 / 3) + 7;
+            for k in 0..total {
+                if k == db.slots as i64 + 5 || k == db.slots as i64 + 6 {
+                    continue; // sampling gap
+                }
+                let mut vals = vec![MISSING; reg.count()];
+                vals[id_cpu] = ((k * 23) % 1000) - 100;
+                if k % 5 == 0 {
+                    vals[id_sparse] = if k % 15 == 0 { i32::MIN as i64 + 1 } else { k * 7 };
+                }
+                let _ = id_empty;
+                // Add slight timestamp jitter within the interval when interval > 1
+                let jitter = if iv > 1 { (k % 5) * 3 } else { 0 };
+                db.append(&mut reg, t0 + k * iv + jitter, &vals).unwrap();
+            }
+
+            let names = ["cpu", "d.nvme0.u", "empty", "unknown"];
+            let last = db.last_t;
+            let windows = [
+                (last - iv + 1, last + 1),       // 1-slot tail
+                (last - 30 * iv, last + 1),      // 30-slot tail (narrow fast path)
+                (last - 100 * iv + 3, last + 7), // misaligned narrow window
+                (t0, last + 60),                 // full ring + expired prefix
+                (last - 3600, last + 1),         // exact full window
+                (last + 100, last + 200),        // future empty
+                (t0 - 7200, t0 - 3600),          // past empty
+            ];
+            let mut reused = QueryResult::new(&[], t0, t0, 1, "raw");
+            for step in [1u32, 2, 7, 30, 60, 3600] {
+                for (q0, q1) in windows {
+                    db.query_into(&reg, &names, q0, q1, step, &mut reused);
+                    let want = naive_query(&db, &reg, &names, q0, q1, step);
+                    assert_eq!(reused.nb, want.nb);
+                    for si in 0..names.len() {
+                        assert_eq!(reused.series[si].scale, want.series[si].scale, "iv={interval} step={step} [{q0},{q1}) si={si}");
+                        for (b, (g, w)) in reused.series[si].aggs.iter().zip(&want.series[si].aggs).enumerate() {
+                            assert_eq!(
+                                (g.n, g.min, g.max, g.sum.to_bits(), g.secs),
+                                (w.n, w.min, w.max, w.sum.to_bits(), w.secs),
+                                "iv={interval} step={step} [{q0},{q1}) si={si} b={b}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert_eq!(db.names_in(&reg, last - 30 * iv, last + 1), ["cpu", "d.nvme0.u"]);
+            assert!(db.names_in(&reg, last + 100, last + 200).is_empty());
+        }
     }
 }

@@ -72,6 +72,7 @@ pub struct FileQuerySession<'a> {
     pub(super) tier: Tier,
     pub(super) chunks: Option<std::sync::Arc<[i64]>>,
     pub(super) cursor: usize,
+    pub(super) names: &'a [&'a str],
     pub(super) name_idx: Option<std::collections::HashMap<&'a str, usize, sys::FastBuildHasher>>,
     pub(super) scratch: QueryScratch,
     /// starts of the hours not read from the files, ascending
@@ -79,27 +80,28 @@ pub struct FileQuerySession<'a> {
 }
 
 impl<'a> FileQuerySession<'a> {
-    pub fn new(root: &Path, tier: Tier, names: &[&'a str]) -> Self {
+    pub fn new(root: &Path, tier: Tier, names: &'a [&'a str]) -> Self {
         Self::with_scratch(root, tier, names, QueryScratch::default())
     }
 
     /// Create a session reusing `scratch` buffers from a prior query.
-    pub fn with_scratch(root: &Path, tier: Tier, names: &[&'a str], mut scratch: QueryScratch) -> Self {
+    pub fn with_scratch(root: &Path, tier: Tier, names: &'a [&'a str], mut scratch: QueryScratch) -> Self {
         let dir = tier_dir(root, tier.name);
-        let name_idx = if names.len() > 8 {
-            let mut m = std::collections::HashMap::with_capacity_and_hasher(names.len(), sys::FastBuildHasher::default());
-            for (i, &n) in names.iter().enumerate() {
-                m.entry(n).or_insert(i);
-            }
-            Some(m)
-        } else {
-            None
-        };
         let path_cap = dir.as_os_str().len() + 32;
         if scratch.path_buf.capacity() < path_cap {
             scratch.path_buf = PathBuf::with_capacity(path_cap);
         }
-        FileQuerySession { dir, tier, chunks: None, cursor: 0, name_idx, scratch, without: Vec::new() }
+        FileQuerySession { dir, tier, chunks: None, cursor: 0, names, name_idx: None, scratch, without: Vec::new() }
+    }
+
+    fn ensure_name_idx(&mut self) {
+        if self.name_idx.is_none() && self.names.len() > 8 {
+            let mut m = std::collections::HashMap::with_capacity_and_hasher(self.names.len(), sys::FastBuildHasher::default());
+            for (i, &n) in self.names.iter().enumerate() {
+                m.entry(n).or_insert(i);
+            }
+            self.name_idx = Some(m);
+        }
     }
 
     /// Reclaim the scratch buffers for reuse in a subsequent query.
@@ -163,9 +165,7 @@ impl<'a> FileQuerySession<'a> {
         let end = res.end();
         let chunk_secs = self.tier.chunk_secs as i64;
         // Advance cursor past chunks that end at or before res.start (ascending queries).
-        while self.cursor < chunks.len() && chunks[self.cursor].saturating_add(chunk_secs) <= res.start {
-            self.cursor += 1;
-        }
+        self.cursor += chunks[self.cursor..].partition_point(|&s| s.saturating_add(chunk_secs) <= res.start);
         for &s in &chunks[self.cursor..] {
             if s >= end {
                 break;
@@ -207,6 +207,7 @@ impl<'a> FileQuerySession<'a> {
         if ws.is_empty() {
             return;
         }
+        self.ensure_name_idx();
         while let Ok(Some(e)) = cr.next_entry() {
             let Some(si) = self.series_index(res, &e.name) else { continue };
             self.scratch.cols.resize(slots * e.ncols, 0);
@@ -241,6 +242,7 @@ impl<'a> FileQuerySession<'a> {
             return;
         }
         // the entries this query reads, in file order
+        self.ensure_name_idx();
         self.scratch.matches.clear();
         for (ei, e) in c.entries.iter().enumerate() {
             let Some(si) = self.series_index(res, &e.name) else { continue };
@@ -392,7 +394,7 @@ impl SampleSecs {
 /// Where a chunk's slots land in a query's buckets: the slots
 /// [i_start, i_end) fall in the part of the query asked for, the first of
 /// them in bucket `b0` at `rem0` seconds into it.
-pub(super) struct SlotWindow {
+pub(crate) struct SlotWindow {
     pub(super) i_start: usize,
     pub(super) i_end: usize,
     pub(super) b0: usize,
@@ -400,29 +402,30 @@ pub(super) struct SlotWindow {
     /// slot interval and bucket step (s)
     pub(super) iv: i64,
     pub(super) step: i64,
+    pub(super) step_q: usize,
+    pub(super) step_r: i64,
     pub(super) nb: usize,
 }
 
 impl SlotWindow {
     /// The next slot's bucket and offset in it, without a division per slot.
     pub(super) fn advance(&self, b: &mut usize, rem: &mut i64) {
-        *rem += self.iv;
+        *b = b.saturating_add(self.step_q);
+        *rem += self.step_r;
         if *rem >= self.step {
-            if self.iv <= self.step {
-                *rem -= self.step;
-                *b += 1;
-            } else {
-                *b += (*rem / self.step) as usize;
-                *rem %= self.step;
-            }
+            *rem -= self.step;
+            *b = b.saturating_add(1);
         }
     }
 }
 
 /// The slots of a chunk starting at `cstart` that fall in [from, end), a
 /// part of `res`; None when none do.
-pub(super) fn slot_window(cstart: i64, interval: u32, slots: usize, res: &QueryResult, from: i64, end: i64) -> Option<SlotWindow> {
-    let step = res.step as i64;
+pub(crate) fn slot_window(cstart: i64, interval: u32, slots: usize, res: &QueryResult, from: i64, end: i64) -> Option<SlotWindow> {
+    if interval == 0 || slots == 0 || res.nb == 0 {
+        return None;
+    }
+    let step = res.step.max(1) as i64;
     let iv = interval as i64;
     // Precompute the exact slot index range [i_start, i_end) that falls in [from, end).
     let iv128 = iv as i128;
@@ -453,18 +456,30 @@ pub(super) fn slot_window(cstart: i64, interval: u32, slots: usize, res: &QueryR
     if off0 < 0 {
         return None;
     }
-    let b0 = (off0 / step as i128) as usize;
-    let rem0 = (off0 % step as i128) as i64;
-    if b0 >= res.nb {
+    let b0_128 = off0 / step as i128;
+    if b0_128 >= res.nb as i128 {
         return None;
     }
-    Some(SlotWindow { i_start, i_end, b0, rem0, iv, step, nb: res.nb })
+    let b0 = b0_128 as usize;
+    let rem0 = (off0 % step as i128) as i64;
+    Some(SlotWindow { i_start, i_end, b0, rem0, iv, step, step_q: (iv / step) as usize, step_r: iv % step, nb: res.nb })
+}
+
+/// Fold an open-hour `i32` column (`NONE32` = missing) over a precomputed [`SlotWindow`].
+#[cfg(feature = "storage")]
+pub(crate) fn fold_raw_i32(w: &SlotWindow, vals: &[i32], aggs: &mut [Agg], from_scale: u32, to_scale: u32) {
+    fold_raw(w, vals, aggs, from_scale, to_scale);
 }
 
 /// Add the raw values `vals` (one per slot, at `from_scale`) in the window
 /// to `aggs` (at `to_scale`).
 pub(super) fn fold_raw<T: SlotVal>(w: &SlotWindow, vals: &[T], aggs: &mut [Agg], from_scale: u32, to_scale: u32) {
-    let (i_start, i_end, b0, nb, iv, step) = (w.i_start, w.i_end, w.b0, w.nb, w.iv, w.step);
+    let i_start = w.i_start;
+    let i_end = w.i_end.min(vals.len());
+    if i_start >= i_end {
+        return;
+    }
+    let (b0, nb, iv, step) = (w.b0, w.nb, w.iv, w.step);
     let same_scale = from_scale == to_scale;
     if iv == step && same_scale {
         let count = (i_end - i_start).min(nb - b0);
