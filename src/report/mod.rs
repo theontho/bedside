@@ -413,6 +413,52 @@ impl<'a> Source<'a> {
     pub fn is_remote(&self) -> bool {
         self.conn.is_some()
     }
+
+    /// Earliest timestamp this source may hold across all tiers (`raw`, `1m`,
+    /// `15m`, and the open hour / live ring), so `show -n N` on a fresh store
+    /// does not query hours of empty buckets.
+    pub(crate) fn history_floor(&mut self) -> io::Result<HistoryFloor> {
+        if let Some(cn) = &mut self.conn {
+            if !proto::info::Info::parse(self.info.as_bytes()).serves_changes() {
+                return Ok(HistoryFloor::Unknown);
+            }
+            self.req_buf.clear();
+            proto::changes::request_frame(&mut self.req_buf, &proto::changes::Cursor::NONE);
+            cn.send(&self.req_buf)?;
+            let ch = cn.await_any_with(&[resp::CHANGES], proto::ms(5000), |_, p| proto::changes::parse(p))?;
+            return Ok(match ch {
+                Ok(c) => match c.history_oldest.into_iter().flatten().chain(c.history_from).min() {
+                    Some(t) => HistoryFloor::At(t),
+                    None => HistoryFloor::Empty,
+                },
+                Err(_) => HistoryFloor::Unknown,
+            });
+        }
+        #[cfg(feature = "storage")]
+        {
+            let oldest = match &mut self.wal {
+                Some((db, _)) => db.oldest_held(),
+                None => store::oldest_chunks(&self.root, &self.tiers),
+            };
+            Ok(match oldest.into_iter().flatten().min() {
+                Some(t) => HistoryFloor::At(t),
+                None => HistoryFloor::Empty,
+            })
+        }
+        #[cfg(not(feature = "storage"))]
+        Ok(HistoryFloor::Unknown)
+    }
+}
+
+/// The earliest timestamp a [`Source`] may hold across all tiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HistoryFloor {
+    /// Stored samples begin no earlier than `t` (Unix seconds).
+    At(i64),
+    /// The source is known to have no stored samples at all.
+    Empty,
+    /// Earliest timestamp is unknown (e.g. an older daemon without `caps=changes`).
+    Unknown,
 }
 
 /// Series names from the WAL and the newest raw chunks (no daemon running).
@@ -721,6 +767,31 @@ fn query_local_sliced(
     Ok(tier_name)
 }
 
+/// Per-slice bucket cap for [`query_time_sliced_ref`]. For `step = 1` this
+/// aligns cleanly to one 1-hour raw chunk (`3,600` buckets), keeping each
+/// remote query slice compact in both the daemon (`QueryResult`) and client
+/// (`RFrame`) while pipelining hides round-trip latency.
+pub(crate) const MAX_SLICE_BUCKETS: usize = 4_096;
+/// Per-slice `(series * buckets)` cap so wide multi-series queries stay under
+/// ~4 MiB of `Agg`s in the daemon (matching its retained `query_res` cap) and
+/// ~2 MiB of `Bucket`s in the client.
+const MAX_SLICE_SLOTS: u64 = 102_400;
+
+/// Max buckets per slice for [`query_time_sliced_ref`] given the requested
+/// series names: bounded by the wire frame limit, the per-slice slot budget,
+/// and [`MAX_SLICE_BUCKETS`].
+pub(crate) fn query_slice_buckets(names: &[&str]) -> usize {
+    let hdr: u64 = 24 + names.iter().map(|n| 6 + n.len() as u64).sum::<u64>();
+    let n = names.len().max(1) as u64;
+    let per_bucket = n * 16;
+    let budget = (proto::MAX_FRAME as u64).saturating_sub(4096);
+    let frame_cap = budget.saturating_sub(hdr) / per_bucket;
+    let slot_cap = MAX_SLICE_SLOTS / n;
+    // (a bucket of every name a daemon can list fits, unless their names
+    // alone fill a frame: then the query says it is too large)
+    frame_cap.min(slot_cap).min(MAX_SLICE_BUCKETS as u64).clamp(1, proto::MAX_BUCKETS) as usize
+}
+
 /// Like [`query_time_sliced`], reusing a single [`RFrame`] across slices to
 /// avoid repeated multi-MiB bucket/secs allocations and page faults.
 pub(crate) fn query_time_sliced_ref(
@@ -736,12 +807,7 @@ pub(crate) fn query_time_sliced_ref(
     }
     let step64 = step.max(1) as i64;
     let nb = (end - start + step64 - 1).div_euclid(step64) as usize;
-    let hdr: u64 = 24 + names.iter().map(|n| 6 + n.len() as u64).sum::<u64>();
-    let per_bucket = names.len() as u64 * 16;
-    let budget = (proto::MAX_FRAME as u64).saturating_sub(4096);
-    // (a bucket of every name a daemon can list fits, unless their names
-    // alone fill a frame: then the query says it is too large)
-    let slice_nb = (budget.saturating_sub(hdr) / per_bucket).clamp(1, proto::MAX_BUCKETS) as usize;
+    let slice_nb = query_slice_buckets(names);
     let chunk_secs: i64 = if step < 60 {
         3600
     } else if step < 900 {
@@ -1574,5 +1640,62 @@ mod tests {
         let z_plus1 = Zone::Fixed(3600);
         let (rs, _) = range_in(Some("2026-12-16 08:00"), "1h", Some("2026-12-16 09:00"), &z_plus1).unwrap();
         assert_eq!(rs, z_plus1.parse_local("2026-12-16 08:00").unwrap());
+    }
+
+    #[test]
+    fn query_slice_buckets_respects_caps() {
+        assert_eq!(query_slice_buckets(&["cpu"]), MAX_SLICE_BUCKETS);
+        let show_24: Vec<String> = (0..24).map(|i| format!("s{i}")).collect();
+        let show_refs: Vec<&str> = show_24.iter().map(String::as_str).collect();
+        let sb = query_slice_buckets(&show_refs);
+        assert!((3_600..=MAX_SLICE_BUCKETS).contains(&sb), "show slice {sb} should align to 1h raw chunk");
+        assert!(sb as u64 * show_refs.len() as u64 <= MAX_SLICE_SLOTS);
+        let wide_100: Vec<String> = (0..100).map(|i| format!("series.{i}")).collect();
+        let wide_refs: Vec<&str> = wide_100.iter().map(String::as_str).collect();
+        let wb = query_slice_buckets(&wide_refs);
+        assert!((1..=1_024).contains(&wb), "wide slice {wb}");
+        assert!(wb as u64 * wide_refs.len() as u64 <= MAX_SLICE_SLOTS);
+    }
+
+    #[cfg(feature = "storage")]
+    #[test]
+    fn query_time_sliced_ref_respects_slice_cap_and_matches_single_query() {
+        let data = crate::store::TmpDir::new("report-slice-cap");
+        let cfg = local_cfg(&data.0);
+        let now = sys::now();
+        let t0 = now - now.rem_euclid(3600) - 4 * 3600;
+        let mut scratch = crate::codec::Scratch::new();
+        let dir = store::tier_dir(&data.0, "raw");
+        sys::mkdirp(&dir).unwrap();
+        for h in 0..3 {
+            let cpu: Vec<i64> = (0..3600).map(|i| (h * 3600 + i) % 1000).collect();
+            let load: Vec<i64> = (0..3600).map(|i| 100 + ((h * 17 + i) % 50)).collect();
+            let hour = store::Hour {
+                start: t0 + h * 3600,
+                interval: 1,
+                series: vec![
+                    store::OwnedSeries { name: "cpu".into(), scale: 10, vals: cpu },
+                    store::OwnedSeries { name: "load1".into(), scale: 100, vals: load },
+                ],
+            };
+            std::fs::write(dir.join(store::chunk_name(hour.start)), hour.encode(&mut scratch).unwrap()).unwrap();
+        }
+        let mut src = Source::open(&cfg, None).unwrap();
+        let names = ["cpu", "load1"];
+        let full = src.query(&names, t0, t0 + 3 * 3600, 1).unwrap();
+        let mut slice_lens = Vec::new();
+        let mut sliced_cpu = Vec::new();
+        let mut sliced_load = Vec::new();
+        query_time_sliced_ref(&mut src, &names, t0, t0 + 3 * 3600, 1, |f| {
+            slice_lens.push(f.nb as usize);
+            assert!((f.nb as usize) <= MAX_SLICE_BUCKETS);
+            sliced_cpu.extend_from_slice(&f.series[0].buckets);
+            sliced_load.extend_from_slice(&f.series[1].buckets);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(slice_lens, vec![3600, 3600, 3600]);
+        assert_eq!(sliced_cpu, full.series[0].buckets);
+        assert_eq!(sliced_load, full.series[1].buckets);
     }
 }

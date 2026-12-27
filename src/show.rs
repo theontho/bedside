@@ -325,66 +325,226 @@ impl Cols {
     }
 }
 
-/// A sample: its time and the value of each `Cols::query` series.
-pub type Row = (i64, Vec<Option<f64>>);
-
-/// The buckets of a frame that hold any value (one sample each when the
-/// step is the sampling interval).
-pub fn rows_of(f: &RFrame) -> Vec<Row> {
-    let mut out = Vec::new();
-    for i in 0..f.nb as usize {
-        if !f.series.iter().any(|s| s.buckets.get(i).is_some_and(|b| b.n > 0)) {
-            continue;
-        }
-        let vals: Vec<Option<f64>> = f.series.iter().map(|s| s.avg(i)).collect();
-        out.push((f.start + i as i64 * f.step as i64, vals));
-    }
-    out
+/// One slice's non-empty samples in a compact flat slab: `times.len()` rows ×
+/// `scales.len()` columns, row-major (`vals[r * ncols + c]`, `proto::NONE`
+/// when missing). Keeping one flat slab per slice avoids 100k per-row heap
+/// `Vec` allocations and avoids `Vec` doubling copies on large `-n` queries.
+struct SliceRows {
+    times: Vec<i64>,
+    scales: Vec<u32>,
+    vals: Vec<i32>,
 }
 
-fn fetch(src: &mut Source, cols: &Cols, start: i64, end: i64) -> io::Result<Vec<Row>> {
+/// Compact row store across all slices of a `show` / `tail` fetch.
+#[derive(Default)]
+struct Rows {
+    slices: Vec<SliceRows>,
+    total: usize,
+    skip: usize,
+}
+
+impl Rows {
+    fn push_frame(&mut self, f: &RFrame) {
+        let nb = f.nb as usize;
+        let ncols = f.series.len();
+        if nb == 0 || ncols == 0 {
+            return;
+        }
+        let mut has = vec![0u8; nb];
+        let mut count = 0usize;
+        for s in &f.series {
+            for (h, b) in has.iter_mut().zip(&s.buckets) {
+                if b.n > 0 && *h == 0 {
+                    *h = 1;
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            return;
+        }
+        let scales: Vec<u32> = f.series.iter().map(|s| s.scale.max(1)).collect();
+        let mut times = Vec::with_capacity(count);
+        let mut vals = Vec::with_capacity(count * ncols);
+        for (i, &h) in has.iter().enumerate() {
+            if h == 0 {
+                continue;
+            }
+            times.push(f.start + i as i64 * f.step as i64);
+            for s in &f.series {
+                let v = match s.buckets.get(i) {
+                    Some(b) if b.n > 0 => b.avg,
+                    _ => proto::NONE,
+                };
+                vals.push(v);
+            }
+        }
+        self.total += count;
+        self.slices.push(SliceRows { times, scales, vals });
+    }
+
+    fn len(&self) -> usize {
+        self.total.saturating_sub(self.skip)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn last_time(&self) -> Option<i64> {
+        if self.is_empty() { None } else { self.slices.last().and_then(|s| s.times.last().copied()) }
+    }
+
+    fn advance_skip(&mut self, mut rem: usize) {
+        let mut drop_slices = 0;
+        for sl in &self.slices {
+            if rem >= sl.times.len() {
+                rem -= sl.times.len();
+                drop_slices += 1;
+            } else {
+                break;
+            }
+        }
+        if drop_slices > 0 {
+            self.slices.drain(..drop_slices);
+        }
+        self.skip = rem;
+        self.total = self.slices.iter().map(|s| s.times.len()).sum();
+    }
+
+    fn keep_last(&mut self, n: usize) {
+        let drop_n = self.len().saturating_sub(n);
+        if drop_n > 0 {
+            self.advance_skip(self.skip + drop_n);
+        }
+    }
+
+    /// Drop leading rows with timestamp `<= last` (slices arrive in ascending
+    /// time order).
+    fn drop_le(&mut self, last: i64) {
+        let mut skip_more = 0usize;
+        let mut offset = self.skip;
+        for sl in &self.slices {
+            if offset >= sl.times.len() {
+                offset -= sl.times.len();
+                continue;
+            }
+            let pos = sl.times[offset..].partition_point(|&t| t <= last);
+            skip_more += pos;
+            if offset + pos < sl.times.len() {
+                break;
+            }
+            offset = 0;
+        }
+        if skip_more > 0 {
+            self.advance_skip(self.skip + skip_more);
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(usize, i64, &[i32], &[u32]) -> io::Result<()>) -> io::Result<()> {
+        let mut idx = 0usize;
+        let mut offset = self.skip;
+        for sl in &self.slices {
+            if offset >= sl.times.len() {
+                offset -= sl.times.len();
+                continue;
+            }
+            let ncols = sl.scales.len();
+            for (r, &t) in sl.times.iter().enumerate().skip(offset) {
+                f(idx, t, &sl.vals[r * ncols..(r + 1) * ncols], &sl.scales)?;
+                idx += 1;
+            }
+            offset = 0;
+        }
+        Ok(())
+    }
+}
+
+fn fetch(src: &mut Source, cols: &Cols, start: i64, end: i64) -> io::Result<Rows> {
     let names: Vec<&str> = cols.query.iter().map(String::as_str).collect();
     let step = src.interval.max(1);
     let start = start - start.rem_euclid(step as i64);
     if end <= start {
-        return Ok(Vec::new());
+        return Ok(Rows::default());
     }
-    let mut rows = Vec::new();
+    let mut rows = Rows::default();
     report::query_time_sliced_ref(src, &names, start, end, step, |f| {
-        rows.extend(rows_of(f));
+        rows.push_frame(f);
         Ok(())
     })?;
     Ok(rows)
 }
 
-/// The newest `n` samples up to `now`: the last `n` intervals, else (a daemon that was
-/// stopped, a host just rebooted) found back from the newest minute with
-/// data in the last week.
-fn latest(src: &mut Source, cols: &Cols, n: usize, now: i64) -> io::Result<Vec<Row>> {
+/// The newest `n` samples up to `now`: the last `n` intervals (clamped to the
+/// store's earliest timestamp so a large `-n` on a fresh daemon never queries
+/// hours of empty buckets), else (a daemon that was stopped, a host just
+/// rebooted) found back from the newest minute with data in the last week.
+fn latest(src: &mut Source, cols: &Cols, n: usize, now: i64) -> io::Result<Rows> {
     let iv = src.interval.max(1) as i64;
     let end = now - now.rem_euclid(iv) + iv;
     let want = (n as i64 + 2) * iv;
-    let mut rows = fetch(src, cols, end - want, end)?;
-    if rows.len() < n {
-        let from = end - LOOK_BACK;
-        let f = src.query(&["cpu"], from - from.rem_euclid(60), end, 60)?;
-        let has = |i: usize| f.series[0].buckets[i].n > 0;
-        if let Some(i) = (0..f.nb as usize).rev().find(|&i| has(i)) {
-            let last = f.start + (i as i64 + 1) * 60;
-            // no point looking back past the first minute with data
-            let first = f.start + (0..f.nb as usize).find(|&i| has(i)).unwrap_or(0) as i64 * 60;
-            let mut w = want.max(120);
-            loop {
-                rows = fetch(src, cols, last - w, last.min(end))?;
-                if rows.len() >= n || w >= MAX_WINDOW || last - w <= first {
-                    break;
+    let mut floor: Option<report::HistoryFloor> = None;
+    let mut fetch_start = end - want;
+    // For large lookbacks (> 1 slice), ask the source's earliest stored
+    // timestamp up front so e.g. `show -n 100000` on a fresh daemon clamps
+    // directly to available history instead of scanning 27.8h of empty space.
+    if want > report::MAX_SLICE_BUCKETS as i64 * iv {
+        let fl = src.history_floor()?;
+        floor = Some(fl);
+        match fl {
+            report::HistoryFloor::Empty => return Ok(Rows::default()),
+            report::HistoryFloor::At(t) => {
+                if t >= end {
+                    return Ok(Rows::default());
                 }
-                w = (w * 4).min(MAX_WINDOW);
+                fetch_start = fetch_start.max(t);
+            }
+            report::HistoryFloor::Unknown => {}
+        }
+    }
+    let mut rows = fetch(src, cols, fetch_start, end)?;
+    if rows.len() < n {
+        let fl = match floor {
+            Some(fl) => fl,
+            None => src.history_floor()?,
+        };
+        let earliest = match fl {
+            report::HistoryFloor::Empty => return Ok(rows),
+            report::HistoryFloor::At(t) => {
+                // If the initial fetch already reached back to (or before) the
+                // earliest timestamp across all tiers, no older samples exist.
+                if fetch_start <= t || t >= end {
+                    rows.keep_last(n);
+                    return Ok(rows);
+                }
+                Some(t)
+            }
+            report::HistoryFloor::Unknown => None,
+        };
+        let mut from = end - LOOK_BACK;
+        if let Some(t) = earliest {
+            from = from.max(t);
+        }
+        if from < end {
+            let f = src.query(&["cpu"], from - from.rem_euclid(60), end, 60)?;
+            let has = |i: usize| f.series[0].buckets[i].n > 0;
+            if let Some(i) = (0..f.nb as usize).rev().find(|&i| has(i)) {
+                let last = f.start + (i as i64 + 1) * 60;
+                // no point looking back past the first minute with data
+                let first = f.start + (0..f.nb as usize).find(|&i| has(i)).unwrap_or(0) as i64 * 60;
+                let mut w = want.max(120);
+                loop {
+                    let start = (last - w).max(first);
+                    rows = fetch(src, cols, start, last.min(end))?;
+                    if rows.len() >= n || w >= MAX_WINDOW || start <= first {
+                        break;
+                    }
+                    w = (w * 4).min(MAX_WINDOW);
+                }
             }
         }
     }
-    let skip = rows.len().saturating_sub(n);
-    rows.drain(..skip);
+    rows.keep_last(n);
     Ok(rows)
 }
 
@@ -429,20 +589,24 @@ impl Printer {
         s.push('}');
     }
 
-    fn print(&mut self, out: &mut dyn Write, rows: &[Row]) -> io::Result<()> {
-        let mut s = String::with_capacity(rows.len().min(512) * 140);
+    fn print(&mut self, out: &mut dyn Write, rows: &Rows) -> io::Result<()> {
+        let total = rows.len();
+        let mut s = String::with_capacity(total.min(512) * 140);
         let mut cell = String::with_capacity(24);
-        for (i, (t, vals)) in rows.iter().enumerate() {
+        let mut vals: Vec<Option<f64>> = Vec::with_capacity(self.cols.query.len());
+        rows.for_each(|i, t, raw, scales| {
+            vals.clear();
+            vals.extend(raw.iter().zip(scales).map(|(&v, &sc)| (v != proto::NONE).then(|| v as f64 / sc as f64)));
             if self.style == Style::Table {
-                let tm = self.clock.at(*t);
+                let tm = self.clock.at(t);
                 if self.day != Some((tm.year, tm.mon, tm.mday)) {
                     self.day = Some((tm.year, tm.mon, tm.mday));
                     let _ = writeln!(s, "-- {:04}-{:02}-{:02}", tm.year, tm.mon, tm.mday);
                 }
-                self.cols.row_vals_into(&tm, vals, &mut cell, &mut s);
+                self.cols.row_vals_into(&tm, &vals, &mut cell, &mut s);
             } else {
-                self.json_row(&mut s, *t, vals);
-                if self.style == Style::Json && i + 1 < rows.len() {
+                self.json_row(&mut s, t, &vals);
+                if self.style == Style::Json && i + 1 < total {
                     s.push(',');
                 }
             }
@@ -451,7 +615,8 @@ impl Printer {
                 out.write_all(s.as_bytes())?;
                 s.clear();
             }
-        }
+            Ok(())
+        })?;
         if !s.is_empty() {
             out.write_all(s.as_bytes())?;
         }
@@ -510,7 +675,7 @@ pub fn show_to(out: &mut dyn Write, cfg: &Config, host: Option<&str>, opts: Opts
         writeln!(out, "]}}")?;
     }
     if opts.follow {
-        let last = rows.last().map_or_else(|| sys::now() - src.interval.max(1) as i64, |r| r.0);
+        let last = rows.last_time().unwrap_or_else(|| sys::now() - src.interval.max(1) as i64);
         follow(out, cfg, host, src, p, last)?;
     }
     Ok(())
@@ -562,9 +727,9 @@ fn follow<'a>(out: &mut dyn Write, cfg: &'a Config, host: Option<&'a str>, src: 
         let from = (last + 1).max(now - MAX_SAMPLES as i64 * iv);
         match fetch(src, &p.cols, from, now - now.rem_euclid(iv) + iv) {
             Ok(mut rows) => {
-                rows.retain(|r| r.0 > last);
-                if let Some(r) = rows.last() {
-                    last = r.0;
+                rows.drop_le(last);
+                if let Some(t) = rows.last_time() {
+                    last = t;
                 }
                 p.print(out, &rows)?;
             }
@@ -755,8 +920,16 @@ mod tests {
         res.series[1].scale = 100;
         res.series[0].aggs[0].add_raw(55);
         res.series[1].aggs[2].add_raw(150);
-        let rows = rows_of(&RFrame::from_result(&res));
-        assert_eq!(rows, vec![(1000, vec![Some(5.5), None]), (1002, vec![None, Some(1.5)])]);
+        let mut rows = Rows::default();
+        rows.push_frame(&RFrame::from_result(&res));
+        let mut got = Vec::new();
+        rows.for_each(|_, t, raw, scales| {
+            let vals: Vec<Option<f64>> = raw.iter().zip(scales).map(|(&v, &sc)| (v != proto::NONE).then(|| v as f64 / sc as f64)).collect();
+            got.push((t, vals));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, vec![(1000, vec![Some(5.5), None]), (1002, vec![None, Some(1.5)])]);
     }
 
     /// Without a daemon `show` reads the chunk files and the WAL: the last
@@ -800,5 +973,143 @@ mod tests {
         // nothing recorded: an error, not an empty table
         let empty = Config { data_dir: dir.0.join("empty"), ..cfg.clone() };
         assert!(show_to(&mut Vec::new(), &empty, None, opts(5)).is_err());
+    }
+
+    #[test]
+    fn rows_compact_store_keep_last_and_drop_le() {
+        let mut r1 = QueryResult::new(&["cpu", "load1"], 1000, 1004, 1, "raw");
+        r1.series[0].scale = 10;
+        r1.series[1].scale = 100;
+        r1.series[0].aggs[0].add_raw(100);
+        r1.series[0].aggs[2].add_raw(200);
+        r1.series[1].aggs[2].add_raw(50);
+        let empty = QueryResult::new(&["cpu", "load1"], 1004, 1008, 1, "raw");
+        let mut r2 = QueryResult::new(&["cpu", "load1"], 1008, 1011, 1, "raw");
+        r2.series[0].scale = 1; // different scale in a later slice
+        r2.series[1].scale = 100;
+        r2.series[0].aggs[0].add_raw(30);
+        r2.series[0].aggs[2].add_raw(40);
+        r2.series[1].aggs[2].add_raw(75);
+
+        let mut rows = Rows::default();
+        rows.push_frame(&RFrame::from_result(&r1));
+        rows.push_frame(&RFrame::from_result(&empty));
+        rows.push_frame(&RFrame::from_result(&r2));
+        assert_eq!(rows.slices.len(), 2, "empty slice is not stored");
+        assert_eq!((rows.len(), rows.last_time()), (4, Some(1010)));
+
+        rows.keep_last(3);
+        assert_eq!(rows.len(), 3);
+        rows.drop_le(1008);
+        assert_eq!((rows.len(), rows.last_time()), (1, Some(1010)));
+
+        let mut got = Vec::new();
+        rows.for_each(|i, t, raw, scales| {
+            let vals: Vec<Option<f64>> = raw.iter().zip(scales).map(|(&v, &sc)| (v != proto::NONE).then(|| v as f64 / sc as f64)).collect();
+            got.push((i, t, vals));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, vec![(0, 1010, vec![Some(40.0), Some(0.75)])]);
+    }
+
+    /// Lookback clamping via `CHANGES`: a huge `-n` on a fresh daemon clamps
+    /// to `history.oldest` (never querying 27.8h of empty buckets), while a
+    /// daemon with older history behind a gap still returns the real samples.
+    #[cfg(unix)]
+    #[test]
+    fn show_clamps_huge_n_on_short_history_and_preserves_older_history() {
+        use std::io::Read;
+        let dir = TmpDir::new("show-clamp");
+        let now: i64 = 1_800_000_000;
+
+        let run_case = |tag: &str, oldest: i64, sample_times: Vec<i64>| -> (Vec<(i64, i64, u32)>, Vec<i64>) {
+            let sock = std::path::PathBuf::from(format!("/tmp/bs-show-{}-{tag}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock);
+            let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            let samples = sample_times;
+            let serve = std::thread::spawn(move || {
+                let mut queries: Vec<(i64, i64, u32)> = Vec::new();
+                // Source::open makes two connections (INFO+SUBSCRIBE, then reconnect)
+                for _ in 0..2 {
+                    let (mut c, _) = listener.accept().unwrap();
+                    loop {
+                        let mut head = [0u8; 5];
+                        if c.read_exact(&mut head).is_err() {
+                            break;
+                        }
+                        let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize - 1;
+                        let mut p = vec![0u8; len];
+                        c.read_exact(&mut p).unwrap();
+                        let mut b = Vec::new();
+                        match head[4] {
+                            proto::auth::req::HELLO => proto::auth::challenge_frame(&mut b, proto::auth::Mode::Off, None),
+                            proto::req::INFO => proto::frame(&mut b, proto::resp::INFO, b"host=mock\nproto=4\ninterval=1\ncaps=changes\n"),
+                            proto::req::SUBSCRIBE => proto::frame(&mut b, proto::resp::DIRECTORY, b"\x01\0\0\0\x01\0\x03\0cpu\x0a\0\0\0"),
+                            proto::req::CHANGES => {
+                                let mut ch = proto::changes::Changes::default();
+                                ch.t = now;
+                                ch.full = true;
+                                ch.history_from = Some(oldest);
+                                ch.history_oldest = [Some(oldest), Some(oldest), Some(oldest)];
+                                let mut txt = String::new();
+                                proto::changes::write(&mut txt, &ch);
+                                proto::frame(&mut b, proto::resp::CHANGES, txt.as_bytes());
+                            }
+                            proto::req::QUERY => {
+                                let q = proto::decode_query(&p).unwrap();
+                                queries.push((q.start, q.stop, q.step));
+                                let names: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
+                                let mut res = QueryResult::new(&names, q.start, q.stop, q.step.max(1), "raw");
+                                res.series[0].scale = 10;
+                                for &st in &samples {
+                                    if st >= q.start && st < q.stop {
+                                        let idx = ((st - q.start) / q.step.max(1) as i64) as usize;
+                                        if let Some(a) = res.series[0].aggs.get_mut(idx) {
+                                            a.add_raw(420);
+                                            a.add_secs(1);
+                                        }
+                                    }
+                                }
+                                proto::history_frame(&mut b, &res, Some(&q.names)).unwrap();
+                            }
+                            other => panic!("unexpected request {other}"),
+                        }
+                        c.write_all(&b).unwrap();
+                    }
+                }
+                queries
+            });
+
+            let cfg = Config { data_dir: dir.0.clone(), socket: sock.to_string_lossy().into_owned(), interval: 1, ..Config::default() };
+            let mut src = Source::open(&cfg, None).unwrap();
+            let cols = cols_of(&src);
+            let rows = latest(&mut src, &cols, 100_000, now).unwrap();
+            drop(src);
+            let _ = std::fs::remove_file(&sock);
+            let mut times = Vec::new();
+            rows.for_each(|_, t, _, _| {
+                times.push(t);
+                Ok(())
+            })
+            .unwrap();
+            (serve.join().unwrap(), times)
+        };
+
+        // Case 1: fresh 30-second-old daemon — `show -n 100000` clamps to `oldest`
+        // (1 query covering <= 32s, no 27.8h scan and no 7-day LOOK_BACK fallback).
+        let short_samples = vec![now - 3, now - 2, now - 1];
+        let (queries, got_times) = run_case("short", now - 30, short_samples.clone());
+        assert_eq!(got_times, short_samples);
+        assert_eq!(queries.len(), 1, "expected 1 clamped query, got {queries:?}");
+        assert!(queries[0].0 >= now - 30, "query start {} not clamped to {}", queries[0].0, now - 30);
+
+        // Case 2: daemon with older history behind a 3-day gap — real samples
+        // are NOT truncated and are recovered via the clamped lookback.
+        let old_t = now - 3 * 86400;
+        let old_samples = vec![old_t, old_t + 1, old_t + 2];
+        let (queries, got_times) = run_case("old", old_t - 60, old_samples.clone());
+        assert_eq!(got_times, old_samples);
+        assert!(queries.iter().all(|&(s, _, _)| s >= old_t - 120), "queries went before oldest: {queries:?}");
     }
 }
