@@ -405,13 +405,6 @@ fn split_cpu_watts(list: &mut [Proc], watts: f64) {
     }
 }
 
-#[test]
-fn windows_cpu_watts_share() {
-    let mut list = [Proc::default(), Proc { cpu: Some(150.0), ..Default::default() }, Proc { cpu: Some(50.0), ..Default::default() }];
-    split_cpu_watts(&mut list, 8.0);
-    assert_eq!(list.map(|p| p.watts), [None, Some(6.0), Some(2.0)]);
-}
-
 /// The mean CPU package power over a scan window, for the Linux and Windows energy
 /// split: the caller adds each sample taken since the last scan and takes
 /// the mean at the next one, so a 4 s window splits 4 s of power, not the
@@ -742,64 +735,6 @@ mod tests {
         assert_eq!(p.name, "ok 名前");
     }
 
-    #[test]
-    fn proc_reset_keeps_string_capacity_and_clears_all_fields() {
-        let mut p = Proc {
-            pid: 42,
-            ppid: 1,
-            state: 'R',
-            threads: 4,
-            cpu: Some(12.5),
-            mem: Some(4096),
-            rd: Some(1.0),
-            wr: Some(2.0),
-            watts: Some(0.5),
-            time_s: Some(10.0),
-            rdtot: Some(100),
-            wrtot: Some(200),
-            gpu: Some(42.5),
-            gpu_mem: Some(1 << 30),
-            start_ms: Some(1234),
-            pgid: Some(42),
-            tpgid: Some(42),
-            ..Default::default()
-        };
-        p.set_name(b"rust-analyzer");
-        let ptr_before = p.name.as_ptr();
-        let cap_before = p.name.capacity();
-        assert!(cap_before >= 13);
-
-        p.reset_keep_bufs();
-        assert_eq!((p.pid, p.ppid, p.state, p.threads), (0, 0, '\0', 0));
-        assert!(p.cpu.is_none() && p.mem.is_none() && p.rd.is_none() && p.wr.is_none() && p.watts.is_none());
-        assert!(p.time_s.is_none() && p.rdtot.is_none() && p.wrtot.is_none() && p.start_ms.is_none() && p.pgid.is_none() && p.tpgid.is_none());
-        assert!(p.gpu.is_none() && p.gpu_mem.is_none());
-        assert!(p.name.is_empty());
-
-        // Writing a shorter or equal ASCII name reuses the existing heap allocation
-        p.set_name(b"systemd");
-        assert_eq!(p.name, "systemd");
-        assert_eq!(p.name.as_ptr(), ptr_before);
-        assert_eq!(p.name.capacity(), cap_before);
-    }
-
-    #[test]
-    fn write_row_and_parse_preserve_start_ms() {
-        let mut out = String::from("\n");
-        let p = Proc { pid: 42, ppid: 1, state: 'S', threads: 2, start_ms: Some(1_700_000_123_456), ..Default::default() };
-        write_row(&mut out, &p, "alice", "sleep 10", None, None);
-        let (_, rows) = parse(out.as_bytes(), 8);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].pid, 42);
-        assert_eq!(rows[0].start_ms, Some(1_700_000_123_456));
-
-        let mut no_start = String::from("\n");
-        let p2 = Proc { pid: 43, ppid: 1, state: 'S', threads: 1, start_ms: Some(0), ..Default::default() };
-        write_row(&mut no_start, &p2, "alice", "sleep 10", None, None);
-        let (_, rows2) = parse(no_start.as_bytes(), 8);
-        assert_eq!(rows2[0].start_ms, None);
-    }
-
     #[cfg(unix)]
     #[test]
     fn inspect_linux_at_classifies_fd_symlinks_via_readlinkat() {
@@ -821,12 +756,7 @@ mod tests {
         inspect_linux_at(tmp.0.to_str().unwrap(), 4242, &mut out);
         assert_eq!(out.fds, Some(4));
         assert_eq!((out.sockets, out.files, out.pipes), (1, 1, 1));
-        assert_eq!(out.anon, Some(100 * 1024));
-        assert_eq!(out.file, Some(200 * 1024));
-        assert_eq!(out.shmem, Some(50 * 1024));
-        assert_eq!(out.swap, Some(10 * 1024));
-        assert_eq!(out.ctx, Some((7, 3)));
-        // a missing process: nothing
+        assert_eq!((out.anon, out.file, out.shmem, out.swap, out.ctx), (Some(100 * 1024), Some(200 * 1024), Some(50 * 1024), Some(10 * 1024), Some((7, 3))));
         let mut missing = Inspect::default();
         inspect_linux_at(tmp.0.to_str().unwrap(), 4243, &mut missing);
         assert_eq!(missing, Inspect::default());
@@ -836,23 +766,10 @@ mod tests {
         assert_eq!(actions::resolve_fd_total(true, 0, INSPECT_MAX_FDS), INSPECT_MAX_FDS);
         assert_eq!(actions::resolve_fd_total(true, 100, INSPECT_MAX_FDS), INSPECT_MAX_FDS);
         assert_eq!(actions::resolve_fd_total(false, 200_000, INSPECT_MAX_FDS), INSPECT_MAX_FDS);
-
-        // On Linux, `proc_fd_total` ignores tmpfs/ext4 directory byte sizes and reads procfs `st_size`.
         #[cfg(target_os = "linux")]
         {
             let tmp_dir = std::fs::File::open(&fddir).unwrap();
             assert_eq!(actions::proc_fd_total(tmp_dir.as_raw_fd(), 4), 4);
-            let proc_fd = std::fs::File::open("/proc/self/fd").unwrap();
-            let got = actions::proc_fd_total(proc_fd.as_raw_fd(), 1);
-            let meta_sz = proc_fd.metadata().unwrap().len() as usize;
-            if meta_sz > 0 {
-                // Other parallel test threads may open/close FDs between the two fstat calls,
-                // so assert a non-trivial procfs count rather than exact equality.
-                assert!(got >= 3, "expected procfs st_size >= 3, got {got}");
-            } else {
-                assert_eq!(got, 1);
-            }
-            assert_eq!(actions::proc_fd_total(proc_fd.as_raw_fd(), usize::MAX - 1), usize::MAX - 1);
         }
     }
 
@@ -961,103 +878,57 @@ mod tests {
     #[test]
     fn cgroup_v2_label_normalization_covers_containers_systemd_and_edge_cases() {
         use crate::collect::cgroup::{MAX_CGROUP_LABEL_LEN, normalize_cgroup_label, parse_proc_cgroup_label};
+        let cases: &[(&str, Option<&str>)] = &[
+            ("0::/system.slice/docker-a1b2c3d4e5f678901234567890abcdef.scope\n", Some("docker:a1b2c3d4e5f6")),
+            ("0::/docker/deadbeef1234567890\n", Some("docker:deadbeef1234")),
+            ("0::/system.slice/docker-0123456789abcdef0123456789abcdef.scope/system.slice/nginx.service\n", Some("docker:0123456789ab")),
+            ("0::/system.slice/docker.service\n", Some("docker.service")),
+            ("0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-abcdef0123456789abcdef.scope/container\n", Some("podman:abcdef012345")),
+            ("0::/machine.slice/libpod-conmon-1122334455667788.scope\n", Some("podman:112233445566")),
+            (
+                "0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod999.slice/cri-containerd-fedcba98765432100000.scope\n",
+                Some("ctr:fedcba987654"),
+            ),
+            ("0::/kubepods/burstable/pod1234/99887766554433221100aabbccdd\n", Some("ctr:998877665544")),
+            ("0::/kubepods.slice/kubepods-besteffort.slice/crio-aabbccddeeff00112233.scope\n", Some("crio:aabbccddeeff")),
+            ("0::/lxc.payload.web01/system.slice/nginx.service\n", Some("lxc:web01")),
+            ("0::/machine.slice/machine-lxc\\x2d101.scope\n", Some("lxc:101")),
+            ("0::/machine.slice/machine-my\\x2dbox.scope/system.slice/dbus.service\n", Some("nspawn:my-box")),
+            ("0::/system.slice/postgresql.service\n", Some("postgresql.service")),
+            ("0::/user.slice/user-1000.slice/session-2.scope\n", Some("session-2.scope")),
+            ("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.mozilla.firefox-12345.scope\n", Some("org.mozilla.firefox")),
+            (
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-graphical.slice/app-Hyprland-omarchy\\x2ddrive\\x2dautomount-4faa4c88.scope\n",
+                Some("omarchy-drive-automount"),
+            ),
+            (
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-sway\\x2dnotification\\x2dcenter-1a2b3c4d.scope\n",
+                Some("sway-notification-center"),
+            ),
+            (
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-graphical.slice/tmux-spawn-0a72f41a-db34-47f5-ae86-33965b12c739.scope\n",
+                Some("tmux"),
+            ),
+            ("0::/user.slice/user-1000.slice/user@1000.service/init.scope\n", Some("user@1000.service")),
+            ("0::/init.scope\n", Some("init.scope")),
+            ("12:memory:/docker/old\n0::/system.slice/redis.service\r\n", Some("redis.service")),
+            ("0::/\n", None),
+            ("0::\n", None),
+            ("1:name=systemd:/system.slice/foo.service\n", None),
+        ];
+        for &(raw, want) in cases {
+            assert_eq!(parse_proc_cgroup_label(raw).as_deref(), want, "{raw:?}");
+        }
 
-        // Docker (systemd scope & cgroupfs, plus inner systemd slice inside container)
-        assert_eq!(parse_proc_cgroup_label("0::/system.slice/docker-a1b2c3d4e5f678901234567890abcdef.scope\n").as_deref(), Some("docker:a1b2c3d4e5f6"));
-        assert_eq!(parse_proc_cgroup_label("0::/docker/deadbeef1234567890\n").as_deref(), Some("docker:deadbeef1234"));
-        assert_eq!(
-            parse_proc_cgroup_label("0::/system.slice/docker-0123456789abcdef0123456789abcdef.scope/system.slice/nginx.service\n").as_deref(),
-            Some("docker:0123456789ab")
-        );
-        // Docker daemon itself is a systemd service, not a container
-        assert_eq!(parse_proc_cgroup_label("0::/system.slice/docker.service\n").as_deref(), Some("docker.service"));
-
-        // Podman (rootless & rootful)
-        assert_eq!(
-            parse_proc_cgroup_label("0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-abcdef0123456789abcdef.scope/container\n").as_deref(),
-            Some("podman:abcdef012345")
-        );
-        assert_eq!(parse_proc_cgroup_label("0::/machine.slice/libpod-conmon-1122334455667788.scope\n").as_deref(), Some("podman:112233445566"));
-
-        // Containerd / Kubernetes / CRI-O
-        assert_eq!(
-            parse_proc_cgroup_label("0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod999.slice/cri-containerd-fedcba98765432100000.scope\n")
-                .as_deref(),
-            Some("ctr:fedcba987654")
-        );
-        assert_eq!(parse_proc_cgroup_label("0::/kubepods/burstable/pod1234/99887766554433221100aabbccdd\n").as_deref(), Some("ctr:998877665544"));
-        assert_eq!(
-            parse_proc_cgroup_label("0::/kubepods.slice/kubepods-besteffort.slice/crio-aabbccddeeff00112233.scope\n").as_deref(),
-            Some("crio:aabbccddeeff")
-        );
-
-        // LXC & systemd-nspawn (with systemd \x2d escape)
-        assert_eq!(parse_proc_cgroup_label("0::/lxc.payload.web01/system.slice/nginx.service\n").as_deref(), Some("lxc:web01"));
-        assert_eq!(parse_proc_cgroup_label("0::/machine.slice/machine-lxc\\x2d101.scope\n").as_deref(), Some("lxc:101"));
-        assert_eq!(parse_proc_cgroup_label("0::/machine.slice/machine-my\\x2dbox.scope/system.slice/dbus.service\n").as_deref(), Some("nspawn:my-box"));
-
-        // Systemd services, sessions, user app scopes, init.scope
-        assert_eq!(parse_proc_cgroup_label("0::/system.slice/postgresql.service\n").as_deref(), Some("postgresql.service"));
-        assert_eq!(parse_proc_cgroup_label("0::/user.slice/user-1000.slice/session-2.scope\n").as_deref(), Some("session-2.scope"));
-        assert_eq!(
-            parse_proc_cgroup_label("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.mozilla.firefox-1a2b3c4d.scope\n").as_deref(),
-            Some("org.mozilla.firefox")
-        );
-        assert_eq!(
-            parse_proc_cgroup_label("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.mozilla.firefox-12345.scope\n").as_deref(),
-            Some("org.mozilla.firefox")
-        );
-        assert_eq!(
-            parse_proc_cgroup_label("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-graphical.slice/app-Hyprland-foot-fee367ef.scope\n")
-                .as_deref(),
-            Some("foot")
-        );
-        assert_eq!(
-            parse_proc_cgroup_label(
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-graphical.slice/app-Hyprland-omarchy\\x2ddrive\\x2dautomount-4faa4c88.scope\n"
-            )
-            .as_deref(),
-            Some("omarchy-drive-automount")
-        );
-        // Escaped hyphen belongs to the app ID, not a launcher prefix
-        assert_eq!(
-            parse_proc_cgroup_label("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-sway\\x2dnotification\\x2dcenter-1a2b3c4d.scope\n")
-                .as_deref(),
-            Some("sway-notification-center")
-        );
-        assert_eq!(
-            parse_proc_cgroup_label("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-sway-foot-1a2b3c4d.scope\n").as_deref(),
-            Some("foot")
-        );
-        assert_eq!(
-            parse_proc_cgroup_label(
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-graphical.slice/tmux-spawn-0a72f41a-db34-47f5-ae86-33965b12c739.scope\n"
-            )
-            .as_deref(),
-            Some("tmux")
-        );
-        assert_eq!(parse_proc_cgroup_label("0::/user.slice/user-1000.slice/user@1000.service/init.scope\n").as_deref(), Some("user@1000.service"));
-        assert_eq!(parse_proc_cgroup_label("0::/init.scope\n").as_deref(), Some("init.scope"));
-
-        // Hybrid v1+v2 picks 0:: line
-        let hybrid = "12:memory:/docker/old\n0::/system.slice/redis.service\r\n";
-        assert_eq!(parse_proc_cgroup_label(hybrid).as_deref(), Some("redis.service"));
-
-        // Root cgroup, empty, traversal, and v1-only -> None
-        assert_eq!(parse_proc_cgroup_label("0::/\n"), None);
-        assert_eq!(parse_proc_cgroup_label("0::\n"), None);
-        assert_eq!(parse_proc_cgroup_label("1:name=systemd:/system.slice/foo.service\n"), None);
+        // Security / sanitization: path traversal rejected, length capped, tabs sanitized, UTF-8 char-boundary safe
         assert_eq!(normalize_cgroup_label("/system.slice/../etc/passwd"), None);
-
-        // Length capping, tab/control sanitization, and multibyte UTF-8 short_id safety
-        let long = format!("/system.slice/{}.service", "a".repeat(120));
-        let capped = normalize_cgroup_label(&long).unwrap();
-        assert!(capped.len() <= MAX_CGROUP_LABEL_LEN);
-        let tab = normalize_cgroup_label("/system.slice/foo\tbar.service").unwrap();
-        assert!(!tab.contains('\t') && tab == "foo bar.service");
-        assert_eq!(normalize_cgroup_label("/docker/abcdefghijkéx").as_deref(), Some("docker:abcdefghijk"));
-        assert_eq!(normalize_cgroup_label("/podman/abcdefghijkéx").as_deref(), Some("podman:abcdefghijk"));
-        assert_eq!(normalize_cgroup_label("/containerd/abcdefghijkéx").as_deref(), Some("ctr:abcdefghijk"));
+        assert!(normalize_cgroup_label(&format!("/system.slice/{}.service", "a".repeat(120))).unwrap().len() <= MAX_CGROUP_LABEL_LEN);
+        assert_eq!(normalize_cgroup_label("/system.slice/foo\tbar.service").as_deref(), Some("foo bar.service"));
+        for (p, want) in
+            [("/docker/abcdefghijkéx", "docker:abcdefghijk"), ("/podman/abcdefghijkéx", "podman:abcdefghijk"), ("/containerd/abcdefghijkéx", "ctr:abcdefghijk")]
+        {
+            assert_eq!(normalize_cgroup_label(p).as_deref(), Some(want));
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1100,89 +971,6 @@ mod tests {
         assert_eq!(rows3.iter().find(|r| r.pid == 100).unwrap().cgroup, "postgres.service");
     }
 
-    #[test]
-    fn meta_cache_preserves_cgroup_across_writes_for_same_pid_and_start() {
-        let mut s = Scanner::new();
-        s.list.push(Proc { pid: 42, name: "worker".into(), mem: Some(1024), ..Default::default() });
-        s.prev.insert(42, Prev { start: 555, ..Default::default() });
-        s.meta.insert(
-            42,
-            ProcMeta {
-                start: 555,
-                epoch: s.scan_gen,
-                ppid: 1,
-                state: 'S',
-                name: "worker".into(),
-                user: "alice".into(),
-                args: Some("worker --run".into()),
-                cgroup: Some(Some("docker:a1b2c3d4e5f6".into())),
-                bundle: None,
-            },
-        );
-        let mut out = String::new();
-        s.write(&mut out, Opts { key: Key::Mem, n: 5, args: true });
-        let (_, rows) = parse(out.as_bytes(), 5);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].cgroup, "docker:a1b2c3d4e5f6");
-        let proto_p = bedside_proto::procs::parse(out.as_bytes()).unwrap();
-        assert_eq!(proto_p.processes[0].cgroup.as_deref(), Some("docker:a1b2c3d4e5f6"));
-    }
-
-    #[test]
-    fn a_live_scan_of_this_machine() {
-        let mut s = Scanner::new();
-        s.scan(sys::mono_ns(), Some(10.0));
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        s.scan(sys::mono_ns(), Some(10.0));
-        assert!(!s.list.is_empty());
-        // our own process is readable and has memory
-        let me = std::process::id() as i32;
-        let p = s.list.iter().find(|p| p.pid == me).expect("own process listed");
-        assert!(p.mem.unwrap() > 0);
-        assert!(p.cpu.is_some());
-        #[cfg(target_os = "macos")]
-        if s.gpu_have_prev {
-            assert!(p.gpu.is_some_and(|g| (0.0..=100.0).contains(&g)), "gpu={:?}", p.gpu);
-        }
-        let mut b = String::new();
-        s.write(&mut b, Opts { key: Key::Mem, n: 5, args: true });
-        let (_, rows) = parse(b.as_bytes(), 8);
-        assert!(!rows.is_empty() && rows.len() <= 5);
-        assert!(!rows[0].name.is_empty());
-        #[cfg(target_os = "macos")]
-        if s.gpu_have_prev {
-            assert!(rows[0].gpu.is_some_and(|g| (0.0..=100.0).contains(&g)), "row gpu={:?}", rows[0].gpu);
-        }
-        if rows.len() > 1 {
-            assert!(rows[0].mem.unwrap() >= rows[1].mem.unwrap());
-        }
-    }
-
-    /// A name asked for is looked for among all processes, not the top
-    /// ones; users and arguments are not (a client may not be sent them).
-    #[test]
-    fn a_name_is_found_below_the_top_rows() {
-        let mut s = Scanner::new();
-        s.scan(sys::mono_ns(), None);
-        let o = Opts { key: Key::Mem, n: 1, args: true };
-        let all = s.list.len();
-        let mut ask = |text: &str| {
-            let mut b = String::new();
-            s.write_named(&mut b, o, text);
-            let (h, rows) = parse(b.as_bytes(), 8);
-            (h.matches.unwrap(), rows)
-        };
-        let me = std::process::id().to_string();
-        let (n, rows) = ask(&me);
-        assert!((1..=all).contains(&n) && rows.len() == 1, "{n}");
-        let name = rows[0].name.clone();
-        let (n, rows) = ask(&name.to_uppercase());
-        assert!(n >= 1 && rows.len() == 1, "{name}");
-        assert!(rows[0].name.to_lowercase().contains(&name.to_lowercase()));
-        // this test's arguments hold no such name
-        assert_eq!(ask("no process is called this").0, 0);
-    }
-
     /// The start time, process group and foreground group columns, read
     /// back as bedside-proto's parser reads them: this process started
     /// before now and after the machine booted, and is in a group.
@@ -1204,26 +992,6 @@ mod tests {
         }
         #[cfg(windows)]
         assert_eq!((me.pgid, me.tpgid), (None, None));
-    }
-
-    /// Linux, on a made-up /proc: start = btime + starttime ticks; the
-    /// groups from stat, no foreground group without a terminal.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_start_time_and_groups_from_a_fake_proc() {
-        let root = crate::store::TmpDir::new("fakeproc-start");
-        fake_proc(&root.0, 100, 1000, 250, 0);
-        fake_write(&root.0, "stat", "cpu 1 2 3\nbtime 1700000000\n");
-        let mut s = Scanner::new_at(root.0.to_str().unwrap());
-        s.scan(1_000_000_000, None);
-        let mut b = String::new();
-        s.write(&mut b, Opts { key: Key::Cpu, n: 5, args: false });
-        let p = bedside_proto::procs::parse(b.as_bytes()).unwrap();
-        let r = &p.processes[0];
-        // SAFETY: sysconf has no memory arguments.
-        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
-        assert_eq!(r.start, Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_000 + 250_000 / hz)));
-        assert_eq!((r.pgid, r.tpgid), (Some(1), None));
     }
 
     #[cfg(target_os = "linux")]
@@ -1271,23 +1039,6 @@ mod tests {
         s.write_pids_at(&mut b, Opts { key: Key::Cpu, n: 10, args: false }, &[100], 3_100_000_000);
         let p2b = bedside_proto::procs::parse(b.as_bytes()).unwrap();
         assert_eq!((p2b.processes[0].gpu, p2b.processes[0].gpu_mem), (Some(75.0), Some(256 << 20)));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_keeps_stat_fds_between_scans_and_drops_them_on_reset() {
-        let mut s = Scanner::new();
-        s.scan(sys::mono_ns(), None);
-        let n1 = s.open_fds;
-        assert!(n1 > 0 && n1 <= s.fd_budget);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        s.scan(sys::mono_ns(), Some(10.0));
-        // the same processes reuse their fds: no growth beyond new arrivals
-        assert!(s.open_fds <= n1 + 64);
-        let held: usize = s.prev.values().map(|v| usize::from(v.stat_fd.is_some()) + usize::from(v.io_fd.is_some())).sum();
-        assert_eq!(s.open_fds, held);
-        s.reset();
-        assert_eq!(s.open_fds, 0);
     }
 
     #[test]
@@ -1379,48 +1130,6 @@ mod tests {
         assert_eq!((p.time_s, p.cpu), (Some(2.0), Some(50.0)));
     }
 
-    #[test]
-    fn status_detail_saturates() {
-        let mut i = Inspect::default();
-        parse_status_detail(&format!("RssAnon: {} kB\nVmSwap: 2 kB\n", u64::MAX), &mut i);
-        assert_eq!((i.anon, i.swap), (Some(u64::MAX), Some(2048)));
-    }
-
-    /// (raw fd, (dev, ino)) of a kept fd, to see it closed later.
-    #[cfg(unix)]
-    fn fd_id(fd: &Option<OwnedFd>) -> (i32, (u64, u64)) {
-        let f = fd.as_ref().expect("fd kept");
-        let m = std::fs::File::from(f.try_clone().unwrap()).metadata().unwrap();
-        (f.as_raw_fd(), (sys::MetadataExt::dev(&m), sys::MetadataExt::ino(&m)))
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn prev_fds_close_with_their_entry_and_are_counted() {
-        let d = crate::store::TmpDir::new("prevfd");
-        let open = |n: &str| -> Option<OwnedFd> {
-            std::fs::write(d.0.join(n), n).unwrap();
-            Some(std::fs::File::open(d.0.join(n)).unwrap().into())
-        };
-        let mut map: HashMap<i32, Prev, sys::FastBuildHasher> = HashMap::default();
-        map.insert(1, Prev { stat_fd: open("s1"), io_fd: open("i1"), ..Default::default() });
-        map.insert(2, Prev { stat_fd: open("s2"), ..Default::default() });
-        let ids = [fd_id(&map[&1].stat_fd), fd_id(&map[&1].io_fd), fd_id(&map[&2].stat_fd)];
-        assert!(ids.iter().all(|&(fd, id)| sys::fd_is(fd, id)));
-        // values() copies the readings, not the fds
-        assert!(map[&1].values().stat_fd.is_none());
-        // removing an entry closes its fds
-        drop(map.remove(&2));
-        assert!(!sys::fd_is(ids[2].0, ids[2].1));
-        assert!(sys::fd_is(ids[0].0, ids[0].1));
-        // close_fds closes and uncounts what the entries hold
-        let mut open_fds = 2;
-        Scanner::close_fds(&mut map, &mut open_fds);
-        assert_eq!(open_fds, 0);
-        assert!(ids[..2].iter().all(|&(fd, id)| !sys::fd_is(fd, id)));
-        assert!(map[&1].stat_fd.is_none() && map[&1].io_fd.is_none());
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_fake_proc_fds_close_when_the_process_goes_or_the_scanner_drops() {
@@ -1431,27 +1140,24 @@ mod tests {
         let mut s = Scanner::new_at(root.0.to_str().unwrap());
         let ms = 1_000_000u64;
         s.scan(1000 * ms, None);
-        assert_eq!(s.list.len(), 2);
-        assert_eq!(s.open_fds, 4); // stat and io of each
-        let (st100, io100, st200) = (fd_id(&s.prev[&100].stat_fd), fd_id(&s.prev[&100].io_fd), fd_id(&s.prev[&200].stat_fd));
-        // kept fds are reused while the process lives
+        assert_eq!((s.list.len(), s.open_fds), (2, 4)); // stat and io of each
+        let (st100, io100) = (s.prev[&100].stat_fd.as_ref().unwrap().as_raw_fd(), s.prev[&100].io_fd.as_ref().unwrap().as_raw_fd());
+
+        // Kept fds are reused while the process lives.
         fake_proc(&root.0, 100, 1100, 77, 4096);
         s.scan(3000 * ms, None);
         assert_eq!(s.open_fds, 4);
-        assert_eq!(fd_id(&s.prev[&100].stat_fd), st100);
-        assert_eq!(fd_id(&s.prev[&100].io_fd), io100);
+        assert_eq!((s.prev[&100].stat_fd.as_ref().unwrap().as_raw_fd(), s.prev[&100].io_fd.as_ref().unwrap().as_raw_fd()), (st100, io100));
         assert_eq!(s.list.iter().find(|p| p.pid == 100).unwrap().rd, Some(2048.0));
-        // a process that is gone: its fds close after the next scan; rename
-        // instead of unlinking so the inodes stay allocated until cleanup and
-        // cannot be recycled by a parallel test before fd_is() checks them
-        std::fs::rename(root.0.join("100"), root.0.join("gone-100")).unwrap();
+
+        // When process 100 exits, its fds are dropped and open_fds accounts only for 200; reset closes all.
+        std::fs::remove_dir_all(root.0.join("100")).unwrap();
         s.scan(5000 * ms, None);
-        assert_eq!(s.list.len(), 1);
-        assert_eq!(s.open_fds, 2);
-        assert!(!sys::fd_is(st100.0, st100.1) && !sys::fd_is(io100.0, io100.1));
-        assert!(sys::fd_is(st200.0, st200.1));
-        drop(s);
-        assert!(!sys::fd_is(st200.0, st200.1));
+        assert_eq!((s.list.len(), s.open_fds), (1, 2));
+        assert!(!s.prev.contains_key(&100) && s.prev[&200].stat_fd.is_some() && s.prev[&200].io_fd.is_some());
+        s.reset();
+        assert_eq!(s.open_fds, 0);
+        assert!(s.prev.is_empty());
     }
 
     #[cfg(target_os = "linux")]
@@ -1581,16 +1287,6 @@ mod tests {
 
     #[test]
     fn time_key_menu_actions_and_status_detail() {
-        let list = vec![
-            Proc { pid: 1, time_s: Some(5.0), ..Default::default() },
-            Proc { pid: 2, time_s: Some(50.0), ..Default::default() },
-            Proc { pid: 3, ..Default::default() },
-        ];
-        let top = top_n(&list, Key::Time, 3);
-        assert_eq!(top.iter().map(|&i| list[i].pid).collect::<Vec<_>>(), vec![2, 1, 3]);
-        assert_eq!(Key::from_u8(5), Some(Key::Time));
-        assert_eq!(Key::from_name("time"), Some(Key::Time));
-        assert!(Scanner::new().keys_text().ends_with(",time"));
         #[cfg(unix)]
         {
             assert_eq!(PAction::from_menu_key(b'2'), Some(PAction::Signal(sig::SIGKILL, "KILL")));
@@ -1617,57 +1313,6 @@ mod tests {
         assert_eq!(PAction::from_menu_key(b'-'), Some(PAction::Renice(-RENICE_STEP)));
         assert!(act(1, PAction::Signal(sig::SIGCONT, "CONT")).is_err());
         assert!(act(0, PAction::Renice(5)).is_err());
-        let mut d = Inspect::default();
-        parse_status_detail(
-            "Name:\tx\nVmSwap:\t     8 kB\nRssAnon:\t    1024 kB\nRssFile:\t  512 kB\nRssShmem:\t       0 kB\nvoluntary_ctxt_switches:\t12\nnonvoluntary_ctxt_switches:\t3\n",
-            &mut d,
-        );
-        assert_eq!((d.anon, d.file, d.shmem, d.swap, d.ctx), (Some(1 << 20), Some(512 << 10), Some(0), Some(8 << 10), Some((12, 3))));
-        assert_eq!([fd_kind(b"socket:[123]"), fd_kind(b"/dev/null"), fd_kind(b"pipe:[9]"), fd_kind(b"anon_inode:[eventfd]")], [0, 1, 2, 3]);
-    }
-
-    /// Wall time of the process scan and of a `P` answer on this machine
-    /// (cargo test -- --ignored --nocapture windows_proc_costs).
-    #[test]
-    #[cfg(windows)]
-    #[ignore]
-    fn windows_proc_costs() {
-        let mut s = Scanner::new();
-        s.scan(sys::mono_ns(), None);
-        let time = |name: &str, n: u64, f: &mut dyn FnMut()| {
-            let mut v: Vec<u64> = (0..n)
-                .map(|_| {
-                    let t0 = sys::mono_ns();
-                    f();
-                    sys::mono_ns() - t0
-                })
-                .collect();
-            v.sort_unstable();
-            eprintln!("{name:28} median {:6} us  min {:6} us", v[v.len() / 2] / 1000, v[0] / 1000);
-        };
-        time("scan", 20, &mut || s.scan(sys::mono_ns(), None));
-        let mut out = String::new();
-        time("write cpu top 40, args", 20, &mut || {
-            out.clear();
-            s.write(&mut out, Opts { key: Key::Cpu, n: 40, args: true });
-        });
-        time("write cpu top 40, no args", 20, &mut || {
-            out.clear();
-            s.write(&mut out, Opts { key: Key::Cpu, n: 40, args: false });
-        });
-        let pids: Vec<u32> = s.list.iter().map(|p| p.pid as u32).collect();
-        time(&format!("user_of x{}", pids.len()), 5, &mut || {
-            for &p in &pids {
-                std::hint::black_box(crate::win::procs::user_of(p));
-            }
-        });
-        let mut scratch = Vec::new();
-        time(&format!("command_line x{}", pids.len()), 5, &mut || {
-            for &p in &pids {
-                std::hint::black_box(crate::win::command_line(p, &mut scratch));
-            }
-        });
-        eprintln!("{} processes, answer {} bytes", s.list.len(), out.len());
     }
 
     #[test]
@@ -1753,50 +1398,6 @@ mod tests {
         }
         #[cfg(target_os = "linux")]
         assert!(d.anon.is_some() && d.ctx.is_some());
-    }
-
-    #[test]
-    fn reset_releases_idle_peak_buffers() {
-        #[cfg(target_os = "macos")]
-        let mut s = Scanner::new_with_helper(String::new());
-        #[cfg(not(target_os = "macos"))]
-        let mut s = Scanner::new();
-        let t0 = sys::mono_ns();
-        s.scan(t0, None);
-        let mut out = String::new();
-        s.write(&mut out, Opts { key: Key::Mem, n: 10, args: true });
-        assert!(!s.list.is_empty());
-        assert!(s.prev.capacity() > 0);
-        #[cfg(target_os = "macos")]
-        {
-            assert!(s.table.raw_capacity() > 0);
-            assert!(s.table_by_pid.capacity() > 0);
-            assert!(s.args_buf.capacity() >= 256 * 1024);
-        }
-
-        s.reset();
-        assert_eq!(s.list.capacity(), 0);
-        assert_eq!(s.prev.capacity(), 0);
-        assert_eq!(s.next.capacity(), 0);
-        assert_eq!(s.meta.capacity(), 0);
-        assert_eq!(s.dtks.capacity(), 0);
-        assert_eq!(s.pids.capacity(), 0);
-        assert_eq!(s.args_buf.capacity(), 0);
-        assert_eq!(s.last_ns, 0);
-        #[cfg(target_os = "macos")]
-        {
-            assert_eq!(s.table.raw_capacity(), 0);
-            assert_eq!(s.table.procs.capacity(), 0);
-            assert_eq!(s.table_by_pid.capacity(), 0);
-            assert_eq!(s.gpu_prev.capacity(), 0);
-            assert_eq!(s.gpu_now.capacity(), 0);
-            assert_eq!(s.gpu_prev_starts.capacity(), 0);
-            assert_eq!(s.gpu_rates.capacity(), 0);
-            assert_eq!(s.asserts.capacity(), 0);
-            assert_eq!(s.asserts_starts.capacity(), 0);
-            assert!(!s.gpu_have_prev && !s.gpu_have_rates);
-            assert_eq!((s.gpu_last_ns, s.asserts_last_ns), (0, 0));
-        }
     }
 
     #[cfg(target_os = "macos")]

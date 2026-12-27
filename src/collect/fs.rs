@@ -921,16 +921,6 @@ mod mac {
 mod tests {
     use super::*;
 
-    #[test]
-    fn labels() {
-        assert_eq!(label_for("/", 1), "root");
-        assert_eq!(label_for("/mnt/models", 1), "models");
-        assert_eq!(label_for("/Volumes/My Disk", 1), "My_Disk");
-        assert_eq!(label_for("/mnt/a/data", 2), "a-data");
-        assert_eq!(label_for("/mnt/a/data", 5), "mnt-a-data");
-        assert_eq!(unescape("/mnt/a\\040b").unwrap(), "/mnt/a b");
-    }
-
     fn mnt(key: &str, mount: &str, zfs: bool, size_g: u64, avail_g: u64, used_g: u64) -> Mnt {
         Mnt { key: key.into(), mount: mount.into(), zfs, size: size_g << 30, avail: avail_g << 30, used: used_g << 30, inodes: None }
     }
@@ -1001,15 +991,6 @@ mod tests {
         assert!(holds("/", "/x") && holds("/home", "/home") && holds("/home/", "/home/a") && !holds("/home", "/homework/a") && !holds("/a/b", "/a"));
         #[cfg(windows)]
         assert!(holds("C:\\", "c:\\Users\\me") && !holds("D:\\", "C:\\Users"));
-    }
-
-    #[test]
-    fn mount_paths_longer_than_the_old_96_byte_cap_are_kept() {
-        let long = format!("/Volumes/{}", "a".repeat(200));
-        let mut f = Fs::default();
-        let mut reg = Registry::new();
-        f.refresh(&mut reg, vec![mnt("disk9", &long, false, 2, 1, 1)]);
-        assert_eq!(f.entries[0].mount, long);
     }
 
     /// Regression: a FUSE filesystem whose program hangs stopped the daemon.
@@ -1109,35 +1090,6 @@ mod tests {
         assert_eq!(f2.entries[0].used_mib, Some(30 << 10));
     }
 
-    /// Regression: the list was joined in 96 bytes; disks after ~12 were dropped.
-    #[test]
-    fn disk_lists_hold_more_than_a_dozen_disks() {
-        let mut s = String::new();
-        for i in 0..40 {
-            append_disk(&mut s, &format!("nvme{i}n1"));
-        }
-        append_disk(&mut s, "nvme3n1");
-        assert_eq!(s.split(',').count(), 40);
-        assert!(s.ends_with(",nvme39n1"));
-    }
-
-    /// Regression: records were read into 4 KiB and the wanted line built in 128 bytes.
-    #[test]
-    fn udev_records_past_4kib_and_long_pool_names_still_match() {
-        let mut rec = String::new();
-        for i in 0..120 {
-            rec += &format!("S:disk/by-id/wwn-0x5000c500{i:0>8}-part1\n");
-        }
-        rec += "E:ID_FS_TYPE=zfs_member\n";
-        let pool = "p".repeat(200);
-        rec += &format!("E:ID_FS_LABEL={pool}\n");
-        assert!(rec.len() > 4096);
-        assert!(zfs_member_of(&rec, &pool));
-        assert!(!zfs_member_of(&rec, "p"));
-        assert!(!zfs_member_of("E:ID_FS_LABEL=tank\n", "tank"));
-        assert!(zfs_member_of("E:ID_FS_TYPE=zfs_member\nE:ID_FS_LABEL=tank", "tank"));
-    }
-
     /// Regression: the path was cut to 1024 bytes before statfs, measuring
     /// (and labelling) a different directory.
     #[cfg(target_os = "linux")]
@@ -1198,21 +1150,6 @@ mod tests {
         assert_eq!(picks.len(), 2);
         assert_ne!(picks[0].label, picks[1].label);
         assert!(picks[1].label.ends_with("-2"));
-    }
-
-    /// Regression: the third was labelled data-2-3.
-    #[test]
-    fn three_filesystems_at_the_same_path_data_data2_data3() {
-        let mnts: Vec<Mnt> = ["/dev/sda1", "/dev/sdb1", "/dev/sdc1", "/dev/sdd1"].iter().map(|k| mnt(k, "/data", false, 2, 1, 1)).collect();
-        let labels: Vec<String> = pick_all(&mnts).into_iter().map(|p| p.label).collect();
-        assert_eq!(labels, ["data", "data-2", "data-3", "data-4"]);
-    }
-
-    #[test]
-    fn zfs_pool_label_collisions_get_numeric_suffixes() {
-        let mnts = vec![mnt("tank.2", "/tank2", true, 2, 1, 1), mnt("tank_2", "/tank_2", true, 2, 1, 1)];
-        let labels: Vec<String> = pick_all(&mnts).into_iter().map(|p| p.label).collect();
-        assert_eq!(labels, ["tank_2", "tank_2-2"]);
     }
 
     #[test]

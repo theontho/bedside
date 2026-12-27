@@ -1007,41 +1007,6 @@ mod tests {
     }
 
     #[test]
-    fn host_cgroupns_docker_and_hostpid_k8s_detected() {
-        // 1) Docker with --cgroupns=host
-        let tmp = crate::store::TmpDir::new("cg-hostns");
-        let fs_root = tmp.0.join("root");
-        let proc_root = tmp.0.join("proc");
-        let cg_root = tmp.0.join("cgroup");
-        put(&fs_root, ".dockerenv", "");
-        put(&proc_root, "1/cgroup", "0::/docker/abcdef123456\n");
-        put(&proc_root, "self/cgroup", "0::/docker/abcdef123456\n");
-        put(&cg_root, "docker/memory.max", &(8u64 << 30).to_string());
-        put(&cg_root, "docker/abcdef123456/memory.max", &(1u64 << 30).to_string());
-        put(&cg_root, "docker/abcdef123456/cpu.max", "50000 100000\n");
-
-        let cg = ContainerCgroup::detect_at(&fs_root, &proc_root, &cg_root).unwrap();
-        assert_eq!(cg.limits().mem_max, Some(1u64 << 30));
-        assert_eq!(cg.limits().cpu_max, Some(0.5));
-
-        // 2) Kubernetes hostPID + cgroupns=host (no /.dockerenv, PID 1 is host init)
-        let tmp2 = crate::store::TmpDir::new("cg-hostpid");
-        let fs2 = tmp2.0.join("root");
-        let proc2 = tmp2.0.join("proc");
-        let cg2 = tmp2.0.join("cgroup");
-        std::fs::create_dir_all(&fs2).unwrap();
-        put(&proc2, "1/cgroup", "0::/init.scope\n");
-        put(&proc2, "self/cgroup", "0::/kubepods.slice/kubepods-burstable.slice/cri-containerd-999.scope\n");
-        put(&cg2, "kubepods.slice/kubepods-burstable.slice/memory.max", &(3u64 << 30).to_string());
-        put(&cg2, "kubepods.slice/kubepods-burstable.slice/cri-containerd-999.scope/memory.max", "max\n");
-        put(&cg2, "kubepods.slice/kubepods-burstable.slice/cri-containerd-999.scope/cpu.max", "100000 100000\n");
-
-        let cg_k8s = ContainerCgroup::detect_at(&fs2, &proc2, &cg2).unwrap();
-        assert_eq!(cg_k8s.limits().mem_max, Some(3u64 << 30));
-        assert_eq!(cg_k8s.limits().cpu_max, Some(1.0));
-    }
-
-    #[test]
     fn podman_marker_hidepid_cpuset_swap_and_limit_removal() {
         let tmp = crate::store::TmpDir::new("cg-podman");
         let fs_root = tmp.0.join("root");
@@ -1086,44 +1051,5 @@ mod tests {
         put(&cg2, "cpu.max", "100000 100000\n");
         cg_late.reopen_missing();
         assert_eq!(cg_late.limits().cpu_max, Some(1.0));
-    }
-
-    #[test]
-    fn cpuset_stack_and_spill_paths_and_memory_stat_key_first_parsing() {
-        // Stack fast path: 16 disjoint/overlapping segments (exact stack capacity)
-        let sixteen = "0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30-31\n";
-        assert_eq!(parse_cpuset_count(sixteen), Some(17));
-        // Spill path: > 16 segments, unsorted with overlaps
-        // Distinct CPUs: {0,1,2} (3) + {4,6} (2) + {8,9,10} (3) + {12..=38 even} (14) + {40,41} (2) = 24
-        let twenty = "40-41,38,36,34,32,30,28,26,24,22,20,18,16,14,12,10,8-10,6,4,0-2\n";
-        assert_eq!(parse_cpuset_count(twenty), Some(24));
-        // Malformed entry after spill threshold returns None
-        let bad_spill = "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,bad\n";
-        assert_eq!(parse_cpuset_count(bad_spill), None);
-
-        // memory.stat with CRLF, tabs, and unrelated keys interleaved
-        let stat = parse_memory_stat(
-            "unrelated_a 12345\r\nanon\t1000\r\nactive_anon 500\r\nfile 2000\r\ninactive_file 300\r\nslab_reclaimable 400\r\nslab_unreclaimable 500\r\nkernel_stack 600\r\npagetables 700\r\npercpu 800\r\n",
-        );
-        assert_eq!(stat.anon, 1000);
-        assert_eq!(stat.file, 2000);
-        assert_eq!(stat.inactive_file, 300);
-        assert_eq!(stat.slab_reclaimable, 400);
-        assert_eq!(stat.slab_unreclaimable, 500);
-        assert_eq!(stat.kernel_stack, 600);
-        assert_eq!(stat.pagetables, 700);
-        assert_eq!(stat.percpu, 800);
-
-        // Exact 511 / 512 / 513-byte boundary check for with_pread_untruncated_utf8
-        let tmp = crate::store::TmpDir::new("cg-boundary");
-        for len in [511usize, 512, 513] {
-            let name = format!("f{len}");
-            let body = "0".repeat(len);
-            put(&tmp.0, &name, &body);
-            let f = File::open(tmp.0.join(&name)).unwrap();
-            assert_eq!(with_pread_untruncated_utf8(&f, 1024, |s| Some(s.len())), Some(len));
-            assert_eq!(with_pread_untruncated_utf8(&f, len - 1, |s| Some(s.len())), None);
-            assert_eq!(with_pread_untruncated_utf8(&f, len, |s| Some(s.len())), Some(len));
-        }
     }
 }

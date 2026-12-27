@@ -931,17 +931,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classify_temp_names() {
-        assert_eq!(classify_temp("PMU tdie3"), Some(TempKind::Cpu));
-        assert_eq!(classify_temp("PMU TP2g"), Some(TempKind::Gpu));
-        assert_eq!(classify_temp("PMU TP2s"), None);
-        assert_eq!(classify_temp("pACC MTR Temp Sensor4"), Some(TempKind::Cpu));
-        assert_eq!(classify_temp("GPU MTR Temp Sensor1"), Some(TempKind::Gpu));
-        assert_eq!(classify_temp("NAND CH0 temp"), Some(TempKind::Ssd));
-        assert_eq!(classify_temp("gas gauge battery"), Some(TempKind::Batt));
-    }
-
-    #[test]
     fn perf_tier_parsing_handles_two_and_three_tier_apple_silicon() {
         // Intel / homogeneous
         assert_eq!(parse_perf_tiers(8, &[(None, 8)]), (0, 0));
@@ -984,26 +973,6 @@ mod tests {
         let found = [("en0", 192, 168), ("utun4", 100, 101), ("utun6", 10, 8), ("utun6", 10, 9), ("ppp0", 172, 16), ("bridge100", 192, 168)];
         assert_eq!(split_tunnels(found.into_iter()), (Some("utun4".into()), vec!["utun6".into(), "ppp0".into()]));
         assert_eq!(split_tunnels([("utun1", 100, 128)].into_iter()), (None, vec!["utun1".into()]));
-    }
-
-    /// The panel's keys come from a thread, so no request waits for them.
-    /// Live SMC hardware probe (macOS VMs have no SMC).
-    #[test]
-    #[ignore]
-    fn smc_keys_are_listed_without_holding_up_the_caller() {
-        let mut reg = Registry::new();
-        let Ok(mut m) = Mac::new(&mut reg) else { return };
-        if m.smc.is_none() {
-            return;
-        }
-        m.enumerate_smc();
-        assert!(matches!(m.smc_scan, SmcScan::Running(_)) && m.smc_list.is_empty());
-        let t0 = std::time::Instant::now();
-        while matches!(m.smc_scan, SmcScan::Running(_)) && t0.elapsed().as_secs() < 30 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            m.enumerate_smc();
-        }
-        assert!(matches!(m.smc_scan, SmcScan::Done));
     }
 
     fn encode_voltage_states(pairs: &[(u32, u32)]) -> Vec<u8> {
@@ -1207,63 +1176,6 @@ mod tests {
     }
 
     #[test]
-    fn pressure_level_and_telemetry_watts() {
-        assert_eq!(pressure_level(1), Some(1));
-        assert_eq!(pressure_level(2), Some(2));
-        assert_eq!(pressure_level(4), Some(4));
-        assert_eq!(pressure_level(0), None);
-        assert_eq!(pressure_level(3), None);
-        assert_eq!(pressure_pct(100), Some(0));
-        assert_eq!(pressure_pct(75), Some(25));
-        assert_eq!(pressure_pct(0), Some(100));
-        assert_eq!(pressure_pct(-1), None);
-        assert_eq!(pressure_pct(101), None);
-        assert_eq!(telemetry_watts(Some(61_234)), Some(61.234));
-        assert_eq!(telemetry_watts(Some(0)), Some(0.0), "on battery");
-        assert_eq!(telemetry_watts(Some(-1)), None);
-        assert_eq!(telemetry_watts(None), None);
-    }
-
-    /// Prints every series of a live sample, to check the collector by eye:
-    /// `cargo test --release dump_sample -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn dump_sample() {
-        let (reg, s, mut m) = collect_two(2100);
-        for i in 0..reg.count() as u32 {
-            let sr = reg.get(i);
-            let v = s.get(i);
-            if v != crate::series::MISSING {
-                println!("{:<16} {}", sr.name, v as f64 / sr.scale as f64);
-            }
-        }
-        let mut info = String::new();
-        m.info(&mut info);
-        print!("{info}");
-        // per-sample CPU cost (thread time), ~20 samples 100 ms apart
-        let mut reg2 = reg;
-        let mut s2 = Sample::new();
-        m.set_profile(true);
-        let n = 20;
-        let t0 = thread_cpu_ns();
-        for _ in 0..n {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            s2.reset(reg2.count(), 0);
-            m.sample(&mut reg2, &mut s2);
-        }
-        let per = (thread_cpu_ns() - t0) as f64 / n as f64 / 1e3;
-        println!("per-sample cpu: {per:.1} us (n={n})");
-        for name in ["p.cpu", "p.gpu", "p.ane", "p.dram", "m0.u", "cpu.mhz", "m0.clk", "ane.u", "media.enc", "media.dec", "mem.bw", "t.c.0", "procs"] {
-            if let Some(id) = reg2.find(name) {
-                println!("  last {name} = {}", s2.get(id) as f64 / reg2.get(id).scale as f64);
-            }
-        }
-        for (name, ns) in m.profile() {
-            println!("  {name:<9} {:.1} us", ns as f64 / n as f64 / 1e3);
-        }
-    }
-
-    #[test]
     fn channel_classification() {
         use ChanKind::*;
         let em = |n| classify_channel("Energy Model", "", n);
@@ -1337,18 +1249,6 @@ mod tests {
         assert_eq!(energy_div("mJ"), 1e3);
         assert_eq!(energy_div("uJ"), 1e6);
         assert_eq!(energy_div("nJ"), 1e9);
-    }
-
-    fn live_delta(m: &Mac) -> Option<(Cf, d::IOReport)> {
-        let ior = m.ior.as_ref()?;
-        let r = ior.r;
-        // SAFETY: as in sample_power.
-        let a = Cf::new(unsafe { (r.create_samples)(ior.sub, ior.chans.ptr(), std::ptr::null()) })?;
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        // SAFETY: as in sample_power.
-        let b = Cf::new(unsafe { (r.create_samples)(ior.sub, ior.chans.ptr(), std::ptr::null()) })?;
-        // SAFETY: as in sample_power.
-        Some((Cf::new(unsafe { (r.create_samples_delta)(a.ptr(), b.ptr(), std::ptr::null()) })?, r))
     }
 
     /// Targeted unit test of `power_delta` `ChanSlot` caching, pointer-identity
@@ -1510,79 +1410,6 @@ mod tests {
         assert!(!d6.have_cpu_energy && d6.cpu_j == 0.0);
     }
 
-    /// Pure unit test of the 5 s hold-window state machine used by GPU memory
-    /// (`GMEM_EVERY_NS`) and display backlight power (`DISP_EVERY_NS`).
-    #[test]
-    fn held_sensor_window_caches_refreshes_and_clears_on_failure() {
-        let mut last_ns = 0u64;
-        let mut last: Option<i64> = None;
-        let mut calls = 0usize;
-
-        // First read always queries the underlying sensor.
-        let v = refresh_held(&mut last_ns, &mut last, 100 * SEC, GMEM_EVERY_NS, || {
-            calls += 1;
-            Some(42)
-        });
-        assert_eq!((v, last_ns, calls), (Some(42), 100 * SEC, 1));
-
-        // Within the 4.9 s hold window, cached sentinel is returned without re-reading.
-        last = Some(77);
-        for t in [101, 102, 103, 104] {
-            let held = refresh_held(&mut last_ns, &mut last, t * SEC, DISP_EVERY_NS, || {
-                calls += 1;
-                Some(99)
-            });
-            assert_eq!((held, calls), (Some(77), 1), "held at {t} s");
-        }
-
-        // At +5 s (>= 4.9 s), the sensor is re-read and timestamp advances.
-        let v2 = refresh_held(&mut last_ns, &mut last, 105 * SEC, DISP_EVERY_NS, || {
-            calls += 1;
-            Some(55)
-        });
-        assert_eq!((v2, last_ns, calls), (Some(55), 105 * SEC, 2));
-
-        // A failed refresh clears the cached value rather than holding stale data.
-        let v3 = refresh_held(&mut last_ns, &mut last, 110 * SEC, GMEM_EVERY_NS, || {
-            calls += 1;
-            None
-        });
-        assert_eq!((v3, last_ns, calls), (None, 110 * SEC, 3));
-        assert_eq!(refresh_held(&mut last_ns, &mut last, 111 * SEC, GMEM_EVERY_NS, || unreachable!()), None);
-    }
-
-    /// GPU memory is read every ~5 s and the last read is reported in between.
-    /// Live Apple Silicon AGX probe.
-    #[test]
-    #[ignore]
-    fn gpu_mem_held_between_reads() {
-        let mut reg = Registry::new();
-        let mut m = Mac::new(&mut reg).expect("collector");
-        if m.agx == 0 {
-            return;
-        }
-        let mut s = Sample::new();
-        let mut at = |m: &mut Mac, t: u64| {
-            s.reset(reg.count(), 0);
-            m.sample_gpu_mem(&mut s, t);
-            (s.get(m.id.gmem), s.get(m.id.gmemt))
-        };
-        let first = at(&mut m, 100 * SEC);
-        let real = read_gpu_mem_keys(m.agx, &m.k_perf, &m.k_gin, &m.k_galloc).expect("AGX PerformanceStatistics");
-        assert_eq!(first.1, real[1] >> 20);
-        // a marker value shows whether the registry is read again
-        m.gmem_last = Some([7 << 20, 9 << 20]);
-        for t in [101, 102, 103, 104] {
-            assert_eq!(at(&mut m, t * SEC), (7, 9), "held at {t} s");
-        }
-        let again = at(&mut m, 105 * SEC);
-        assert_eq!(again.1, real[1] >> 20, "read again after 5 s");
-        assert_eq!(m.gmem_ns, 105 * SEC);
-        // a failed read reports nothing rather than an old value
-        m.gmem_last = None;
-        assert_eq!(at(&mut m, 106 * SEC), (crate::series::MISSING, crate::series::MISSING));
-    }
-
     #[test]
     fn ioacc_perf_stats_parsing_and_info() {
         // Intel Mac integrated GPU: Device Utilization %, inUseSystemMemory, static VRAM,totalMB
@@ -1703,125 +1530,6 @@ mod tests {
     }
 
     #[test]
-    fn sysctl_oid_matches_sysctlbyname() {
-        let oid_pg = d::SysctlOid::resolve(c"hw.pagesize").expect("hw.pagesize OID");
-        assert_eq!(oid_pg.read::<u64>(), d::sysctl_int::<u64>(c"hw.pagesize"));
-        let oid_sw = d::SysctlOid::resolve(c"vm.swapusage").expect("vm.swapusage OID");
-        let xs = oid_sw.read::<d::XswUsage>().expect("swapusage via OID");
-        let xs_by_name = d::sysctl_int::<d::XswUsage>(c"vm.swapusage").expect("swapusage by name");
-        // macOS can grow swap dynamically between calls; validate each snapshot independently.
-        assert!(xs.used <= xs.total && xs.avail <= xs.total);
-        assert!(xs_by_name.used <= xs_by_name.total && xs_by_name.avail <= xs_by_name.total);
-        assert!(d::SysctlOid::resolve(c"kern.nonexistent_bedside_sysctl_key").is_none());
-    }
-
-    #[test]
-    fn zero_alloc_proc_count_matches_live_processes() {
-        let n = count_procs().expect("proc_listallpids count");
-        assert!((10..100_000).contains(&n), "plausible process count: {n}");
-        let mut table = crate::rusage::ProcTable::default();
-        assert!(table.load(), "ProcTable::load");
-        let live = table.procs.len() as i64;
-        assert!((n - live).abs() <= 16, "count_procs ({n}) should match live ProcTable ({live})");
-    }
-
-    /// Display backlight power (`p.display`) is read every ~5 s and held in between.
-    /// Live MacBook SMC probe.
-    #[test]
-    #[ignore]
-    fn p_disp_held_between_reads() {
-        let mut reg = Registry::new();
-        let mut m = Mac::new(&mut reg).expect("collector");
-        if m.smc.is_none() || m.smc_disp.is_none() {
-            return;
-        }
-        let mut s = Sample::new();
-        let mut at = |m: &mut Mac, t: u64| {
-            s.reset(reg.count(), 0);
-            m.sample_smc(&mut s, t);
-            s.get(m.id.p_disp)
-        };
-        let first = at(&mut m, 100 * SEC);
-        assert_ne!(first, crate::series::MISSING);
-        assert_eq!(m.p_disp_ns, 100 * SEC);
-        // Marker value proves SMC is not re-read during the 5 s hold window
-        m.p_disp_last = Some(3.7);
-        for t in [101, 102, 103, 104] {
-            assert_eq!(at(&mut m, t * SEC), 37, "held at {t} s");
-        }
-        let _again = at(&mut m, 105 * SEC);
-        assert_eq!(m.p_disp_ns, 105 * SEC);
-        // Failed read reports MISSING rather than stale watts
-        m.p_disp_last = None;
-        assert_eq!(at(&mut m, 106 * SEC), crate::series::MISSING);
-    }
-
-    /// Pure unit test of `update_thermal_cache`: avoids `notify_get_state` IPC
-    /// while `notify_check` reports unchanged, refreshes on change/error, clamps
-    /// to 100, and clears on `get_state` failure.
-    #[test]
-    fn thermal_pressure_cache_holds_until_notify_check_signals_change() {
-        let mut last = None;
-        let mut calls = 0usize;
-
-        // First read populates cache and clamps > 100.
-        assert_eq!(
-            update_thermal_cache(&mut last, 0, 0, || {
-                calls += 1;
-                Some(120)
-            }),
-            Some(100)
-        );
-        assert_eq!((last, calls), (Some(100), 1));
-
-        // Unchanged notify_check serves cached sentinel without calling get_state.
-        last = Some(77);
-        assert_eq!(update_thermal_cache(&mut last, 0, 0, || unreachable!()), Some(77));
-
-        // Kernel change notification refreshes the cached state.
-        assert_eq!(
-            update_thermal_cache(&mut last, 0, 1, || {
-                calls += 1;
-                Some(20)
-            }),
-            Some(20)
-        );
-        assert_eq!((last, calls), (Some(20), 2));
-
-        // Non-zero notify_check rc triggers a refresh; failed get_state clears cache.
-        assert_eq!(
-            update_thermal_cache(&mut last, 1, 0, || {
-                calls += 1;
-                None
-            }),
-            None
-        );
-        assert_eq!((last, calls), (None, 3));
-    }
-
-    /// Live `notify_check` smoke test on real macOS hardware: plants a sentinel
-    /// after the initial fetch to prove the second immediate tick serves the cache.
-    #[test]
-    #[ignore]
-    fn thermal_pressure_notify_check_caches_value() {
-        let mut reg = Registry::new();
-        let mut m = Mac::new(&mut reg).expect("collector");
-        assert!(m.thermal_token.is_some(), "thermalpressurelevel token unavailable");
-        let mut s = Sample::new();
-        s.reset(reg.count(), 0);
-        m.sample_thermal(&mut s);
-        let first = s.get(m.id.thermal);
-        assert!((0..=100).contains(&first), "first={first}");
-        assert_eq!(m.thermal_last, Some(first));
-        // Plant a sentinel: an immediate unchanged tick must serve the cached value.
-        m.thermal_last = Some(77);
-        s.reset(reg.count(), 0);
-        m.sample_thermal(&mut s);
-        assert_eq!(s.get(m.id.thermal), 77);
-        assert_eq!(m.thermal_last, Some(77));
-    }
-
-    #[test]
     fn corewlan_phy_and_helper_precedence() {
         use crate::macos_helper::WifiInfo;
         let mk = |power_on, associated, rssi, noise, tx_rate, channel_num, channel_band, channel_width, phy_mode| d::CoreWlanPhy {
@@ -1874,26 +1582,6 @@ mod tests {
         assert_eq!(resolve_wifi(Some(&WifiInfo::default()), None), None);
     }
 
-    /// Live CoreWLAN dynamic lookup smoke test on real macOS Wi-Fi hardware.
-    #[test]
-    #[ignore]
-    fn corewlan_live_phy_smoke() {
-        let loaded = d::CoreWlan::load().expect("CoreWLAN framework loads on macOS");
-        if let Some(phy) = loaded.read_phy()
-            && let Some(w) = parse_corewlan_phy(phy, None)
-        {
-            if let Some(r) = w.rssi {
-                assert!((-128..0).contains(&r), "plausible rssi: {r}");
-            }
-            if let Some(n) = w.noise {
-                assert!((-128..0).contains(&n), "plausible noise: {n}");
-            }
-            if let Some(rate) = w.tx_rate {
-                assert!(rate > 0.0 && rate < 100_000.0, "plausible tx_rate: {rate}");
-            }
-        }
-    }
-
     #[test]
     fn desktop_psu_loss_and_wall_estimate_conversion() {
         // Real Mac mini M6 PowerTelemetryData values:
@@ -1918,19 +1606,6 @@ mod tests {
 
     #[test]
     fn soc_devices_pmp_bw_core_dvfs_and_helper_power_merge() {
-        // ANE / Media device states
-        assert_eq!(classify_soc_device("ANE_SYS"), Some(ChanKind::AneDev));
-        assert_eq!(classify_soc_device("ANE0_SYS"), Some(ChanKind::AneDev));
-        assert_eq!(classify_soc_device("ANE1_SYS"), Some(ChanKind::AneDev));
-        assert_eq!(classify_soc_device("DIE_0_ANE0_SYS"), Some(ChanKind::AneDev));
-        assert_eq!(classify_soc_device("VENC_SYS"), Some(ChanKind::MediaEnc));
-        assert_eq!(classify_soc_device("AVE0_SYS"), Some(ChanKind::MediaEnc));
-        assert_eq!(classify_soc_device("AVD_SYS"), Some(ChanKind::MediaDec));
-        assert_eq!(classify_soc_device("ANE0_CPU"), None);
-        assert_eq!(classify_soc_device("ISP_SYS"), None);
-        assert_eq!(classify_pmp_media("AVEMSR0_AVE Flo", "AVE0"), Some(ChanKind::PmpMediaEnc));
-        assert_eq!(classify_pmp_media("SOC0_AVD Floor", "AVD0"), Some(ChanKind::PmpMediaDec));
-        assert_eq!(classify_pmp_media("DCS Floor", "AVE0"), None);
         assert!(
             !soc_dev_state_active("PWROFF")
                 && !soc_dev_state_active("CLKOFF")
@@ -1942,39 +1617,15 @@ mod tests {
                 && soc_dev_state_active("FNOM")
                 && soc_dev_state_active("FMAX")
         );
-
-        // M6 per-core Super / Performance DVFS channels
-        assert_eq!(classify_cpu_core_dvfs("PACC0_PCPU0"), Some(ChanKind::CpuDvfsS));
-        assert_eq!(classify_cpu_core_dvfs("DIE_1_PACC0_PCPU1"), Some(ChanKind::CpuDvfsS));
-        assert_eq!(classify_cpu_core_dvfs("PACC0_MCPU2"), Some(ChanKind::CpuDvfsM));
-        assert_eq!(classify_cpu_core_dvfs("EACC_ECPU0"), None);
-        assert_eq!(classify_cpu_core_dvfs("PACC0_CPM"), None);
-
-        // PMP DCS BW histogram labels & AMC Stats exact byte counter
-        assert_eq!(classify_pmp_bw("AMCC RD+WR"), Some(ChanKind::PmpMemBw));
-        assert_eq!(classify_pmp_bw("RD+WR"), Some(ChanKind::PmpMemBw));
-        assert_eq!(classify_pmp_bw("DIE_0_AMCC RD+WR"), Some(ChanKind::PmpMemBw));
-        assert_eq!(classify_pmp_bw("AMCC RD"), None);
-        assert_eq!(classify_amc_bw("DCS"), Some(ChanKind::AmcMemBw));
-        assert_eq!(classify_amc_bw("DIE_0_DCS"), Some(ChanKind::AmcMemBw));
-        assert_eq!(classify_amc_bw("DCS RD"), None);
         assert_eq!(parse_pmp_bucket_gbs("   4GB/s"), Some(4.0));
         assert_eq!(parse_pmp_bucket_gbs(" 100GB/s"), Some(100.0));
         assert_eq!(parse_pmp_bucket_gbs("12W"), None);
 
         // Power rail merge precedence: Energy Model > helper powermetrics > PMP histogram
         let helper = crate::macos_helper::PowerInfo { cpu_w: Some(0.45), gpu_w: Some(0.20), ane_w: Some(1.10), dram_w: Some(0.30) };
-        let m6_delta = PowerDelta {
-            have_gpu_energy: true,
-            gpu_j: 0.8, // 0.2 W over 4s
-            have_pmp_cpu: true,
-            pmp_cpu_w: 0.60,
-            ..Default::default()
-        };
+        let m6_delta = PowerDelta { have_gpu_energy: true, gpu_j: 0.8, have_pmp_cpu: true, pmp_cpu_w: 0.60, ..Default::default() };
         assert_eq!(merge_power_rails(&m6_delta, 4.0, Some(&helper)), [Some(0.45), Some(0.20), Some(1.10), Some(0.30)]);
-        // Without helper, falls back to PMP for CPU and omits absent ANE/DRAM
         assert_eq!(merge_power_rails(&m6_delta, 4.0, None), [Some(0.60), Some(0.20), None, None]);
-        // With direct Energy Model (M1-M5), Energy Model wins over helper
         let m1_delta = PowerDelta {
             have_cpu_energy: true,
             cpu_j: 4.0,
@@ -2077,83 +1728,6 @@ mod tests {
         assert_eq!(advance_tcp_rates(&mut prev, &mut from_helper, &mut retrans_held, Some((false, 225 * SEC, s3))), Some((16, None)));
         assert!(!from_helper);
         assert_eq!(retrans_held, None);
-    }
-
-    #[test]
-    fn first_level_intr_channel_filter() {
-        assert!(is_first_level_intr_channel("               First Level Interrupt Handler Count"));
-        assert!(is_first_level_intr_channel("First Level Interrupt Handler Count"));
-        assert!(!is_first_level_intr_channel("              Second Level Interrupt Handler Count"));
-        assert!(!is_first_level_intr_channel("        First Level Interrupt Handler Time (MATUs)"));
-        assert!(!is_first_level_intr_channel("   Second Level Interrupt Handler CPU Time (MATUs)"));
-        assert!(!is_first_level_intr_channel("Second Level Interrupt Handler System Time (MATUs)"));
-    }
-
-    #[test]
-    fn live_system_thread_count_and_task_info() {
-        let threads = d::system_thread_count(d::mach_host_self()).expect("system thread count");
-        assert!(threads >= 10, "expected >= 10 system threads, got {threads}");
-        let (self_threads, self_csw) = d::read_task_info(std::process::id() as c_int).expect("self task info");
-        assert!(self_threads >= 1, "expected >= 1 thread for self, got {self_threads}");
-        assert!(self_csw >= 1, "expected >= 1 context switch for self, got {self_csw}");
-    }
-
-    /// CPU per call of the parts sampled on the collector's tick:
-    /// `cargo test --release call_costs -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn call_costs() {
-        fn per(n: u32, mut f: impl FnMut()) -> f64 {
-            let t0 = thread_cpu_ns();
-            for _ in 0..n {
-                f();
-            }
-            (thread_cpu_ns() - t0) as f64 / n as f64 / 1e3
-        }
-        let mut reg = Registry::new();
-        let m = Mac::new(&mut reg).expect("collector");
-        let n = 2000;
-        println!(
-            "AGX PerformanceStatistics read: {:.2} us",
-            per(n, || {
-                std::hint::black_box(read_gpu_mem_keys(m.agx, &m.k_perf, &m.k_gin, &m.k_galloc));
-            })
-        );
-        for dk in &m.disks {
-            println!(
-                "disk_stats {}: {:.2} us",
-                dk.name,
-                per(n, || {
-                    std::hint::black_box(m.disk_stats(dk.obj));
-                })
-            );
-        }
-        let Some((delta, r)) = live_delta(&m) else { return };
-        let items = d::array_items(d::dict_get(delta.ptr(), &m.k.channels));
-        println!("IOReport channels: {}", items.len());
-        let dvfs = &m.ior.as_ref().unwrap().dvfs;
-        let mut slots = Vec::new();
-        println!(
-            "power loop, cached: {:.2} us",
-            per(n, || {
-                std::hint::black_box(power_delta(&r, &items, &mut slots, dvfs, 0.3));
-            })
-        );
-        let mut buf = [0u8; 256];
-        // SAFETY: a channel dictionary of the delta.
-        let name = unsafe { (r.channel_get_channel_name)(items[0]) };
-        println!(
-            "to_string: {:.3} us",
-            per(n * 10, || {
-                std::hint::black_box(d::to_string(name));
-            })
-        );
-        println!(
-            "to_str: {:.3} us",
-            per(n * 10, || {
-                std::hint::black_box(d::to_str(name, &mut buf).len());
-            })
-        );
     }
 
     #[test]

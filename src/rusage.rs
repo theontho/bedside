@@ -48,11 +48,6 @@ impl ProcTable {
         self.procs = Vec::new();
     }
 
-    #[cfg(test)]
-    pub(crate) fn raw_capacity(&self) -> usize {
-        self.raw.capacity()
-    }
-
     /// struct kinfo_proc (LP64, arm64 and x86_64): 648 bytes;
     /// kp_proc.p_starttime (timeval) at 0, p_pid at 40, p_comm[17] at 243,
     /// kp_eproc.e_ppid at 560, e_pgid at 564, e_tpgid at 576.

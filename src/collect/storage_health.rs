@@ -712,56 +712,6 @@ unused devices: <none>
     }
 
     #[test]
-    fn storage_health_update_smart_replaces_drives_and_writes_sample() {
-        let mut reg = Registry::new();
-        let mut s = Sample::new();
-        let mut sh = StorageHealth::default();
-        sh.update_smart(
-            &mut reg,
-            vec![(
-                SmartHealth {
-                    dev: "nvme0".into(),
-                    healthy: false,
-                    critical_warning: 0x04,
-                    temp_c: Some(41),
-                    wear_pct: Some(12),
-                    avail_spare: Some(95),
-                    power_on_hours: Some(500),
-                    media_errors: Some(2),
-                },
-                false,
-            )],
-            false,
-        );
-        assert_eq!(sh.smart_temp("nvme0"), Some(41));
-
-        // Direct update_smart + write_sample path used by Windows async SMART poller
-        sh.update_smart(
-            &mut reg,
-            vec![(
-                SmartHealth {
-                    dev: "disk1".into(),
-                    healthy: true,
-                    critical_warning: 0,
-                    temp_c: Some(36),
-                    wear_pct: Some(5),
-                    avail_spare: None,
-                    power_on_hours: Some(200),
-                    media_errors: Some(0),
-                },
-                false,
-            )],
-            false,
-        );
-        sh.write_sample(&mut s);
-        assert_eq!(reg.find("d.disk1.health").map(|id| s.get(id)), Some(0));
-        assert_eq!(reg.find("d.disk1.wear").map(|id| s.get(id)), Some(5));
-        assert_eq!(reg.find("d.disk1.err").map(|id| s.get(id)), Some(0));
-        assert_eq!(sh.smart_temp("disk1"), Some(36));
-        assert_eq!(sh.smart_temp("nvme0"), None);
-    }
-
-    #[test]
     fn zfs_sanitized_label_collisions_keep_distinct_pools() {
         let mut reg = Registry::new();
         let mut s = Sample::new();

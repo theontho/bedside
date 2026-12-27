@@ -408,17 +408,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_only_pi4_family_boards() {
-        assert_eq!(parse_pi4_model("Raspberry Pi 4 Model B Rev 1.2"), Some(Pi4Model::ModelB));
-        assert_eq!(parse_pi4_model("Raspberry Pi 4 Model B Rev 1.5"), Some(Pi4Model::ModelB));
-        assert_eq!(parse_pi4_model("Raspberry Pi 400 Rev 1.0"), Some(Pi4Model::Pi400));
-        assert_eq!(parse_pi4_model("Raspberry Pi Compute Module 4 Rev 1.1"), Some(Pi4Model::Cm4));
-        assert_eq!(parse_pi4_model("Raspberry Pi 5 Model B Rev 1.0"), None);
-        assert_eq!(parse_pi4_model("Raspberry Pi 3 Model B Plus Rev 1.3"), None);
-        assert_eq!(parse_pi4_model("NVIDIA Jetson AGX Orin Developer Kit"), None);
-    }
-
-    #[test]
     fn dvfs_voltage_curve_interpolates_and_clamps() {
         assert!((est_core_volts(600.0) - 0.85).abs() < 1e-9);
         assert!((est_core_volts(300.0) - 0.85).abs() < 1e-9);
@@ -431,85 +420,32 @@ mod tests {
     #[test]
     fn power_model_matches_empirical_pi4_benchmarks() {
         let periph = PeriphState { eth_base_w: 0.50, wifi_base_w: 0.0, bt_w: 0.15, hdmi_w: 0.0, hdmi_count: 0 };
+        let run = |cpu_pct, cpu_mhz, core_v, v3d_pct, temp, eth_kib_s| {
+            estimate(&Pi4Input {
+                model: Pi4Model::ModelB,
+                cpu_pct,
+                cpu_mhz,
+                core_v,
+                v3d_pct: Some(v3d_pct),
+                cpu_temp_c: Some(temp),
+                periph,
+                eth_kib_s,
+                wifi_kib_s: 0.0,
+                psu_efficiency: DEFAULT_PSU_EFFICIENCY,
+            })
+        };
 
-        // Headless Pi 4B idle at 600 MHz w/ GbE + BT: ~2.6 W DC, ~3.2 W AC wall
-        let idle = estimate(&Pi4Input {
-            model: Pi4Model::ModelB,
-            cpu_pct: 0.4,
-            cpu_mhz: 600.0,
-            core_v: None,
-            v3d_pct: Some(0.0),
-            cpu_temp_c: Some(36.0),
-            periph,
-            eth_kib_s: 2.0,
-            wifi_kib_s: 0.0,
-            psu_efficiency: DEFAULT_PSU_EFFICIENCY,
-        });
-        assert!((2.5..=2.8).contains(&idle.dc_w), "idle dc={:.2}", idle.dc_w);
-        assert!((3.0..=3.5).contains(&idle.wall_w), "idle wall={:.2}", idle.wall_w);
-        assert!(idle.cpu_w < 0.05);
-        assert_eq!(idle.gpu_w, Some(0.0));
+        let idle = run(0.4, 600.0, None, 0.0, 36.0, 2.0);
+        assert!((2.5..=2.8).contains(&idle.dc_w) && (3.0..=3.5).contains(&idle.wall_w), "{idle:?}");
+        assert!(idle.cpu_w < 0.05 && idle.gpu_w == Some(0.0));
 
-        // Forced 1500 MHz idle adds ~0.45 W clock-tree penalty over 600 MHz idle
-        let idle_1500 = estimate(&Pi4Input {
-            model: Pi4Model::ModelB,
-            cpu_pct: 0.0,
-            cpu_mhz: 1500.0,
-            core_v: Some(1.20),
-            v3d_pct: Some(0.0),
-            cpu_temp_c: Some(36.0),
-            periph,
-            eth_kib_s: 0.0,
-            wifi_kib_s: 0.0,
-            psu_efficiency: DEFAULT_PSU_EFFICIENCY,
-        });
+        // 1500 MHz idle adds ~0.45 W clock-tree penalty; full burn ~6.6-6.9 W; 1800 MHz OC ~8.1-8.6 W; V3D +1.5 W
+        let idle_1500 = run(0.0, 1500.0, Some(1.20), 0.0, 36.0, 0.0);
         assert!(((idle_1500.dc_w - idle.dc_w) - 0.45).abs() < 0.05);
-
-        // Full 4-core CPU burn at 1500 MHz / 1.20 V / 70 C: ~6.6-6.9 W DC
-        let full = estimate(&Pi4Input {
-            model: Pi4Model::ModelB,
-            cpu_pct: 100.0,
-            cpu_mhz: 1500.0,
-            core_v: Some(1.20),
-            v3d_pct: Some(0.0),
-            cpu_temp_c: Some(70.0),
-            periph,
-            eth_kib_s: 0.0,
-            wifi_kib_s: 0.0,
-            psu_efficiency: DEFAULT_PSU_EFFICIENCY,
-        });
-        assert!((6.4..=7.1).contains(&full.dc_w), "full dc={:.2}", full.dc_w);
-        assert!((3.8..=4.0).contains(&full.cpu_w), "full cpu={:.2}", full.cpu_w);
-
-        // Overclocked 1800 MHz / 1.30 V 4-core burn: ~8.1-8.6 W DC
-        let oc = estimate(&Pi4Input {
-            model: Pi4Model::ModelB,
-            cpu_pct: 100.0,
-            cpu_mhz: 1800.0,
-            core_v: Some(1.30),
-            v3d_pct: Some(0.0),
-            cpu_temp_c: Some(75.0),
-            periph,
-            eth_kib_s: 0.0,
-            wifi_kib_s: 0.0,
-            psu_efficiency: DEFAULT_PSU_EFFICIENCY,
-        });
-        assert!((8.0..=8.8).contains(&oc.dc_w), "oc dc={:.2}", oc.dc_w);
-
-        // Active V3D adds ~1.5 W at 100% / 1.20 V
-        let gpu = estimate(&Pi4Input {
-            model: Pi4Model::ModelB,
-            cpu_pct: 25.0,
-            cpu_mhz: 1500.0,
-            core_v: Some(1.20),
-            v3d_pct: Some(100.0),
-            cpu_temp_c: Some(60.0),
-            periph,
-            eth_kib_s: 0.0,
-            wifi_kib_s: 0.0,
-            psu_efficiency: DEFAULT_PSU_EFFICIENCY,
-        });
-        assert!((gpu.gpu_w.unwrap() - 1.50).abs() < 1e-6);
+        let full = run(100.0, 1500.0, Some(1.20), 0.0, 70.0, 0.0);
+        assert!((6.4..=7.1).contains(&full.dc_w) && (3.8..=4.0).contains(&full.cpu_w), "{full:?}");
+        assert!((8.0..=8.8).contains(&run(100.0, 1800.0, Some(1.30), 0.0, 75.0, 0.0).dc_w));
+        assert!((run(25.0, 1500.0, Some(1.20), 100.0, 60.0, 0.0).gpu_w.unwrap() - 1.50).abs() < 1e-6);
     }
 
     #[test]

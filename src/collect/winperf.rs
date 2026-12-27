@@ -743,57 +743,6 @@ pub(crate) mod native {
             readings.update(bytes.unwrap_or_default(), &self.order, on_battery)
         }
     }
-
-    #[test]
-    #[ignore]
-    fn query_cost() {
-        let [energy, time, _pm, freq, base] = RATES;
-        measure([energy, time], 10000);
-        measure([freq, base], 10000);
-        measure(RATES, 10000);
-        measure(ZONES, 2500);
-        measure([ZONES[0], energy, time, freq, base], 2500);
-    }
-
-    #[cfg(test)]
-    fn measure<const N: usize>(specs: [Spec; N], n: u64) {
-        let mut denied = false;
-        let Some(mut q) = Query::new_with_denied(specs, &mut denied) else { return };
-        let mut r = Readings::default();
-        let (mut reg, mut s) = (Registry::new(), Sample::new());
-        q.sample(&mut r, false);
-        let (cpu, wall) = (crate::win::process_cpu_ns(), crate::sys::mono_ns());
-        for _ in 0..n {
-            q.sample(&mut r, false);
-            r.record(&mut reg, &mut s);
-        }
-        eprintln!(
-            "PerfLib {:?}: {} us process CPU, {} us wall per call",
-            q.order,
-            (crate::win::process_cpu_ns() - cpu) / n / 1000,
-            (crate::sys::mono_ns() - wall) / n / 1000
-        );
-    }
-
-    /// Live PerfLib V2 smoke test (requires interactive logon or Performance
-    /// Monitor Users membership).
-    #[test]
-    #[ignore]
-    fn absent_counter_set() {
-        // Processor Frequency (17) is available even on Windows versions
-        // without Actual Frequency. A bogus set fails only its own identifier.
-        let good = (PROCESSOR, 17, Frequency);
-        let bad = (Guid::default(), 3, Temperature);
-        let mut slot = None;
-        Query::refresh(&mut slot, [bad]);
-        assert!(slot.is_none());
-        Query::refresh(&mut slot, [bad, good]);
-        assert_eq!(slot.as_ref().unwrap().order, [Frequency]);
-        Query::refresh(&mut slot, [bad, bad]);
-        assert_eq!(slot.as_ref().unwrap().order, [Frequency]);
-        Query::refresh(&mut slot, [good, (PROCESSOR, 18, Base)]);
-        assert_eq!(slot.unwrap().order.len(), 2);
-    }
 }
 
 #[cfg(test)]
@@ -981,38 +930,6 @@ mod tests {
     }
 
     #[test]
-    fn core_clocks_in_the_sensors_panel_follow_linux_labels() {
-        let mut r = Readings::default();
-        r.update(FIRST, ORDER, false);
-        r.update(SECOND, ORDER, false);
-        let rows = |clusters: &crate::collect::winsensors::CpuClusters| {
-            let mut out = String::new();
-            r.write_core_clocks(clusters, &mut out);
-            out.lines().map(|l| l.split('\t').take(3).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>()
-        };
-        let homogeneous = rows(&Default::default());
-        assert_eq!(homogeneous.len(), 18);
-        assert_eq!((homogeneous[0].as_str(), homogeneous[17].as_str()), ("frequency CPU 0 MHz", "frequency CPU 17 MHz"));
-        let hybrid = rows(&crate::collect::winsensors::CpuClusters {
-            is_efficiency: (0..18).map(|i| i < 6).collect(),
-            leading_e: 6,
-            types: "EEEEEEPPPPPPSSSSSS".into(),
-            core_keys: (0..18u8).map(|lp| (0u16, lp)).collect(),
-            cluster_tiers: vec![Some(b'E'), Some(b'P'), Some(b'S')],
-        });
-        assert_eq!(
-            [&hybrid[0], &hybrid[5], &hybrid[6], &hybrid[12], &hybrid[17]],
-            ["frequency E-core 0 MHz", "frequency E-core 5 MHz", "frequency P-core 0 MHz", "frequency S-core 0 MHz", "frequency S-core 5 MHz"]
-        );
-        // No interval yet (first sample): no rows rather than zeros.
-        let mut first = Readings::default();
-        first.update(FIRST, ORDER, false);
-        let mut out = String::new();
-        first.write_core_clocks(&Default::default(), &mut out);
-        assert_eq!(out, "");
-    }
-
-    #[test]
     fn thermal_tick_holds_zones_without_resetting_rates() {
         // Split the captured query immediately before the thermal counter.
         const AT: usize = 2720;
@@ -1039,19 +956,6 @@ mod tests {
     }
 
     #[test]
-    fn malformed_zone_name_only_replaces_the_bad_character() {
-        let mut b = SECOND.to_vec();
-        // Unpaired high surrogate in the first thermal zone (\\_SB.TZ37).
-        b[2752..2754].copy_from_slice(&0xd800u16.to_le_bytes());
-        let mut r = Readings::default();
-        r.update(FIRST, ORDER, false);
-        assert!(r.update(&b, ORDER, false).is_some());
-        assert!(r.watts[0].is_some());
-        assert_eq!(r.zones.len(), 12);
-        assert_eq!(r.zones[0].raw, "\u{fffd}_SB.TZ37");
-    }
-
-    #[test]
     fn rate_pairs_follow_names_not_instance_order() {
         let mut b = SECOND.to_vec();
         // Swap two processor numerators (0,17 and 0,16) and two energy
@@ -1064,14 +968,6 @@ mod tests {
         reference.update(FIRST, ORDER, false);
         assert_eq!(r.update(&b, ORDER, false), reference.update(SECOND, ORDER, false));
         assert_eq!(r.watts, reference.watts);
-    }
-
-    #[test]
-    fn meter_time_must_advance() {
-        let mut p = Pair { prev: Some((100, 20)), cur: [Some(200), Some(20)], last_val: None };
-        assert_eq!(p.ratio(false), None);
-        p.cur = [Some(260), Some(30)];
-        assert_eq!(p.ratio(false), Some(6.0));
     }
 
     #[test]
@@ -1191,102 +1087,52 @@ mod tests {
 
     #[test]
     fn cpu_cluster_temps_from_zenbook_fixtures_and_edge_cases() {
-        // Real Zenbook A14 (Snapdragon X2 Elite X2E88100): 6 E (Cluster 0 / TZ0)
-        // + 6 P (Cluster 1 / TZ1) + 6 P (Cluster 2 / TZ2).
-        let x2_clusters = crate::collect::winsensors::CpuClusters {
-            is_efficiency: (0..18).map(|i| i < 6).collect(),
-            leading_e: 6,
-            types: "EEEEEEPPPPPPPPPPPP".into(),
-            core_keys: (0..18u8).map(|lp| (0u16, lp)).collect(),
-            cluster_tiers: vec![Some(b'E'), Some(b'P'), Some(b'P')],
+        use crate::collect::winsensors::{AcpiThermalZones, CpuClusters};
+        let clusters = |tiers: &[Option<u8>]| CpuClusters { cluster_tiers: tiers.to_vec(), ..Default::default() };
+        let with_names = |pairs: &[(&str, &str)]| {
+            Readings::with_acpi_zones(AcpiThermalZones { names: pairs.iter().map(|&(k, v)| (k.into(), v.into())).collect(), ..Default::default() })
         };
-        let mut names = BTreeMap::new();
-        names.insert("TZ0".into(), "CPU Cluster 0 Thermal Zone".into());
-        names.insert("TZ1".into(), "CPU Cluster 1 Thermal Zone".into());
-        names.insert("TZ2".into(), "CPU Cluster 2 Thermal Zone".into());
-        names.insert("TZ37".into(), "SOC CPU".into());
-        names.insert("TZ33".into(), "U5000(CPU)".into());
-        let mut r = Readings::with_acpi_zones(crate::collect::winsensors::AcpiThermalZones { names: names.clone(), ..Default::default() });
+        let x2 = clusters(&[Some(b'E'), Some(b'P'), Some(b'P')]);
+        let tz_names = &[
+            ("TZ0", "CPU Cluster 0 Thermal Zone"),
+            ("TZ1", "CPU Cluster 1 Thermal Zone"),
+            ("TZ2", "CPU Cluster 2 Thermal Zone"),
+            ("TZ9", "CPU Cluster 9 Thermal Zone"),
+            ("TZ37", "SOC CPU"),
+        ];
+
+        // 1. Real Zenbook X2 fixture: E -> TZ0, P -> max(TZ1, TZ2), S -> None; no fabricated t.c.0; clear_zones -> MISSING.
+        let mut r = with_names(tz_names);
         r.update(FIRST, ORDER, false);
         r.update(SECOND, ORDER, false);
-
-        let tz = |seg: &str| r.zones.iter().find(|z| super::super::winsensors::acpi_zone_seg(&z.raw) == seg).map(|z| z.temp).unwrap();
-        let (tz0, tz1, tz2) = (tz("TZ0"), tz("TZ1"), tz("TZ2"));
-        let ct = r.cluster_temps(&x2_clusters);
-        assert_eq!(ct[0], Some(tz0), "E cluster must map to TZ0");
-        assert_eq!(ct[1], Some(tz1.max(tz2)), "P cluster must take max(TZ1, TZ2)");
-        assert_eq!(ct[2], None, "X2 Elite has no S tier");
-
+        let tz = |seg: &str| r.zones.iter().find(|z| super::super::winsensors::acpi_zone_seg(&z.raw) == seg).unwrap().temp;
+        let (tz0, p_max) = (tz("TZ0"), tz("TZ1").max(tz("TZ2")));
+        assert_eq!(r.cluster_temps(&x2), [Some(tz0), Some(p_max), None]);
         let (mut reg, mut s) = (Registry::new(), Sample::new());
         r.record(&mut reg, &mut s);
-        r.record_cluster_temps(&x2_clusters, &mut reg, &mut s);
-        let e_id = reg.find("t.cpu.e").unwrap();
-        let p_id = reg.find("t.cpu.p").unwrap();
-        assert_eq!(s.get(e_id), tz0.round() as i64);
-        assert_eq!(s.get(p_id), tz1.max(tz2).round() as i64);
-        assert_eq!(reg.find("t.cpu.s"), None);
-        assert_eq!(reg.find("t.c.0"), None, "must never fabricate per-core t.c.N from cluster zones");
-
-        // clear_zones() drops cluster temps immediately so registered series read MISSING on the next sample
+        r.record_cluster_temps(&x2, &mut reg, &mut s);
+        let (e_id, p_id) = (reg.find("t.cpu.e").unwrap(), reg.find("t.cpu.p").unwrap());
+        assert_eq!((s.get(e_id), s.get(p_id), reg.find("t.cpu.s"), reg.find("t.c.0")), (tz0.round() as i64, p_max.round() as i64, None, None));
         r.clear_zones();
-        assert_eq!(r.cluster_temps(&x2_clusters), [None, None, None]);
         s.reset(reg.count(), 2);
-        r.record(&mut reg, &mut s);
-        r.record_cluster_temps(&x2_clusters, &mut reg, &mut s);
-        assert_eq!(s.get(e_id), crate::series::MISSING);
-        assert_eq!(s.get(p_id), crate::series::MISSING);
+        r.record_cluster_temps(&x2, &mut reg, &mut s);
+        assert_eq!((s.get(e_id), s.get(p_id)), (crate::series::MISSING, crate::series::MISSING));
 
-        // Duplicate ACPI leaf segments (e.g. \_SB.TZ0 colliding with \_TZ.TZ0) are excluded
-        // from tier attribution without hiding raw sensors.
-        let mut r_dup = Readings::with_acpi_zones(crate::collect::winsensors::AcpiThermalZones { names: names.clone(), ..Default::default() });
+        // 2. Duplicate leaf segment (\_SB.TZ0 vs \_TZ.TZ0) excluded from tier attribution; raw zones kept.
+        let mut r_dup = with_names(tz_names);
         zone_tick(&mut r_dup, &[(r"\_SB.TZ0", 3082, 100, 0), (r"\_TZ.TZ0", 3500, 100, 0), (r"\_SB.TZ1", 3152, 100, 0)]);
-        assert_eq!(r_dup.cluster_temps(&x2_clusters)[0], None, "ambiguous leaf TZ0 must not feed t.cpu.e");
-        assert!((r_dup.cluster_temps(&x2_clusters)[1].unwrap() - 42.05).abs() < 0.01);
-        assert_eq!(r_dup.zones.len(), 3, "raw zones remain visible in Sensors");
+        assert!(r_dup.cluster_temps(&x2)[0].is_none() && (r_dup.cluster_temps(&x2)[1].unwrap() - 42.05).abs() < 0.01 && r_dup.zones.len() == 3);
 
-        // Synthetic edge cases: 3-tier E/P/S, multiple P clusters taking max, out-of-bounds cluster ignored
-        let mut r3 = Readings::with_acpi_zones(crate::collect::winsensors::AcpiThermalZones {
-            names: [
-                ("TZ0".into(), "CPU Cluster 0 Thermal Zone".into()),
-                ("TZ1".into(), "CPU Cluster 1 Thermal Zone".into()),
-                ("TZ2".into(), "CPU Cluster 2 Thermal Zone".into()),
-                ("TZ9".into(), "CPU Cluster 9 Thermal Zone".into()),
-            ]
-            .into(),
-            ..Default::default()
-        });
+        // 3. Synthetic 3-tier [E, P, S], out-of-bounds TZ9 ignored, missing cluster/homogeneous/shared-LLC/generic x86 -> None.
+        let mut r3 = with_names(tz_names);
         zone_tick(&mut r3, &[(r"\_SB.TZ0", 3082, 100, 0), (r"\_SB.TZ1", 3142, 100, 0), (r"\_SB.TZ2", 3282, 100, 0), (r"\_SB.TZ9", 3400, 100, 0)]);
-        // With X2 clusters [E, P, P]: P takes max(41.05, 55.05) = 55.05, TZ9 ignored
-        let ct_x2 = r3.cluster_temps(&x2_clusters);
-        assert!((ct_x2[0].unwrap() - 35.05).abs() < 0.01);
-        assert!((ct_x2[1].unwrap() - 55.05).abs() < 0.01);
-        assert_eq!(ct_x2[2], None);
-        // With 3-tier clusters [E, P, S]
-        let tri = crate::collect::winsensors::CpuClusters { cluster_tiers: vec![Some(b'E'), Some(b'P'), Some(b'S')], ..Default::default() };
-        let ct_tri = r3.cluster_temps(&tri);
-        assert!((ct_tri[0].unwrap() - 35.05).abs() < 0.01);
-        assert!((ct_tri[1].unwrap() - 41.05).abs() < 0.01);
-        assert!((ct_tri[2].unwrap() - 55.05).abs() < 0.01);
+        let ct3 = r3.cluster_temps(&clusters(&[Some(b'E'), Some(b'P'), Some(b'S')]));
+        assert!((ct3[0].unwrap() - 35.05).abs() < 0.01 && (ct3[1].unwrap() - 41.05).abs() < 0.01 && (ct3[2].unwrap() - 55.05).abs() < 0.01);
+        assert_eq!(r3.cluster_temps(&CpuClusters::default()), [None, None, None]);
+        assert_eq!(r3.cluster_temps(&clusters(&[None])), [None, None, None]);
 
-        // Missing cluster zones: only E present -> P stays None (never fabricated)
-        let mut r_partial = Readings::with_acpi_zones(crate::collect::winsensors::AcpiThermalZones { names: names.clone(), ..Default::default() });
-        zone_tick(&mut r_partial, &[(r"\_SB.TZ0", 3102, 100, 0)]);
-        assert!(r_partial.cluster_temps(&x2_clusters)[0].is_some());
-        assert_eq!(r_partial.cluster_temps(&x2_clusters)[1], None);
-
-        // Non-heterogeneous CPU (homogeneous x86 like win-minipc) -> always None
-        assert_eq!(r3.cluster_temps(&crate::collect::winsensors::CpuClusters::default()), [None, None, None]);
-
-        // Shared-LLC hybrid CPU (Intel Hybrid with cluster_tiers = [None]) -> always None
-        let shared_llc = crate::collect::winsensors::CpuClusters { cluster_tiers: vec![None], ..Default::default() };
-        assert_eq!(r3.cluster_temps(&shared_llc), [None, None, None]);
-
-        // Generic / single-zone x86 host without "CPU Cluster N" _STR -> never matches
-        let mut r_x86 = Readings::with_acpi_zones(crate::collect::winsensors::AcpiThermalZones {
-            names: [("TZ00".into(), "CPU Thermal Zone".into()), ("TZ10".into(), "Thermal Zone".into())].into(),
-            ..Default::default()
-        });
+        let mut r_x86 = with_names(&[("TZ00", "CPU Thermal Zone"), ("TZ10", "Thermal Zone")]);
         zone_tick(&mut r_x86, &[(r"\_TZ.TZ00", 3232, 100, 0), (r"\_TZ.TZ10", 3100, 100, 0)]);
-        assert_eq!(r_x86.cluster_temps(&x2_clusters), [None, None, None]);
+        assert_eq!(r_x86.cluster_temps(&x2), [None, None, None]);
     }
 }

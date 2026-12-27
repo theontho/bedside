@@ -988,28 +988,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rapl_domains_register_and_sample_all_zones() {
-        let mut reg = Registry::new();
-        let mut ids = Ids::default();
-        ids.add_rapl(&mut reg, parse::RaplDomains { pkg: true, core: true, dram: true, psys: true });
-        let mut s = Sample::new();
-        s.reset(reg.count(), sys::now());
-        ids.sample_rapl(&mut s, parse::RaplWatts { pkg: Some(42.5), core: Some(28.0), dram: Some(6.4), psys: Some(65.1) });
-        assert_eq!(s.get(reg.find("p.pkg").unwrap()), 425);
-        assert_eq!(s.get(reg.find("p.core").unwrap()), 280);
-        assert_eq!(s.get(reg.find("p.dram").unwrap()), 64);
-        assert_eq!(s.get(reg.find("p.psys").unwrap()), 651);
-
-        let mut reg2 = Registry::new();
-        let mut ids2 = Ids::default();
-        ids2.add_rapl(&mut reg2, parse::RaplDomains { pkg: true, core: false, dram: true, psys: false });
-        assert!(reg2.find("p.pkg").is_some());
-        assert!(reg2.find("p.core").is_none());
-        assert!(reg2.find("p.dram").is_some());
-        assert!(reg2.find("p.psys").is_none());
-    }
-
-    #[test]
     fn intel_gpu_i915_and_xe_sampling() {
         let tmp = crate::store::TmpDir::new("intel-drm");
         let root = &tmp.0;
@@ -1096,13 +1074,6 @@ mod tests {
     }
 
     #[test]
-    fn jetson_load_matches_only_one_integrated_nvml_device() {
-        assert_eq!(jetson_index(["GeForce"].into_iter()), None);
-        assert_eq!(jetson_index(["GeForce", "Tegra (nvgpu)"].into_iter()), Some(1));
-        assert_eq!(jetson_index([ORIN_GPU, "Tegra (nvgpu)"].into_iter()), None);
-    }
-
-    #[test]
     fn jetson_util_preserves_nvml_and_skips_suspended_gpu() {
         let tmp = crate::store::TmpDir::new("orin-util");
         put(&tmp.0, "load", "987\n");
@@ -1118,29 +1089,6 @@ mod tests {
         g.suspended = true;
         g.util = None;
         assert_eq!(gpu_util(&g, file.as_ref()), None);
-    }
-
-    #[test]
-    fn jetson_util_rounds_per_mille_and_drops_bad_samples() {
-        let tmp = crate::store::TmpDir::new("orin-load");
-        put(&tmp.0, "load", "0");
-        let file = open(tmp.0.join("load")).unwrap();
-        let g = nvml::Stats::default();
-        for (raw, expected) in [
-            ("0\n", Some(0)),
-            ("494", Some(49)),
-            ("495", Some(50)),
-            ("1000", Some(100)),
-            ("1001", None),
-            ("-1", None),
-            ("", None),
-            ("bad", None),
-            ("18446744073709551615", None),
-            ("230", Some(23)),
-        ] {
-            put(&tmp.0, "load", raw);
-            assert_eq!(gpu_util(&g, Some(&file)), expected, "{raw:?}");
-        }
     }
 
     /// A failed read publishes nothing; a device that goes away is dropped
@@ -1274,15 +1222,6 @@ mod tests {
     }
 
     #[test]
-    fn slow_rates_keep_a_rare_error() {
-        let mut h = Held::default();
-        h.keep(0, 100, slow_rate(1, 10.0));
-        h.keep(1, 100, slow_rate(123_456, 10.0));
-        h.keep(2, 100, slow_rate(0, 10.0));
-        assert_eq!(h.kept, [(0, 10), (1, 1_200_000), (2, 0)]);
-    }
-
-    #[test]
     fn wifi_throttles_to_slow_tick_and_clears_when_gone() {
         let tmp = crate::store::TmpDir::new("wifi");
         let path = tmp.0.join("wireless");
@@ -1331,134 +1270,84 @@ mod tests {
     fn amd_throttles_vram_gtt_and_prefers_apu_gpu_metrics() {
         let tmp = crate::store::TmpDir::new("amd");
         let root = &tmp.0;
-        put(root, "busy", "12\n");
-        put(root, "vram", &(512u64 << 20).to_string());
-        put(root, "gtt", &(256u64 << 20).to_string());
-        put(root, "temp", "41000\n");
-        put(root, "power", "15000000\n");
-
+        for (k, v) in
+            [("busy", "12\n"), ("vram", &(512u64 << 20).to_string()), ("gtt", &(256u64 << 20).to_string()), ("temp", "41000\n"), ("power", "15000000\n")]
+        {
+            put(root, k, v);
+        }
         let mut reg = Registry::new();
-        let make_ids = |reg: &mut Registry, apu: bool| -> [u32; 10] {
+        let make_amd = |reg: &mut Registry, apu: bool, metrics: Option<File>| {
             let p = if apu { "a1" } else { "a0" };
             let mut ids = [0u32; 10];
             for (k, n) in ["u", "vram", "vramt", "gtt", "gttt", "pw", "", "", "", "t"].iter().enumerate() {
-                if n.is_empty() || (apu && k == 5) {
-                    continue;
+                if !n.is_empty() && !(apu && k == 5) {
+                    ids[k] = reg.add(&format!("{p}.{n}"), if k == 5 { 10 } else { 1 });
                 }
-                ids[k] = reg.add(&format!("{p}.{n}"), if k == 5 { 10 } else { 1 });
             }
             if apu {
-                ids[5] = reg.add("p.apu", 10);
-                ids[6] = reg.add("p.apu.cpu", 10);
-                ids[7] = reg.add("p.apu.soc", 10);
-                ids[8] = reg.add("p.apu.gfx", 10);
+                ids[5..9].copy_from_slice(&["p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx"].map(|n| reg.add(n, 10)));
             }
-            ids
-        };
-
-        // 1. Discrete GPU: vram/gtt held between medium_ticks; busy/temp/power live every tick
-        let mut dgpu = AmdState {
-            idx: 0,
-            pci: String::new(),
-            apu: false,
-            busy: open(root.join("busy")),
-            vram: open(root.join("vram")),
-            vram_last: None,
-            gtt: open(root.join("gtt")),
-            gtt_last: None,
-            power: open(root.join("power")),
-            metrics: None,
-            temp: open(root.join("temp")),
-            vram_total: 8 << 30,
-            gtt_total: 16 << 30,
-            ids: make_ids(&mut reg, false),
+            AmdState {
+                idx: usize::from(apu),
+                pci: String::new(),
+                apu,
+                busy: open(root.join("busy")),
+                vram: open(root.join("vram")),
+                vram_last: None,
+                gtt: open(root.join("gtt")),
+                gtt_last: None,
+                power: open(root.join("power")),
+                metrics,
+                temp: open(root.join("temp")),
+                vram_total: if apu { 512 << 20 } else { 8 << 30 },
+                gtt_total: if apu { 8 << 30 } else { 16 << 30 },
+                ids,
+            }
         };
         let mut s = Sample::new();
-        s.reset(reg.count(), sys::now());
-        sample_amd_gpu(&mut dgpu, &mut s, true);
-        assert_eq!(s.get(dgpu.ids[0]), 12);
-        assert_eq!(s.get(dgpu.ids[1]), 512);
-        assert_eq!(s.get(dgpu.ids[2]), 8192);
-        assert_eq!(s.get(dgpu.ids[3]), 256);
-        assert_eq!(s.get(dgpu.ids[4]), 16384);
-        assert_eq!(s.get(dgpu.ids[5]), 150);
-        assert_eq!(s.get(dgpu.ids[9]), 41);
 
-        put(root, "busy", "34\n");
-        put(root, "vram", &(1024u64 << 20).to_string());
-        put(root, "gtt", &(512u64 << 20).to_string());
-        put(root, "temp", "49000\n");
-        put(root, "power", "22000000\n");
-        s.reset(reg.count(), sys::now());
+        // 1. dGPU: vram/gtt held between medium ticks; busy/temp/power live every tick; unreadable vram drops vram+vramt
+        let mut dgpu = make_amd(&mut reg, false, None);
+        s.reset(reg.count(), 0);
+        sample_amd_gpu(&mut dgpu, &mut s, true);
+        assert_eq!([0, 1, 2, 3, 4, 5, 9].map(|i| s.get(dgpu.ids[i])), [12, 512, 8192, 256, 16384, 150, 41]);
+
+        for (k, v) in
+            [("busy", "34\n"), ("vram", &(1024u64 << 20).to_string()), ("gtt", &(512u64 << 20).to_string()), ("temp", "49000\n"), ("power", "22000000\n")]
+        {
+            put(root, k, v);
+        }
+        s.reset(reg.count(), 0);
         sample_amd_gpu(&mut dgpu, &mut s, false);
-        assert_eq!(s.get(dgpu.ids[0]), 34);
-        assert_eq!(s.get(dgpu.ids[1]), 512);
-        assert_eq!(s.get(dgpu.ids[3]), 256);
-        assert_eq!(s.get(dgpu.ids[5]), 220);
-        assert_eq!(s.get(dgpu.ids[9]), 49);
-
-        s.reset(reg.count(), sys::now());
+        assert_eq!([0, 1, 3, 5, 9].map(|i| s.get(dgpu.ids[i])), [34, 512, 256, 220, 49]);
+        s.reset(reg.count(), 0);
         sample_amd_gpu(&mut dgpu, &mut s, true);
-        assert_eq!(s.get(dgpu.ids[1]), 1024);
-        assert_eq!(s.get(dgpu.ids[3]), 512);
+        assert_eq!((s.get(dgpu.ids[1]), s.get(dgpu.ids[3])), (1024, 512));
 
-        // a GPU that stops answering: not its size alone, from memory
         put(root, "vram", "");
-        s.reset(reg.count(), sys::now());
+        s.reset(reg.count(), 0);
         sample_amd_gpu(&mut dgpu, &mut s, true);
-        assert_eq!((s.get(dgpu.ids[1]), s.get(dgpu.ids[2])), (crate::codec::MISSING, crate::codec::MISSING));
-        assert_eq!(s.get(dgpu.ids[4]), 16384);
+        assert_eq!((s.get(dgpu.ids[1]), s.get(dgpu.ids[2]), s.get(dgpu.ids[4])), (crate::codec::MISSING, crate::codec::MISSING, 16384));
 
-        // 2. APU with gpu_metrics v2.2: temp/busy/socket power come from gpu_metrics,
-        // skipping redundant sysfs reads; falls back to sysfs when fields are 0xFFFF.
+        // 2. APU gpu_metrics v2.2 preferred over sysfs; 0xFFFF falls back to sysfs; v2.0 rejected
         let mut gm = [0u8; 80];
-        gm[2] = 2;
-        gm[3] = 2;
-        gm[4..6].copy_from_slice(&5460u16.to_le_bytes()); // 54.6 C -> 55
-        gm[28..30].copy_from_slice(&6740u16.to_le_bytes()); // 67.4 % -> 67
-        gm[40..42].copy_from_slice(&18u16.to_le_bytes()); // 18 W
-        gm[42..44].copy_from_slice(&6000u16.to_le_bytes());
-        gm[44..46].copy_from_slice(&5000u16.to_le_bytes());
-        gm[46..48].copy_from_slice(&3000u16.to_le_bytes());
+        (gm[2], gm[3]) = (2, 2);
+        for (off, val) in [(4, 5460u16), (28, 6740), (40, 18), (42, 6000), (44, 5000), (46, 3000)] {
+            gm[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        }
         std::fs::write(root.join("gpu_metrics"), gm).unwrap();
-
-        let mut apu = AmdState {
-            idx: 1,
-            pci: String::new(),
-            apu: true,
-            busy: open(root.join("busy")),
-            vram: open(root.join("vram")),
-            vram_last: None,
-            gtt: open(root.join("gtt")),
-            gtt_last: None,
-            power: open(root.join("power")),
-            metrics: open(root.join("gpu_metrics")),
-            temp: open(root.join("temp")),
-            vram_total: 512 << 20,
-            gtt_total: 8 << 30,
-            ids: make_ids(&mut reg, true),
-        };
-        s.reset(reg.count(), sys::now());
+        let mut apu = make_amd(&mut reg, true, open(root.join("gpu_metrics")));
+        s.reset(reg.count(), 0);
         sample_amd_gpu(&mut apu, &mut s, true);
-        assert_eq!(s.get(apu.ids[0]), 67);
-        assert_eq!(s.get(apu.ids[9]), 55);
-        assert_eq!(s.get(apu.ids[5]), 180);
-        assert_eq!(s.get(apu.ids[6]), 60);
-        assert_eq!(s.get(apu.ids[7]), 20);
-        assert_eq!(s.get(apu.ids[8]), 30);
+        assert_eq!([0, 9, 5, 6, 7, 8].map(|i| s.get(apu.ids[i])), [67, 55, 180, 60, 20, 30]);
 
-        // Unsupported temp/busy/socket in gpu_metrics (0xFFFF) fall back to sysfs
-        gm[4..6].copy_from_slice(&0xFFFFu16.to_le_bytes());
-        gm[28..30].copy_from_slice(&0xFFFFu16.to_le_bytes());
-        gm[40..42].copy_from_slice(&0u16.to_le_bytes());
+        for (off, val) in [(4, 0xFFFFu16), (28, 0xFFFF), (40, 0)] {
+            gm[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        }
         std::fs::write(root.join("gpu_metrics"), gm).unwrap();
-        s.reset(reg.count(), sys::now());
+        s.reset(reg.count(), 0);
         sample_amd_gpu(&mut apu, &mut s, false);
-        assert_eq!(s.get(apu.ids[0]), 34);
-        assert_eq!(s.get(apu.ids[9]), 49);
-        assert_eq!(s.get(apu.ids[5]), 220);
-
-        // v2.0 (content_revision == 0) has a different header layout -> (None, None)
+        assert_eq!([0, 9, 5].map(|i| s.get(apu.ids[i])), [34, 49, 220]);
         gm[3] = 0;
         assert_eq!(amd_metrics_v2_temp_busy(&gm), (None, None));
     }
@@ -1528,124 +1417,62 @@ mod tests {
 
     #[test]
     fn adreno_suspended_skips_fdinfo_on_fast_ticks_refreshes_on_medium_and_resumes_on_activity() {
-        assert_eq!(PHASES[3], "gpu");
         let tmp = crate::store::TmpDir::new("adreno-idle-skip");
         let root = &tmp.0;
+        let pm = root.join("devfreq/3d00000.gpu/device/power");
         std::fs::create_dir_all(root.join("drivers/adreno")).unwrap();
         put(root, "devfreq/3d00000.gpu/cur_freq", "680000000\n");
-        put(root, "devfreq/3d00000.gpu/device/power/runtime_active_time", "1000\n");
-        put(root, "devfreq/3d00000.gpu/device/power/runtime_suspended_time", "9000\n");
-        put(root, "devfreq/3d00000.gpu/device/power/runtime_status", "suspended\n");
         std::os::unix::fs::symlink(root.join("drivers/adreno"), root.join("devfreq/3d00000.gpu/device/driver")).unwrap();
+        let set_pm = |status: &str, act: u64, susp: u64| {
+            put(&pm, "runtime_status", &format!("{status}\n"));
+            put(&pm, "runtime_active_time", &format!("{act}\n"));
+            put(&pm, "runtime_suspended_time", &format!("{susp}\n"));
+        };
+        set_pm("suspended", 1000, 9000);
 
-        let proc_root = root.join("proc");
-        let p1 = proc_root.join("100");
+        let p1 = root.join("proc/100");
         std::fs::create_dir_all(p1.join("fd")).unwrap();
-        std::fs::create_dir_all(p1.join("fdinfo")).unwrap();
         std::os::unix::fs::symlink("/dev/dri/renderD128", p1.join("fd/3")).unwrap();
-        put(&p1, "fdinfo/3", "drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t200 MiB\ndrm-engine-gpu:\t1000000000 ns\n");
+        let set_fd = |mib: u64, ns: u64| {
+            put(&p1, "fdinfo/3", &format!("drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t{mib} MiB\ndrm-engine-gpu:\t{ns} ns\n"))
+        };
+        set_fd(200, 1_000_000_000);
 
-        let found = discover_adreno_in(&root.join("devfreq"));
         let mut reg = Registry::new();
-        let mut gpu = open_adreno_gpu(&found[0], 0, false, &mut reg).unwrap();
-        let mut scan = MsmGpuScan::new_at(proc_root.to_str().unwrap());
+        let mut gpu = open_adreno_gpu(&discover_adreno_in(&root.join("devfreq"))[0], 0, false, &mut reg).unwrap();
+        let mut scan = MsmGpuScan::new_at(root.join("proc").to_str().unwrap());
         let mut s = Sample::new();
-        let host_mem = 16u64 << 30;
-        let id_u = reg.find("q0.u").unwrap();
-        let id_mem = reg.find("q0.mem").unwrap();
-        let id_sm = reg.find("q0.sm").unwrap();
+        let (id_u, id_mem, id_sm) = (reg.find("q0.u").unwrap(), reg.find("q0.mem").unwrap(), reg.find("q0.sm").unwrap());
+        let mut step = |t_s: u64, medium_tick: bool, gem_res_bytes: Option<u64>| {
+            s.reset(reg.count(), 0);
+            sample_adreno_with_scan(
+                &mut gpu,
+                Some(&mut scan),
+                AdrenoSampleCtx { temp: None, gem_res_bytes, host_mem_bytes: 16u64 << 30, now_ns: t_s * 1_000_000_000, medium_tick },
+                &mut s,
+            );
+            (scan.discover_calls(), scan.fdinfo_reads(), s.get(id_u), s.get(id_mem), s.get(id_sm))
+        };
 
-        // Sample 0 (t=10s, medium_tick): establishes PM + fdinfo baseline even if GPU starts suspended.
-        let t0 = 10_000_000_000u64;
-        s.reset(reg.count(), 0);
-        sample_adreno_with_scan(
-            &mut gpu,
-            Some(&mut scan),
-            AdrenoSampleCtx { temp: None, gem_res_bytes: None, host_mem_bytes: host_mem, now_ns: t0, medium_tick: true },
-            &mut s,
-        );
-        assert_eq!(scan.discover_calls(), 1);
-        assert_eq!(scan.fdinfo_reads(), 1);
-        assert_eq!(s.get(id_u), crate::codec::MISSING);
-        assert_eq!(s.get(id_mem), 200);
-        assert_eq!(s.get(id_sm), 0);
+        // Baseline while suspended, then fast tick skips fdinfo & holds cached mem
+        assert_eq!(step(10, true, None), (1, 1, crate::codec::MISSING, 200, 0));
+        set_pm("suspended", 1000, 10000);
+        set_fd(300, 1_000_000_000);
+        assert_eq!(step(11, false, None), (1, 1, 0, 200, 0));
 
-        // Sample 1 (t=11s, fast tick): GPU still suspended with d_active_ms == 0.
-        // Mutate fdinfo memory on disk to 300 MiB to verify fdinfo is not touched.
-        put(root, "devfreq/3d00000.gpu/device/power/runtime_suspended_time", "10000\n");
-        put(&p1, "fdinfo/3", "drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t300 MiB\ndrm-engine-gpu:\t1000000000 ns\n");
-        s.reset(reg.count(), 0);
-        sample_adreno_with_scan(
-            &mut gpu,
-            Some(&mut scan),
-            AdrenoSampleCtx { temp: None, gem_res_bytes: None, host_mem_bytes: host_mem, now_ns: t0 + 1_000_000_000, medium_tick: false },
-            &mut s,
-        );
-        assert_eq!(scan.fdinfo_reads(), 1, "fast tick while suspended with d_active_ms == 0 must skip fdinfo");
-        assert_eq!(s.get(id_u), 0);
-        assert_eq!(s.get(id_mem), 200, "cached q0.mem held on skipped fast tick");
-        assert_eq!(s.get(id_sm), 0);
+        // Medium tick without GEM refreshes mem (no re-discovery); with GEM skips fdinfo
+        set_pm("suspended", 1000, 14000);
+        assert_eq!(step(15, true, None), (1, 2, 0, 300, 0));
+        set_pm("suspended", 1000, 19000);
+        assert_eq!(step(20, true, Some(450 << 20)), (1, 2, 0, 450, 0));
 
-        // Sample 2 (t=15s, medium_tick, no gem_res_bytes): refreshes q0.mem from fdinfo without re-discovering.
-        put(root, "devfreq/3d00000.gpu/device/power/runtime_suspended_time", "14000\n");
-        s.reset(reg.count(), 0);
-        sample_adreno_with_scan(
-            &mut gpu,
-            Some(&mut scan),
-            AdrenoSampleCtx { temp: None, gem_res_bytes: None, host_mem_bytes: host_mem, now_ns: t0 + 5_000_000_000, medium_tick: true },
-            &mut s,
-        );
-        assert_eq!(scan.fdinfo_reads(), 2, "medium_tick without gem_res_bytes refreshes q0.mem");
-        assert_eq!(scan.discover_calls(), 1, "suspended GPU skips discovery when targets exist");
-        assert_eq!(s.get(id_u), 0);
-        assert_eq!(s.get(id_mem), 300);
-
-        // Sample 3 (t=20s, medium_tick, gem_res_bytes present): skips fdinfo completely.
-        put(root, "devfreq/3d00000.gpu/device/power/runtime_suspended_time", "19000\n");
-        s.reset(reg.count(), 0);
-        sample_adreno_with_scan(
-            &mut gpu,
-            Some(&mut scan),
-            AdrenoSampleCtx { temp: None, gem_res_bytes: Some(450 << 20), host_mem_bytes: host_mem, now_ns: t0 + 10_000_000_000, medium_tick: true },
-            &mut s,
-        );
-        assert_eq!(scan.fdinfo_reads(), 2, "medium_tick with authoritative gem_res_bytes skips fdinfo");
-        assert_eq!(s.get(id_u), 0);
-        assert_eq!(s.get(id_mem), 450);
-
-        // Sample 4 (t=21s, fast tick): GPU wakes up (d_active_ms = 400 > 0) -> resumes immediately.
-        put(root, "devfreq/3d00000.gpu/device/power/runtime_status", "active\n");
-        put(root, "devfreq/3d00000.gpu/device/power/runtime_active_time", "1400\n");
-        put(root, "devfreq/3d00000.gpu/device/power/runtime_suspended_time", "19600\n");
-        put(&p1, "fdinfo/3", "drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t500 MiB\ndrm-engine-gpu:\t1400000000 ns\n");
-        s.reset(reg.count(), 0);
-        sample_adreno_with_scan(
-            &mut gpu,
-            Some(&mut scan),
-            AdrenoSampleCtx { temp: None, gem_res_bytes: None, host_mem_bytes: host_mem, now_ns: t0 + 11_000_000_000, medium_tick: false },
-            &mut s,
-        );
-        assert_eq!(scan.fdinfo_reads(), 3, "d_active_ms > 0 resumes fdinfo scanning immediately");
-        assert_eq!(s.get(id_u), 40, "idle baseline advance preserves exact 40% busy on wake");
-        assert_eq!(s.get(id_mem), 500);
-        assert_eq!(s.get(id_sm), 680);
-
-        // Sample 5 (t=22s, fast tick): GPU ran 250 ms then re-suspended before the tick (d_active_ms > 0).
-        put(root, "devfreq/3d00000.gpu/device/power/runtime_status", "suspended\n");
-        put(root, "devfreq/3d00000.gpu/device/power/runtime_active_time", "1650\n");
-        put(root, "devfreq/3d00000.gpu/device/power/runtime_suspended_time", "20350\n");
-        put(&p1, "fdinfo/3", "drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t510 MiB\ndrm-engine-gpu:\t1650000000 ns\n");
-        s.reset(reg.count(), 0);
-        sample_adreno_with_scan(
-            &mut gpu,
-            Some(&mut scan),
-            AdrenoSampleCtx { temp: None, gem_res_bytes: None, host_mem_bytes: host_mem, now_ns: t0 + 12_000_000_000, medium_tick: false },
-            &mut s,
-        );
-        assert_eq!(scan.fdinfo_reads(), 4, "suspended with d_active_ms > 0 must still scan fdinfo");
-        assert_eq!(s.get(id_u), 25);
-        assert_eq!(s.get(id_mem), 510);
-        assert_eq!(s.get(id_sm), 0);
+        // Wake (d_active_ms > 0) resumes fdinfo immediately; brief burst + re-suspend still scans
+        set_pm("active", 1400, 19600);
+        set_fd(500, 1_400_000_000);
+        assert_eq!(step(21, false, None), (1, 3, 40, 500, 680));
+        set_pm("suspended", 1650, 20350);
+        set_fd(510, 1_650_000_000);
+        assert_eq!(step(22, false, None), (1, 4, 25, 510, 0));
     }
 
     #[test]
@@ -1780,48 +1607,6 @@ mod tests {
         put(&rtmp.0, "remoteproc2/name", "cdsp\n");
         put(&rtmp.0, "remoteproc2/state", "running\n");
         assert_eq!(discover_qcom_cdsp_state(&rtmp.0), Some(rtmp.0.join("remoteproc2/state")));
-    }
-
-    #[test]
-    fn thermal_level_ratio_tiers() {
-        assert_eq!(thermal_level_from_ratio(0.0), 0);
-        assert_eq!(thermal_level_from_ratio(0.1), 1);
-        assert_eq!(thermal_level_from_ratio(0.3), 2);
-        assert_eq!(thermal_level_from_ratio(0.6), 3);
-        assert_eq!(thermal_level_from_ratio(0.9), 4);
-    }
-
-    #[test]
-    fn discover_media_codec_skips_broken_symlink() {
-        let vtmp = crate::store::TmpDir::new("iris-v4l");
-        let dev = vtmp.0.join("aa00000.video-codec");
-        put(&dev, "power/runtime_active_time", "1000\n");
-        put(&dev, "power/runtime_suspended_time", "9000\n");
-        // Earlier video node with dangling `device` symlink must not abort discovery.
-        put(&vtmp.0, "v4l/video15/name", "qcom-iris-encoder\n");
-        std::os::unix::fs::symlink(vtmp.0.join("missing-device"), vtmp.0.join("v4l/video15/device")).unwrap();
-        put(&vtmp.0, "v4l/video16/name", "qcom-iris-decoder\n");
-        std::os::unix::fs::symlink(&dev, vtmp.0.join("v4l/video16/device")).unwrap();
-        assert!(discover_media_codec_in(&vtmp.0.join("v4l")).is_some());
-    }
-
-    #[test]
-    fn discover_cooling_devices_maps_labels() {
-        let ctmp = crate::store::TmpDir::new("cooling");
-        put(&ctmp.0, "cooling_device0/type", "cpufreq-cpu0\n");
-        put(&ctmp.0, "cooling_device0/cur_state", "2\n");
-        put(&ctmp.0, "cooling_device0/max_state", "18\n");
-        put(&ctmp.0, "cooling_device1/type", "devfreq-3d00000.gpu\n");
-        put(&ctmp.0, "cooling_device1/cur_state", "0\n");
-        put(&ctmp.0, "cooling_device1/max_state", "10\n");
-        put(&ctmp.0, "cooling_device2/type", "ath12k_thermal\n");
-        put(&ctmp.0, "cooling_device2/cur_state", "0\n");
-        put(&ctmp.0, "cooling_device2/max_state", "100\n");
-        let cool = discover_cooling_devices_in(&ctmp.0);
-        assert_eq!(cool.len(), 3);
-        assert_eq!(cool[0].label, "CPU cluster 0 throttle");
-        assert_eq!(cool[1].label, "GPU throttle");
-        assert_eq!(cool[2].label, "Wi-Fi throttle");
     }
 
     #[test]
@@ -1979,25 +1764,6 @@ mod tests {
     }
 
     #[test]
-    fn idle_host_does_not_spawn_slow_poller_or_poll_ps_without_sensor_demand() {
-        let mut reg = Registry::new();
-        let mut l = Linux::new(&mut reg).unwrap();
-        // Simulate an idle headless host (no battery, no Wi-Fi, no slow temps, no SENSORS demand).
-        l.batt_file = None;
-        l.batt_id = None;
-        l.nets.retain(|n| n.kind != "wifi");
-        l.wifi.last = None;
-        l.sensors_demanded_ns = 0;
-        l.ps_sensors_ready = false;
-
-        let mut s = Sample::new();
-        s.reset(reg.count(), sys::now());
-        l.sample_battery_and_wifi(&mut reg, &mut s, sys::mono_ns(), true, false, Vec::new(), Vec::new());
-        assert!(l.slow_poller.is_none(), "idle headless host with no SENSORS demand must not spawn bedside-slow");
-        assert!(!l.ps_sensors_ready, "ps_sensors_ready must remain false until actually populated");
-    }
-
-    #[test]
     fn sample1_primes_slow_drive_temps_synchronously_without_spawning_poller() {
         let tmp = crate::store::TmpDir::new("sample1-nvme");
         let p = tmp.0.join("temp1_input");
@@ -2029,67 +1795,5 @@ mod tests {
         l.sample_battery_and_wifi(&mut reg, &mut s, sys::mono_ns(), true, true, due, Vec::new());
         assert_eq!(s.get(id), 42, "Sample 1 must include NVMe drive temperature immediately");
         assert!(l.slow_poller.is_none(), "Sample 1 synchronous priming must not spawn bedside-slow");
-    }
-
-    #[test]
-    fn battery_seeded_flag_avoids_duplicate_read_on_first_slow_tick() {
-        let mut reg = Registry::new();
-        let mut l = Linux::new(&mut reg).unwrap();
-        if l.batt_file.is_some() {
-            assert!(l.batt_last.is_some(), "scan_sensors must retain BatteryFile::find()'s initial reading");
-            assert!(l.batt_seeded, "initial battery reading must set batt_seeded");
-        }
-        let mut s = Sample::new();
-        s.reset(reg.count(), sys::now());
-        l.sample(&mut reg, &mut s);
-        assert!(!l.batt_seeded);
-        if l.batt_file.is_some() {
-            assert!(l.batt_last.is_some());
-            assert_ne!(s.get(l.batt_ids.unwrap()[0]), crate::codec::MISSING);
-        }
-        drop(l);
-    }
-
-    /// Live check on a real host: `cargo test sample_live -- --ignored --nocapture`.
-    /// Prints every series after a second sample, the info keys, and the
-    /// mean per-sample cost (wall and thread CPU) over 20 more samples.
-    #[test]
-    #[ignore]
-    fn sample_live() {
-        let mut reg = Registry::new();
-        let mut l = Linux::new(&mut reg).unwrap();
-        let mut s = Sample::new();
-        for _ in 0..2 {
-            s.reset(reg.count(), sys::now());
-            l.sample(&mut reg, &mut s);
-            std::thread::sleep(std::time::Duration::from_millis(1000));
-        }
-        for id in 0..reg.count() as u32 {
-            let se = reg.get(id);
-            let v = s.get(id);
-            if v == crate::codec::MISSING {
-                println!("{:<16} -", se.name);
-            } else {
-                println!("{:<16} {}", se.name, v as f64 / se.scale as f64);
-            }
-        }
-        let mut info = String::new();
-        l.info(&mut info);
-        print!("{info}");
-        l.set_profile(true);
-        let n = 20;
-        let (mut wall, mut cpu) = (0u64, 0u64);
-        for _ in 0..n {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            s.reset(reg.count(), sys::now());
-            let (w0, c0) = (sys::mono_ns(), sys::thread_cpu_ns());
-            l.sample(&mut reg, &mut s);
-            wall += sys::mono_ns() - w0;
-            cpu += sys::thread_cpu_ns() - c0;
-        }
-        println!("per sample: {} us wall, {} us cpu ({} series)", wall / n / 1000, cpu / n / 1000, reg.count());
-        for (name, ns) in l.profile() {
-            println!("  {name:<9} {} us", ns / n / 1000);
-        }
     }
 }

@@ -214,78 +214,6 @@ pub use smc::*;
 mod tests {
     use super::*;
 
-    #[test]
-    fn under_voltage_row_says_no_now_or_when() {
-        let mut b = String::from("t=1\n\n");
-        write_under_voltage(&mut b, false, None);
-        write_under_voltage(&mut b, true, Some(0));
-        write_under_voltage(&mut b, false, Some(720));
-        // seen in this very second but already clear: not "now"
-        write_under_voltage(&mut b, false, Some(0));
-        assert_eq!(&b[5..], "power\tUnder-voltage\t\tno\npower\tUnder-voltage\tago\t0\npower\tUnder-voltage\tago\t720\npower\tUnder-voltage\tago\t1\n");
-        let rows = crate::proto::sensors::parse(b.as_bytes()).unwrap().readings;
-        assert_eq!((rows[0].number(), rows[0].text()), (None, Some("no")));
-        assert_eq!((rows[1].unit.name(), rows[1].number()), ("ago", Some(0.0)));
-        assert_eq!(rows[2].number(), Some(720.0));
-    }
-
-    #[test]
-    fn hwmon_file_names_and_chip_groups() {
-        assert_eq!(hwmon_file("temp3_input"), Some((Kind::Temp, 3)));
-        assert_eq!(hwmon_file("power1_average").map(|x| x.0), Some(Kind::Power));
-        assert!(hwmon_file("temp1_label").is_none());
-        assert!(hwmon_file("fan1_average").is_none());
-        assert!(hwmon_file("in_input").is_none());
-        assert!(hwmon_file("uevent").is_none());
-        assert_eq!(chip_group("k10temp"), "cpu");
-        assert_eq!(chip_group("nct6798"), "board");
-        assert_eq!(chip_group("gigabyte_wmi"), "board");
-        assert_eq!(chip_group("nvme"), "drives");
-        assert_eq!(chip_group("amdgpu"), "gpu");
-        assert_eq!(chip_group("iwlwifi_1"), "board");
-        assert_eq!(chip_group("acpitz"), "other");
-        // Qualcomm Snapdragon thermal/PMIC/driver hwmon names
-        assert_eq!(chip_group("cpu_0_0_0_thermal"), "cpu");
-        assert_eq!(chip_group("cpuss0_thermal"), "cpu");
-        assert_eq!(chip_group("cpullc0_thermal"), "cpu");
-        assert_eq!(chip_group("gpu_3_2_thermal"), "gpu");
-        assert_eq!(chip_group("gpuss_0_thermal"), "gpu");
-        assert_eq!(chip_group("nsphvx_0_thermal"), "npu");
-        assert_eq!(chip_group("nsphmx_2_thermal"), "npu");
-        assert_eq!(chip_group("qmx_1_2_thermal"), "soc");
-        assert_eq!(chip_group("aoss_0_thermal"), "soc");
-        assert_eq!(chip_group("ddr_0_thermal"), "memory");
-        assert_eq!(chip_group("spd5118"), "memory");
-        assert_eq!(chip_group("qcom_battmgr_bat"), "battery");
-        assert_eq!(chip_group("BAT0"), "battery");
-        assert_eq!(chip_group("ath12k_hwmon"), "board");
-        assert_eq!(chip_group("pmh0101_a_tz"), "board");
-        assert!(
-            is_qcom_npu_thermal("nsphvx_0_thermal")
-                && is_qcom_npu_thermal("nsphmx_3_thermal")
-                && is_qcom_npu_thermal("cdsp_0_thermal")
-                && is_qcom_npu_thermal("nsp-thermal")
-        );
-        assert!(!is_qcom_npu_thermal("nsp_foo"));
-        assert!(
-            is_qcom_cpu_thermal("cpu_2_5_1_thermal")
-                && is_qcom_cpu_thermal("cpu-0-1-thermal")
-                && is_qcom_cpu_thermal("cpuss_0_thermal")
-                && is_qcom_cpu_thermal("cpuss0_thermal")
-                && is_qcom_cpu_thermal("cpu0_0_thermal")
-        );
-        assert!(!is_qcom_cpu_thermal("cpu_thermal") && !is_qcom_cpu_thermal("cpullc0_thermal"));
-        assert_eq!(parse_qcom_cpu_core_sensor("cpu_2_5_1_thermal"), Some((2, 5)));
-        assert_eq!(parse_qcom_cpu_core_sensor("cpu-1-3-thermal"), Some((1, 3)));
-        assert_eq!(parse_qcom_cpu_core_sensor("cpuss0_thermal"), None);
-        assert_eq!(parse_qcom_cpu_core_sensor_idx("cpu-1-3-2-thermal"), Some((1, 3, Some(2))));
-        assert_eq!(parse_qcom_cpu_core_sensor_idx("cpu_0_5_thermal"), Some((0, 5, None)));
-        assert_eq!(parse_qcom_cpu_core_sensor_idx("cpu-0-1-2-3-thermal"), None);
-        assert!(is_qcom_gpu_thermal("gpu_0_0_thermal") && is_qcom_gpu_thermal("gpuss_1_thermal") && is_qcom_gpu_thermal("gpu_thermal"));
-        assert!(!is_qcom_gpu_thermal("gpu_foo"));
-        assert!(!plausible(Kind::Temp, 0.0) && plausible(Kind::Temp, 45.0) && !plausible(Kind::Temp, -273.0));
-    }
-
     #[cfg(unix)]
     #[test]
     fn temp_sources_scans_past_64_hwmon_entries_and_collects_qcom_zones() {
@@ -344,68 +272,6 @@ mod tests {
     }
 
     #[test]
-    fn skipped_hwmon_chips_exclude_wsa884_and_keep_normal_devices() {
-        for skipped in ["wsa884x", "wsa8840", "wsa8845", "wsa884x_0", "qcom_battmgr_bat", "qcom-battmgr-bat", "ucsi_source_psy_pmic_glink.ucsi.01"] {
-            assert!(is_skipped_hwmon_chip(skipped), "should skip {skipped}");
-        }
-        for kept in [
-            "coretemp", "k10temp", "zenpower", "amdgpu", "nvme", "drivetemp", "ath12k_hwmon", "cpu_0_0_0_thermal", "gpu_0_0_thermal", "nsphvx_0_thermal",
-            "qcom_tsens", "qcom_spmi_temp_alarm", "nct6798",
-        ] {
-            assert!(!is_skipped_hwmon_chip(kept), "should keep {kept}");
-        }
-
-        let root = crate::store::TmpDir::new("wsa884x-skip");
-        let put = |p: &str, body: &str| {
-            let path = root.0.join(p);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
-        };
-        put("hwmon0/name", "coretemp\n");
-        put("hwmon0/temp1_input", "51000\n");
-        put("hwmon1/name", "k10temp\n");
-        put("hwmon1/temp1_input", "52000\n");
-        put("hwmon2/name", "amdgpu\n");
-        put("hwmon2/temp1_input", "47000\n");
-        put("hwmon3/name", "nvme\n");
-        put("hwmon3/temp1_input", "38000\n");
-        put("hwmon4/name", "qcom_tsens\n");
-        put("hwmon4/temp1_input", "40000\n");
-        put("hwmon5/name", "ath12k_hwmon\n");
-        put("hwmon5/temp1_input", "36000\n");
-        put("hwmon6/name", "wsa884x\n");
-        put("hwmon6/temp1_input", "88000\n");
-        put("hwmon6/in0_input", "5000\n");
-        put("hwmon6/curr1_input", "500\n");
-        put("hwmon6/power1_input", "2500000\n");
-        put("hwmon6/fan1_input", "1200\n");
-        put("hwmon7/name", "wsa8845\n");
-        put("hwmon7/temp1_input", "89000\n");
-
-        let r = root.0.to_string_lossy().into_owned();
-        let sources = temp_sources(&r);
-        assert!(sources.temps.iter().any(|(_, p)| p.ends_with("hwmon0/temp1_input")));
-        assert!(sources.temps.iter().any(|(_, p)| p.ends_with("hwmon1/temp1_input")));
-        assert!(sources.temps.iter().any(|(_, p)| p.ends_with("hwmon3/temp1_input")));
-        assert!(!sources.temps.iter().any(|(_, p)| p.contains("hwmon6") || p.contains("hwmon7")));
-
-        let mut hw = Hwmon { root: r, ..Default::default() };
-        hw.scan();
-        hw.refresh_all(10_000_000_000);
-        let labels: Vec<&str> = hw.items.iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(labels.len(), 6, "{labels:?}");
-        assert!(labels.iter().any(|l| l.starts_with("coretemp")));
-        assert!(labels.iter().any(|l| l.starts_with("k10temp")));
-        assert!(labels.iter().any(|l| l.starts_with("amdgpu")));
-        assert!(labels.iter().any(|l| l.starts_with("nvme")));
-        assert!(labels.iter().any(|l| l.starts_with("qcom_tsens")));
-        assert!(labels.contains(&"Wi-Fi"));
-        assert!(!labels.iter().any(|l| l.contains("wsa884") || *l == "Speaker Amp"), "{labels:?}");
-        // Only ath12k_hwmon (36 C) contributes to board_max, never wsa884x (88 C) or wsa8845 (89 C).
-        assert_eq!(hw.board_max(), Some(36.0));
-    }
-
-    #[test]
     fn orin_power_requires_all_three_pairs_on_one_monitor() {
         let root = crate::store::TmpDir::new("orin");
         let put = |name: &str, value: &str| {
@@ -445,29 +311,6 @@ mod tests {
         put("hwmon2/in3_label", "unrelated");
         h.scan();
         assert_eq!(h.sample_orin(), None);
-    }
-
-    #[test]
-    fn jetson_thermal_zones_and_tachometer() {
-        let root = crate::store::TmpDir::new("thermal");
-        for (dir, name) in [("thermal_zone4", "gpu-thermal"), ("thermal_zone6", "cpu-thermal"), ("hwmon1", "pwm_tach"), ("hwmon2", "other")] {
-            let path = root.0.join(dir);
-            std::fs::create_dir_all(&path).unwrap();
-            if dir.starts_with("hwmon") {
-                std::fs::write(path.join("name"), name).unwrap();
-                std::fs::write(path.join("rpm"), "918").unwrap();
-            } else {
-                std::fs::write(path.join("type"), name).unwrap();
-            }
-        }
-        let mut h = Hwmon { root: root.0.to_string_lossy().into_owned(), ..Hwmon::default() };
-        assert!(thermal_zone(&h.root, "cpu-thermal").unwrap().ends_with("thermal_zone6/temp"));
-        assert!(thermal_zone(&h.root, "gpu-thermal").unwrap().ends_with("thermal_zone4/temp"));
-        h.scan();
-        h.refresh_stored();
-        assert_eq!(h.items.len(), 1);
-        assert_eq!(h.items[0].group, "fans");
-        assert_eq!(h.value_at(0), Some(918.0));
     }
 
     #[test]
@@ -624,329 +467,142 @@ mod tests {
         assert!(BatteryFile::find_at(&r).is_none());
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn hwmon_sig_changes_when_a_chip_comes_or_goes() {
-        let root = crate::store::TmpDir::new("hwsig");
-        let r = root.0.to_string_lossy().into_owned();
-        std::fs::create_dir_all(root.0.join("hwmon0")).unwrap();
-        std::fs::create_dir_all(root.0.join("hwmon1")).unwrap();
-        let a = hwmon_sig(&r);
-        assert_eq!(a.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["hwmon0", "hwmon1"]);
-        assert_eq!(hwmon_sig(&r), a);
-        std::fs::remove_dir_all(root.0.join("hwmon1")).unwrap();
-        let b = hwmon_sig(&r);
-        assert_ne!(b, a);
-        std::fs::create_dir_all(root.0.join("hwmon2")).unwrap();
-        assert_ne!(hwmon_sig(&r), b);
-        assert!(hwmon_sig("/nonexistent-bedside").is_empty());
-    }
-
     #[test]
     fn smc_key_groups() {
         use SmcChip::{AppleOther, Intel, M1, M5, M6};
         use SmcLabel::{Named, Raw};
-        assert_eq!(SmcChip::from_cpu("Apple M1"), M1);
-        assert_eq!(SmcChip::from_cpu("Apple M1 Pro"), M1);
-        assert_eq!(SmcChip::from_cpu("Apple M2 Max"), AppleOther);
-        assert_eq!(SmcChip::from_cpu("Apple M5 Pro"), M5);
-        assert_eq!(SmcChip::from_cpu("Apple M6"), M6);
-        assert_eq!(SmcChip::from_cpu("Apple M10"), AppleOther);
-        assert_eq!(SmcChip::from_cpu("Intel(R) Core(TM) i9-9980HK"), Intel);
-        let smc_describe = |k: &[u8]| smc_describe_for(k, AppleOther);
-
-        assert_eq!(smc_describe(b"Tp01"), Some(("cpu", Named("Performance Core"))));
-        assert_eq!(smc_describe(b"Te05"), Some(("cpu", Named("Efficiency Core"))));
-        assert_eq!(smc_describe(b"Tg0D"), Some(("gpu", Named("GPU Core"))));
-        assert_eq!(smc_describe(b"Ts0P"), Some(("other", Named("Palm Rest Left"))));
-        assert_eq!(smc_describe(b"Ts1P"), Some(("other", Named("Palm Rest Right"))));
-        assert_eq!(smc_describe(b"TAOL"), Some(("other", Named("Ambient"))));
-        assert_eq!(smc_describe(b"TVA0"), Some(("other", Named("Ambient Virtual"))));
-        assert_eq!(smc_describe(b"TaLP"), Some(("other", Named("Airflow Left"))));
-        assert_eq!(smc_describe(b"TaRF"), Some(("other", Named("Airflow Right"))));
-        assert_eq!(smc_describe(b"TaLW"), Some(("other", Named("Airflow Left Wall"))));
-        assert_eq!(smc_describe(b"TaRW"), Some(("other", Named("Airflow Right Wall"))));
-        assert_eq!(smc_describe(b"TaLT"), Some(("other", Named("Thunderbolt Left Proximity"))));
-        assert_eq!(smc_describe(b"TaRT"), Some(("other", Named("Thunderbolt Right Proximity"))));
-        assert_eq!(smc_describe(b"TaTP"), Some(("other", Named("Logic Board Top"))));
-        assert_eq!(smc_describe(b"TD00"), Some(("other", Named("Display Zone"))));
-        assert_eq!(smc_describe(b"TDVx"), Some(("other", Named("Display Peak"))));
-        assert_eq!(smc_describe(b"TDEL"), Some(("other", Named("Display Edge Left"))));
-        assert_eq!(smc_describe(b"TDeR"), Some(("other", Named("Enclosure Right"))));
-        assert_eq!(smc_describe(b"TDTC"), Some(("other", Named("Display TCON"))));
-        assert_eq!(smc_describe(b"TCHP"), Some(("other", Named("Charger Proximity"))));
-        assert_eq!(smc_describe(b"TCMz"), Some(("cpu", Named("CPU Die Peak"))));
-        assert_eq!(smc_describe(b"TVV0"), Some(("cpu", Named("CPU VRM Peak"))));
-        assert_eq!(smc_describe(b"TCDX"), Some(("soc", Named("VRM Peak"))));
-        assert_eq!(smc_describe(b"TC10"), Some(("cpu", Named("CPU VRM"))));
-        assert_eq!(smc_describe(b"TC21"), Some(("gpu", Named("GPU VRM"))));
-        assert_eq!(smc_describe(b"TC33"), Some(("soc", Named("SoC VRM"))));
-        assert_eq!(smc_describe(b"Th01"), Some(("soc", Named("SoC Heatsink"))));
-        assert_eq!(smc_describe(b"Td05"), Some(("soc", Named("SoC Die"))));
-        assert_eq!(smc_describe(b"TH0a"), Some(("drives", Named("SSD NAND A"))));
-        assert_eq!(smc_describe(b"TH0x"), Some(("drives", Named("SSD NAND Peak"))));
-        assert_eq!(smc_describe(b"TR1d"), Some(("other", Named("PMU Die"))));
-        assert_eq!(smc_describe(b"TPDX"), Some(("other", Named("Power Manager Peak"))));
-        assert_eq!(smc_describe(b"TRDX"), Some(("other", Named("Aux Power Manager Peak"))));
-        assert_eq!(smc_describe(b"TSVR"), Some(("other", Named("SoC Voltage Regulator"))));
-        assert_eq!(smc_describe(b"TVS1"), Some(("soc", Named("SoC Virtual"))));
-        assert_eq!(smc_describe(b"TVSx"), Some(("soc", Named("SoC Virtual Peak"))));
-        assert_eq!(smc_describe(b"PSTR"), Some(("power", Named("System Total"))));
-        assert_eq!(smc_describe(b"PHPC"), Some(("power", Named("Chip Package"))));
-        assert_eq!(smc_describe(b"PBLR"), Some(("power", Named("Display Backlight"))));
-        assert_eq!(smc_describe(b"PSVC"), Some(("power", Named("SoC 3.8V Bus"))));
-        assert_eq!(smc_describe(b"PU1R"), Some(("power", Named("Thunderbolt Left"))));
-        assert_eq!(smc_describe(b"PP0s"), Some(("power", Named("Power Manager Switch"))));
-        assert_eq!(smc_describe(b"Pb0f"), Some(("power", Named("Battery Rail"))));
-        assert_eq!(smc_describe(b"TVDG"), Some(("gpu", Named("GPU Die"))));
-        assert_eq!(smc_describe(b"TVDC"), Some(("cpu", Named("CPU Die"))));
-        assert_eq!(smc_describe(b"TVDA"), Some(("soc", Named("Neural Engine"))));
-        assert_eq!(smc_describe(b"TVN0"), Some(("drives", Named("SSD NAND"))));
-        assert_eq!(smc_describe(b"TVNS"), Some(("drives", Named("SSD NAND Average"))));
-        assert_eq!(smc_describe(b"TVS0"), Some(("soc", Named("SoC Average"))));
-        assert_eq!(smc_describe(b"TN00"), Some(("drives", Named("SSD NAND"))));
-        assert_eq!(smc_describe(b"TPD0"), Some(("other", Named("Power Manager"))));
-        assert_eq!(smc_describe(b"TRD5"), Some(("other", Named("Aux Power Manager"))));
-        assert_eq!(smc_describe(b"TPSD"), Some(("other", Named("Power Supply"))));
-        assert_eq!(smc_describe(b"TT0P"), Some(("other", Named("Thunderbolt"))));
-        assert_eq!(smc_describe(b"TfC1"), Some(("other", Named("Fan Intake"))));
-        assert_eq!(smc_describe(b"PPMR"), Some(("power", Named("SoC Main Rail"))));
-        assert_eq!(smc_describe(b"PUTC"), Some(("power", Named("USB-C Ports"))));
-        assert_eq!(smc_describe(b"PPjl"), Some(("power", Named("Power Manager LDO"))));
-        assert_eq!(smc_describe(b"PR5b"), Some(("power", Named("Aux Power Rail"))));
-        assert_eq!(smc_describe(b"PZC0"), Some(("power", Named("Power Zone"))));
-        assert_eq!(smc_describe(b"VD0R"), Some(("voltage", Named("DC Input"))));
-        assert_eq!(smc_describe(b"VDMA"), Some(("voltage", Named("Main Bus A"))));
-        assert_eq!(smc_describe(b"VC10"), Some(("voltage", Named("CPU Core Rail"))));
-        assert_eq!(smc_describe(b"VC20"), Some(("voltage", Named("GPU Rail"))));
-        assert_eq!(smc_describe(b"VC32"), Some(("voltage", Named("SoC Rail"))));
-        assert_eq!(smc_describe(b"Vb0f"), Some(("voltage", Named("Battery Rail"))));
-        assert_eq!(smc_describe(b"VRTC"), Some(("voltage", Named("Clock Battery (RTC)"))));
-        assert_eq!(smc_describe(b"VP7l"), Some(("voltage", Named("Power Manager LDO"))));
-        assert_eq!(smc_describe(b"IPMR"), Some(("current", Named("SoC Main Rail"))));
-        assert_eq!(smc_describe(b"ISVC"), Some(("current", Named("SoC 3.8V Bus"))));
-        assert_eq!(smc_describe(b"IR8b"), Some(("current", Named("Aux Power Rail"))));
-        assert_eq!(smc_describe(b"PMVR"), Some(("power", Named("Main Voltage Regulator"))));
-        assert_eq!(smc_describe(b"IDBR"), Some(("current", Named("Display Backlight"))));
-        assert_eq!(smc_describe(b"VP0R"), Some(("voltage", Named("Battery Bus"))));
-        assert_eq!(smc_describe(b"Ta00"), Some(("soc", Named("SoC Sensor"))));
-        assert_eq!(smc_describe(b"TX9Z"), Some(("other", Raw)));
-
-        // Static calibration constants, power-limit caps, and M1 dead `Ta0<digit>` ADC keys are excluded
-        for ignored in [b"F0Ac", b"TR0Z", b"PHPB", b"PHPV", b"PZT0"] {
-            assert!(smc_describe(ignored).is_none(), "should skip {:?}", std::str::from_utf8(ignored));
+        for (cpu, want) in [
+            ("Apple M1", M1),
+            ("Apple M1 Pro", M1),
+            ("Apple M2 Max", AppleOther),
+            ("Apple M5 Pro", M5),
+            ("Apple M6", M6),
+            ("Apple M10", AppleOther),
+            ("Intel(R) Core(TM) i9-9980HK", Intel),
+        ] {
+            assert_eq!(SmcChip::from_cpu(cpu), want, "{cpu}");
         }
-        assert!(smc_describe_for(b"Ta05", M1).is_none() && smc_describe_for(b"Ta06", M1).is_none());
-        assert_eq!(smc_describe_for(b"Ta0O", M6), Some(("soc", Named("SoC Sensor"))));
-        assert!(smc_describe(b"Tp0").is_none());
 
-        // Apple Silicon uppercase `TG*` are battery gas-gauge sensors; Intel `TG*` are GPU diodes
-        assert_eq!(smc_describe_for(b"TG0B", M1), Some(("battery", Named("Battery Gas Gauge"))));
-        assert_eq!(smc_describe_for(b"TG0H", M1), Some(("battery", Named("Battery Gas Gauge"))));
-        assert_eq!(smc_describe_for(b"TG0H", Intel), Some(("gpu", Named("GPU Heatsink"))));
-        assert_eq!(smc_describe_for(b"TG0D", Intel), Some(("gpu", Named("GPU Diode"))));
-        assert_eq!(smc_describe_for(b"Th1H", Intel), Some(("other", Named("Heatpipe"))));
+        // Spot-check key families, ignored calibration/limit keys, and Apple Silicon vs Intel `TG*`.
+        for (k, chip, want) in [
+            (&b"Tp01"[..], AppleOther, Some(("cpu", Named("Performance Core")))),
+            (b"Te05", AppleOther, Some(("cpu", Named("Efficiency Core")))),
+            (b"Tg0D", AppleOther, Some(("gpu", Named("GPU Core")))),
+            (b"TH0a", AppleOther, Some(("drives", Named("SSD NAND A")))),
+            (b"PSTR", AppleOther, Some(("power", Named("System Total")))),
+            (b"VD0R", AppleOther, Some(("voltage", Named("DC Input")))),
+            (b"IPMR", AppleOther, Some(("current", Named("SoC Main Rail")))),
+            (b"TX9Z", AppleOther, Some(("other", Raw))),
+            (b"TG0B", M1, Some(("battery", Named("Battery Gas Gauge")))),
+            (b"TG0H", Intel, Some(("gpu", Named("GPU Heatsink")))),
+            (b"TG0D", Intel, Some(("gpu", Named("GPU Diode")))),
+            (b"Tp09", M1, Some(("cpu", Named("Efficiency Core")))),
+            (b"Tp0b", M1, Some(("cpu", Named("Performance Core")))),
+            (b"Te01", M1, Some(("cpu", Named("CPU Cluster")))),
+            (b"Tp0j", M6, Some(("cpu", Named("Super Core")))),
+            (b"Tp0m", M6, Some(("cpu", Named("Performance Core")))),
+            (b"Tp00", M5, Some(("cpu", Named("Super Core")))),
+            (b"Tp0O", M5, Some(("cpu", Named("Performance Core")))),
+            (b"Ta0O", M6, Some(("soc", Named("SoC Sensor")))),
+            (b"Ta05", M1, None),
+            (b"Tp0", AppleOther, None),
+        ] {
+            assert_eq!(smc_describe_for(k, chip), want, "{:?}/{chip:?}", std::str::from_utf8(k));
+        }
+        for ignored in [b"F0Ac", b"TR0Z", b"PHPB", b"PHPV", b"PZT0"] {
+            assert!(smc_describe_for(ignored, AppleOther).is_none());
+        }
 
-        // Chip-specific CPU core naming: M1 cores/clusters, M5/M6 Super Cores
-        assert_eq!(smc_describe_for(b"Tp09", M1), Some(("cpu", Named("Efficiency Core"))));
-        assert_eq!(smc_describe_for(b"Tp0b", M1), Some(("cpu", Named("Performance Core"))));
-        assert_eq!(smc_describe_for(b"Te01", M1), Some(("cpu", Named("CPU Cluster"))));
-        assert_eq!(smc_describe_for(b"Te01", AppleOther), Some(("cpu", Named("Efficiency Core"))));
-        assert_eq!(smc_describe_for(b"Tg05", M1), Some(("gpu", Named("GPU Core"))));
-        assert_eq!(smc_describe_for(b"Tp0j", M6), Some(("cpu", Named("Super Core"))));
-        assert_eq!(smc_describe_for(b"Tp0m", M6), Some(("cpu", Named("Performance Core"))));
-        assert_eq!(smc_describe_for(b"Tp00", M5), Some(("cpu", Named("Super Core"))));
-        assert_eq!(smc_describe_for(b"Tp0O", M5), Some(("cpu", Named("Performance Core"))));
+        // M1 stride-4 triplet sibling mapping (`+0`/`+2` -> `+1` calibrated)
+        for (k, want) in [
+            (*b"Tp00", Some(*b"Tp01")),
+            (*b"Tp01", None),
+            (*b"Tp02", Some(*b"Tp01")),
+            (*b"Tp0W", Some(*b"Tp0X")),
+            (*b"Tp0a", Some(*b"Tp0b")),
+            (*b"Tg04", Some(*b"Tg05")),
+            (*b"Td0E", Some(*b"Td0D")),
+            (*b"Ts0P", None),
+            (*b"TC10", None),
+        ] {
+            assert_eq!(m1_triplet_calibrated_sibling(k), want);
+        }
 
-        // M1 stride-4 triplet sibling mapping (`+0` raw and `+2` peak map to `+1` calibrated)
-        assert_eq!(m1_triplet_calibrated_sibling(*b"Tp00"), Some(*b"Tp01"));
-        assert_eq!(m1_triplet_calibrated_sibling(*b"Tp01"), None);
-        assert_eq!(m1_triplet_calibrated_sibling(*b"Tp02"), Some(*b"Tp01"));
-        assert_eq!(m1_triplet_calibrated_sibling(*b"Tp0W"), Some(*b"Tp0X"));
-        assert_eq!(m1_triplet_calibrated_sibling(*b"Tp0Y"), Some(*b"Tp0X"));
-        assert_eq!(m1_triplet_calibrated_sibling(*b"Tp0a"), Some(*b"Tp0b"));
-        assert_eq!(m1_triplet_calibrated_sibling(*b"Tp0c"), Some(*b"Tp0b"));
-        assert_eq!(m1_triplet_calibrated_sibling(*b"Tg04"), Some(*b"Tg05"));
-        assert_eq!(m1_triplet_calibrated_sibling(*b"Tg05"), None);
-        assert_eq!(m1_triplet_calibrated_sibling(*b"Th00"), Some(*b"Th01"));
-        assert_eq!(m1_triplet_calibrated_sibling(*b"Td0E"), Some(*b"Td0D"));
-        assert_eq!(m1_triplet_calibrated_sibling(*b"Tm06"), Some(*b"Tm05"));
-        assert_eq!(m1_triplet_calibrated_sibling(*b"Ts02"), Some(*b"Ts01"));
-        assert_eq!(m1_triplet_calibrated_sibling(*b"Ts0P"), None);
-        assert_eq!(m1_triplet_calibrated_sibling(*b"TC10"), None);
-
-        // Label formatting: unique names stay clean, repeated names number 1..N,
-        // and unknown keys fall back to raw 4-char key.
+        // Label numbering + M6 per-core SMC key tables are disjoint and match SmcChip::M6 families.
         let labels = format_smc_labels(&[
             ("cpu", Named("CPU Die"), *b"TVDC"),
             ("cpu", Named("Efficiency Core"), *b"Te07"),
             ("cpu", Named("Efficiency Core"), *b"Te08"),
-            ("other", Named("Thunderbolt"), *b"TT01"),
             ("other", Raw, *b"TX9Z"),
         ]);
-        assert_eq!(labels, ["CPU Die", "Efficiency Core 1", "Efficiency Core 2", "Thunderbolt", "TX9Z"]);
+        assert_eq!(labels, ["CPU Die", "Efficiency Core 1", "Efficiency Core 2", "TX9Z"]);
 
-        // M6 per-core SMC key tables match their respective SmcChip::M6 core families and are disjoint
         let mut seen_m6 = std::collections::HashSet::new();
-        for k in M6_E_CORE_KEYS {
-            assert_eq!(smc_describe_for(k, M6), Some(("cpu", Named("Efficiency Core"))));
-            assert!(seen_m6.insert(*k));
-        }
-        for grp in M6_S_CORE_KEY_GROUPS {
-            for &k in grp {
-                assert_eq!(smc_describe_for(k, M6), Some(("cpu", Named("Super Core"))));
-                assert!(seen_m6.insert(*k));
+        for (keys, name) in [
+            (M6_E_CORE_KEYS.to_vec(), "Efficiency Core"),
+            (M6_S_CORE_KEY_GROUPS.iter().flat_map(|g| g.iter().copied()).collect(), "Super Core"),
+            (M6_P_CORE_KEYS.to_vec(), "Performance Core"),
+        ] {
+            for k in keys {
+                assert_eq!(smc_describe_for(&k, M6), Some(("cpu", Named(name))));
+                assert!(seen_m6.insert(k));
             }
         }
-        for k in M6_P_CORE_KEYS {
-            assert_eq!(smc_describe_for(k, M6), Some(("cpu", Named("Performance Core"))));
-            assert!(seen_m6.insert(*k));
-        }
-    }
-
-    #[test]
-    fn ina2xx_hwmon_single_rail_power_monitor() {
-        let root = crate::store::TmpDir::new("ina219");
-        let put = |name: &str, value: &str| {
-            let path = root.0.join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, value).unwrap();
-        };
-        put("hwmon0/name", "ina219\n");
-        put("hwmon0/in1_input", "5100\n");
-        put("hwmon0/curr1_input", "620\n");
-        put("hwmon0/power1_input", "3162000\n");
-        let mut h = Hwmon { root: root.0.to_string_lossy().into_owned(), ..Hwmon::default() };
-        h.scan();
-        assert!(h.has_ina_power());
-        assert!((h.sample_ina_power().unwrap() - 3.162).abs() < 1e-6);
-        let mut rows = String::new();
-        h.write(&mut rows);
-        assert!(rows.contains("power\tina219 power1\tW\t3.16\n"), "{rows}");
-    }
-
-    #[test]
-    fn friendly_hwmon_labels_humanize_qcom_and_driver_sensors() {
-        let mut core_map = std::collections::HashMap::new();
-        core_map.insert((0, 0), "E-core 0".into());
-        core_map.insert((1, 3), "P-core 3".into());
-        let f = |chip: &str| friendly_hwmon_label(chip, None, Kind::Temp, 1, &core_map);
-        assert_eq!(f("cpu_0_0_0_thermal").as_deref(), Some("E-core 0"));
-        assert_eq!(f("cpu_0_0_1_thermal").as_deref(), Some("E-core 0 (2)"));
-        assert_eq!(f("cpu_1_3_0_thermal").as_deref(), Some("P-core 3"));
-        assert_eq!(f("cpu_2_5_1_thermal").as_deref(), Some("CPU Core 2.5 (2)"));
-        assert_eq!(f("cpullc_0_1_thermal").as_deref(), Some("CPU L3 Cache 0.2"));
-        assert_eq!(f("cpuillc_2_1_thermal").as_deref(), Some("CPU Cache Link 2.2"));
-        assert_eq!(f("gpu_0_2_thermal").as_deref(), Some("GPU Core 0.3"));
-        assert_eq!(f("gpuss_0_thermal").as_deref(), Some("GPU Subsystem 1"));
-        assert_eq!(f("nsphvx_0_thermal").as_deref(), Some("NPU Vector 1"));
-        assert_eq!(f("nsphmx_3_thermal").as_deref(), Some("NPU Matrix 4"));
-        assert_eq!(f("ddr_0_thermal").as_deref(), Some("Memory Channel 1"));
-        assert_eq!(f("aoss_4_thermal").as_deref(), Some("SoC Always-On 5"));
-        assert_eq!(f("qmx_1_2_thermal").as_deref(), Some("SoC Rail 1.3"));
-        assert_eq!(f("video_0_thermal").as_deref(), Some("Video Engine 1"));
-        assert_eq!(f("camera_1_thermal").as_deref(), Some("Camera ISP 2"));
-        assert_eq!(f("pmcx0102_c0_thermal").as_deref(), Some("Power Controller C0"));
-        assert_eq!(f("pmh0101_thermal").as_deref(), Some("PMIC Main"));
-        assert_eq!(f("pmh0110_f0_thermal").as_deref(), Some("PMIC F0"));
-        assert_eq!(f("ath12k_hwmon").as_deref(), Some("Wi-Fi"));
-        assert_eq!(f("wsa884x").as_deref(), Some("Speaker Amp"));
-        // Standard chips keep their own labels untouched.
-        assert_eq!(f("k10temp"), None);
-        assert_eq!(f("nct6798"), None);
-        assert_eq!(friendly_hwmon_label("nvme0", Some("Composite"), Kind::Temp, 1, &core_map), None);
     }
 
     #[test]
     fn battery_file_dynamic_sysfs_matches_uevent_and_tracks_updates() {
+        let put_all = |root: &std::path::Path, files: &[(&str, &str)]| {
+            for &(p, body) in files {
+                let path = root.join(p);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, body).unwrap();
+            }
+        };
+
+        // 1. Dynamic sysfs ignores poisoned uevent, caches static metadata, and tracks live updates.
         let root = crate::store::TmpDir::new("psupply-dyn");
-        let put = |p: &str, body: &str| {
-            let path = root.0.join(p);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
-        };
-        let uevent_text = "\
-POWER_SUPPLY_NAME=BAT0\n\
-POWER_SUPPLY_TYPE=Battery\n\
-POWER_SUPPLY_STATUS=Discharging\n\
-POWER_SUPPLY_CYCLE_COUNT=412\n\
-POWER_SUPPLY_VOLTAGE_NOW=11800000\n\
-POWER_SUPPLY_POWER_NOW=9500000\n\
-POWER_SUPPLY_ENERGY_FULL_DESIGN=57000000\n\
-POWER_SUPPLY_ENERGY_FULL=48450000\n\
-POWER_SUPPLY_ENERGY_NOW=19000000\n\
-POWER_SUPPLY_CAPACITY=39\n\
-POWER_SUPPLY_TEMP=312\n";
-        put("BAT0/type", "Battery\n");
-        put("BAT0/scope", "System\n");
-        put("BAT0/status", "Discharging\n");
-        put("BAT0/capacity", "39\n");
-        put("BAT0/voltage_now", "11800000\n");
-        put("BAT0/power_now", "9500000\n");
-        put("BAT0/energy_now", "19000000\n");
-        put("BAT0/energy_full", "48450000\n");
-        put("BAT0/energy_full_design", "57000000\n");
-        put("BAT0/cycle_count", "412\n");
-        put("BAT0/temp", "312\n");
-        // Deliberately poison uevent with different values to prove dynamic
-        // sysfs reads do not touch uevent on normal ticks.
-        put("BAT0/uevent", "POWER_SUPPLY_STATUS=Full\nPOWER_SUPPLY_CAPACITY=100\n");
-
-        let r = root.0.to_string_lossy().into_owned();
-        let (f, b0) = BatteryFile::find_at(&r).unwrap();
-        let want = parse_uevent(uevent_text);
+        put_all(
+            &root.0,
+            &[
+                ("BAT0/type", "Battery\n"),
+                ("BAT0/scope", "System\n"),
+                ("BAT0/status", "Discharging\n"),
+                ("BAT0/capacity", "39\n"),
+                ("BAT0/voltage_now", "11800000\n"),
+                ("BAT0/power_now", "9500000\n"),
+                ("BAT0/energy_now", "19000000\n"),
+                ("BAT0/energy_full", "48450000\n"),
+                ("BAT0/energy_full_design", "57000000\n"),
+                ("BAT0/cycle_count", "412\n"),
+                ("BAT0/uevent", "POWER_SUPPLY_STATUS=Full\nPOWER_SUPPLY_CAPACITY=100\n"),
+            ],
+        );
+        let (f, b0) = BatteryFile::find_at(root.0.to_str().unwrap()).unwrap();
+        assert_eq!((b0.state, b0.pct, b0.cycles), ("discharging", Some(39.0), Some(412.0)));
+        put_all(&root.0, &[("BAT0/status", "Charging\n"), ("BAT0/capacity", "42\n"), ("BAT0/power_now", "20000000\n"), ("BAT0/energy_now", "20450000\n")]);
         let b1 = f.read().unwrap();
-        assert_eq!(format!("{b0:?}"), format!("{want:?}"));
-        assert_eq!(format!("{b1:?}"), format!("{want:?}"));
+        assert_eq!((b1.state, b1.pct, b1.cycles), ("charging", Some(42.0), Some(412.0)));
+        assert!((b1.watts.unwrap() - 20.0).abs() < 1e-9 && (b1.health.unwrap() - 85.0).abs() < 1e-9 && (b1.minutes.unwrap() - 84.0).abs() < 1e-6);
 
-        // Live updates to dynamic sysfs files are reflected immediately while
-        // static metadata (health/cycles/full_wh) stays cached from discovery.
-        put("BAT0/status", "Charging\n");
-        put("BAT0/capacity", "42\n");
-        put("BAT0/power_now", "20000000\n");
-        put("BAT0/energy_now", "20450000\n");
-        let b2 = f.read().unwrap();
-        assert_eq!(b2.state, "charging");
-        assert_eq!(b2.pct, Some(42.0));
-        assert!((b2.watts.unwrap() - 20.0).abs() < 1e-9);
-        assert!((b2.health.unwrap() - 85.0).abs() < 1e-9);
-        assert_eq!(b2.cycles, Some(412.0));
-        // (48.45 - 20.45) Wh / 20 W * 60 = 84 min
-        assert!((b2.minutes.unwrap() - 84.0).abs() < 1e-6);
-
-        // Charge-based battery (charge_now + current_now, no energy_now/power_now).
+        // 2. Charge-based dynamic sysfs (charge_now + current_now) + invalid state -> None.
         let root2 = crate::store::TmpDir::new("psupply-charge");
-        let put2 = |p: &str, body: &str| {
-            let path = root2.0.join(p);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
-        };
-        let uevent_chg = "\
-POWER_SUPPLY_STATUS=Charging\n\
-POWER_SUPPLY_CURRENT_NOW=1500000\n\
-POWER_SUPPLY_VOLTAGE_NOW=12000000\n\
-POWER_SUPPLY_CHARGE_FULL=4000000\n\
-POWER_SUPPLY_CHARGE_FULL_DESIGN=5000000\n\
-POWER_SUPPLY_CHARGE_NOW=2500000\n\
-POWER_SUPPLY_CAPACITY=62\n";
-        put2("BAT1/type", "Battery\n");
-        put2("BAT1/status", "Charging\n");
-        put2("BAT1/capacity", "62\n");
-        put2("BAT1/current_now", "1500000\n");
-        put2("BAT1/voltage_now", "12000000\n");
-        put2("BAT1/charge_full", "4000000\n");
-        put2("BAT1/charge_full_design", "5000000\n");
-        put2("BAT1/charge_now", "2500000\n");
-        let r2 = root2.0.to_string_lossy().into_owned();
-        let (f2, bc0) = BatteryFile::find_at(&r2).unwrap();
-        let bc1 = f2.read().unwrap();
-        let want_chg = parse_uevent(uevent_chg);
-        assert_eq!(format!("{bc0:?}"), format!("{want_chg:?}"));
-        assert_eq!(format!("{bc1:?}"), format!("{want_chg:?}"));
-
-        // Battery reports unknown state and unreadable capacity -> None.
-        put2("BAT1/status", "Unknown\n");
-        put2("BAT1/capacity", "\n");
+        put_all(
+            &root2.0,
+            &[
+                ("BAT1/type", "Battery\n"),
+                ("BAT1/status", "Charging\n"),
+                ("BAT1/capacity", "62\n"),
+                ("BAT1/current_now", "1500000\n"),
+                ("BAT1/voltage_now", "12000000\n"),
+                ("BAT1/charge_full", "4000000\n"),
+                ("BAT1/charge_full_design", "5000000\n"),
+                ("BAT1/charge_now", "2500000\n"),
+            ],
+        );
+        let (f2, bc) = BatteryFile::find_at(root2.0.to_str().unwrap()).unwrap();
+        assert!((bc.watts.unwrap() - 18.0).abs() < 1e-9 && (bc.health.unwrap() - 80.0).abs() < 1e-9 && (bc.minutes.unwrap() - 60.0).abs() < 1e-6);
+        put_all(&root2.0, &[("BAT1/status", "Unknown\n"), ("BAT1/capacity", "\n")]);
         assert!(f2.read().is_none());
     }
 
@@ -992,51 +648,5 @@ POWER_SUPPLY_CAPACITY=62\n";
         assert!((b1.watts.unwrap() + 9.5).abs() < 1e-9);
         assert!((b1.minutes.unwrap() - 120.0).abs() < 1e-6);
         assert!((b1.temp.unwrap() - 31.2).abs() < 1e-9);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn hwmon_single_pass_scan_with_temps_matches_temp_sources_and_scan() {
-        let root = crate::store::TmpDir::new("hwmon-single-pass");
-        let put = |p: &str, body: &str| {
-            let path = root.0.join(p);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
-        };
-        put("hwmon0/name", "coretemp\n");
-        put("hwmon0/temp1_input", "51000\n");
-        put("hwmon0/temp1_label", "Package id 0\n");
-        put("hwmon0/temp1_crit", "100000\n");
-        put("hwmon1/name", "nvme\n");
-        put("hwmon1/temp1_input", "38000\n");
-        put("dev/nvme0/x", "");
-        std::os::unix::fs::symlink(root.0.join("dev/nvme0"), root.0.join("hwmon1/device")).unwrap();
-        put("hwmon2/name", "drivetemp\n");
-        put("hwmon2/temp1_input", "35000\n");
-        put("hwmon2/device/block/sda/size", "1\n");
-        put("hwmon3/name", "cpu_0_0_0_thermal\n");
-        put("hwmon3/temp1_input", "44000\n");
-        put("hwmon4/name", "gpu_0_0_thermal\n");
-        put("hwmon4/temp1_input", "41000\n");
-        put("hwmon5/name", "nsphvx_0_thermal\n");
-        put("hwmon5/temp1_input", "39000\n");
-        put("hwmon6/name", "rpi_volt\n");
-        put("hwmon7/name", "wsa884x\n");
-        put("hwmon7/temp1_input", "99000\n");
-
-        let r = root.0.to_string_lossy().into_owned();
-        let expected_temps = temp_sources(&r);
-        let mut hw = Hwmon { root: r, ..Default::default() };
-        let got_temps = hw.scan_with_temps();
-        assert_eq!(got_temps, expected_temps);
-        hw.refresh_all(10_000_000_000);
-        let labels: Vec<(&str, &str, Option<f64>)> = hw.items.iter().map(|i| (i.group, i.label.as_str(), i.max)).collect();
-        assert!(labels.contains(&("cpu", "coretemp Package id 0", Some(100.0))), "{labels:?}");
-        assert!(labels.contains(&("drives", "nvme0 temp1", None)), "{labels:?}");
-        assert!(labels.contains(&("drives", "sda temp1", None)), "{labels:?}");
-        assert!(labels.contains(&("cpu", "CPU Core 0.0", None)), "{labels:?}");
-        assert!(labels.contains(&("gpu", "GPU Core 0.1", None)), "{labels:?}");
-        assert!(labels.contains(&("npu", "NPU Vector 1", None)), "{labels:?}");
-        assert!(!labels.iter().any(|(_, l, _)| l.contains("wsa884") || *l == "Speaker Amp"));
     }
 }

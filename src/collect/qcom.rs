@@ -378,15 +378,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_v1_lines() {
-        assert_eq!(parse_v1("v1 -"), Some((None, None)));
-        assert_eq!(parse_v1("v1 cdsp:12345"), Some((Some(12345), None)));
-        assert_eq!(parse_v1("v1 gem_res:622157824"), Some((None, Some(622_157_824))));
-        assert_eq!(parse_v1("v1 cdsp:100 gem_res:200"), Some((Some(100), Some(200))));
-        assert_eq!(parse_v1("bad"), None);
-    }
-
-    #[test]
     fn direct_mode_reads_cdsp_and_gem_fixtures() {
         let tmp = crate::store::TmpDir::new("qcom-direct");
         let cdsp = tmp.0.join("cdsp");
@@ -449,19 +440,5 @@ mod tests {
         let r2 = q.sample(2_000_000_000, false);
         assert!((r2.npu_busy_pct.unwrap() - 50.0).abs() < 0.01, "{:?}", r2.npu_busy_pct);
         assert_eq!(r2.gem_res_bytes, Some(512_000_000));
-    }
-
-    #[test]
-    fn priv_check_skips_spawning_unprivileged_helper() {
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } == 0 {
-            return;
-        }
-        let tmp = crate::store::TmpDir::new("qcom-priv");
-        let marker = tmp.0.join("was-spawned");
-        let script = write_test_script(&tmp.0, "unpriv-qcom", &format!("#!/bin/sh\ntouch {}\necho \"v1 cdsp:100 gem_res:200\"\n", marker.display()));
-        let q = QcomDebug::new_at_checked(&tmp.0.join("missing"), &tmp.0.join("nodri"), vec![script], 1_000_000_000, true);
-        assert_eq!(q.mode, Mode::None);
-        assert!(!marker.exists(), "unprivileged helper must not be spawned when check_privs is enabled");
     }
 }

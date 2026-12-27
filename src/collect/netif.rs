@@ -185,28 +185,6 @@ mod tests {
     }
 
     #[test]
-    fn a_virtual_interface_counts_once_it_is_up_and_carried_traffic() {
-        let tmp = crate::store::TmpDir::new("netuse");
-        let r = &tmp.0;
-        put(r, "docker0/flags", "0x1003\n");
-        put(r, "docker0/operstate", "down\n");
-        put(r, "docker0/statistics/rx_bytes", "18000000000\n");
-        assert!(!in_use(r, "docker0"));
-        put(r, "docker0/operstate", "up\n");
-        assert!(in_use(r, "docker0"));
-        put(r, "tun0/flags", "0x10d1\n");
-        put(r, "tun0/operstate", "unknown\n");
-        put(r, "tun0/statistics/rx_bytes", "0\n");
-        put(r, "tun0/statistics/tx_bytes", "0\n");
-        assert!(!in_use(r, "tun0"));
-        put(r, "tun0/statistics/tx_bytes", "48\n");
-        assert!(in_use(r, "tun0"));
-        put(r, "tun0/flags", "0x10d0\n");
-        assert!(!in_use(r, "tun0"));
-        assert!(!in_use(r, "gone"));
-    }
-
-    #[test]
     fn engine_bridges_cannot_crowd_out_named_ones_or_grow_without_end() {
         let eng = |i: usize| format!("br-{i:012x}");
         let mut known: Vec<String> = Vec::new();

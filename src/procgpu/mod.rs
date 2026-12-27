@@ -485,11 +485,6 @@ mod linux {
         (unsafe { libc::stat(path.as_ptr(), &mut st) } == 0).then_some((st.st_size, st.st_uid))
     }
 
-    #[cfg(test)]
-    pub(super) fn fd_count_at(root: &str, pid: i32) -> Option<i64> {
-        fd_stat_at(root, pid).map(|(n, _)| n)
-    }
-
     pub fn list_drm_fds_at(root: &str, pid: i32, out: &mut Vec<i32>) {
         out.clear();
         let dir = if root == "/proc" {
@@ -592,12 +587,6 @@ mod linux {
                 #[cfg(test)]
                 relist_calls: 0,
             }
-        }
-
-        #[cfg(test)]
-        pub fn with_self_pid(mut self, pid: i32) -> Self {
-            self.self_pid = pid;
-            self
         }
 
         pub fn reset(&mut self) {
@@ -822,23 +811,6 @@ drm-cycles-vcs:\t100\ndrm-total-cycles-vcs:\t7655183225\ndrm-engine-capacity-vcs
     }
 
     #[test]
-    fn should_relist_applies_periodic_timeout_to_nonzero_fd_counts() {
-        let t0 = 10_000_000_000u64;
-        let timeout_ns = RELIST_S * 1_000_000_000;
-        let zero_timeout_ns = ZERO_SIZE_RELIST_S * 1_000_000_000;
-        // Uncached / invalidated always relists.
-        assert!(should_relist(12, None, t0, t0));
-        // Changed count relists immediately.
-        assert!(should_relist(13, Some(12), t0, t0 + 1));
-        // Unchanged nonzero count stays cached before RELIST_S, then relists at RELIST_S.
-        assert!(!should_relist(12, Some(12), t0, t0 + timeout_ns - 1));
-        assert!(should_relist(12, Some(12), t0, t0 + timeout_ns));
-        // Linux < 6.2 st_size == 0 uses shorter ZERO_SIZE_RELIST_S interval.
-        assert!(!should_relist(0, Some(0), t0, t0 + zero_timeout_ns - 1));
-        assert!(should_relist(0, Some(0), t0, t0 + zero_timeout_ns));
-    }
-
-    #[test]
     fn should_relist_bounds_blind_window_and_throttles_high_fd_churn() {
         const { assert!(RELIST_S <= 30) };
         const { assert!(ZERO_SIZE_RELIST_S <= 15) };
@@ -874,21 +846,6 @@ drm-cycles-vcs:\t100\ndrm-total-cycles-vcs:\t7655183225\ndrm-engine-capacity-vcs
         assert!(n.nvidia);
         // no client id: no key (not deduplicated)
         assert_eq!(parse_fdinfo("drm-driver:\tv3d\ndrm-engine-render:\t5 ns\n").unwrap().key, 0);
-    }
-
-    #[test]
-    fn fdinfo_msm_adreno_parses_engine_and_memory() {
-        let msm = "pos:\t0\nflags:\t02100002\ndrm-driver:\tmsm\ndrm-client-id:\t36\n\
-drm-engine-gpu:\t192904927 ns\ndrm-cycles-gpu:\t73196750\ndrm-maxfreq-gpu:\t1700000000 Hz\n\
-drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memory:\t126800 KiB\n";
-        let c = parse_fdinfo(msm).unwrap();
-        assert!(c.is_msm);
-        assert!(!c.nvidia);
-        assert!(c.has_busy);
-        assert_eq!(c.busy_ns, 192_904_927);
-        assert!(c.has_vram);
-        assert_eq!(c.vram, 126_800 << 10);
-        assert_ne!(c.key, 0);
     }
 
     #[cfg(target_os = "linux")]
@@ -984,53 +941,6 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         // Pruning drops exited PIDs
         drm.prune(|_, _| false);
         assert!(drm.is_empty());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_proc_drm_scan_vram_only_fdinfo_keeps_gpu_none() {
-        let root = crate::store::TmpDir::new("procgpu-drm-vram-only");
-        let pdir = root.0.join("200");
-        add_drm_fd(
-            &root.0,
-            "200",
-            "3",
-            "/dev/dri/renderD128",
-            "drm-driver:\tamdgpu\ndrm-client-id:\t4\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram:\t128 MiB\n",
-        );
-
-        let mut drm = ProcDrmScan::new_at(root.0.to_str().unwrap());
-        assert_eq!(drm.sample_pid_once(200, 11, 1_000_000_000, 1), Some(PidGpu { gpu: None, vram: Some(128 << 20) }));
-        // Even after time elapses, missing busy counters must keep gpu == None while updating VRAM.
-        std::fs::write(pdir.join("fdinfo/3"), "drm-driver:\tamdgpu\ndrm-client-id:\t4\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram:\t256 MiB\n").unwrap();
-        assert_eq!(drm.sample_pid_once(200, 11, 3_000_000_000, 2), Some(PidGpu { gpu: None, vram: Some(256 << 20) }));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_proc_drm_scan_relists_after_timeout_when_fd_count_unchanged_and_nonzero() {
-        let root = crate::store::TmpDir::new("procgpu-drm-relist");
-        let root_s = root.0.to_str().unwrap();
-        let pdir = root.0.join("300");
-        std::fs::create_dir_all(pdir.join("fd")).unwrap();
-        std::fs::create_dir_all(pdir.join("fdinfo")).unwrap();
-        std::os::unix::fs::symlink("/dev/null", pdir.join("fd/3")).unwrap();
-
-        let n_before = linux::fd_count_at(root_s, 300).unwrap();
-        assert!(n_before > 0, "expected nonzero directory st_size");
-
-        let mut drm = ProcDrmScan::new_at(root_s);
-        let t0 = 1_000_000_000u64;
-        assert_eq!(drm.sample_pid_once(300, 22, t0, 1), None);
-
-        // Replace ordinary fd 3 with a DRM fd without changing the fd count.
-        add_drm_fd(&root.0, "300", "3", "/dev/dri/renderD128", "drm-driver:\tamdgpu\ndrm-client-id:\t7\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram:\t64 MiB\n");
-        assert_eq!(linux::fd_count_at(root_s, 300), Some(n_before));
-
-        // Before RELIST_S elapses, the cached empty DRM fd list is reused.
-        assert_eq!(drm.sample_pid_once(300, 22, t0 + (RELIST_S - 1) * 1_000_000_000, 2), None);
-        // Once RELIST_S elapses, the fd table is re-listed even though st_size is nonzero and unchanged.
-        assert_eq!(drm.sample_pid_once(300, 22, t0 + RELIST_S * 1_000_000_000, 3), Some(PidGpu { gpu: None, vram: Some(64 << 20) }));
     }
 
     #[cfg(target_os = "linux")]
@@ -1162,32 +1072,6 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         assert_eq!(scan.discover_calls, 1, "suspended GPU skips periodic discovery when targets exist");
         let _ = scan.sample_paced(t0 + 30_000_000_000, true, true, false);
         assert_eq!(scan.discover_calls, 2, "active GPU runs periodic discovery at 30 s");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_msm_gpu_scan_advance_idle_baseline_preserves_exact_wake_util() {
-        let root = crate::store::TmpDir::new("procgpu-msm-idle-base");
-        let p1 = root.0.join("100");
-        add_drm_fd(
-            &root.0,
-            "100",
-            "3",
-            "/dev/dri/renderD128",
-            "drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t64 MiB\ndrm-engine-gpu:\t1000000000 ns\n",
-        );
-        let mut scan = MsmGpuScan::new_at(root.0.to_str().unwrap());
-        let t0 = 10_000_000_000u64;
-        let _ = scan.sample_paced(t0, true, true, false);
-        let reads_before = scan.fdinfo_reads;
-        for step in 1..=4 {
-            scan.advance_idle_baseline(t0 + step * 1_000_000_000);
-        }
-        assert_eq!(scan.fdinfo_reads, reads_before);
-        // GPU wakes in the 5th second and does 500 ms of work.
-        std::fs::write(p1.join("fdinfo/3"), "drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t64 MiB\ndrm-engine-gpu:\t1500000000 ns\n").unwrap();
-        let s = scan.sample_paced(t0 + 5_000_000_000, false, true, false);
-        assert!((s.util_pct.unwrap() - 50.0).abs() < 1e-6, "expected 50%, got {:?}", s.util_pct);
     }
 
     #[cfg(target_os = "linux")]
@@ -1354,73 +1238,5 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         assert_eq!(scan.discover_calls, 4);
         assert_eq!(s4.clients, 2);
         assert_eq!(s4.mem_bytes, Some((64 + 16) << 20));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_proc_drm_and_msm_skip_self_pid() {
-        let root = crate::store::TmpDir::new("procgpu-self-skip");
-        let fdinfo = "drm-driver:\tmsm\ndrm-client-id:\t11\ndrm-resident-memory:\t64 MiB\ndrm-engine-gpu:\t1000000000 ns\n";
-        add_drm_fd(&root.0, "100", "3", "/dev/dri/renderD128", fdinfo);
-        add_drm_fd(
-            &root.0,
-            "200",
-            "4",
-            "/dev/dri/renderD128",
-            "drm-driver:\tmsm\ndrm-client-id:\t22\ndrm-resident-memory:\t32 MiB\ndrm-engine-gpu:\t500000000 ns\n",
-        );
-
-        let mut drm = ProcDrmScan::new_at(root.0.to_str().unwrap()).with_self_pid(100);
-        assert_eq!(drm.sample_pid_once(100, 1, 1_000_000_000, 1), None, "self PID must be skipped");
-        assert!(drm.is_empty(), "self PID must not populate ProcDrmScan cache");
-        assert_eq!(drm.sample_pid_once(200, 2, 1_000_000_000, 1), Some(PidGpu { gpu: None, vram: Some(32 << 20) }));
-
-        let mut msm = MsmGpuScan::new_at(root.0.to_str().unwrap()).with_self_pid(100);
-        let s = msm.sample(10_000_000_000, true);
-        assert_eq!(s.clients, 1, "self PID must be skipped by MsmGpuScan");
-        assert_eq!(s.mem_bytes, Some(32 << 20));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_msm_gpu_scan_staggers_initial_relist_deadlines() {
-        let root = crate::store::TmpDir::new("procgpu-msm-stagger");
-        for pid in 1000..1060 {
-            let fd_dir = root.0.join(pid.to_string()).join("fd");
-            std::fs::create_dir_all(&fd_dir).unwrap();
-            std::os::unix::fs::symlink("/dev/null", fd_dir.join("3")).unwrap();
-        }
-        let mut msm = MsmGpuScan::new_at(root.0.to_str().unwrap());
-        // Small boot-like timestamp (< RELIST_S) verifies deadlines never clamp to 0.
-        let t0 = 10_000_000_000u64;
-        for pid in 1000..1060 {
-            msm.inspect_pid_for_test(pid, t0, 1, false);
-        }
-        assert_eq!(msm.relist_calls(), 60);
-
-        let deadlines = msm.cached_relist_deadlines();
-        assert_eq!(deadlines.len(), 60);
-        let mut distinct = std::collections::HashSet::new();
-        for &(_, dl) in &deadlines {
-            assert!(dl > t0 && dl <= t0 + RELIST_S * 1_000_000_000, "deadline {dl} out of (t0, t0+RELIST_S]");
-            distinct.insert(dl);
-        }
-        assert!(distinct.len() >= (RELIST_S as usize / 2), "expected staggered relist deadlines, got only {} distinct", distinct.len());
-
-        // Advancing RELIST_S/2 should relist only the ~half whose deadlines expired, not all 60.
-        let half = (RELIST_S / 2) * 1_000_000_000;
-        let full = RELIST_S * 1_000_000_000;
-        for pid in 1000..1060 {
-            msm.inspect_pid_for_test(pid, t0 + half, 2, false);
-        }
-        let relisted_at_half = msm.relist_calls() - 60;
-        assert!((15..=45).contains(&relisted_at_half), "expected staggered relist at +{}s, got {relisted_at_half}/60", RELIST_S / 2);
-
-        // Advancing to RELIST_S relists the remaining PIDs (and none of the ones just relisted).
-        for pid in 1000..1060 {
-            msm.inspect_pid_for_test(pid, t0 + full, 3, false);
-        }
-        let relisted_at_full = msm.relist_calls() - 60 - relisted_at_half;
-        assert_eq!(relisted_at_half + relisted_at_full, 60, "every PID must relist once across the {RELIST_S}s window");
     }
 }

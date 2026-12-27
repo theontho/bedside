@@ -100,29 +100,6 @@ impl MsmGpuScan {
         }
     }
 
-    #[cfg(test)]
-    pub fn with_self_pid(mut self, pid: i32) -> Self {
-        self.self_pid = pid;
-        self
-    }
-
-    #[cfg(test)]
-    pub fn relist_calls(&self) -> u64 {
-        self.relist_calls
-    }
-
-    #[cfg(test)]
-    pub fn cached_relist_deadlines(&self) -> Vec<(i32, u64)> {
-        let mut out: Vec<_> = self.pid_cache.iter().map(|(&pid, e)| (pid, e.next_relist_ns)).collect();
-        out.sort_unstable_by_key(|&(pid, _)| pid);
-        out
-    }
-
-    #[cfg(test)]
-    pub fn inspect_pid_for_test(&mut self, pid: i32, now_ns: u64, epoch: u32, force_relist: bool) {
-        self.inspect_pid(pid, now_ns, epoch, force_relist, None);
-    }
-
     /// Advance stored client timestamps without reading `/proc` when the
     /// GPU was runtime-suspended for the whole interval (`d_active_ms == 0`),
     /// so the next active sample divides busy ns by the active interval

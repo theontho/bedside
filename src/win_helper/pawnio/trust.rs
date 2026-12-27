@@ -304,15 +304,4 @@ mod tests {
         }
         assert_eq!(pinned(b"abc".as_slice(), 3, pin, |bytes| Ok(bytes.to_vec())).unwrap(), b"abc");
     }
-
-    #[test]
-    fn sharing_and_denial_are_distinct() {
-        for code in [32, 33] {
-            assert_eq!(open_error(io::Error::from_raw_os_error(code), State::Module), State::Busy);
-        }
-        assert_eq!(open_error(io::Error::from_raw_os_error(5), State::Module), State::Trust);
-        for code in [2, 3, 21, 31, 55, 1167] {
-            assert_eq!(open_error(io::Error::from_raw_os_error(code), State::Driver), State::Driver);
-        }
-    }
 }

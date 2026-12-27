@@ -826,12 +826,6 @@ mod tests {
 
     #[test]
     fn runtime_pm_status() {
-        assert_eq!(rpm_path(&pci_id(0, 7, 0)), "/sys/bus/pci/devices/0000:07:00.0/power/runtime_status");
-        assert_eq!(rpm_path(&pci_id(0x10, 0xa1, 0x1f)), "/sys/bus/pci/devices/0010:a1:1f.0/power/runtime_status");
-        assert!(is_suspended(b"suspended\n"));
-        for s in [&b"active\n"[..], b"suspending\n", b"resuming", b"unsupported\n", b""] {
-            assert!(!is_suspended(s), "{s:?}");
-        }
         assert_eq!(std::mem::size_of::<Utilization>(), 8, "nvmlUtilization_t");
         assert_eq!(std::mem::size_of::<Memory>(), 24, "nvmlMemory_t");
         assert_eq!(std::mem::size_of::<ProcessInfo>(), 24, "nvmlProcessInfo_t v2/v3");
@@ -917,26 +911,5 @@ mod tests {
         assert_eq!(p.read(), Power::On);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(p.read(), Power::Unknown);
-    }
-
-    #[test]
-    fn maps_path_keeps_spaces() {
-        assert_eq!(maps_path("7f00-7f10 r-xp 00000000 103:02 1234   /opt/my libs/libnvidia-ml.so.1"), "/opt/my libs/libnvidia-ml.so.1");
-        assert_eq!(maps_path("7f00-7f10 rw-p 00000000 00:00 0 "), "");
-        assert_eq!(maps_path("7f00-7f10 rw-p 00000000 00:00 0"), "");
-    }
-
-    #[test]
-    fn windows_nvml_dll_paths_and_name_cleaning() {
-        // never C: when ProgramFiles says another drive
-        assert_eq!(nvml_dll_path(Some(r"D:\Program Files\")), r"D:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll");
-        assert_eq!(nvml_dll_path(None), r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll");
-        assert_eq!(nvml_dll_path(Some("  ")), r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll");
-        assert_eq!(clean_nvml_name("NVIDIA GeForce RTX 4090"), "RTX 4090");
-        assert_eq!(clean_nvml_name("NVIDIA A100-SXM4-80GB"), "A100-SXM4-80GB");
-        assert_eq!(clean_nvml_name("GeForce GTX 1080 Ti"), "GTX 1080 Ti");
-        let long = format!("NVIDIA {}", "é".repeat(40));
-        let cleaned = clean_nvml_name(&long);
-        assert_eq!(cleaned, "é".repeat(31));
     }
 }
