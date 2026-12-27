@@ -369,6 +369,16 @@ pub const HIGH_FD_COOLDOWN_S: u64 = 15;
 pub const VERY_HIGH_FD_THRESHOLD: i64 = 2048;
 pub const VERY_HIGH_FD_COOLDOWN_S: u64 = 30;
 
+/// Deterministic per-PID jitter in `[0, RELIST_S)` seconds (in ns) so newly
+/// cached PIDs do not all expire `RELIST_S` on the exact same discovery pass.
+pub fn relist_jitter_ns(pid: i32) -> u64 {
+    let mut x = (pid as u32 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    (x % RELIST_S) * 1_000_000_000
+}
+
 /// True when a process's `/proc/<pid>/fd` directory should be re-listed:
 /// - Always when uncached or invalidated (`cached` is `None`),
 /// - On Linux < 6.2 (`n == 0` or `prev == 0`), every `ZERO_SIZE_RELIST_S`,
@@ -422,14 +432,19 @@ pub fn drm_busy_delta(c: &DrmClient, prev: &DrmPrev, now_ns: u64) -> Option<f64>
 // ---------------------------------------------------------------- Linux DRM
 
 #[cfg(target_os = "linux")]
-pub use linux::{MsmGpuSample, MsmGpuScan, ProcDrmScan, has_drm};
+mod msm;
+
+#[cfg(target_os = "linux")]
+pub use linux::{ProcDrmScan, has_drm};
+#[cfg(target_os = "linux")]
+pub use msm::{MsmGpuSample, MsmGpuScan};
 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{DrmPrev, PidGpu, drm_busy_delta, parse_fdinfo, should_relist};
     use crate::procs::{proc_path, read_proc};
     use crate::sys;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::ffi::{CStr, CString};
     use std::ptr::NonNull;
 
@@ -511,7 +526,7 @@ mod linux {
         }
     }
 
-    fn read_fdinfo_at(root: &str, pid: i32, fd: i32, buf: &mut [u8]) -> Option<usize> {
+    pub(super) fn read_fdinfo_at(root: &str, pid: i32, fd: i32, buf: &mut [u8]) -> Option<usize> {
         if root == "/proc" {
             let mut suffix = [0u8; 24];
             let mut fb = [0u8; 12];
@@ -548,6 +563,7 @@ mod linux {
     pub struct ProcDrmScan {
         root: String,
         euid: Option<u32>,
+        self_pid: i32,
         pids: HashMap<i32, PidDrm, sys::FastBuildHasher>,
         buf: Vec<u8>,
         seen_keys: Vec<u64>,
@@ -559,7 +575,7 @@ mod linux {
 
     impl ProcDrmScan {
         pub fn new() -> Self {
-            Self::new_at("/proc")
+            Self { self_pid: std::process::id() as i32, ..Self::new_at("/proc") }
         }
 
         pub fn new_at(root: &str) -> Self {
@@ -567,6 +583,7 @@ mod linux {
             Self {
                 root: root.to_string(),
                 euid,
+                self_pid: 0,
                 pids: HashMap::default(),
                 buf: vec![0; 8192],
                 seen_keys: Vec::new(),
@@ -575,6 +592,12 @@ mod linux {
                 #[cfg(test)]
                 relist_calls: 0,
             }
+        }
+
+        #[cfg(test)]
+        pub fn with_self_pid(mut self, pid: i32) -> Self {
+            self.self_pid = pid;
+            self
         }
 
         pub fn reset(&mut self) {
@@ -600,9 +623,14 @@ mod linux {
         ///
         /// Returns `Some(PidGpu)` when freshly sampled and at least one
         /// non-NVIDIA DRM client was found; returns `None` when already
-        /// sampled on this `scan_gen`, when the PID has no DRM clients, or
-        /// when `/proc/<pid>/fd` is unreadable.
+        /// sampled on this `scan_gen`, when the PID is the daemon itself
+        /// (which never opens `/dev/dri/*` and may hold thousands of `/proc`
+        /// FDs), when the PID has no DRM clients, or when `/proc/<pid>/fd` is
+        /// unreadable.
         pub fn sample_pid_once(&mut self, pid: i32, start: u64, now_ns: u64, scan_gen: u32) -> Option<PidGpu> {
+            if self.self_pid > 0 && pid == self.self_pid {
+                return None;
+            }
             let entry = self.pids.entry(pid).or_insert_with(|| PidDrm { start, nfds: None, listed_ns: 0, fds: Vec::new(), prev: Vec::new(), last_gen: None });
             if entry.start != start {
                 entry.start = start;
@@ -701,294 +729,6 @@ mod linux {
             Some(PidGpu { gpu, vram: any_vram.then_some(vram) })
         }
     }
-
-    /// System-wide Qualcomm Adreno (`msm`) reading aggregated from unprivileged
-    /// `/proc/<pid>/fdinfo/*` across readable DRM clients.
-    #[derive(Clone, Copy, Debug, Default, PartialEq)]
-    pub struct MsmGpuSample {
-        /// Hardware GPU busy % (`drm-engine-gpu` ns delta / wall dt), `None` on baseline or when no clients are readable.
-        pub util_pct: Option<f64>,
-        /// Resident GPU memory in bytes summed across deduplicated `msm` DRM clients
-        /// (may overcount buffers shared across multiple readable clients).
-        pub mem_bytes: Option<u64>,
-        /// Number of distinct `msm` DRM clients observed.
-        pub clients: usize,
-    }
-
-    /// Lightweight system-wide `msm` DRM `fdinfo` scanner for Adreno GPUs.
-    ///
-    /// Discovers `(pid, fd)` pairs holding `msm` DRM clients periodically
-    /// (every `MSM_DISCOVER_NS` = 30 s, skipped while the GPU is suspended if
-    /// targets are already known), then reads cached `fdinfo` files using
-    /// reusable scratch buffers. On fast ticks (`refresh_idle = false`),
-    /// targets that previously reported `0 ns` of GPU engine time are skipped
-    /// until the next `medium_tick` (5 s) refresh.
-    struct MsmPidCache {
-        nfds: i64,
-        listed_ns: u64,
-        seen_gen: u32,
-        msm_fds: Vec<i32>,
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    struct MsmTarget {
-        pid: i32,
-        fd: i32,
-        key: u64,
-        last_mem: Option<u64>,
-        zero_busy: bool,
-    }
-
-    impl MsmTarget {
-        fn new(pid: i32, fd: i32) -> Self {
-            Self { pid, fd, key: 0, last_mem: None, zero_busy: false }
-        }
-    }
-
-    pub struct MsmGpuScan {
-        root: String,
-        targets: Vec<MsmTarget>,
-        pid_cache: HashMap<i32, MsmPidCache, sys::FastBuildHasher>,
-        discover_gen: u32,
-        prev: HashMap<u64, (u64, u64), sys::FastBuildHasher>,
-        next_prev: HashMap<u64, (u64, u64), sys::FastBuildHasher>,
-        seen_keys: Vec<u64>,
-        fds_scratch: Vec<i32>,
-        buf: Vec<u8>,
-        last_discover_ns: u64,
-        dirty_pids: HashSet<i32, sys::FastBuildHasher>,
-        #[cfg(test)]
-        pub(super) fdinfo_reads: u64,
-        #[cfg(test)]
-        pub(super) discover_calls: u64,
-        #[cfg(test)]
-        pub(super) relist_calls: u64,
-    }
-
-    const MSM_DISCOVER_NS: u64 = 30_000_000_000;
-    const MSM_DIRTY_MIN_NS: u64 = 5_000_000_000;
-
-    impl MsmGpuScan {
-        pub fn new() -> Self {
-            Self::new_at("/proc")
-        }
-
-        pub fn new_at(root: &str) -> Self {
-            Self {
-                root: root.to_string(),
-                targets: Vec::new(),
-                pid_cache: HashMap::default(),
-                discover_gen: 0,
-                prev: HashMap::default(),
-                next_prev: HashMap::default(),
-                seen_keys: Vec::new(),
-                fds_scratch: Vec::new(),
-                buf: vec![0; 8192],
-                last_discover_ns: 0,
-                dirty_pids: HashSet::default(),
-                #[cfg(test)]
-                fdinfo_reads: 0,
-                #[cfg(test)]
-                discover_calls: 0,
-                #[cfg(test)]
-                relist_calls: 0,
-            }
-        }
-
-        /// Advance stored client timestamps without reading `/proc` when the
-        /// GPU was runtime-suspended for the whole interval (`d_active_ms == 0`),
-        /// so the next active sample divides busy ns by the active interval
-        /// rather than the entire idle span.
-        pub fn advance_idle_baseline(&mut self, now_ns: u64) {
-            for (_, prev_t) in self.prev.values_mut() {
-                if now_ns > *prev_t {
-                    *prev_t = now_ns;
-                }
-            }
-        }
-
-        fn inspect_pid(&mut self, pid: i32, now_ns: u64, epoch: u32, force_relist: bool, euid: Option<u32>) {
-            let Some((nfds, uid)) = fd_stat_at(&self.root, pid) else { return };
-            if let Some(me) = euid
-                && uid != me
-            {
-                return;
-            }
-            let pid_dirty = force_relist || self.dirty_pids.contains(&pid);
-            if let Some(e) = self.pid_cache.get_mut(&pid)
-                && !pid_dirty
-                && !should_relist(nfds, Some(e.nfds), e.listed_ns, now_ns)
-            {
-                e.seen_gen = epoch;
-                for &fd in &e.msm_fds {
-                    self.targets.push(MsmTarget::new(pid, fd));
-                }
-                return;
-            }
-            #[cfg(test)]
-            {
-                self.relist_calls += 1;
-            }
-            list_drm_fds_at(&self.root, pid, &mut self.fds_scratch);
-            let mut msm_fds = self.pid_cache.remove(&pid).map_or_else(Vec::new, |mut e| {
-                e.msm_fds.clear();
-                e.msm_fds
-            });
-            self.seen_keys.clear();
-            for i in 0..self.fds_scratch.len() {
-                let fd = self.fds_scratch[i];
-                let Some(len) = read_fdinfo_at(&self.root, pid, fd, &mut self.buf) else { continue };
-                let Some(c) = std::str::from_utf8(&self.buf[..len]).ok().and_then(parse_fdinfo) else { continue };
-                if !c.is_msm {
-                    continue;
-                }
-                if c.key != 0 {
-                    if self.seen_keys.contains(&c.key) {
-                        continue;
-                    }
-                    self.seen_keys.push(c.key);
-                }
-                msm_fds.push(fd);
-                self.targets.push(MsmTarget::new(pid, fd));
-            }
-            self.pid_cache.insert(pid, MsmPidCache { nfds, listed_ns: now_ns, seen_gen: epoch, msm_fds });
-        }
-
-        /// Rediscover `(pid, fd)` pairs pointing to `msm` DRM clients.
-        fn discover(&mut self, now_ns: u64, force_relist: bool) {
-            #[cfg(test)]
-            {
-                self.discover_calls += 1;
-            }
-            self.targets.clear();
-            self.seen_keys.clear();
-            self.last_discover_ns = now_ns;
-            self.discover_gen = self.discover_gen.wrapping_add(1);
-            let epoch = self.discover_gen;
-            if self.root == "/proc" {
-                let euid = crate::listening::proc_fd_uid_filter();
-                if let Some(dir) = sys::ProcDir::open(c"/proc") {
-                    for ent in dir {
-                        if ent.pid > 0 {
-                            self.inspect_pid(ent.pid, now_ns, epoch, force_relist, euid);
-                        }
-                    }
-                }
-            } else if let Ok(rd) = std::fs::read_dir(&self.root) {
-                for entry in rd.flatten() {
-                    let Ok(name) = entry.file_name().into_string() else { continue };
-                    let Ok(pid) = name.parse::<i32>() else { continue };
-                    if pid > 0 {
-                        self.inspect_pid(pid, now_ns, epoch, force_relist, None);
-                    }
-                }
-            }
-            self.pid_cache.retain(|_, e| e.seen_gen == epoch);
-            self.dirty_pids.clear();
-        }
-
-        /// Sample cached `msm` clients with full refresh and rediscovery allowed.
-        #[cfg(test)]
-        pub fn sample(&mut self, now_ns: u64, rescan: bool) -> MsmGpuSample {
-            self.sample_paced(now_ns, true, true, rescan)
-        }
-
-        /// Sample cached `msm` clients with pacing:
-        /// - `refresh_idle`: when `false` (fast 1 s ticks), skips re-reading
-        ///   `fdinfo` for targets whose previous reading had `0 ns` of counted
-        ///   GPU engine time, holding their last resident memory and baseline
-        ///   until the next `refresh_idle = true` (`medium_tick`, 5 s) pass.
-        /// - `allow_discover`: when `false` (GPU runtime-suspended), skips
-        ///   periodic `/proc` rediscovery while `targets` is already populated.
-        /// - `force_rescan`: forces rediscovery when `allow_discover` or when
-        ///   `targets` is empty; otherwise rediscovery is paced to
-        ///   `MSM_DISCOVER_NS` (30 s), or `MSM_DIRTY_MIN_NS` (5 s) after a
-        ///   cached fd vanishes.
-        pub fn sample_paced(&mut self, now_ns: u64, refresh_idle: bool, allow_discover: bool, force_rescan: bool) -> MsmGpuSample {
-            let need_initial = self.last_discover_ns == 0;
-            let periodic_due = now_ns.saturating_sub(self.last_discover_ns) >= MSM_DISCOVER_NS;
-            let dirty_due = !self.dirty_pids.is_empty() && now_ns.saturating_sub(self.last_discover_ns) >= MSM_DIRTY_MIN_NS;
-            if (need_initial || force_rescan || periodic_due || dirty_due) && (allow_discover || self.targets.is_empty()) {
-                self.discover(now_ns, force_rescan);
-            }
-            self.seen_keys.clear();
-            self.next_prev.clear();
-            let mut sum_frac = 0.0f64;
-            let mut any_util = false;
-            let mut sum_res = 0u64;
-            let mut any_mem = false;
-            let mut clients = 0usize;
-            for t in &mut self.targets {
-                if !refresh_idle && t.zero_busy {
-                    if t.key != 0 {
-                        if self.seen_keys.contains(&t.key) {
-                            continue;
-                        }
-                        self.seen_keys.push(t.key);
-                    }
-                    clients += 1;
-                    if let Some(mem) = t.last_mem {
-                        sum_res = sum_res.saturating_add(mem);
-                        any_mem = true;
-                    }
-                    let k = if t.key != 0 { t.key } else { ((t.pid as u64) << 32) | (t.fd.max(0) as u64) };
-                    if let Some(&prev) = self.prev.get(&k) {
-                        self.next_prev.insert(k, prev);
-                    }
-                    continue;
-                }
-                #[cfg(test)]
-                {
-                    self.fdinfo_reads += 1;
-                }
-                let Some(len) = read_fdinfo_at(&self.root, t.pid, t.fd, &mut self.buf) else {
-                    self.dirty_pids.insert(t.pid);
-                    continue;
-                };
-                let Some(c) = std::str::from_utf8(&self.buf[..len]).ok().and_then(parse_fdinfo) else {
-                    self.dirty_pids.insert(t.pid);
-                    continue;
-                };
-                if !c.is_msm {
-                    self.dirty_pids.insert(t.pid);
-                    continue;
-                }
-                if c.key != 0 {
-                    if self.seen_keys.contains(&c.key) {
-                        t.key = c.key;
-                        t.last_mem = None;
-                        t.zero_busy = true;
-                        continue;
-                    }
-                    self.seen_keys.push(c.key);
-                }
-                t.key = c.key;
-                t.last_mem = c.has_vram.then_some(c.vram);
-                t.zero_busy = c.has_busy && c.busy_ns == 0;
-                clients += 1;
-                if c.has_vram {
-                    sum_res = sum_res.saturating_add(c.vram);
-                    any_mem = true;
-                }
-                if c.has_busy {
-                    let k = if c.key != 0 { c.key } else { ((t.pid as u64) << 32) | (t.fd.max(0) as u64) };
-                    if let Some(&(prev_busy, prev_t)) = self.prev.get(&k)
-                        && now_ns > prev_t
-                    {
-                        sum_frac += c.busy_ns.saturating_sub(prev_busy) as f64 / (now_ns - prev_t) as f64;
-                        any_util = true;
-                    }
-                    self.next_prev.insert(k, (c.busy_ns, now_ns));
-                }
-            }
-            std::mem::swap(&mut self.prev, &mut self.next_prev);
-            // Approximate aggregate of `drm-resident-memory` across unique readable
-            // clients (exact for a single client; may overcount buffers shared across
-            // multiple readable clients when authoritative `dri/<msm>/gem` via
-            // `bedside-read` is unavailable).
-            MsmGpuSample { util_pct: any_util.then(|| (sum_frac * 100.0).clamp(0.0, 100.0)), mem_bytes: any_mem.then_some(sum_res), clients }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -996,7 +736,7 @@ mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
-    impl linux::MsmGpuScan {
+    impl MsmGpuScan {
         pub fn fdinfo_reads(&self) -> u64 {
             self.fdinfo_reads
         }
@@ -1316,7 +1056,7 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
             "drm-driver:\tamdgpu\ndrm-client-id:\t30\ndrm-resident-vram:\t128 MiB\ndrm-engine-gfx:\t500000000 ns\n",
         );
 
-        let mut scan = linux::MsmGpuScan::new_at(root.0.to_str().unwrap());
+        let mut scan = MsmGpuScan::new_at(root.0.to_str().unwrap());
         let t0 = 10_000_000_000u64;
         let s0 = scan.sample(t0, false);
         assert_eq!(s0.clients, 2);
@@ -1361,7 +1101,7 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
             "/dev/dri/renderD128",
             "drm-driver:\tmsm\ndrm-client-id:\t9\ndrm-engine-gpu:\t0 ns\ndrm-resident-memory:\t100 MiB\ndrm-shared-memory:\t40 MiB\n",
         );
-        let mut scan_one = linux::MsmGpuScan::new_at(one.0.to_str().unwrap());
+        let mut scan_one = MsmGpuScan::new_at(one.0.to_str().unwrap());
         let so = scan_one.sample(1_000_000_000, true);
         assert_eq!(so.clients, 1);
         assert_eq!(so.mem_bytes, Some(100 << 20));
@@ -1382,7 +1122,7 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         );
         add_drm_fd(&root.0, "200", "4", "/dev/dri/renderD128", "drm-driver:\tmsm\ndrm-client-id:\t20\ndrm-resident-memory:\t32 MiB\ndrm-engine-gpu:\t0 ns\n");
 
-        let mut scan = linux::MsmGpuScan::new_at(root.0.to_str().unwrap());
+        let mut scan = MsmGpuScan::new_at(root.0.to_str().unwrap());
         let t0 = 10_000_000_000u64;
         let s0 = scan.sample_paced(t0, true, true, false);
         assert_eq!(scan.discover_calls, 1);
@@ -1436,7 +1176,7 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
             "/dev/dri/renderD128",
             "drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t64 MiB\ndrm-engine-gpu:\t1000000000 ns\n",
         );
-        let mut scan = linux::MsmGpuScan::new_at(root.0.to_str().unwrap());
+        let mut scan = MsmGpuScan::new_at(root.0.to_str().unwrap());
         let t0 = 10_000_000_000u64;
         let _ = scan.sample_paced(t0, true, true, false);
         let reads_before = scan.fdinfo_reads;
@@ -1564,7 +1304,7 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
             "drm-driver:\tmsm\ndrm-client-id:\t30\ndrm-resident-memory:\t32 MiB\ndrm-engine-gpu:\t2000000000 ns\n",
         );
 
-        let mut scan = linux::MsmGpuScan::new_at(root.0.to_str().unwrap());
+        let mut scan = MsmGpuScan::new_at(root.0.to_str().unwrap());
         let s0 = scan.sample(t0, false);
         assert_eq!(s0.clients, 2);
         assert_eq!(scan.discover_calls, 1);
@@ -1614,5 +1354,73 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         assert_eq!(scan.discover_calls, 4);
         assert_eq!(s4.clients, 2);
         assert_eq!(s4.mem_bytes, Some((64 + 16) << 20));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_proc_drm_and_msm_skip_self_pid() {
+        let root = crate::store::TmpDir::new("procgpu-self-skip");
+        let fdinfo = "drm-driver:\tmsm\ndrm-client-id:\t11\ndrm-resident-memory:\t64 MiB\ndrm-engine-gpu:\t1000000000 ns\n";
+        add_drm_fd(&root.0, "100", "3", "/dev/dri/renderD128", fdinfo);
+        add_drm_fd(
+            &root.0,
+            "200",
+            "4",
+            "/dev/dri/renderD128",
+            "drm-driver:\tmsm\ndrm-client-id:\t22\ndrm-resident-memory:\t32 MiB\ndrm-engine-gpu:\t500000000 ns\n",
+        );
+
+        let mut drm = ProcDrmScan::new_at(root.0.to_str().unwrap()).with_self_pid(100);
+        assert_eq!(drm.sample_pid_once(100, 1, 1_000_000_000, 1), None, "self PID must be skipped");
+        assert!(drm.is_empty(), "self PID must not populate ProcDrmScan cache");
+        assert_eq!(drm.sample_pid_once(200, 2, 1_000_000_000, 1), Some(PidGpu { gpu: None, vram: Some(32 << 20) }));
+
+        let mut msm = MsmGpuScan::new_at(root.0.to_str().unwrap()).with_self_pid(100);
+        let s = msm.sample(10_000_000_000, true);
+        assert_eq!(s.clients, 1, "self PID must be skipped by MsmGpuScan");
+        assert_eq!(s.mem_bytes, Some(32 << 20));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_msm_gpu_scan_staggers_initial_relist_deadlines() {
+        let root = crate::store::TmpDir::new("procgpu-msm-stagger");
+        for pid in 1000..1060 {
+            let fd_dir = root.0.join(pid.to_string()).join("fd");
+            std::fs::create_dir_all(&fd_dir).unwrap();
+            std::os::unix::fs::symlink("/dev/null", fd_dir.join("3")).unwrap();
+        }
+        let mut msm = MsmGpuScan::new_at(root.0.to_str().unwrap());
+        // Small boot-like timestamp (< RELIST_S) verifies deadlines never clamp to 0.
+        let t0 = 10_000_000_000u64;
+        for pid in 1000..1060 {
+            msm.inspect_pid_for_test(pid, t0, 1, false);
+        }
+        assert_eq!(msm.relist_calls(), 60);
+
+        let deadlines = msm.cached_relist_deadlines();
+        assert_eq!(deadlines.len(), 60);
+        let mut distinct = std::collections::HashSet::new();
+        for &(_, dl) in &deadlines {
+            assert!(dl > t0 && dl <= t0 + RELIST_S * 1_000_000_000, "deadline {dl} out of (t0, t0+RELIST_S]");
+            distinct.insert(dl);
+        }
+        assert!(distinct.len() >= (RELIST_S as usize / 2), "expected staggered relist deadlines, got only {} distinct", distinct.len());
+
+        // Advancing RELIST_S/2 should relist only the ~half whose deadlines expired, not all 60.
+        let half = (RELIST_S / 2) * 1_000_000_000;
+        let full = RELIST_S * 1_000_000_000;
+        for pid in 1000..1060 {
+            msm.inspect_pid_for_test(pid, t0 + half, 2, false);
+        }
+        let relisted_at_half = msm.relist_calls() - 60;
+        assert!((15..=45).contains(&relisted_at_half), "expected staggered relist at +{}s, got {relisted_at_half}/60", RELIST_S / 2);
+
+        // Advancing to RELIST_S relists the remaining PIDs (and none of the ones just relisted).
+        for pid in 1000..1060 {
+            msm.inspect_pid_for_test(pid, t0 + full, 3, false);
+        }
+        let relisted_at_full = msm.relist_calls() - 60 - relisted_at_half;
+        assert_eq!(relisted_at_half + relisted_at_full, 60, "every PID must relist once across the {RELIST_S}s window");
     }
 }

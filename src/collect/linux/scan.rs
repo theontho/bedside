@@ -93,20 +93,20 @@ impl Linux {
         if nv_n < self.nv_known.len().max(1) && Nvml::driver_loaded() && self.nv_reload.due(now_ns) {
             self.load_nvml(reg);
         }
-        // the GPUs' files are opened anew when a card came, went or was
-        // re-created; a family not found yet is looked for each time
+        // the GPUs' files are opened anew only when a card came, went or was
+        // re-created
         let cards = drm_cards("/sys/class/drm");
         if cards != self.drm_sig {
             self.amd.clear();
             self.intel.clear();
             self.v3d = None;
             self.drm_sig = cards;
-        }
-        if !self.drm_sig.is_empty() && (self.amd.is_empty() || self.intel.is_empty() || self.v3d.is_none()) {
-            let names: Vec<String> = self.drm_sig.iter().map(|c| c.0.clone()).collect();
-            self.scan_amd(reg, &names);
-            self.scan_intel(reg, &names);
-            self.scan_v3d(reg, &names);
+            if !self.drm_sig.is_empty() {
+                let names: Vec<String> = self.drm_sig.iter().map(|c| c.0.clone()).collect();
+                self.scan_amd(reg, &names);
+                self.scan_intel(reg, &names);
+                self.scan_v3d(reg, &names);
+            }
         }
         if self.adreno.is_empty() {
             self.scan_adreno(reg);

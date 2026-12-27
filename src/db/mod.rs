@@ -31,6 +31,11 @@ pub struct Db {
     wal_scratch: Vec<u8>,
     wal_defined: usize,
     wal_prev: Vec<i64>,
+    /// When resuming a clean WAL whose `D` record IDs do not match the current
+    /// `Registry` IDs 1:1, map `wal_id <-> reg_id` so appending avoids a full
+    /// `rewrite_wal`. Both vectors are empty in the common identity case.
+    wal_id_to_reg: Vec<u32>,
+    wal_reg_to_id: Vec<u32>,
     last_sync_ns: u64,
     pub sync_every_ns: u64,
     pub wal_bytes: u64,
@@ -171,6 +176,8 @@ impl Db {
             wal_scratch: Vec::with_capacity(256),
             wal_defined: 0,
             wal_prev: Vec::new(),
+            wal_id_to_reg: Vec::new(),
+            wal_reg_to_id: Vec::new(),
             last_sync_ns: 0,
             sync_every_ns: 30_000_000_000,
             wal_bytes: 0,
@@ -2109,5 +2116,159 @@ mod tests {
         let future = now_ns.saturating_add(store::CACHE_IDLE_TTL_NS * 2);
         let _ = db.evict_idle_scan_cache(future, store::CACHE_IDLE_TTL_NS);
         assert!(db.scan_cache.is_none());
+    }
+
+    #[test]
+    fn recover_clean_wal_resumes_in_place_identity_and_remapped() {
+        use crate::sys::MetadataExt as _;
+
+        let root = TmpDir::new("walresume");
+        let root = &root.0;
+        let hour = recent_hour();
+        // Write 50 samples across 4 series.
+        {
+            let (mut db, mut reg) = fresh_db(root);
+            db.recover(&mut reg, hour).unwrap();
+            for n in ["cpu", "mem", "disk.r", "disk.w"] {
+                reg.add(n, 10);
+            }
+            for dt in 0..50 {
+                db.append(&mut reg, hour + dt, &[dt * 10, 1000 + dt, dt * 3, if dt % 2 == 0 { dt * 5 } else { MISSING }]).unwrap();
+            }
+            db.sync();
+        }
+        let wal_path = root.join("wal");
+        let orig_bytes = std::fs::read(&wal_path).unwrap();
+        let orig_ino = std::fs::metadata(&wal_path).unwrap().ino();
+
+        // Part A: identity recovery (same registry order) must NOT rewrite WAL.
+        {
+            let (mut db, mut reg) = fresh_db(root);
+            for n in ["cpu", "mem", "disk.r", "disk.w"] {
+                reg.add(n, 10);
+            }
+            db.recover(&mut reg, hour + 60).unwrap();
+            assert_eq!(std::fs::metadata(&wal_path).unwrap().ino(), orig_ino, "clean WAL should be reopened in place");
+            assert_eq!(std::fs::read(&wal_path).unwrap(), orig_bytes);
+            assert_eq!(db.wal_bytes, orig_bytes.len() as u64);
+            assert!(db.wal_id_to_reg.is_empty(), "identity mapping expected");
+
+            // Append 10 more samples + a new 5th series.
+            let extra = reg.add("net.rx", 1);
+            assert_eq!(extra, 4);
+            for dt in 50..60 {
+                db.append(&mut reg, hour + dt, &[dt * 10, 1000 + dt, dt * 3, dt * 5, dt * 100]).unwrap();
+            }
+            db.sync();
+        }
+        let after_a_bytes = std::fs::read(&wal_path).unwrap();
+        let after_a_ino = std::fs::metadata(&wal_path).unwrap().ino();
+        assert_eq!(after_a_ino, orig_ino);
+        assert!(after_a_bytes.starts_with(&orig_bytes));
+
+        // Part B: remapped recovery (unrelated series pre-registered before recover,
+        // e.g. Collector::new registering host series before replaying custom/synthetic WAL).
+        {
+            let (mut db, mut reg) = fresh_db(root);
+            let h_a = reg.add("host.a", 1);
+            let h_b = reg.add("host.b", 10);
+            db.recover(&mut reg, hour + 70).unwrap();
+            assert_eq!(std::fs::metadata(&wal_path).unwrap().ino(), after_a_ino, "remapped clean WAL should still reopen in place");
+            assert_eq!(db.wal_bytes, after_a_bytes.len() as u64);
+            assert!(!db.wal_id_to_reg.is_empty(), "remapped mode expected");
+
+            let cpu = reg.find("cpu").unwrap();
+            let net = reg.find("net.rx").unwrap();
+            let mut vals = vec![MISSING; reg.count()];
+            vals[h_a as usize] = 777;
+            vals[h_b as usize] = 888;
+            vals[cpu as usize] = 650;
+            vals[net as usize] = 6500;
+            db.append(&mut reg, hour + 65, &vals).unwrap();
+            db.sync();
+
+            // Inject a partial WAL write fault after in-place resume; truncation must
+            // restore the exact previous good length without corrupting earlier records.
+            db.faults = vec!["wal"];
+            vals[h_a as usize] = 999;
+            db.append(&mut reg, hour + 66, &vals).unwrap();
+            db.sync();
+            db.faults.clear();
+            db.sync();
+        }
+
+        // Part C: fresh read-only recovery verifies every sample from all 3 runs!
+        let (mut db, mut reg) = fresh_db(root);
+        db.recover(&mut reg, hour + 80).unwrap();
+        let cpu = reg.find("cpu").unwrap();
+        let mem = reg.find("mem").unwrap();
+        let dw = reg.find("disk.w").unwrap();
+        let net = reg.find("net.rx").unwrap();
+        let h_a = reg.find("host.a").unwrap();
+        let h_b = reg.find("host.b").unwrap();
+        for dt in 0..50 {
+            assert_eq!(db.value_at(cpu, hour + dt), dt * 10);
+            assert_eq!(db.value_at(mem, hour + dt), 1000 + dt);
+            assert_eq!(db.value_at(dw, hour + dt), if dt % 2 == 0 { dt * 5 } else { MISSING });
+        }
+        for dt in 50..60 {
+            assert_eq!(db.value_at(cpu, hour + dt), dt * 10);
+            assert_eq!(db.value_at(net, hour + dt), dt * 100);
+        }
+        assert_eq!(db.value_at(cpu, hour + 65), 650);
+        assert_eq!(db.value_at(net, hour + 65), 6500);
+        assert_eq!(db.value_at(h_a, hour + 65), 777);
+        assert_eq!(db.value_at(h_b, hour + 65), 888);
+        assert_eq!(db.value_at(h_a, hour + 66), 999);
+    }
+
+    #[test]
+    fn recover_torn_or_removed_wal_still_rewrites() {
+        let root = TmpDir::new("waltornrw");
+        let root = &root.0;
+        let hour = recent_hour();
+        {
+            let (mut db, mut reg) = fresh_db(root);
+            db.recover(&mut reg, hour).unwrap();
+            reg.add("cpu", 10);
+            for dt in 0..10 {
+                db.append(&mut reg, hour + dt, &[dt * 10]).unwrap();
+            }
+            db.sync();
+        }
+        let wal_path = root.join("wal");
+        // Append a torn tail so recover() must rewrite and strip it.
+        let good_len = std::fs::metadata(&wal_path).unwrap().len();
+        OpenOptions::new().append(true).open(&wal_path).unwrap().write_all(&[0xff; 17]).unwrap();
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), good_len + 17);
+        {
+            let (mut db, mut reg) = fresh_db(root);
+            db.recover(&mut reg, hour + 20).unwrap();
+            assert_eq!(db.wal_bytes, std::fs::metadata(&wal_path).unwrap().len());
+            assert!(db.wal_bytes <= good_len, "torn tail must be rewritten out");
+            assert_eq!(db.value_at(reg.find("cpu").unwrap(), hour + 9), 90);
+        }
+
+        // Write a removed series ("tok.cost"): recover() must rewrite it out of WAL too.
+        let root2 = TmpDir::new("walremrw");
+        let root2 = &root2.0;
+        {
+            let (mut db, mut reg) = fresh_db(root2);
+            db.recover(&mut reg, hour).unwrap();
+            reg.add("cpu", 10);
+            reg.add("tok.cost", 1);
+            db.append(&mut reg, hour + 1, &[42, 99]).unwrap();
+            db.sync();
+        }
+        let raw_before = std::fs::read(root2.join("wal")).unwrap();
+        assert!(raw_before.windows(8).any(|w| w == b"tok.cost"));
+        {
+            let (mut db, mut reg) = fresh_db(root2);
+            db.recover(&mut reg, hour + 5).unwrap();
+            assert!(reg.find("tok.cost").is_none());
+            assert_eq!(db.value_at(reg.find("cpu").unwrap(), hour + 1), 42);
+        }
+        let raw_after = std::fs::read(root2.join("wal")).unwrap();
+        assert!(!raw_after.windows(8).any(|w| w == b"tok.cost"), "removed series must be rewritten out of WAL");
     }
 }

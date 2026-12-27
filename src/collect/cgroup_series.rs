@@ -11,8 +11,10 @@ use super::cgroup::{bytes_to_mib, normalize_cgroup_label, validate_cgroup_relpat
 use super::parse::{next_field, parse_cpu_stat, parse_u64_bytes};
 use crate::config::Cgroups;
 use crate::series::{Registry, Sample};
+use crate::sys::{FileExt as _, MetadataExt as _};
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// Maximum distinct cgroups tracked simultaneously (128 series worst case).
@@ -195,10 +197,127 @@ pub fn discover_auto_top(cgroup_root: &Path, limit: usize, exclude: &HashSet<Str
     candidates.into_iter().take(limit).map(|(_, rel)| rel).collect()
 }
 
+fn is_cgroup2_fs(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+        // SAFETY: statfs is plain old data; c is NUL-terminated.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        #[allow(clippy::unnecessary_cast)]
+        let ok = unsafe { libc::statfs(c.as_ptr(), &mut st) } == 0 && st.f_type as i64 == libc::CGROUP2_SUPER_MAGIC as i64;
+        ok
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+enum ReadStatus {
+    /// File did not exist when probed and has no pending retry.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Absent,
+    /// Successfully read `usize` bytes into the reusable buffer.
+    Ok(usize),
+    /// Open handle errored (e.g. `ENODEV` on removed cgroup) or retry open failed.
+    Error,
+}
+
+const CG_INIT_BUF: usize = 4096;
+const CG_MAX_BUF: usize = 256 * 1024;
+
+/// Loop `read_at` from offset 0 until EOF (`Ok(0)`), growing `buf` proactively
+/// whenever remaining space drops below 1 KiB (up to `CG_MAX_BUF`).
+///
+/// Linux `cgroup2` `seq_file` interfaces (such as `io.stat` with many block
+/// devices) stop each `pread` at a line boundary strictly `< 4096` bytes, so
+/// treating `len < buf.len()` on a single read as EOF silently truncates data
+/// past 4 KiB.
+fn pread_into_with(mut read_at: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>, buf: &mut Vec<u8>) -> Option<usize> {
+    if buf.len() < CG_INIT_BUF {
+        buf.resize(CG_INIT_BUF, 0);
+    }
+    let mut total = 0usize;
+    loop {
+        if buf.len().saturating_sub(total) < 1024 && buf.len() < CG_MAX_BUF {
+            buf.resize((buf.len() * 2).min(CG_MAX_BUF), 0);
+        }
+        if total >= buf.len() {
+            break;
+        }
+        match read_at(&mut buf[total..], total as u64) {
+            Ok(0) => break,
+            Ok(k) => total += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(total)
+}
+
+fn pread_into(f: &File, buf: &mut Vec<u8>) -> Option<usize> {
+    pread_into_with(|dst, off| f.read_at(dst, off), buf)
+}
+
+fn read_cg_file(slot: &mut Option<File>, retry: &mut bool, dir: &Path, name: &str, is_cgroupfs: bool, buf: &mut Vec<u8>) -> ReadStatus {
+    #[cfg(not(unix))]
+    {
+        let _ = (slot, retry, is_cgroupfs);
+        let Ok(f) = File::open(dir.join(name)) else { return ReadStatus::Error };
+        match pread_into(&f, buf) {
+            Some(n) => ReadStatus::Ok(n),
+            None => ReadStatus::Error,
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if !is_cgroupfs
+            && let Some(f) = slot.as_ref()
+            && f.metadata().map_or(true, |m| m.nlink() == 0)
+        {
+            *slot = None;
+            *retry = true;
+        }
+        if slot.is_none() {
+            if !*retry {
+                return ReadStatus::Absent;
+            }
+            match File::open(dir.join(name)) {
+                Ok(f) => {
+                    *slot = Some(f);
+                    *retry = false;
+                }
+                Err(_) => return ReadStatus::Error,
+            }
+        }
+        let f = slot.as_ref().expect("opened above");
+        match pread_into(f, buf) {
+            Some(n) => ReadStatus::Ok(n),
+            None => {
+                *slot = None;
+                *retry = true;
+                ReadStatus::Error
+            }
+        }
+    }
+}
+
 struct CgEntry {
     relpath: String,
+    dir: PathBuf,
     label: String,
     configured: bool,
+    dir_ino: Option<u64>,
+    f_cpu: Option<File>,
+    f_mem: Option<File>,
+    f_io: Option<File>,
+    probed: bool,
+    retry_cpu: bool,
+    retry_mem: bool,
+    retry_io: bool,
     id_cpu: Option<u32>,
     id_mem: Option<u32>,
     id_r: Option<u32>,
@@ -208,15 +327,48 @@ struct CgEntry {
     active: bool,
 }
 
+impl CgEntry {
+    fn clear_handles(&mut self) {
+        self.f_cpu = None;
+        self.f_mem = None;
+        self.f_io = None;
+        self.probed = false;
+        self.retry_cpu = false;
+        self.retry_mem = false;
+        self.retry_io = false;
+    }
+
+    fn open_missing(&mut self) {
+        #[cfg(unix)]
+        {
+            if self.f_cpu.is_none() {
+                self.f_cpu = File::open(self.dir.join("cpu.stat")).ok();
+            }
+            if self.f_mem.is_none() {
+                self.f_mem = File::open(self.dir.join("memory.current")).ok();
+            }
+            if self.f_io.is_none() {
+                self.f_io = File::open(self.dir.join("io.stat")).ok();
+            }
+        }
+        self.probed = true;
+        self.retry_cpu = false;
+        self.retry_mem = false;
+        self.retry_io = false;
+    }
+}
+
 /// Stateful sampler for per-cgroup historical series (`cg.<label>.*`).
 pub struct CgroupSeries {
     cgroup_root: PathBuf,
+    is_cgroupfs: bool,
     cfg: Cgroups,
     every_ns: u64,
     last_sample_ns: u64,
     last_discover_ns: u64,
     entries: Vec<CgEntry>,
     label_cache: std::collections::HashMap<String, String, crate::sys::FastBuildHasher>,
+    read_buf: Vec<u8>,
 }
 
 impl CgroupSeries {
@@ -229,14 +381,17 @@ impl CgroupSeries {
     /// Create a sampler rooted at a custom directory (for tests).
     pub fn new_at(cgroup_root: PathBuf, cfg: Cgroups) -> Self {
         let every_secs = u64::from(cfg.every.max(2));
+        let is_cgroupfs = is_cgroup2_fs(&cgroup_root);
         Self {
             cgroup_root,
+            is_cgroupfs,
             cfg,
             every_ns: every_secs * 1_000_000_000,
             last_sample_ns: 0,
             last_discover_ns: 0,
             entries: Vec::new(),
             label_cache: std::collections::HashMap::default(),
+            read_buf: vec![0u8; 4096],
         }
     }
 
@@ -258,6 +413,7 @@ impl CgroupSeries {
     }
 
     fn ensure_entry(
+        cgroup_root: &Path,
         entries: &mut Vec<CgEntry>,
         label_cache: &mut std::collections::HashMap<String, String, crate::sys::FastBuildHasher>,
         relpath: &str,
@@ -280,10 +436,20 @@ impl CgroupSeries {
             }
             lbl
         };
+        let dir = cgroup_root.join(relpath.trim_start_matches('/'));
         entries.push(CgEntry {
             relpath: relpath.to_string(),
+            dir,
             label,
             configured,
+            dir_ino: None,
+            f_cpu: None,
+            f_mem: None,
+            f_io: None,
+            probed: false,
+            retry_cpu: false,
+            retry_mem: false,
+            retry_io: false,
             id_cpu: None,
             id_mem: None,
             id_r: None,
@@ -318,12 +484,33 @@ impl CgroupSeries {
         self.entries.retain(|e| keep.contains(e.relpath.as_str()));
         for e in &mut self.entries {
             e.configured = exclude.contains(e.relpath.as_str());
+            match std::fs::metadata(&e.dir) {
+                Ok(m) if m.is_dir() => {
+                    let ino = m.ino();
+                    if e.dir_ino != Some(ino) {
+                        e.clear_handles();
+                        e.dir_ino = Some(ino);
+                        e.prev_cpu = None;
+                        e.prev_io = None;
+                    } else if e.probed {
+                        // Pick up newly delegated controllers without reopening live handles.
+                        e.open_missing();
+                    }
+                }
+                _ => {
+                    e.clear_handles();
+                    e.dir_ino = None;
+                    e.active = false;
+                    e.prev_cpu = None;
+                    e.prev_io = None;
+                }
+            }
         }
         for norm in &configured_paths {
-            Self::ensure_entry(&mut self.entries, &mut self.label_cache, norm, true);
+            Self::ensure_entry(&self.cgroup_root, &mut self.entries, &mut self.label_cache, norm, true);
         }
         for rel in &auto_paths {
-            Self::ensure_entry(&mut self.entries, &mut self.label_cache, rel, false);
+            Self::ensure_entry(&self.cgroup_root, &mut self.entries, &mut self.label_cache, rel, false);
         }
     }
 
@@ -340,60 +527,121 @@ impl CgroupSeries {
             self.refresh_targets();
         }
 
+        let is_cgroupfs = self.is_cgroupfs;
         for entry in &mut self.entries {
-            let rel = entry.relpath.trim_start_matches('/');
-            let dir = self.cgroup_root.join(rel);
-            if !dir.is_dir() {
-                entry.active = false;
-                entry.prev_cpu = None;
-                entry.prev_io = None;
-                continue;
-            }
-            let mut any_metric = false;
-
-            if let Ok(cpu_text) = std::fs::read_to_string(dir.join("cpu.stat")) {
-                let st = parse_cpu_stat(&cpu_text);
-                if st.usage_us > 0 || entry.prev_cpu.is_some() {
-                    if let Some((prev, prev_ns)) = entry.prev_cpu
-                        && now_ns > prev_ns
-                        && st.usage_us >= prev
-                    {
-                        let dt_s = (now_ns - prev_ns) as f64 / 1e9;
-                        let pct = ((st.usage_us - prev) as f64 / (dt_s * 1e6) * 100.0).min(100_000.0);
-                        let id = *entry.id_cpu.get_or_insert_with(|| reg.add(&format!("cg.{}.cpu", entry.label), 10));
-                        s.set_f(id, 10, pct);
+            if !is_cgroupfs || !entry.probed {
+                match std::fs::metadata(&entry.dir) {
+                    Ok(m) if m.is_dir() => {
+                        let ino = m.ino();
+                        if entry.dir_ino != Some(ino) {
+                            entry.clear_handles();
+                            entry.dir_ino = Some(ino);
+                            entry.prev_cpu = None;
+                            entry.prev_io = None;
+                        }
+                        if !entry.probed {
+                            entry.open_missing();
+                        }
                     }
-                    entry.prev_cpu = Some((st.usage_us, now_ns));
-                    any_metric = true;
+                    _ => {
+                        entry.clear_handles();
+                        entry.dir_ino = None;
+                        entry.active = false;
+                        entry.prev_cpu = None;
+                        entry.prev_io = None;
+                        continue;
+                    }
                 }
             }
 
-            if let Ok(mem_text) = std::fs::read_to_string(dir.join("memory.current"))
-                && let Ok(bytes) = mem_text.trim().parse::<u64>()
-            {
-                let id = *entry.id_mem.get_or_insert_with(|| reg.add(&format!("cg.{}.mem", entry.label), 1));
-                s.set(id, bytes_to_mib(bytes));
-                any_metric = true;
+            let mut any_metric = false;
+            let mut any_err = false;
+
+            match read_cg_file(&mut entry.f_cpu, &mut entry.retry_cpu, &entry.dir, "cpu.stat", is_cgroupfs, &mut self.read_buf) {
+                ReadStatus::Ok(n) => {
+                    if let Ok(cpu_text) = std::str::from_utf8(&self.read_buf[..n]) {
+                        let st = parse_cpu_stat(cpu_text);
+                        if st.usage_us > 0 || entry.prev_cpu.is_some() {
+                            if let Some((prev, prev_ns)) = entry.prev_cpu
+                                && now_ns > prev_ns
+                                && st.usage_us >= prev
+                            {
+                                let dt_s = (now_ns - prev_ns) as f64 / 1e9;
+                                let pct = ((st.usage_us - prev) as f64 / (dt_s * 1e6) * 100.0).min(100_000.0);
+                                let id = *entry.id_cpu.get_or_insert_with(|| reg.add(&format!("cg.{}.cpu", entry.label), 10));
+                                s.set_f(id, 10, pct);
+                            }
+                            entry.prev_cpu = Some((st.usage_us, now_ns));
+                            any_metric = true;
+                        }
+                    }
+                }
+                ReadStatus::Error => any_err = true,
+                ReadStatus::Absent => {}
             }
 
-            if let Ok(io_text) = std::fs::read_to_string(dir.join("io.stat")) {
-                let (rbytes, wbytes) = parse_io_stat(&io_text);
-                if rbytes > 0 || wbytes > 0 || entry.prev_io.is_some() {
-                    if let Some((pr, pw, prev_ns)) = entry.prev_io
-                        && now_ns > prev_ns
-                        && rbytes >= pr
-                        && wbytes >= pw
+            match read_cg_file(&mut entry.f_mem, &mut entry.retry_mem, &entry.dir, "memory.current", is_cgroupfs, &mut self.read_buf) {
+                ReadStatus::Ok(n) => {
+                    if let Ok(mem_text) = std::str::from_utf8(&self.read_buf[..n])
+                        && let Ok(bytes) = mem_text.trim().parse::<u64>()
                     {
-                        let dt_s = (now_ns - prev_ns) as f64 / 1e9;
-                        let r_kib = (rbytes - pr) as f64 / (dt_s * 1024.0);
-                        let w_kib = (wbytes - pw) as f64 / (dt_s * 1024.0);
-                        let id_r = *entry.id_r.get_or_insert_with(|| reg.add(&format!("cg.{}.r", entry.label), 1));
-                        let id_w = *entry.id_w.get_or_insert_with(|| reg.add(&format!("cg.{}.w", entry.label), 1));
-                        s.set_f(id_r, 1, r_kib);
-                        s.set_f(id_w, 1, w_kib);
+                        let id = *entry.id_mem.get_or_insert_with(|| reg.add(&format!("cg.{}.mem", entry.label), 1));
+                        s.set(id, bytes_to_mib(bytes));
+                        any_metric = true;
                     }
-                    entry.prev_io = Some((rbytes, wbytes, now_ns));
-                    any_metric = true;
+                }
+                ReadStatus::Error => any_err = true,
+                ReadStatus::Absent => {}
+            }
+
+            match read_cg_file(&mut entry.f_io, &mut entry.retry_io, &entry.dir, "io.stat", is_cgroupfs, &mut self.read_buf) {
+                ReadStatus::Ok(n) => {
+                    if let Ok(io_text) = std::str::from_utf8(&self.read_buf[..n]) {
+                        let (rbytes, wbytes) = parse_io_stat(io_text);
+                        if rbytes > 0 || wbytes > 0 || entry.prev_io.is_some() {
+                            if let Some((pr, pw, prev_ns)) = entry.prev_io
+                                && now_ns > prev_ns
+                                && rbytes >= pr
+                                && wbytes >= pw
+                            {
+                                let dt_s = (now_ns - prev_ns) as f64 / 1e9;
+                                let r_kib = (rbytes - pr) as f64 / (dt_s * 1024.0);
+                                let w_kib = (wbytes - pw) as f64 / (dt_s * 1024.0);
+                                let id_r = *entry.id_r.get_or_insert_with(|| reg.add(&format!("cg.{}.r", entry.label), 1));
+                                let id_w = *entry.id_w.get_or_insert_with(|| reg.add(&format!("cg.{}.w", entry.label), 1));
+                                s.set_f(id_r, 1, r_kib);
+                                s.set_f(id_w, 1, w_kib);
+                            }
+                            entry.prev_io = Some((rbytes, wbytes, now_ns));
+                            any_metric = true;
+                        }
+                    }
+                }
+                ReadStatus::Error => any_err = true,
+                ReadStatus::Absent => {}
+            }
+
+            if any_err && is_cgroupfs {
+                match std::fs::metadata(&entry.dir) {
+                    Ok(m) if m.is_dir() => {
+                        let ino = m.ino();
+                        if entry.dir_ino != Some(ino) {
+                            // Cgroup was removed and recreated at the same path; drop stale
+                            // handles and baselines so the next tick primes cleanly.
+                            entry.clear_handles();
+                            entry.dir_ino = Some(ino);
+                            entry.prev_cpu = None;
+                            entry.prev_io = None;
+                        }
+                    }
+                    _ => {
+                        entry.clear_handles();
+                        entry.dir_ino = None;
+                        entry.active = false;
+                        entry.prev_cpu = None;
+                        entry.prev_io = None;
+                        continue;
+                    }
                 }
             }
 
@@ -585,5 +833,114 @@ bad line without numbers
         assert!(info.contains("cg.job39=/system.slice/job39.service\n"), "{info}");
         assert!(!info.contains("cg.job0="), "{info}");
         assert_eq!(info.lines().count(), 1, "{info}");
+    }
+
+    #[test]
+    fn persistent_fds_reuse_open_handles_and_recover_from_recreation_and_large_io_stat() {
+        let root = TmpDir::new("cg-persist");
+        let u = root.0.join("system.slice/db.service");
+        std::fs::create_dir_all(&u).unwrap();
+        std::fs::write(u.join("cpu.stat"), "usage_usec 1000000\n").unwrap();
+        std::fs::write(u.join("memory.current"), (128u64 << 20).to_string()).unwrap();
+        // >4 KiB io.stat (100 devices) to exercise buffer growth + pread_all fallback.
+        let mut io1 = String::new();
+        let mut io2 = String::new();
+        for d in 0..100u64 {
+            let _ = writeln!(io1, "259:{d} rbytes=1024 wbytes=2048 rios=1 wios=1 dbytes=0 dios=0");
+            let _ = writeln!(io2, "259:{d} rbytes=2048 wbytes=4096 rios=2 wios=2 dbytes=0 dios=0");
+        }
+        assert!(io1.len() > 4096);
+        std::fs::write(u.join("io.stat"), &io1).unwrap();
+
+        let cfg = Cgroups { paths: vec!["/system.slice/db.service".into()], every: 10, ..Default::default() };
+        let mut cs = CgroupSeries::new_at(root.0.clone(), cfg);
+        let mut reg = Registry::new();
+
+        // Tick 1: opens persistent handles and primes baselines.
+        let mut s1 = Sample::new();
+        cs.sample(&mut reg, &mut s1, 10_000_000_000);
+        assert_eq!(reg.find("cg.db.mem").map(|id| s1.get(id)), Some(128));
+        #[cfg(unix)]
+        let fds_before = {
+            use std::os::fd::AsRawFd;
+            let e = &cs.entries[0];
+            (e.f_cpu.as_ref().unwrap().as_raw_fd(), e.f_mem.as_ref().unwrap().as_raw_fd(), e.f_io.as_ref().unwrap().as_raw_fd())
+        };
+
+        // Tick 2: update in place; same FDs are reused via pread without reopening.
+        std::fs::write(u.join("cpu.stat"), "usage_usec 3000000\n").unwrap();
+        std::fs::write(u.join("memory.current"), (256u64 << 20).to_string()).unwrap();
+        std::fs::write(u.join("io.stat"), &io2).unwrap();
+        let mut s2 = Sample::new();
+        cs.sample(&mut reg, &mut s2, 20_000_000_000);
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let e = &cs.entries[0];
+            let fds_after = (e.f_cpu.as_ref().unwrap().as_raw_fd(), e.f_mem.as_ref().unwrap().as_raw_fd(), e.f_io.as_ref().unwrap().as_raw_fd());
+            assert_eq!(fds_after, fds_before, "expected persistent FDs to be reused across ticks");
+        }
+        assert_eq!(reg.find("cg.db.cpu").map(|id| s2.get(id)), Some(200)); // +2s / 10s = 20.0%
+        assert_eq!(reg.find("cg.db.mem").map(|id| s2.get(id)), Some(256));
+        assert_eq!(reg.find("cg.db.r").map(|id| s2.get(id)), Some(10)); // 100 * 1 KiB / 10s = 10 KiB/s
+        assert_eq!(reg.find("cg.db.w").map(|id| s2.get(id)), Some(20)); // 100 * 2 KiB / 10s = 20 KiB/s
+
+        // Remove and recreate directory between ticks (new inode): resets baselines cleanly.
+        std::fs::remove_dir_all(&u).unwrap();
+        std::fs::create_dir_all(&u).unwrap();
+        std::fs::write(u.join("cpu.stat"), "usage_usec 500000\n").unwrap();
+        std::fs::write(u.join("memory.current"), (48u64 << 20).to_string()).unwrap();
+        let mut s3 = Sample::new();
+        cs.sample(&mut reg, &mut s3, 30_000_000_000);
+        assert_eq!(s3.get(reg.find("cg.db.cpu").unwrap()), crate::series::MISSING);
+        assert_eq!(s3.get(reg.find("cg.db.mem").unwrap()), 48);
+    }
+
+    /// Regression test for Linux cgroup2 `seq_file` multi-chunk reads where
+    /// each `pread` stops at a line boundary strictly `< 4096` bytes:
+    /// `pread_into_with` must keep reading until `Ok(0)` (EOF) and never
+    /// silently truncate `io.stat` entries past 4 KiB.
+    #[test]
+    fn pread_into_reads_seq_file_short_chunks_past_4k_to_eof() {
+        // Build a ~10 KiB `io.stat` payload with 160 block devices.
+        let mut payload = String::new();
+        for i in 0..160u64 {
+            let _ = writeln!(payload, "259:{i} rbytes={} wbytes={} rios=1 wios=1 dbytes=0 dios=0", 1024 * (i + 1), 2048 * (i + 1));
+        }
+        assert!(payload.len() > 8192, "payload len={}", payload.len());
+        let bytes = payload.as_bytes();
+
+        // Simulate Linux `seq_file`: each read stops at the last `\n` within
+        // 4096 bytes (strictly < 4096 bytes per call!) until EOF.
+        let mut calls = 0usize;
+        let mut buf = Vec::new();
+        let got_len = pread_into_with(
+            |dst, off| {
+                calls += 1;
+                let off = off as usize;
+                if off >= bytes.len() {
+                    return Ok(0);
+                }
+                let rem = &bytes[off..];
+                let cap = dst.len().min(4096).min(rem.len());
+                let chunk_len = if cap < rem.len() {
+                    // Stop at the last newline strictly before 4096 (seq_file line boundary).
+                    rem[..cap].iter().rposition(|&b| b == b'\n').map_or(cap, |p| p + 1)
+                } else {
+                    cap
+                };
+                dst[..chunk_len].copy_from_slice(&rem[..chunk_len]);
+                Ok(chunk_len)
+            },
+            &mut buf,
+        )
+        .unwrap();
+
+        assert!(calls >= 4, "expected multiple short seq_file chunks + EOF, got {calls} calls");
+        assert_eq!(&buf[..got_len], bytes, "seq_file short chunks must not be truncated");
+        let (r, w) = parse_io_stat(std::str::from_utf8(&buf[..got_len]).unwrap());
+        let expected_r: u64 = (1..=160).map(|i| 1024 * i).sum();
+        let expected_w: u64 = (1..=160).map(|i| 2048 * i).sum();
+        assert_eq!((r, w), (expected_r, expected_w));
     }
 }

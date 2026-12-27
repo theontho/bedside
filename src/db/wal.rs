@@ -10,10 +10,17 @@ pub(super) const WAL_BUF_SHRINK_AT: usize = 32 * 1024;
 pub(super) const WAL_BUF_KEEP: usize = 16 * 1024;
 const MAX_WAL_BYTES: u64 = 1 << 30;
 
+pub(super) struct CleanWal {
+    pub(super) bytes: u64,
+    pub(super) wal_id_to_reg: Vec<u32>,
+    pub(super) prev: Vec<i64>,
+}
+
 pub(super) struct Replay {
     pub(super) ok: bool,
     pub(super) torn: bool,
     pub(super) samples: usize,
+    pub(super) clean: Option<CleanWal>,
 }
 
 enum ReadStatus {
@@ -54,34 +61,82 @@ impl Db {
         self.wal_record(&p);
         self.wal_defined = 0;
         self.wal_prev.clear();
+        self.wal_id_to_reg.clear();
+        self.wal_reg_to_id.clear();
     }
 
     pub(super) fn wal_sample(&mut self, reg: &Registry, slot: u32, vals: &[i64]) {
         let mut p = std::mem::take(&mut self.wal_scratch);
-        // definitions for new series first
-        while self.wal_defined < vals.len() {
-            let id = self.wal_defined;
-            let s = reg.get(id as u32);
+        if self.wal_id_to_reg.is_empty() {
+            // identity mode: wal_id == reg_id
+            while self.wal_defined < vals.len() {
+                let id = self.wal_defined;
+                let s = reg.get(id as u32);
+                p.clear();
+                p.push(b'D');
+                p.varint(id as u64);
+                p.varint(s.scale as u64);
+                p.vstr(s.name.as_bytes());
+                self.wal_record(&p);
+                self.wal_defined += 1;
+                self.wal_prev.push(0);
+            }
             p.clear();
-            p.push(b'D');
-            p.varint(id as u64);
-            p.varint(s.scale as u64);
-            p.vstr(s.name.as_bytes());
-            self.wal_record(&p);
-            self.wal_defined += 1;
-            self.wal_prev.push(0);
-        }
-        p.clear();
-        p.push(b'S');
-        p.varint(slot as u64);
-        p.varint(vals.len() as u64);
-        for (i, &v) in vals.iter().enumerate() {
-            if v == MISSING {
-                p.varint(0);
-            } else {
-                let cv = clamp32(v);
-                p.varint(codec::zigzag(cv - self.wal_prev[i]) + 1);
-                self.wal_prev[i] = cv;
+            p.push(b'S');
+            p.varint(slot as u64);
+            p.varint(vals.len() as u64);
+            for (i, &v) in vals.iter().enumerate() {
+                if v == MISSING {
+                    p.varint(0);
+                } else {
+                    let cv = clamp32(v);
+                    p.varint(codec::zigzag(cv - self.wal_prev[i]) + 1);
+                    self.wal_prev[i] = cv;
+                }
+            }
+        } else {
+            // remapped mode: resumed clean WAL whose D ids differ from current registry ids
+            let mut n_write = 0usize;
+            for (rid, &v) in vals.iter().enumerate() {
+                if v == MISSING {
+                    continue;
+                }
+                if rid >= self.wal_reg_to_id.len() {
+                    self.wal_reg_to_id.resize(rid + 1, u32::MAX);
+                }
+                let wid = if self.wal_reg_to_id[rid] == u32::MAX {
+                    let wid = self.wal_defined;
+                    let s = reg.get(rid as u32);
+                    p.clear();
+                    p.push(b'D');
+                    p.varint(wid as u64);
+                    p.varint(s.scale as u64);
+                    p.vstr(s.name.as_bytes());
+                    self.wal_record(&p);
+                    self.wal_defined += 1;
+                    self.wal_prev.push(0);
+                    self.wal_id_to_reg.push(rid as u32);
+                    self.wal_reg_to_id[rid] = wid as u32;
+                    wid
+                } else {
+                    self.wal_reg_to_id[rid] as usize
+                };
+                n_write = n_write.max(wid + 1);
+            }
+            p.clear();
+            p.push(b'S');
+            p.varint(slot as u64);
+            p.varint(n_write as u64);
+            for wid in 0..n_write {
+                let rid = self.wal_id_to_reg[wid] as usize;
+                let v = vals.get(rid).copied().unwrap_or(MISSING);
+                if v == MISSING {
+                    p.varint(0);
+                } else {
+                    let cv = clamp32(v);
+                    p.varint(codec::zigzag(cv - self.wal_prev[wid]) + 1);
+                    self.wal_prev[wid] = cv;
+                }
             }
         }
         self.wal_record(&p);
@@ -183,6 +238,52 @@ impl Db {
         self.clear_wal_buf();
     }
 
+    /// Reopen a clean current-hour WAL in append mode without rewriting all
+    /// recovered samples. Falls back to `start_wal` if the file cannot be
+    /// reopened at the exact recovered length (unless `wal_start` fault is
+    /// injected, which preserves the existing WAL on disk just like `start_wal`).
+    fn resume_wal(&mut self, reg: &Registry, clean: CleanWal) {
+        self.wal = None;
+        self.clear_wal_buf();
+        self.wal_torn = false;
+        self.last_wal_try_ns = sys::mono_ns();
+        if let Err(e) = self.fault("wal_start") {
+            if !self.wal_failing {
+                elog!("cannot create the WAL: {e}; collecting in memory, retrying every minute");
+            }
+            self.wal_failing = true;
+            return;
+        }
+        let reopened = sys::private(OpenOptions::new().append(true))
+            .open(self.wal_path())
+            .and_then(|f| if f.metadata()?.len() == clean.bytes { Ok(f) } else { Err(io::Error::other("WAL length changed during recovery")) });
+        match reopened {
+            Ok(f) => {
+                if self.wal_failing && !self.quiet {
+                    elog!("WAL writes work again");
+                }
+                self.wal_failing = false;
+                self.wal_on_disk = true;
+                self.wal = Some(f);
+                self.wal_bytes = clean.bytes;
+                self.wal_defined = clean.prev.len();
+                self.wal_prev = clean.prev;
+                let identity = clean.wal_id_to_reg.iter().enumerate().all(|(wid, &rid)| wid == rid as usize);
+                self.wal_id_to_reg.clear();
+                self.wal_reg_to_id.clear();
+                if !identity {
+                    let max_rid = clean.wal_id_to_reg.iter().copied().max().map_or(0, |m| m as usize + 1).max(reg.count());
+                    self.wal_reg_to_id.resize(max_rid, u32::MAX);
+                    for (wid, &rid) in clean.wal_id_to_reg.iter().enumerate() {
+                        self.wal_reg_to_id[rid as usize] = wid as u32;
+                    }
+                    self.wal_id_to_reg = clean.wal_id_to_reg;
+                }
+            }
+            Err(_) => self.start_wal(reg),
+        }
+    }
+
     /// Recover the open chunk from the WAL (tolerating a torn tail), then
     /// start a fresh WAL. A chunk that is not the current hour (past, or
     /// ahead of a clock that was set back) or was sampled at another
@@ -231,8 +332,11 @@ impl Db {
         if stored || self.open_start != self.tiers.raw.chunk_start(now) || self.interval != self.tiers.raw.interval {
             self.seal_open(reg)?;
             self.open_hour(reg, now);
+        } else if let Some(clean) = res.clean {
+            // clean current-hour WAL: resume appending in place instead of rewriting every sample
+            self.resume_wal(reg, clean);
         } else {
-            // the recovered open chunk under current ids
+            // torn tail, removed/unreferenced series, or schema mismatch: rewrite under current ids
             self.start_wal(reg);
         }
         if res.torn && !self.quiet {
@@ -261,7 +365,8 @@ impl Db {
         let mut prev: Vec<i64> = Vec::new();
         let mut have_header = false;
         let mut samples = 0;
-        let torn = |ok: bool, samples: usize| Ok((Replay { ok, torn: true, samples }, non_empty));
+        let mut clean = true;
+        let torn = |ok: bool, samples: usize| Ok((Replay { ok, torn: true, samples, clean: None }, non_empty));
         loop {
             match read_exact_status(&mut br, &mut hdr)? {
                 ReadStatus::CleanEof => break,
@@ -291,16 +396,20 @@ impl Db {
                     let (Ok(start), Ok(iv)) = (pr.i64le(), pr.u32le()) else { return torn(false, 0) };
                     // a WAL has one header: the columns are sized by it
                     if have_header {
+                        clean = false;
                         break;
                     }
                     // the interval it was sampled at, whatever is configured now
                     if iv == 0 || !HOUR.is_multiple_of(iv) {
-                        return Ok((Replay { ok: false, torn: false, samples: 0 }, non_empty));
+                        return Ok((Replay { ok: false, torn: false, samples: 0, clean: None }, non_empty));
                     }
                     // a CRC-valid header with an absurd start would overflow
                     // slot times (start + slot * interval) and the seal check
                     if !sys::sane_time(start) {
-                        return Ok((Replay { ok: false, torn: false, samples: 0 }, non_empty));
+                        return Ok((Replay { ok: false, torn: false, samples: 0, clean: None }, non_empty));
+                    }
+                    if pr.rest() != 0 {
+                        clean = false;
                     }
                     self.open_start = start;
                     self.interval = iv;
@@ -308,41 +417,92 @@ impl Db {
                     have_header = true;
                 }
                 b'D' => {
-                    let (Ok(id), Ok(scale), Ok(name)) = (pr.varint(), pr.varint(), pr.vstr()) else { break };
+                    let (Ok(id), Ok(scale), Ok(name)) = (pr.varint(), pr.varint(), pr.vstr()) else {
+                        clean = false;
+                        break;
+                    };
                     if id != map.len() as u64 {
+                        clean = false;
                         break;
                     }
-                    map.push((String::from_utf8_lossy(name).into_owned(), scale.clamp(1, 1 << 30) as u32, None));
+                    let clamped_scale = scale.clamp(1, 1 << 30) as u32;
+                    if pr.rest() != 0 || u64::from(clamped_scale) != scale || std::str::from_utf8(name).is_err() {
+                        clean = false;
+                    }
+                    map.push((String::from_utf8_lossy(name).into_owned(), clamped_scale, None));
                     prev.push(0);
                 }
                 b'S' => {
                     if !have_header {
+                        clean = false;
                         break;
                     }
-                    let (Ok(slot), Ok(n)) = (pr.varint(), pr.varint()) else { break };
+                    let (Ok(slot), Ok(n)) = (pr.varint(), pr.varint()) else {
+                        clean = false;
+                        break;
+                    };
                     if slot >= self.slots as u64 || n > map.len() as u64 {
+                        clean = false;
                         break;
                     }
                     for i in 0..n as usize {
-                        let Ok(x) = pr.varint() else { break };
+                        let Ok(x) = pr.varint() else {
+                            clean = false;
+                            break;
+                        };
                         if x == 0 {
                             continue;
                         }
                         // wrapping: a CRC-valid but nonsensical record must not abort recovery
                         prev[i] = prev[i].wrapping_add(codec::unzigzag(x - 1));
+                        if clamp32(prev[i]) != prev[i] {
+                            clean = false;
+                        }
                         let (name, scale, id) = &mut map[i];
                         if crate::series::removed(name) {
+                            clean = false;
                             continue;
                         }
                         let id = *id.get_or_insert_with(|| reg.add(name, *scale));
                         self.put(id, slot as u32, prev[i]);
                     }
+                    if pr.rest() != 0 {
+                        clean = false;
+                    }
                     samples += 1;
                 }
-                _ => break,
+                _ => {
+                    clean = false;
+                    break;
+                }
             }
         }
-        Ok((Replay { ok: have_header, torn: false, samples }, non_empty))
+        let clean_wal = if have_header && clean && pos == file_len {
+            let mut seen = vec![false; reg.count()];
+            let mut wal_id_to_reg = Vec::with_capacity(map.len());
+            let mut ok = true;
+            for (name, scale, id) in &map {
+                if crate::series::removed(name) {
+                    ok = false;
+                    break;
+                }
+                let Some(rid) = (*id).or_else(|| reg.find(name)) else {
+                    ok = false;
+                    break;
+                };
+                let r = rid as usize;
+                if reg.get(rid).scale != *scale || seen[r] {
+                    ok = false;
+                    break;
+                }
+                seen[r] = true;
+                wal_id_to_reg.push(rid);
+            }
+            ok.then_some(CleanWal { bytes: file_len, wal_id_to_reg, prev })
+        } else {
+            None
+        };
+        Ok((Replay { ok: have_header, torn: false, samples, clean: clean_wal }, non_empty))
     }
 
     fn rewrite_wal(&mut self, reg: &Registry) {
