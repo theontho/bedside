@@ -755,7 +755,27 @@ const BTOP_POLL_NS: u64 = 2_000_000_000;
 /// Zoom levels `--zoom` accepts (0 = live .. 6 = 1 year).
 pub const ZOOM_LEVELS: usize = Mode::ALL.len();
 
+/// Cap glibc's per-thread malloc arenas at TUI startup (unless the user already
+/// configured `MALLOC_ARENA_MAX`) so I/O-bound opener/copy/storage workers
+/// share a single non-main arena instead of pinning one 2 MiB THP arena per
+/// worker thread for the lifetime of the TUI process.
+fn limit_tui_malloc_arenas() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        const M_ARENA_MAX: libc::c_int = -8;
+        unsafe extern "C" {
+            fn mallopt(param: libc::c_int, value: libc::c_int) -> libc::c_int;
+        }
+        // SAFETY: M_ARENA_MAX (-8) is a documented glibc mallopt parameter;
+        // called once at TUI process entry before spawning TUI worker threads.
+        unsafe {
+            mallopt(M_ARENA_MAX, 2);
+        }
+    }
+}
+
 pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) -> io::Result<()> {
+    limit_tui_malloc_arenas();
     term::set_truecolor(dump.as_ref().is_some_and(|d| d.ansi) || term::detect_truecolor());
     term::set_no_color(term::detect_no_color());
     let mut st = State::new(cfg);

@@ -55,6 +55,15 @@ impl CancelHandle {
     }
 }
 
+/// Shrink `inbuf` back down once completely drained if it grew past this
+/// threshold (e.g. after a multi-MiB `COMPACT` history reply).
+const INBUF_SHRINK_CAP: usize = 64 * 1024;
+/// Capacity retained after shrinking an oversized drained `inbuf`.
+const INBUF_RETAIN_CAP: usize = 4 * 1024;
+/// Stack scratch buffer size used by [`Conn::fill`] (avoids keeping a
+/// permanent 64 KiB heap `read_buf` per idle connection).
+const READ_BUF_LEN: usize = 16 * 1024;
+
 /// Buffered client connection with frame parsing.
 ///
 /// After an encrypted handshake ([`crate::auth`], with a token)
@@ -64,7 +73,6 @@ pub struct Conn {
     stream: Stream,
     inbuf: Vec<u8>,
     start: usize,
-    read_buf: Box<[u8]>,
     /// the encrypted session, once the handshake set one up
     #[cfg(feature = "remote")]
     sec: Option<Box<crate::secure::Channel>>,
@@ -84,15 +92,40 @@ impl Conn {
     pub fn new(stream: Stream) -> Conn {
         Conn {
             stream,
-            inbuf: Vec::with_capacity(64 * 1024),
+            inbuf: Vec::new(),
             start: 0,
-            read_buf: vec![0u8; 65536].into_boxed_slice(),
             #[cfg(feature = "remote")]
             sec: None,
             write_timeout: Some(crate::DEFAULT_TIMEOUT),
             write_set: None,
             #[cfg(windows)]
             cancel: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Release `inbuf`'s heap allocation when completely drained (used when
+    /// handing a freshly authenticated connection across threads so the
+    /// opener worker's allocator arena retains no long-lived buffer).
+    #[doc(hidden)]
+    pub fn trim_empty_buf(&mut self) {
+        if self.start == self.inbuf.len() {
+            self.inbuf = Vec::new();
+            self.start = 0;
+        }
+    }
+
+    fn compact_inbuf(&mut self) {
+        if self.start == self.inbuf.len() {
+            if self.start > 0 {
+                self.inbuf.clear();
+                self.start = 0;
+            }
+            if self.inbuf.capacity() > INBUF_SHRINK_CAP {
+                self.inbuf.shrink_to(INBUF_RETAIN_CAP);
+            }
+        } else if self.start > 0 {
+            self.inbuf.drain(..self.start);
+            self.start = 0;
         }
     }
 
@@ -293,6 +326,10 @@ impl Conn {
 
     /// The next complete buffered frame (type, payload slice), if any, without allocating.
     pub fn poll_frame_ref(&mut self) -> Result<Option<(u8, &[u8])>, ConnError> {
+        if self.start == self.inbuf.len() {
+            self.compact_inbuf();
+            return Ok(None);
+        }
         let Some(total) = frame_size(&self.inbuf[self.start..], MAX_FRAME as usize)? else { return Ok(None) };
         let s = self.start;
         self.start += total;
@@ -320,14 +357,7 @@ impl Conn {
     /// frame they cannot take, so without this a peer could make the buffer
     /// grow for as long as it keeps sending).
     pub fn fill(&mut self, timeout: Option<Duration>) -> Result<Fill, ConnError> {
-        if self.start > 0 {
-            if self.start == self.inbuf.len() {
-                self.inbuf.clear();
-            } else {
-                self.inbuf.drain(..self.start);
-            }
-            self.start = 0;
-        }
+        self.compact_inbuf();
         frame_size(&self.inbuf, MAX_FRAME as usize)?;
         let fd = self.fd();
         #[cfg(windows)]
@@ -344,7 +374,8 @@ impl Conn {
         if !wait_readable(fd, timeout)? {
             return Ok(Fill::WouldBlock);
         }
-        match self.stream.read(&mut self.read_buf[..]) {
+        let mut read_buf = [0u8; READ_BUF_LEN];
+        match self.stream.read(&mut read_buf[..]) {
             Ok(0) => Ok(Fill::Eof),
             Ok(k) => {
                 #[cfg(feature = "remote")]
@@ -352,12 +383,12 @@ impl Conn {
                     // every complete record is opened at once: what stays
                     // sealed is less than one record, which waits for more
                     // bytes (the socket turns readable again)
-                    ch.push(&self.read_buf[..k]);
+                    ch.push(&read_buf[..k]);
                     ch.open(&mut self.inbuf, usize::MAX).map_err(|_| ConnError::corrupt("encrypted record"))?;
                     frame_size(&self.inbuf, MAX_FRAME as usize)?;
                     return Ok(Fill::Ready);
                 }
-                self.inbuf.extend_from_slice(&self.read_buf[..k]);
+                self.inbuf.extend_from_slice(&read_buf[..k]);
                 frame_size(&self.inbuf, MAX_FRAME as usize)?;
                 Ok(Fill::Ready)
             }
@@ -580,5 +611,42 @@ mod tests {
         let h = cn.cancel_handle().unwrap();
         drop(cn);
         let _ = h.cancel();
+    }
+
+    #[test]
+    fn inbuf_starts_empty_and_shrinks_after_draining_oversized_frame() {
+        let (a, b) = LocalStream::pair().unwrap();
+        let mut cn = Conn::new(Stream::Local(b));
+        assert_eq!(cn.inbuf.capacity(), 0, "Conn::new should not eagerly allocate inbuf");
+
+        let payload = vec![0xABu8; 192 * 1024];
+        let mut wire = Vec::with_capacity(5 + payload.len());
+        wire.extend_from_slice(&((1 + payload.len()) as u32).to_le_bytes());
+        wire.push(resp::COMPACT);
+        wire.extend_from_slice(&payload);
+
+        let writer = std::thread::spawn(move || {
+            let mut peer = Stream::Local(a);
+            peer.write_all(&wire).unwrap();
+        });
+
+        let mut out = Vec::new();
+        let mut got_ty = None;
+        while got_ty.is_none() {
+            assert_eq!(cn.fill(SEC).unwrap(), Fill::Ready);
+            got_ty = cn.poll_frame_into(&mut out).unwrap();
+        }
+        writer.join().unwrap();
+        assert_eq!(got_ty, Some(resp::COMPACT));
+        assert_eq!(out, payload);
+        assert!(cn.inbuf.capacity() > INBUF_SHRINK_CAP, "inbuf should have grown for 192 KiB frame");
+
+        // Next poll_frame_into observes the drained buffer and shrinks inbuf back down.
+        assert_eq!(cn.poll_frame_into(&mut out).unwrap(), None);
+        assert!(cn.inbuf.capacity() <= INBUF_SHRINK_CAP, "inbuf did not shrink: cap={}", cn.inbuf.capacity());
+
+        // trim_empty_buf releases the remaining idle allocation completely.
+        cn.trim_empty_buf();
+        assert_eq!(cn.inbuf.capacity(), 0);
     }
 }

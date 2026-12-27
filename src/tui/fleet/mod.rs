@@ -154,6 +154,9 @@ pub struct Fleet {
     open: bool,
     /// written to when a connection is open, to wake the main loop
     pub(super) wake: Option<LocalStream>,
+    /// read end of a fleet-owned wake pipe created when `open()` runs without
+    /// an external `wake` (headless `--dump` and early `--fleet` startup)
+    wake_r: Option<LocalStream>,
     /// hosts in the table beyond MAX_HOSTS (named in the footer)
     pub extra: usize,
     /// first card row shown (wheel, swipe, arrows, PgUp/PgDn, Home/End)
@@ -214,6 +217,7 @@ impl Fleet {
             fd_host: Vec::new(),
             open: false,
             wake: None,
+            wake_r: None,
             extra,
             scroll: 0,
             grid: Grid::default(),
@@ -533,6 +537,14 @@ impl Fleet {
     /// Start connecting to every non-disconnected host (non-blocking).
     pub fn open(&mut self) {
         self.open = true;
+        if self.wake.is_none()
+            && let Ok((r, w)) = LocalStream::pair()
+            && r.set_nonblocking(true).is_ok()
+            && w.set_nonblocking(true).is_ok()
+        {
+            self.wake_r = Some(r);
+            self.wake = Some(w);
+        }
         for h in &mut self.hosts {
             if h.is_disconnected() {
                 h.state = HostState::Disconnected;
@@ -558,6 +570,7 @@ impl Fleet {
         for h in &mut self.hosts {
             h.drop_conn();
             h.opener.stop();
+            h.frame_buf = Vec::new();
             h.reconnect_at_ns = 0;
             #[cfg(feature = "collector")]
             {
@@ -565,6 +578,12 @@ impl Fleet {
             }
             h.state = if h.disconnected { HostState::Disconnected } else { HostState::Idle };
         }
+        self.fd_host.clear();
+        self.fd_host.shrink_to_fit();
+        if self.wake_r.take().is_some() {
+            self.wake = None;
+        }
+        crate::sys::release_heap();
     }
 
     /// Append the pollfds to wait on.
@@ -579,6 +598,9 @@ impl Fleet {
                 self.fd_host.push(i);
             }
         }
+        if let Some(wake_r) = self.wake_r.as_ref() {
+            out.push(crate::sys::pollfd(crate::sys::AsRawFd::as_raw_fd(wake_r), crate::sys::POLLIN));
+        }
     }
 
     /// Handle poll results for the fds() set; true when something changed.
@@ -589,6 +611,12 @@ impl Fleet {
                 continue;
             }
             changed |= self.read_host(self.fd_host[k], 0);
+        }
+        if let Some(wake_r) = self.wake_r.as_ref()
+            && pfds.get(self.fd_host.len()).is_some_and(|p| p.revents != 0)
+        {
+            let mut buf = [0u8; 64];
+            while matches!(std::io::Read::read(&mut &*wake_r, &mut buf), Ok(n) if n > 0) {}
         }
         changed
     }
@@ -761,7 +789,7 @@ impl Fleet {
             for hi in 0..self.hosts.len() {
                 let sibling_live = self.sibling_online(hi).is_some();
                 let h = &mut self.hosts[hi];
-                if !h.is_disconnected() {
+                if !h.is_disconnected() && h.conn.is_none() {
                     h.finish_connect(sibling_live);
                 }
             }
@@ -778,21 +806,23 @@ impl Fleet {
             }
             pfds.clear();
             self.fds(&mut pfds);
-            if pfds.is_empty() && !opening {
+            if self.fd_host.is_empty() && !opening {
                 break;
             }
-            let left_ms = (until.saturating_sub(sys::mono_ns()) / 1_000_000).min(100) as i32;
-            sys::poll(&mut pfds, if opening { left_ms.clamp(1, 5) } else { left_ms.max(1) });
+            let now = sys::mono_ns();
+            if now >= until {
+                break;
+            }
+            let left_ms = until.saturating_sub(now).div_ceil(1_000_000).clamp(1, 100) as i32;
+            let wait_ms = if opening && self.wake_r.is_none() { left_ms.min(5) } else { left_ms };
+            sys::poll(&mut pfds, wait_ms);
             self.handle(&pfds);
         }
         let rem_ms = until.saturating_sub(sys::mono_ns()) / 1_000_000;
         self.wait_copies(rem_ms.max(1));
     }
 
-    /// Show the cards (or table) or the period view. Called before each wait
-    /// of the main loop: while the period view is shown it asks each host
-    /// once a minute for its power series over the period.
-    pub fn set_sub(&mut self, sub: Sub) {
+    fn ask_sub(&mut self, sub: Sub, skip_unfilled: bool) {
         if sub != self.sub {
             for h in &mut self.hosts {
                 h.period_req_ns = 0;
@@ -808,8 +838,18 @@ impl Fleet {
             if h.dup || h.state != HostState::Live || h.conn.is_none() {
                 continue;
             }
+            if skip_unfilled && h.prefilled && !h.filled {
+                continue;
+            }
             table::ask_period(h, pdays, now);
         }
+    }
+
+    /// Show the cards (or table) or the period view. Called before each wait
+    /// of the main loop: while the period view is shown it asks each host
+    /// once a minute for its power series over the period.
+    pub fn set_sub(&mut self, sub: Sub) {
+        self.ask_sub(sub, false);
     }
 
     /// The period view's period in days (`d`: 1, 7, 30).
@@ -819,24 +859,31 @@ impl Fleet {
     }
 
     /// Headless: after gather(), ask for the period view and wait (at most
-    /// `ms`) until every host has answered.
+    /// `ms`) until every host has answered. Hosts that already stalled on
+    /// prefill during `gather()` (`prefilled && !filled`) are skipped instead
+    /// of stacking a second full timeout.
     pub fn gather_sub(&mut self, sub: Sub, ms: u64) {
         let until = sys::mono_ns() + ms * 1_000_000;
         let mut pfds = Vec::new();
-        self.set_sub(sub);
+        self.ask_sub(sub, true);
         while sys::mono_ns() < until {
-            let waiting = self.hosts.iter().any(|h| !h.dup && h.conn.is_some() && h.pending != 0);
-            if !waiting {
+            let pending = self.hosts.iter().any(|h| !h.dup && h.conn.is_some() && (!h.prefilled || h.filled) && h.pending != 0);
+            if !pending {
                 break;
             }
             pfds.clear();
             self.fds(&mut pfds);
-            if pfds.is_empty() {
+            if self.fd_host.is_empty() {
                 break;
             }
-            sys::poll(&mut pfds, 100);
+            let now = sys::mono_ns();
+            if now >= until {
+                break;
+            }
+            let left_ms = until.saturating_sub(now).div_ceil(1_000_000).clamp(1, 100) as i32;
+            sys::poll(&mut pfds, left_ms);
             self.handle(&pfds);
-            self.set_sub(sub);
+            self.ask_sub(sub, true);
         }
         let rem_ms = until.saturating_sub(sys::mono_ns()) / 1_000_000;
         self.wait_copies(rem_ms.max(1));
@@ -3117,5 +3164,104 @@ pub(crate) mod tests {
         assert_eq!(cv.period, e_7d.start);
         assert_eq!(cv.energy_for(e_1d.start), Some(e_1d));
         assert_eq!(cv.energy_for(e_7d.start), Some(e_7d));
+    }
+
+    #[test]
+    fn fleet_drain_shrinks_oversized_frame_buf_and_close_releases_it() {
+        use std::io::Write;
+        let mut f = Fleet::new(&hosts(&[("big", "/x")]));
+        let (a, mut b) = LocalStream::pair().unwrap();
+        f.open = true;
+        f.hosts[0].established(Conn::new(proto::Stream::Local(a)));
+        // Send an oversized unknown frame (> 64 KiB) to exercise frame_buf growth and shrinking.
+        let payload = vec![b'z'; 128 * 1024];
+        let mut wire = Vec::with_capacity(5 + payload.len());
+        wire.extend_from_slice(&((1 + payload.len()) as u32).to_le_bytes());
+        wire.push(b'?');
+        wire.extend_from_slice(&payload);
+        let writer = std::thread::spawn(move || {
+            b.write_all(&wire).unwrap();
+            b
+        });
+        while f.hosts[0].frame_buf.capacity() == 0 {
+            if matches!(f.hosts[0].conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)) {
+                let got = drain(&mut f.hosts[0]);
+                if got.frames > 0 {
+                    break;
+                }
+            }
+        }
+        let _b = writer.join().unwrap();
+        assert!(f.hosts[0].frame_buf.capacity() <= 16 * 1024, "frame_buf did not shrink after drain: cap={}", f.hosts[0].frame_buf.capacity());
+
+        f.close();
+        assert_eq!(f.hosts[0].frame_buf.capacity(), 0, "Fleet::close must release frame_buf capacity");
+        assert!(f.hosts[0].conn.is_none());
+    }
+
+    #[test]
+    fn fleet_gather_sub_skips_host_stalled_during_gather_prefill() {
+        use std::io::Read;
+        let mut f = Fleet::new(&hosts(&[("stalled", "/x"), ("healthy", "/y")]));
+        f.open = true;
+
+        let (s_a, mut s_b) = LocalStream::pair().unwrap();
+        let (h_a, mut h_b) = LocalStream::pair().unwrap();
+        // Both hosts are connected and live, with power series in their directory.
+        for (i, stream) in [(0, s_a), (1, h_a)] {
+            f.hosts[i].established(Conn::new(proto::Stream::Local(stream)));
+            f.hosts[i].dir.set_all([("cpu", 10), ("p.sys", 10)].into_iter());
+            f.hosts[i].info.set(b"host=h\ninterval=1\n");
+            f.hosts[i].have = true;
+            f.hosts[i].live_seen = true;
+            f.hosts[i].prefilled = true;
+        }
+        // Host 0 never answered prefill during gather(); Host 1 did.
+        f.hosts[0].filled = false;
+        f.hosts[1].filled = true;
+
+        // Drain the initial INFO+SUBSCRIBE sent by established().
+        s_b.set_nonblocking(true).unwrap();
+        let mut trash = [0u8; 256];
+        let _ = s_b.read(&mut trash);
+        h_b.set_nonblocking(true).unwrap();
+        let _ = h_b.read(&mut trash);
+        h_b.set_nonblocking(false).unwrap();
+
+        // Responder for Host 1 answers its period query immediately.
+        let responder = std::thread::spawn(move || {
+            let mut cn = Conn::new(proto::Stream::Local(h_b));
+            let payload = cn.await_frame(proto::req::QUERY, proto::ms(2000)).unwrap();
+            let q = proto::decode_query(&payload).unwrap();
+            let tag = q.names.iter().find_map(|n| std::str::from_utf8(n).ok().filter(|s| s.starts_with(table::TAG))).expect("period tag").to_string();
+            let mut agg = proto::Agg::default();
+            agg.add_rollup(60, 1000, 1000, 1000);
+            agg.add_secs(60);
+            let res = proto::QueryResult {
+                start: q.start,
+                step: q.step,
+                nb: 1,
+                tier: "1m".into(),
+                series: vec![
+                    proto::SeriesResult { name: "p.sys".into(), scale: 10, aggs: vec![agg] },
+                    proto::SeriesResult { name: tag, scale: 1, aggs: vec![proto::Agg::default()] },
+                ],
+            };
+            let mut out = Vec::new();
+            proto::history_frame(&mut out, &res, None).unwrap();
+            cn.send(&out).unwrap();
+            // Keep connection alive until gather_sub returns.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+
+        let t0 = std::time::Instant::now();
+        f.gather_sub(Sub::Period, 3000);
+        let elapsed = t0.elapsed();
+        responder.join().unwrap();
+
+        assert!(elapsed < std::time::Duration::from_millis(1000), "gather_sub stacked timeout on stalled host: {elapsed:?}");
+        assert!(f.hosts[1].energy.is_some(), "healthy host received period energy");
+        assert_eq!(f.hosts[0].pending, 0, "stalled host was not sent a doomed period query");
+        assert!(matches!(s_b.read(&mut trash), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock), "nothing sent to stalled host");
     }
 }
