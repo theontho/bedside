@@ -69,11 +69,16 @@ pub use crate::addr::is_socket_path;
 /// elsewhere: `bedside status` shows where. (Windows: `default_name()`.)
 #[cfg(unix)]
 pub fn default_path() -> std::path::PathBuf {
-    let env = |k| std::env::var(k).ok().filter(|s: &String| !s.is_empty());
+    default_path_with(&crate::auth::home(), crate::auth::getenv)
+}
+
+#[cfg(unix)]
+fn default_path_with(home: &str, env: impl Fn(&str) -> Option<String>) -> std::path::PathBuf {
+    let env = |k| env(k).filter(|s| !s.is_empty());
     if let Some(x) = env("XDG_RUNTIME_DIR") {
         return format!("{x}/bedside.sock").into();
     }
-    let state = env("XDG_STATE_HOME").unwrap_or_else(|| format!("{}/.local/state", crate::auth::home()));
+    let state = env("XDG_STATE_HOME").unwrap_or_else(|| format!("{home}/.local/state"));
     format!("{state}/bedside/sock").into()
 }
 
@@ -375,14 +380,21 @@ const TCP_CONNECT: Duration = Duration::from_secs(3);
 /// The addresses of `host`, waiting at most `timeout` for the resolver (an
 /// IP address needs none).
 fn resolve(host: &str, port: u16, timeout: Option<Duration>) -> io::Result<Vec<std::net::SocketAddr>> {
+    resolve_with(host, port, timeout, |h, p| (h, p).to_socket_addrs().map(Iterator::collect))
+}
+
+fn resolve_with<F>(host: &str, port: u16, timeout: Option<Duration>, lookup: F) -> io::Result<Vec<std::net::SocketAddr>>
+where
+    F: FnOnce(&str, u16) -> io::Result<Vec<std::net::SocketAddr>> + Send + 'static,
+{
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(vec![(ip, port).into()]);
     }
-    let Some(t) = timeout else { return Ok((host, port).to_socket_addrs()?.collect()) };
+    let Some(t) = timeout else { return lookup(host, port) };
     let (tx, rx) = std::sync::mpsc::channel();
     let h = host.to_string();
     std::thread::Builder::new().name("bedside resolve".into()).stack_size(256 << 10).spawn(move || {
-        let _ = tx.send((h.as_str(), port).to_socket_addrs().map(|a| a.collect::<Vec<_>>()));
+        let _ = tx.send(lookup(&h, port));
     })?;
     match rx.recv_timeout(t) {
         Ok(r) => r,
@@ -777,21 +789,39 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn default_path_follows_xdg() {
-        // read only: the variables of this process decide
-        let p = default_path();
-        assert!(p.ends_with("bedside.sock") || p.ends_with("bedside/sock"), "{}", p.display());
+        use std::path::PathBuf;
+        let both = |k: &str| match k {
+            "XDG_RUNTIME_DIR" => Some("/run/user/42".into()),
+            "XDG_STATE_HOME" => Some("/st".into()),
+            _ => None,
+        };
+        let state_only = |k: &str| (k == "XDG_STATE_HOME").then(|| "/st".into());
+        let empty = |_: &str| Some(String::new());
+        let none = |_: &str| None;
+        assert_eq!(default_path_with("/home/u", both), PathBuf::from("/run/user/42/bedside.sock"));
+        assert_eq!(default_path_with("/home/u", state_only), PathBuf::from("/st/bedside/sock"));
+        assert_eq!(default_path_with("/home/u", empty), PathBuf::from("/home/u/.local/state/bedside/sock"));
+        assert_eq!(default_path_with("/home/u", none), PathBuf::from("/home/u/.local/state/bedside/sock"));
     }
 
     #[test]
     fn resolve_with_and_without_a_deadline() {
-        let a = resolve("127.0.0.1", 9, Some(Duration::ZERO)).unwrap();
-        assert_eq!(a, [std::net::SocketAddr::from(([127, 0, 0, 1], 9))]);
+        let ip = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+        // Literal IPs bypass the lookup closure completely.
+        let a = resolve_with("127.0.0.1", 9, Some(Duration::ZERO), |_, _| panic!("IP must not invoke lookup")).unwrap();
+        assert_eq!(a, [ip]);
         assert_eq!(resolve("::1", 9, None).unwrap().len(), 1);
-        // a lookup that cannot finish in no time at all
-        match resolve("localhost", 9, Some(Duration::ZERO)) {
-            Err(e) => assert_eq!(e.kind(), io::ErrorKind::TimedOut),
-            Ok(a) => assert!(!a.is_empty()),
-        }
+        // A stalled lookup hits the deadline deterministically without DNS races.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let err = resolve_with("slow.example", 9, Some(Duration::from_millis(30)), move |_, _| {
+            let _ = release_rx.recv();
+            Ok(vec![ip])
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let _ = release_tx.send(());
+        // A prompt lookup within the deadline returns its addresses.
+        assert_eq!(resolve_with("fast.example", 9, Some(Duration::from_secs(1)), move |_, _| Ok(vec![ip])).unwrap(), [ip]);
         assert!(!resolve("localhost", 9, Some(Duration::from_secs(10))).unwrap().is_empty());
     }
 

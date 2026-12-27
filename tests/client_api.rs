@@ -5,7 +5,7 @@
 mod common;
 use bedside_client::proto::{self, req, resp};
 use bedside_client::{Client, ConnError, ServerError};
-use common::{Scratch, bin, listening, read_frame, scratch_args, sock, start_daemon, start_daemon_on_port, start_daemon_ready};
+use common::{Scratch, bin, command, listening, read_frame, sock, start_daemon, start_daemon_on_port, start_daemon_ready};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -16,9 +16,8 @@ fn scratch(tag: &str) -> Scratch {
 
 /// `bedside connect --stdio` on the scratch daemon, as a Command.
 fn stdio_command(dir: &Path) -> Command {
-    let mut cmd = Command::new(bin());
-    cmd.args(["connect", "--stdio"]).stderr(Stdio::null());
-    scratch_args(&mut cmd, dir);
+    let mut cmd = command(dir, &["connect", "--stdio"]);
+    cmd.stderr(Stdio::null());
     cmd
 }
 
@@ -62,7 +61,7 @@ fn exercise(mut c: Client) {
     let mut live = c.subscribe().unwrap();
     live.set_timeout(Some(Duration::from_secs(10)));
     let first = live.next().unwrap().to_owned();
-    assert!(first.get("cpu").is_some() || first.iter().count() > 0, "{first:?}");
+    assert!(first.iter().any(|(_, v)| v.is_some()), "{first:?}");
     // each filesystem of the info has its series, avail too; the home
     // directory's is one of them
     for f in info.filesystems() {
@@ -98,10 +97,7 @@ fn exercise(mut c: Client) {
 #[test]
 fn mark_without_a_daemon_explains_where_marks_are_kept() {
     let s = scratch("missing-mark");
-    let mut cmd = Command::new(bin());
-    cmd.args(["mark", "test"]);
-    scratch_args(&mut cmd, &s.0);
-    let out = cmd.output().unwrap();
+    let out = command(&s.0, &["mark", "test"]).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     let addr = sock(&s.0);
@@ -140,14 +136,9 @@ fn status_names_holders_without_displacing_any_of_64_subscriptions() {
             }
         }
     };
-    let command = |args: &[&str]| {
-        let mut cmd = Command::new(bin());
-        cmd.args(args);
-        scratch_args(&mut cmd, &s.0);
-        cmd.output().unwrap()
-    };
+    let run_cmd = |args: &[&str]| command(&s.0, args).output().unwrap();
     let assert_full = |args: &[&str]| {
-        let out = command(args);
+        let out = run_cmd(args);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && err.contains("daemon is full") && !err.contains("no daemon"), "{args:?}: {err}");
     };
@@ -166,7 +157,7 @@ fn status_names_holders_without_displacing_any_of_64_subscriptions() {
         std::thread::sleep(Duration::from_millis(350));
         drop(busy);
     });
-    let out = command(&["status"]);
+    let out = run_cmd(&["status"]);
     release.join().unwrap();
     let status = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && status.contains("clients=64/64 clients, 64 subscribed") && status.contains("clients.full=1"), "{status}");
@@ -319,12 +310,7 @@ fn storage_settings_over_the_socket_not_tcp() {
                 std::fs::write(&file, format!("# scratch\n[api]\nlisten = [\"127.0.0.1:{port}\"]\nauth = \"off\"\n")).unwrap();
             }
         },
-        |d| {
-            let mut cmd = Command::new(bin());
-            cmd.args(["daemon", "--interval", "1"]);
-            scratch_args(&mut cmd, d);
-            cmd
-        },
+        |d| command(d, &["daemon", "--interval", "1"]),
         |s| Client::open(s, None).is_ok(),
         |d, _| listening(d),
     );
@@ -346,10 +332,7 @@ fn storage_settings_over_the_socket_not_tcp() {
     assert_eq!(info.get("store.limit"), Some("auto"));
     // bedside storage: the plan, a dry run, then the total set
     let run = |args: &[&str]| {
-        let mut cmd = Command::new(bin());
-        cmd.arg("storage").args(args);
-        scratch_args(&mut cmd, &s.0);
-        let o = cmd.output().unwrap();
+        let o = command(&s.0, &["storage"]).args(args).output().unwrap();
         assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
         String::from_utf8_lossy(&o.stdout).into_owned()
     };
@@ -394,10 +377,7 @@ fn storage_settings_over_the_socket_not_tcp() {
     // a --dump of the page through this daemon writes nothing, even asked to
     if cfg!(feature = "tui") {
         let applied = std::fs::read_to_string(&file).unwrap();
-        let mut cmd = Command::new(bin());
-        cmd.args(["--dump", "100x24", "--keys", "?Sh\ry"]);
-        scratch_args(&mut cmd, &s.0);
-        let o = cmd.output().unwrap();
+        let o = command(&s.0, &["--dump", "100x24", "--keys", "?Sh\ry"]).output().unwrap();
         let out = String::from_utf8_lossy(&o.stdout);
         assert!(o.status.success() && out.contains("nothing written (--dump)"), "{out}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), applied);

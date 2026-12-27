@@ -107,9 +107,12 @@ fn config_path() -> PathBuf {
 
 /// [`Addr::default_local`] for a config file's text.
 fn default_local_from(config: &str) -> Addr {
-    use crate::auth::home;
+    default_local_with(config, &crate::auth::home(), crate::auth::getenv)
+}
+
+fn default_local_with(config: &str, home: &str, env: impl Fn(&str) -> Option<String>) -> Addr {
     let expand = |p: &str| match p.strip_prefix("~/") {
-        Some(rest) => format!("{}/{rest}", home()),
+        Some(rest) => format!("{home}/{rest}"),
         None => p.to_string(),
     };
     let (mut socket, mut data_dir) = (None, None);
@@ -136,18 +139,18 @@ fn default_local_from(config: &str) -> Addr {
     }
     #[cfg(windows)]
     {
-        let _ = data_dir;
+        let _ = (data_dir, &env);
         Addr::Local(PathBuf::from(crate::transport::default_name()))
     }
     #[cfg(unix)]
     {
-        use crate::auth::getenv;
-        if let Some(x) = getenv("XDG_RUNTIME_DIR") {
+        let env = |k| env(k).filter(|s| !s.is_empty());
+        if let Some(x) = env("XDG_RUNTIME_DIR") {
             return Addr::Local(PathBuf::from(format!("{x}/bedside.sock")));
         }
-        let data = data_dir.filter(|d| !d.is_empty()).unwrap_or_else(|| match getenv("XDG_STATE_HOME") {
+        let data = data_dir.filter(|d| !d.is_empty()).unwrap_or_else(|| match env("XDG_STATE_HOME") {
             Some(x) => format!("{x}/bedside"),
-            None => format!("{}/.local/state/bedside", home()),
+            None => format!("{home}/.local/state/bedside"),
         });
         Addr::Local(PathBuf::from(data).join("sock"))
     }
@@ -282,23 +285,40 @@ mod tests {
 
     #[test]
     fn default_local_reads_the_config() {
-        let home = crate::auth::home();
-        let a = default_local_from("# c\n[api]\nsocket = \"~/b.sock\" # here\n");
-        assert_eq!(a, Addr::Local(format!("{home}/b.sock").into()));
-        assert_eq!(default_local_from("[api]\nsocket = 'unix:/x/s'\n"), Addr::Local("/x/s".into()));
-        // data_dir only matters without XDG_RUNTIME_DIR (and not on Windows)
-        let d = default_local_from("data_dir = \"/srv/bs\"\n[api]\nlisten = [\"x\"]\n");
+        let no_env = |_: &str| None;
+        let with_runtime = |k: &str| match k {
+            "XDG_RUNTIME_DIR" => Some("/run/user/1000".into()),
+            "XDG_STATE_HOME" => Some("/st".into()),
+            _ => None,
+        };
+        let with_state = |k: &str| (k == "XDG_STATE_HOME").then(|| "/st".into());
+        let empty_env = |_: &str| Some(String::new());
+
+        // [api] socket takes precedence over XDG_RUNTIME_DIR and expands ~/
+        assert_eq!(default_local_with("# c\n[api]\nsocket = \"~/b.sock\" # here\n", "/home/u", with_runtime), Addr::Local("/home/u/b.sock".into()));
+        assert_eq!(default_local_with("[api]\nsocket = 'unix:/x/s'\n", "/home/u", with_runtime), Addr::Local("/x/s".into()));
+
         #[cfg(unix)]
-        if crate::auth::getenv("XDG_RUNTIME_DIR").is_none() {
-            assert_eq!(d, Addr::Local("/srv/bs/sock".into()));
+        {
+            // XDG_RUNTIME_DIR takes precedence over data_dir and XDG_STATE_HOME
+            assert_eq!(default_local_with("data_dir = \"/srv/bs\"\n", "/home/u", with_runtime), Addr::Local("/run/user/1000/bedside.sock".into()));
+            // Without XDG_RUNTIME_DIR, data_dir wins (including ~/ expansion)
+            assert_eq!(default_local_with("data_dir = \"/srv/bs\"\n[api]\nlisten = [\"x\"]\n", "/home/u", with_state), Addr::Local("/srv/bs/sock".into()));
+            assert_eq!(default_local_with("data_dir = \"~/bs\"\n", "/home/u", no_env), Addr::Local("/home/u/bs/sock".into()));
+            // Removed `dir` and `[power]` keys are ignored and fall back to XDG_STATE_HOME / HOME
+            assert_eq!(default_local_with("dir = \"/srv/bs\"\n", "/home/u", no_env), Addr::Local("/home/u/.local/state/bedside/sock".into()));
+            assert_eq!(default_local_with("[power]\ndata_dir = \"/srv/bs\"\n", "/home/u", no_env), Addr::Local("/home/u/.local/state/bedside/sock".into()));
+            // XDG_STATE_HOME and HOME fallbacks (empty vars count as unset)
+            assert_eq!(default_local_with("", "/home/u", with_state), Addr::Local("/st/bedside/sock".into()));
+            assert_eq!(default_local_with("", "/home/u", empty_env), Addr::Local("/home/u/.local/state/bedside/sock".into()));
+            assert_eq!(default_local_with("", "/home/u", no_env), Addr::Local("/home/u/.local/state/bedside/sock".into()));
         }
-        assert!(d.is_local());
-        // the removed `dir` and `[power]` name no data directory
-        #[cfg(unix)]
-        if crate::auth::getenv("XDG_RUNTIME_DIR").is_none() {
-            assert_ne!(default_local_from("dir = \"/srv/bs\"\n"), d);
-            assert_ne!(default_local_from("[power]\ndata_dir = \"/srv/bs\"\n"), d);
+        #[cfg(windows)]
+        {
+            let _ = (with_state, empty_env);
+            let want = Addr::Local(PathBuf::from(crate::transport::default_name()));
+            assert_eq!(default_local_with("data_dir = \"C:\\\\bs\"\n", "C:\\Users\\u", no_env), want);
+            assert_eq!(default_local_with("", "C:\\Users\\u", no_env), want);
         }
-        assert!(Addr::default_local().is_local());
     }
 }

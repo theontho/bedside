@@ -332,15 +332,15 @@ pub use requests::{ListeningRequest, Timed};
 pub use subscribe::{Drained, OwnedSample, Sample, SubscribeError, Subscription};
 pub use view::{FsReading, GpuReading, Load, Memory};
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use bedside_proto::{req, resp};
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use pending::MAX_HELD_BYTES;
 use pending::{Pending, deadline, shorter};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use std::time::Instant;
 use subscribe::two_intervals;
 
@@ -821,55 +821,36 @@ impl Client {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::{LocalStream, Stream};
-    use proto::codec::Put;
-    use std::io::Write;
+    use crate::testing::FakeDaemon;
     use std::time::Duration;
 
     /// A fake daemon on a socket pair: the client sees its info, a history
     /// answer and two live samples.
     #[test]
     fn client_over_a_socket_pair() {
-        let (a, b) = LocalStream::pair().unwrap();
-        let mut c = Client::from_conn(Conn::new(Stream::Local(b)));
-        let mut d = Stream::Local(a);
-        let mut out = Vec::new();
-        let at = proto::begin(&mut out, resp::INFO);
-        out.extend_from_slice(b"host=box\nproto=4\n");
-        proto::end(&mut out, at);
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        d.info("host=box\nproto=4\n").unwrap();
         let mut res = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
         res.series[0].scale = 10;
         res.series[0].aggs[1].add_raw(255);
-        proto::history_frame(&mut out, &res, None).unwrap();
-        let at = proto::begin(&mut out, resp::DIRECTORY);
-        out.u32le(1);
-        out.u16le(2);
-        proto::str16(&mut out, "cpu");
-        out.u32le(10);
-        proto::str16(&mut out, "mem.used");
-        out.u32le(1);
-        proto::end(&mut out, at);
-        for (t, v) in [(1100i64, 125), (1101, proto::NONE)] {
-            let at = proto::begin(&mut out, resp::LIVE);
-            out.i64le(t * 1000);
-            out.u16le(2);
-            out.i32le(v);
-            out.i32le(4096);
-            proto::end(&mut out, at);
-        }
-        d.write_all(&out).unwrap();
+        d.history(&res).unwrap();
+        d.directory(&[("cpu", 10), ("mem.used", 1)]).unwrap();
+        d.live(1100, &[125, 4096]).unwrap();
+        d.live(1101, &[proto::NONE, 4096]).unwrap();
         assert_eq!(c.info().unwrap().host(), Some("box"));
-        let h = c.history(1000, 1060, 30, &["cpu"]).unwrap();
+        let owned = vec![String::from("cpu")];
+        let h = c.history(1000, 1060, 30, &owned).unwrap();
         assert_eq!((h.nb, h.find("cpu").unwrap().avg(0), h.find("cpu").unwrap().avg(1)), (2, None, Some(25.5)));
-        assert!(matches!(c.history(10, 5, 30, &["cpu"]), Err(ConnError::Server(ServerError::BadRange))));
+        assert!(matches!(c.history(10, 5, 30, &owned), Err(ConnError::Server(ServerError::BadRange))));
         let many = vec!["cpu"; 65536];
         assert!(matches!(c.history(1000, 1001, 1, &many), Err(ConnError::Server(ServerError::TooLarge))));
         let long = "x".repeat(65536);
         assert!(matches!(c.history(1000, 1001, 1, &[&long]), Err(ConnError::Server(ServerError::TooLarge))));
-        let big = vec!["x".repeat(60000).leak() as &str; 20];
+        let chunk = "x".repeat(60000);
+        let big = vec![chunk.as_str(); 20];
         assert!(matches!(c.history(1000, 1001, 1, &big), Err(ConnError::Server(ServerError::TooLarge))));
         let mut s = c.subscribe().unwrap();
         let x = s.next().unwrap();
@@ -879,48 +860,11 @@ mod tests {
         assert_eq!((x.time(), x.get("cpu")), (1101, None));
     }
 
-    fn directory(out: &mut Vec<u8>, names: &[(&str, u32)]) {
-        let at = proto::begin(out, resp::DIRECTORY);
-        out.u32le(1);
-        out.u16le(names.len() as u16);
-        for (n, s) in names {
-            proto::str16(out, n);
-            out.u32le(*s);
-        }
-        proto::end(out, at);
-    }
-
-    fn live(out: &mut Vec<u8>, t: i64, vals: &[i32]) {
-        let at = proto::begin(out, resp::LIVE);
-        out.i64le(t * 1000);
-        out.u16le(vals.len() as u16);
-        for v in vals {
-            out.i32le(*v);
-        }
-        proto::end(out, at);
-    }
-
-    /// A subscription on a socket pair, its directory already sent.
-    fn subscribed() -> (Subscription, Stream) {
-        let (a, b) = LocalStream::pair().unwrap();
-        let c = Client::from_conn(Conn::new(Stream::Local(b)));
-        let mut d = Stream::Local(a);
-        let mut out = Vec::new();
-        directory(&mut out, &[("cpu", 10)]);
-        d.write_all(&out).unwrap();
+    /// A subscription on a fake daemon, its directory already sent.
+    fn subscribed() -> (Subscription, FakeDaemon) {
+        let (c, mut d) = FakeDaemon::pair().unwrap();
+        d.directory(&[("cpu", 10)]).unwrap();
         (c.subscribe().unwrap(), d)
-    }
-
-    /// A `H` frame of `kinds` at `t_ms`.
-    fn events_frame(out: &mut Vec<u8>, t_ms: i64, kinds: &[EventKind]) {
-        let mut text = String::new();
-        proto::events::write_header(&mut text, t_ms);
-        for k in kinds {
-            proto::events::write_line(&mut text, k);
-        }
-        let at = proto::begin(out, resp::EVENTS);
-        out.extend_from_slice(text.as_bytes());
-        proto::end(out, at);
     }
 
     fn listener_ev(port: u16) -> EventKind {
@@ -932,23 +876,15 @@ mod tests {
     /// `events` none of the events, in whichever order they are called.
     #[test]
     fn events_come_between_the_samples() {
-        let (a, b) = LocalStream::pair().unwrap();
-        let c = Client::from_conn(Conn::new(Stream::Local(b)));
-        let mut d = Stream::Local(a);
-        let mut out = Vec::new();
-        directory(&mut out, &[("cpu", 10)]);
-        d.write_all(&out).unwrap();
+        let (c, mut d) = FakeDaemon::pair().unwrap();
+        d.directory(&[("cpu", 10)]).unwrap();
         let mut s = c.subscribe_events().unwrap();
-        let mut sent = [0u8; 6];
-        std::io::Read::read_exact(&mut d, &mut sent).unwrap();
-        assert_eq!(sent, [2, 0, 0, 0, req::SUBSCRIBE, proto::SUBSCRIBE_EVENTS]);
+        assert_eq!(d.request().unwrap(), (req::SUBSCRIBE, vec![proto::SUBSCRIBE_EVENTS]));
         assert!(s.drain_events().map(|d| d.events).unwrap().is_empty());
-        let mut out = Vec::new();
-        live(&mut out, 100, &[10]);
-        events_frame(&mut out, 100_500, &[listener_ev(8001), listener_ev(8002)]);
-        live(&mut out, 101, &[20]);
-        events_frame(&mut out, 101_500, &[listener_ev(8003)]);
-        d.write_all(&out).unwrap();
+        d.live(100, &[10]).unwrap();
+        d.events(100_500, &[listener_ev(8001), listener_ev(8002)]).unwrap();
+        d.live(101, &[20]).unwrap();
+        d.events(101_500, &[listener_ev(8003)]).unwrap();
         // a sample first: the events after it are kept
         assert_eq!(s.next().unwrap().time(), 100);
         assert_eq!(s.next().unwrap().time(), 101);
@@ -962,33 +898,23 @@ mod tests {
             .collect();
         assert_eq!(ports, [(100_500, 8001), (100_500, 8002), (101_500, 8003)]);
         // events first: the samples are held for next
-        let mut out = Vec::new();
-        live(&mut out, 102, &[30]);
-        events_frame(&mut out, 102_500, &[listener_ev(8004)]);
-        live(&mut out, 103, &[40]);
-        d.write_all(&out).unwrap();
+        d.live(102, &[30]).unwrap();
+        d.events(102_500, &[listener_ev(8004)]).unwrap();
+        d.live(103, &[40]).unwrap();
         let e = s.next_event(Some(Duration::from_secs(5))).unwrap();
         assert!(matches!(e.kind, EventKind::ListenerOpened(l) if l.port == 8004));
         assert_eq!(s.next().unwrap().time(), 102);
         assert_eq!(s.next().unwrap().time(), 103);
         assert!(matches!(s.next_event(Some(Duration::from_millis(20))), Err(ConnError::Timeout)));
         // events that come while a request waits are kept for later
-        let mut out = Vec::new();
-        events_frame(&mut out, 104_000, &[listener_ev(8005)]);
-        text_answer(&mut out, resp::INFO, b"host=h\n");
-        d.write_all(&out).unwrap();
+        d.events(104_000, &[listener_ev(8005)]).unwrap();
+        d.info("host=h\n").unwrap();
         assert_eq!(s.info().unwrap().host(), Some("h"));
         assert_eq!(s.drain_events().map(|d| d.events).unwrap().len(), 1);
-        // the info request read: a socket closed with unread input resets
-        // the connection (Linux)
-        let mut req = [0u8; 5];
-        std::io::Read::read_exact(&mut d, &mut req).unwrap();
-        assert_eq!(req[4], req::INFO);
+        assert_eq!(d.request().unwrap().0, req::INFO);
         // the connection ends: the events it sent, then Closed
-        let mut out = Vec::new();
-        events_frame(&mut out, 105_000, &[listener_ev(8006)]);
-        d.write_all(&out).unwrap();
-        drop(d);
+        d.events(105_000, &[listener_ev(8006)]).unwrap();
+        d.close().unwrap();
         let e = s.next_event(Some(Duration::from_secs(5))).unwrap();
         assert!(matches!(e.kind, EventKind::ListenerOpened(l) if l.port == 8006));
         // the end may take a moment to show
@@ -1005,14 +931,12 @@ mod tests {
         let per = 1000;
         let frames = MAX_EVENTS / per + 2;
         let kinds: Vec<EventKind> = (0..per).map(|i| listener_ev(1000 + i as u16)).collect();
-        let mut out = Vec::new();
-        events_frame(&mut out, 1, &[EventKind::Resync { dropped: 100 }]);
-        for f in 0..frames {
-            events_frame(&mut out, 2 + f as i64, &kinds);
-        }
-        text_answer(&mut out, resp::INFO, b"host=h\n");
         let w = std::thread::spawn(move || {
-            d.write_all(&out).unwrap();
+            d.events(1, &[EventKind::Resync { dropped: 100 }]).unwrap();
+            for f in 0..frames {
+                d.events(2 + f as i64, &kinds).unwrap();
+            }
+            d.info("host=h\n").unwrap();
             d
         });
         s.set_timeout(Some(Duration::from_secs(10)));
@@ -1029,11 +953,9 @@ mod tests {
     /// the connection, even with no event or line left to give.
     #[test]
     fn a_loss_count_comes_before_closed() {
-        let (mut s, d) = subscribed();
+        let (mut s, mut d) = subscribed();
         s.malformed_dropped = 3;
-        // the end of the stream (dropping the socket with the subscribe
-        // unread would reset it on Linux instead)
-        d.shutdown_write().unwrap();
+        d.close().unwrap();
         let got = s.drain_events().unwrap();
         assert_eq!((got.events.len(), got.malformed.len(), got.malformed_dropped), (0, 0, 3));
         assert!(s.drain_events().unwrap_err().is_closed());
@@ -1048,13 +970,11 @@ mod tests {
         let frames = MAX_HELD + 1;
         let per = MAX_MALFORMED;
         let bad: String = (0..per).map(|_| "ev=resync\tdropped=x\n").collect();
-        let mut out = Vec::new();
-        for f in 0..frames {
-            text_answer(&mut out, resp::EVENTS, format!("t={f}\n{bad}").as_bytes());
-        }
-        text_answer(&mut out, resp::INFO, b"host=h\n");
         let w = std::thread::spawn(move || {
-            d.write_all(&out).unwrap();
+            for f in 0..frames {
+                d.frame(resp::EVENTS, format!("t={f}\n{bad}").as_bytes()).unwrap();
+            }
+            d.info("host=h\n").unwrap();
             d
         });
         s.set_timeout(Some(Duration::from_secs(10)));
@@ -1073,13 +993,11 @@ mod tests {
         let per = 100;
         let frames = MAX_EVENTS / per + 2;
         let kinds: Vec<EventKind> = (0..per).map(|i| listener_ev(1000 + i as u16)).collect();
-        let mut out = Vec::new();
-        for f in 0..frames {
-            events_frame(&mut out, f as i64, &kinds);
-        }
         // more than a socket buffer: written while the client reads
         let w = std::thread::spawn(move || {
-            d.write_all(&out).unwrap();
+            for f in 0..frames {
+                d.events(f as i64, &kinds).unwrap();
+            }
             d
         });
         // reading for samples keeps the events, which nobody takes
@@ -1099,14 +1017,10 @@ mod tests {
     #[test]
     fn sample_times_to_the_millisecond() {
         let (mut s, mut d) = subscribed();
-        let mut sent = [0u8; 5];
-        std::io::Read::read_exact(&mut d, &mut sent).unwrap();
-        assert_eq!(sent, [1, 0, 0, 0, req::SUBSCRIBE]);
-        let mut out = Vec::new();
+        assert_eq!(d.request().unwrap(), (req::SUBSCRIBE, vec![]));
         for ms in [0, 250, 500, 750] {
-            proto::live_frame(&mut out, 1_800_000_000_000 + ms, [ms as i32].into_iter());
+            d.live_ms(1_800_000_000_000 + ms, &[ms as i32]).unwrap();
         }
-        d.write_all(&out).unwrap();
         let mut seen = Vec::new();
         for _ in 0..4 {
             let x = s.next().unwrap();
@@ -1117,9 +1031,7 @@ mod tests {
         let ms: Vec<i64> = seen.iter().map(|x| x.0).collect();
         assert_eq!(ms, [1_800_000_000_000, 1_800_000_000_250, 1_800_000_000_500, 1_800_000_000_750]);
         // to_owned keeps them
-        out.clear();
-        proto::live_frame(&mut out, 1_800_000_002_125, [9].into_iter());
-        d.write_all(&out).unwrap();
+        d.live_ms(1_800_000_002_125, &[9]).unwrap();
         let o = s.next().unwrap().to_owned();
         assert_eq!((o.time(), o.time_ms(), o.subsec_millis(), o.live_time().millis), (1_800_000_002, 1_800_000_002_125, 125, 125));
     }
@@ -1132,12 +1044,10 @@ mod tests {
         assert!(s.try_next().unwrap().is_none());
         assert!(t0.elapsed() < Duration::from_secs(1), "no wait");
         // three samples and a grown directory: latest() gives the last
-        let mut out = Vec::new();
-        live(&mut out, 1, &[10]);
-        live(&mut out, 2, &[20]);
-        directory(&mut out, &[("cpu", 10), ("gpu", 1)]);
-        live(&mut out, 3, &[30, 7]);
-        d.write_all(&out).unwrap();
+        d.live(1, &[10]).unwrap();
+        d.live(2, &[20]).unwrap();
+        d.directory(&[("cpu", 10), ("gpu", 1)]).unwrap();
+        d.live(3, &[30, 7]).unwrap();
         let x = loop {
             if let Some(x) = s.latest().unwrap() {
                 break x.to_owned();
@@ -1146,10 +1056,8 @@ mod tests {
         assert_eq!((x.time(), x.get("cpu"), x.get("gpu")), (3, Some(3.0), Some(7.0)));
         assert!(s.latest().unwrap().is_none(), "all taken");
         // try_next takes them one at a time
-        let mut out = Vec::new();
-        live(&mut out, 4, &[40, 1]);
-        live(&mut out, 5, &[50, 2]);
-        d.write_all(&out).unwrap();
+        d.live(4, &[40, 1]).unwrap();
+        d.live(5, &[50, 2]).unwrap();
         let mut seen = Vec::new();
         while seen.len() < 2 {
             if let Some(x) = s.try_next().unwrap() {
@@ -1160,12 +1068,8 @@ mod tests {
         // an owned sample outlives the next call and crosses threads
         assert_eq!(std::thread::spawn(move || x.iter().count()).join().unwrap(), 2);
         // the end: a last sample, then Closed
-        let mut out = Vec::new();
-        live(&mut out, 6, &[60, 3]);
-        d.write_all(&out).unwrap();
-        // a half-close, as the daemon ends a connection (closing a Unix
-        // socket with our unread request in it would reset it on Linux)
-        d.shutdown_write().unwrap();
+        d.live(6, &[60, 3]).unwrap();
+        d.close().unwrap();
         let mut last = None;
         let err = loop {
             match s.latest() {
@@ -1187,18 +1091,10 @@ mod tests {
         assert!(matches!(s.next(), Err(ConnError::Timeout)));
         assert!(t0.elapsed() >= Duration::from_millis(40));
         // an E frame is the error it names
-        let mut out = Vec::new();
-        let at = proto::begin(&mut out, resp::ERR);
-        out.extend_from_slice(b"LocalOnly");
-        proto::end(&mut out, at);
-        let at = proto::begin(&mut out, resp::ERR);
-        out.extend_from_slice(b"SomethingNew");
-        proto::end(&mut out, at);
+        d.error("LocalOnly").unwrap();
+        d.error("SomethingNew").unwrap();
         // a live frame that does not decode
-        let at = proto::begin(&mut out, resp::LIVE);
-        out.push(1);
-        proto::end(&mut out, at);
-        d.write_all(&out).unwrap();
+        d.frame(resp::LIVE, &[1]).unwrap();
         assert!(matches!(s.next(), Err(ConnError::Server(ServerError::LocalOnly))));
         assert!(matches!(s.next(), Err(ConnError::Server(ServerError::Other(n))) if n == "SomethingNew"));
         assert!(matches!(s.next(), Err(ConnError::Corrupt { what: "live sample" })));
@@ -1228,25 +1124,21 @@ mod tests {
         assert!(matches!(s.latest_or_wait(Some(Duration::from_millis(50))), Err(ConnError::Timeout)));
         assert!((Duration::from_millis(40)..Duration::from_secs(5)).contains(&t0.elapsed()));
         // two buffered: the newest, at once
-        let mut out = Vec::new();
-        live(&mut out, 1, &[10]);
-        live(&mut out, 2, &[20]);
-        d.write_all(&out).unwrap();
+        d.live(1, &[10]).unwrap();
+        d.live(2, &[20]).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(s.latest_or_wait(Some(Duration::from_secs(5))).unwrap().time(), 2);
         // none buffered: it waits for the next
-        let mut d2 = d.try_clone().unwrap();
         let t = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
-            let mut out = Vec::new();
-            live(&mut out, 3, &[30]);
-            d2.write_all(&out).unwrap();
+            d.live(3, &[30]).unwrap();
+            d
         });
         let x = s.latest_or_wait(None).unwrap();
         assert_eq!((x.time(), x.get("cpu")), (3, Some(3.0)));
-        t.join().unwrap();
+        let mut d = t.join().unwrap();
         // the end: Closed
-        d.shutdown_write().unwrap();
+        d.close().unwrap();
         assert!(matches!(s.latest_or_wait(Some(Duration::from_secs(5))), Err(ConnError::Closed)));
     }
 
@@ -1254,14 +1146,14 @@ mod tests {
     /// latest_or_wait past its deadline.
     #[test]
     fn latest_or_wait_keeps_its_deadline() {
-        let (mut s, d) = subscribed();
+        let (mut s, mut d) = subscribed();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (stop2, mut d2) = (stop.clone(), d.try_clone().unwrap());
+        let stop2 = stop.clone();
         let t = std::thread::spawn(move || {
             let mut out = Vec::new();
             proto::empty_frame(&mut out, resp::INFO);
             while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
-                if d2.write_all(&out).is_err() {
+                if d.raw(&out).is_err() {
                     break;
                 }
             }
@@ -1276,25 +1168,12 @@ mod tests {
         assert!(took < Duration::from_secs(2), "{took:?}");
     }
 
-    /// history takes names as any strings.
-    #[test]
-    fn history_takes_any_string_slice() {
-        let (a, b) = LocalStream::pair().unwrap();
-        let mut c = Client::from_conn(Conn::new(Stream::Local(b)));
-        let owned = vec![String::from("cpu")];
-        assert!(matches!(c.history(10, 5, 30, &owned), Err(ConnError::Server(ServerError::BadRange))));
-        let mut out = Vec::new();
-        let res = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
-        proto::history_frame(&mut out, &res, None).unwrap();
-        let mut d = Stream::Local(a);
-        d.write_all(&out).unwrap();
-        assert_eq!(c.history(1000, 1060, 30, &owned).unwrap().nb, 2);
-    }
-
     /// A local socket takes no token: one that does not parse is not an
     /// error there, as the daemon asks none of its local clients.
+    #[cfg(unix)]
     #[test]
     fn open_ignores_a_token_for_the_local_socket() {
+        use std::io::Write;
         let dir = std::env::temp_dir().join(format!("bedside-client-open-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sock");
@@ -1325,6 +1204,7 @@ mod tests {
 
     /// A child that exits shows as Exited with its status: 127 is the
     /// shell's "command not found".
+    #[cfg(unix)]
     #[test]
     fn a_child_that_exits_shows_its_status() {
         let mut cmd = std::process::Command::new("sh");
@@ -1511,38 +1391,28 @@ mod tests {
         assert_eq!(tried, [SshShell::PowerShell]);
     }
 
-    fn text_answer(out: &mut Vec<u8>, ty: u8, text: &[u8]) {
-        let at = proto::begin(out, ty);
-        out.extend_from_slice(text);
-        proto::end(out, at);
-    }
-
     /// A request on a busy subscription: the samples around the answer
     /// all come out of next() in order; an E answer is its error and the
     /// subscription goes on.
     #[test]
     fn requests_while_subscribed_keep_the_samples() {
         let (mut s, mut d) = subscribed();
-        let mut out = Vec::new();
         for t in 1..=50 {
-            live(&mut out, t, &[t as i32]);
+            d.live(t, &[t as i32]).unwrap();
         }
-        directory(&mut out, &[("cpu", 10), ("gpu", 1)]);
-        live(&mut out, 51, &[510, 5]);
-        text_answer(&mut out, resp::INFO, b"host=box\n");
+        d.directory(&[("cpu", 10), ("gpu", 1)]).unwrap();
+        d.live(51, &[510, 5]).unwrap();
+        d.info("host=box\n").unwrap();
         for t in 52..=60 {
-            live(&mut out, t, &[t as i32 * 10, 6]);
+            d.live(t, &[t as i32 * 10, 6]).unwrap();
         }
-        text_answer(&mut out, resp::ERR, b"LocalOnly");
-        live(&mut out, 61, &[610, 7]);
-        let mut ls = String::new();
+        d.error("LocalOnly").unwrap();
+        d.live(61, &[610, 7]).unwrap();
         let mut row = Listener::new(Proto::Tcp, "127.0.0.1".parse().unwrap(), 7777);
         row.pid = Some(9);
         let mut l = Listening::default();
         l.listeners.push(row);
-        proto::listening::write(&mut ls, &l);
-        text_answer(&mut out, resp::LISTENING, ls.as_bytes());
-        d.write_all(&out).unwrap();
+        d.listening(&l).unwrap();
         let info = s.info().unwrap();
         assert!(info.host().is_some());
         let mut b = Vec::new();
@@ -1561,6 +1431,7 @@ mod tests {
     }
 
     /// The shell a host was found to have is asked alone from then on.
+    #[cfg(unix)]
     #[test]
     fn a_hosts_shell_is_remembered() {
         use std::os::unix::process::ExitStatusExt;
@@ -1621,18 +1492,24 @@ mod tests {
     #[test]
     fn absurd_loss_counts_do_not_overflow() {
         let (mut s, _d) = subscribed();
-        let mut huge = Vec::new();
-        events_frame(&mut huge, 1, &[EventKind::Resync { dropped: u64::MAX }, EventKind::Resync { dropped: u64::MAX }]);
-        let mut many = Vec::new();
-        let kinds: Vec<EventKind> = (0..MAX_EVENTS).map(|_| listener_ev(80)).collect();
-        events_frame(&mut many, 2, &kinds);
-        s.keep_events(&huge[5..]);
-        s.keep_events(&many[5..]);
+        let mut huge = String::new();
+        proto::events::write_header(&mut huge, 1);
+        for _ in 0..2 {
+            proto::events::write_line(&mut huge, &EventKind::Resync { dropped: u64::MAX });
+        }
+        let mut many = String::new();
+        proto::events::write_header(&mut many, 2);
+        let ev = listener_ev(80);
+        for _ in 0..MAX_EVENTS {
+            proto::events::write_line(&mut many, &ev);
+        }
+        s.keep_events(huge.as_bytes());
+        s.keep_events(many.as_bytes());
         assert!(matches!(s.events.front().unwrap().kind, EventKind::Resync { dropped: u64::MAX }));
         let mut p = Pending::default();
         for _ in 0..3 {
-            p.hold(resp::EVENTS, huge[5..].to_vec());
-            p.hold(resp::EVENTS, many[5..].to_vec());
+            p.hold(resp::EVENTS, huge.as_bytes().to_vec());
+            p.hold(resp::EVENTS, many.as_bytes().to_vec());
         }
         assert_eq!(p.events_lost, u64::MAX);
     }
@@ -1673,10 +1550,9 @@ mod tests {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop2 = stop.clone();
         let t = std::thread::spawn(move || {
-            let mut ev = Vec::new();
-            events_frame(&mut ev, 1, &[listener_ev(80)]);
+            let ev = [listener_ev(80)];
             while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
-                d.write_all(&ev).unwrap();
+                d.events(1, &ev).unwrap();
                 std::thread::sleep(Duration::from_millis(5));
             }
             d
@@ -1690,9 +1566,9 @@ mod tests {
         // an info answer that trickles in
         let t = std::thread::spawn(move || {
             let mut out = Vec::new();
-            text_answer(&mut out, resp::INFO, &b"host=slow\n".repeat(8));
+            proto::frame(&mut out, resp::INFO, &b"host=slow\n".repeat(8));
             for b in out {
-                d.write_all(&[b]).unwrap();
+                d.raw(&[b]).unwrap();
                 std::thread::sleep(Duration::from_millis(10));
             }
             d
@@ -1702,9 +1578,7 @@ mod tests {
         assert!(!t.is_finished(), "before the answer was complete");
         let mut d = t.join().unwrap();
         // and the connection goes on: that answer is skipped
-        let mut out = Vec::new();
-        text_answer(&mut out, resp::INFO, b"host=next\n");
-        d.write_all(&out).unwrap();
+        d.info("host=next\n").unwrap();
         assert_eq!(s.with_timeout(long).info().unwrap().host(), Some("next"));
     }
 
@@ -1715,10 +1589,10 @@ mod tests {
         let n = MAX_HELD as i64 + 100;
         let mut out = Vec::new();
         for t in 1..=n {
-            live(&mut out, t, &[1]);
+            proto::live_frame(&mut out, t * 1000, [1].into_iter());
         }
-        text_answer(&mut out, resp::INFO, b"host=box\n");
-        let t = std::thread::spawn(move || d.write_all(&out).map(|_| d));
+        proto::frame(&mut out, resp::INFO, b"host=box\n");
+        let t = std::thread::spawn(move || d.raw(&out).map(|_| d));
         s.info().unwrap();
         let _d = t.join().unwrap().unwrap();
         let first = s.try_next().unwrap().unwrap().time();
@@ -1733,39 +1607,33 @@ mod tests {
         let (mut s, mut d) = subscribed();
         s.set_timeout(Some(Duration::from_millis(100)));
         // samples keep coming, the answer does not: still a timeout
-        let mut d2 = d.try_clone().unwrap();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop2 = stop.clone();
         let t = std::thread::spawn(move || {
-            let mut t = 0;
+            let mut ts = 0;
             while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
-                t += 1;
-                let mut out = Vec::new();
-                live(&mut out, t, &[1]);
-                d2.write_all(&out).unwrap();
+                ts += 1;
+                d.live(ts, &[1]).unwrap();
                 std::thread::sleep(Duration::from_millis(10));
             }
+            d
         });
         let t0 = std::time::Instant::now();
         assert!(matches!(s.info(), Err(ConnError::Timeout)));
         assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        t.join().unwrap();
+        let mut d = t.join().unwrap();
         // the late answer, then the next request's
-        let mut out = Vec::new();
-        text_answer(&mut out, resp::INFO, b"host=late\n");
-        text_answer(&mut out, resp::INFO, b"host=second\n");
-        d.write_all(&out).unwrap();
+        d.info("host=late\n").unwrap();
+        d.info("host=second\n").unwrap();
         s.set_timeout(Some(Duration::from_secs(5)));
         assert_eq!(s.info().unwrap().host(), Some("second"));
         assert!(s.latest().unwrap().is_some(), "the samples are kept");
         // a late answer that comes while no request waits is skipped too
         s.set_timeout(Some(Duration::from_millis(50)));
         assert!(matches!(s.info(), Err(ConnError::Timeout)));
-        let mut out = Vec::new();
-        text_answer(&mut out, resp::ERR, b"LocalOnly");
-        live(&mut out, 1000, &[1]);
-        d.write_all(&out).unwrap();
+        d.error("LocalOnly").unwrap();
+        d.live(1000, &[1]).unwrap();
         s.set_timeout(Some(Duration::from_secs(5)));
         assert_eq!(s.next().unwrap().time(), 1000);
     }
@@ -1775,9 +1643,7 @@ mod tests {
     #[test]
     fn requests_that_cannot_be_matched() {
         let (mut s, mut d) = subscribed();
-        let mut out = Vec::new();
-        text_answer(&mut out, resp::SENSORS, b"t=1\n\n");
-        d.write_all(&out).unwrap();
+        d.frame(resp::SENSORS, b"t=1\n\n").unwrap();
         assert!(matches!(s.info(), Err(ConnError::Corrupt { .. })));
         let mut b = Vec::new();
         proto::subscribe_frame(&mut b);
@@ -1803,32 +1669,12 @@ mod tests {
         assert!(matches!(e, Some(ConnError::Closed | ConnError::Io(_))), "{e:?}");
     }
 
-    /// The client's own listening request.
-    #[test]
-    fn client_listening() {
-        let (a, b) = LocalStream::pair().unwrap();
-        let mut c = Client::from_conn(Conn::new(Stream::Local(b)));
-        let mut d = Stream::Local(a);
-        let mut out = Vec::new();
-        text_answer(&mut out, resp::LISTENING, b"t=5\ncomplete=0\nunreadable=2\n\nudp\t::\t53\t-\t-\t0\t-\t-\n");
-        text_answer(&mut out, resp::ERR, b"UnknownRequest");
-        text_answer(&mut out, resp::LISTENING, b"t=5\n\ntcp\tnot an address\t1\n");
-        d.write_all(&out).unwrap();
-        let r = c.listening_report().unwrap();
-        assert_eq!((r.complete, r.unreadable, r.listeners.len(), r.listeners[0].pid), (false, 2, 1, None));
-        // an error from the daemon
-        assert!(matches!(c.listening(), Err(ConnError::Server(ServerError::UnknownRequest))));
-        assert!(matches!(c.listening(), Err(ConnError::Corrupt { what: "listening sockets" })));
-    }
-
     /// A client whose request timed out: the late answer (even an `E`)
     /// does not answer the next request or fail subscribe, and a `D` is
     /// never taken for it; a per-call timeout leaves the client's alone.
     #[test]
     fn late_answers_of_a_plain_client_are_skipped() {
-        let (a, b) = LocalStream::pair().unwrap();
-        let mut c = Client::from_conn(Conn::new(Stream::Local(b)));
-        let mut d = Stream::Local(a);
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
         c.set_timeout(Some(Duration::from_secs(60)));
         let t0 = std::time::Instant::now();
         assert!(matches!(c.with_timeout(Some(Duration::from_millis(50))).history(1000, 1060, 30, &["cpu"]), Err(ConnError::Timeout)));
@@ -1838,34 +1684,26 @@ mod tests {
         proto::empty_frame(&mut b, req::INFO);
         assert!(matches!(c.with_timeout(Some(Duration::from_millis(50))).request(&b, resp::INFO), Err(ConnError::Timeout)));
         // both late answers come, then this request's own
-        let mut out = Vec::new();
         let res = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
-        proto::history_frame(&mut out, &res, None).unwrap();
-        text_answer(&mut out, resp::ERR, b"BadRange");
-        text_answer(&mut out, resp::INFO, b"host=mine\n");
-        d.write_all(&out).unwrap();
+        d.history(&res).unwrap();
+        d.error("BadRange").unwrap();
+        d.info("host=mine\n").unwrap();
         assert_eq!(c.info().unwrap().host(), Some("mine"));
         // a request that times out, then subscribe: the D is the
         // subscription's even before the late answer came
         assert!(matches!(c.with_timeout(Some(Duration::from_millis(50))).request(&b, resp::INFO), Err(ConnError::Timeout)));
-        let mut out = Vec::new();
-        directory(&mut out, &[("cpu", 10)]);
+        d.directory(&[("cpu", 10)]).unwrap();
         // ... and the late answer, an E, comes among the samples
-        text_answer(&mut out, resp::ERR, b"LocalOnly");
-        live(&mut out, 7, &[70]);
-        d.write_all(&out).unwrap();
+        d.error("LocalOnly").unwrap();
+        d.live(7, &[70]).unwrap();
         let mut sub = c.subscribe().unwrap();
         let x = sub.next().unwrap();
         assert_eq!((x.time(), x.get("cpu")), (7, Some(7.0)));
         // a late E before the D: skipped by subscribe
-        let (a, b) = LocalStream::pair().unwrap();
-        let mut c = Client::from_conn(Conn::new(Stream::Local(b)));
-        let mut d = Stream::Local(a);
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
         assert!(matches!(c.with_timeout(Some(Duration::from_millis(50))).request(&b"\x01\x00\x00\x00i"[..], resp::INFO), Err(ConnError::Timeout)));
-        let mut out = Vec::new();
-        text_answer(&mut out, resp::ERR, b"TooLarge");
-        directory(&mut out, &[("cpu", 10)]);
-        d.write_all(&out).unwrap();
+        d.error("TooLarge").unwrap();
+        d.directory(&[("cpu", 10)]).unwrap();
         assert!(c.subscribe().is_ok());
     }
 
@@ -1873,17 +1711,17 @@ mod tests {
     /// an answer arriving in pieces does.
     #[test]
     fn only_the_answer_renews_the_deadline() {
-        let (mut s, d) = subscribed();
+        let (mut s, mut d) = subscribed();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (stop2, mut d2) = (stop.clone(), d.try_clone().unwrap());
+        let stop2 = stop.clone();
         let t = std::thread::spawn(move || {
             let mut out = Vec::new();
-            for t in 1..1000 {
-                live(&mut out, t, &[1]);
+            for ts in 1..1000 {
+                proto::live_frame(&mut out, ts * 1000, [1].into_iter());
             }
             // a byte every few ms: a sample is always half in
             for b in out {
-                if stop2.load(std::sync::atomic::Ordering::Relaxed) || d2.write_all(&[b]).is_err() {
+                if stop2.load(std::sync::atomic::Ordering::Relaxed) || d.raw(&[b]).is_err() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(2));
@@ -1904,37 +1742,30 @@ mod tests {
         // a stall (#152: 20 ms gaps against 150 ms failed once on a busy
         // runner).
         let timeout = Duration::from_secs(1);
-        let (mut s, d) = subscribed();
-        let mut d2 = d.try_clone().unwrap();
+        let (mut s, mut d) = subscribed();
         let t = std::thread::spawn(move || {
-            // the subscribe (5 bytes), then the info request (5)
-            let mut sent = [0u8; 10];
-            std::io::Read::read_exact(&mut d2, &mut sent).unwrap();
-            assert_eq!((sent[4], sent[9]), (req::SUBSCRIBE, req::INFO));
+            assert_eq!(d.request().unwrap().0, req::SUBSCRIBE);
+            assert_eq!(d.request().unwrap().0, req::INFO);
             let mut out = Vec::new();
-            text_answer(&mut out, resp::INFO, &[b'x'; 4000]);
+            proto::frame(&mut out, resp::INFO, &[b'x'; 4000]);
             let t0 = std::time::Instant::now();
             let mut rest = &out[..];
             while rest.len() > 1 && t0.elapsed() < timeout * 3 / 2 {
-                d2.write_all(&rest[..1]).unwrap();
+                d.raw(&rest[..1]).unwrap();
                 rest = &rest[1..];
                 std::thread::sleep(Duration::from_millis(10));
             }
-            d2.write_all(rest).unwrap();
+            d.raw(rest).unwrap();
         });
         let t0 = std::time::Instant::now();
         assert_eq!(s.info_timeout_for_test(timeout).unwrap().len(), 4000);
         assert!(t0.elapsed() > timeout, "the answer came in {:?}, within the timeout: nothing tested", t0.elapsed());
         t.join().unwrap();
         // CRT-012 / CRT-014: malformed frame header >= u32::MAX - 3 returns InvalidInput without overflow
-        let (a, b) = LocalStream::pair().unwrap();
-        let _keep = a;
-        let mut c = Client::from_conn(Conn::new(Stream::Local(b)));
+        let (mut c, _d) = FakeDaemon::pair().unwrap();
         assert!(matches!(c.request(&[0xff, 0xff, 0xff, 0xff, req::INFO], resp::INFO), Err(ConnError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
         // a subscribe frame with a second request in it is refused
-        let (a, b) = LocalStream::pair().unwrap();
-        let _keep = a;
-        let mut c = Client::from_conn(Conn::new(Stream::Local(b)));
+        let (mut c, _d) = FakeDaemon::pair().unwrap();
         let mut f = Vec::new();
         proto::subscribe_frame(&mut f);
         proto::empty_frame(&mut f, req::INFO);
@@ -1947,24 +1778,6 @@ mod tests {
             proto::empty_frame(&mut b, req::INFO);
             self.with_timeout(Some(t)).request(&b, resp::INFO)
         }
-    }
-
-    /// Per-call timeouts on a subscription.
-    #[test]
-    fn subscription_per_call_timeout() {
-        let (mut s, mut d) = subscribed();
-        s.set_timeout(Some(Duration::from_secs(60)));
-        assert!(matches!(s.with_timeout(Some(Duration::from_millis(50))).history(1000, 1060, 30, &["cpu"]), Err(ConnError::Timeout)));
-        assert_eq!(s.timeout(), Some(Duration::from_secs(60)));
-        let mut out = Vec::new();
-        let res = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
-        proto::history_frame(&mut out, &res, None).unwrap();
-        text_answer(&mut out, resp::INFO, b"host=x\n");
-        d.write_all(&out).unwrap();
-        let mut b = Vec::new();
-        proto::empty_frame(&mut b, req::INFO);
-        let p = s.with_timeout(Some(Duration::from_secs(5))).request(&b, resp::INFO).unwrap();
-        assert_eq!(p, b"host=x\n");
     }
 
     #[test]
@@ -1981,13 +1794,10 @@ mod tests {
     #[test]
     fn evicted_pending_events_surface_without_another_event_frame() {
         let (mut s, mut d) = subscribed();
-        // Drain the client's subscribe frame so closing `d` yields a clean EOF
-        // rather than ECONNRESET on Linux Unix sockets.
-        let mut req_buf = [0u8; 5];
-        std::io::Read::read_exact(&mut d, &mut req_buf).unwrap();
+        assert_eq!(d.request().unwrap().0, req::SUBSCRIBE);
         s.pend.events_lost = 7;
         s.pend.malformed_lost = 3;
-        drop(d);
+        d.close().unwrap();
         let drained = s.drain_events().unwrap();
         assert_eq!(drained.dropped, 7);
         assert_eq!(drained.malformed_dropped, 3);

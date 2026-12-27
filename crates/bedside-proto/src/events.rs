@@ -311,8 +311,16 @@ mod tests {
         let mut quiet = l.clone();
         quiet.args = None;
         quiet.pid = None;
-        let kinds =
-            vec![EventKind::ListenerOpened(l), EventKind::ListenerClosed(quiet), EventKind::Resync { dropped: 12 }, EventKind::Unknown("disk.full".into())];
+        let note = crate::marks::Mark::new(1_800_000_000, crate::marks::MarkKind::Note).with_text("new kernel");
+        let suspend = crate::marks::Mark::new(1_800_000_100, crate::marks::MarkKind::Suspend).with_end(1_800_003_700);
+        let kinds = vec![
+            EventKind::ListenerOpened(l),
+            EventKind::ListenerClosed(quiet),
+            EventKind::Mark(note),
+            EventKind::Mark(suspend),
+            EventKind::Resync { dropped: 12 },
+            EventKind::Unknown("disk.full".into()),
+        ];
         let mut text = String::new();
         write_header(&mut text, 1234);
         for k in &kinds {
@@ -362,6 +370,7 @@ mod tests {
             ("proto=tcp\tev=listener.opened", "no ev"),
             ("ev=\tport=1", "no ev"),
             ("ev=resync\tdropped=-1", "bad dropped"),
+            ("ev=mark\tkind=note", "bad mark"),
         ] {
             assert_eq!(parse_line(bad).map_err(|m| m.why), Err(why), "{bad}");
         }
@@ -383,13 +392,23 @@ mod tests {
     #[test]
     fn long_values_are_cut_on_a_character_boundary() {
         let mut s = String::new();
-        let name = "é".repeat(MAX_VALUE);
+        // Prepend one ASCII byte so a 2-byte UTF-8 char straddles the even MAX_VALUE boundary.
+        let name = format!("a{}", "é".repeat(MAX_VALUE));
+        let expected = format!("a{}", "é".repeat((MAX_VALUE - 1) / 2));
         let mut l = Listener::new(Proto::Tcp, "::".parse().unwrap(), 80);
-        l.name = name;
+        l.name = name.clone();
         write_line(&mut s, &EventKind::ListenerOpened(l));
         let Ok(EventKind::ListenerOpened(l)) = parse_line(&s) else { panic!("{s}") };
-        assert_eq!(l.name.len(), MAX_VALUE);
-        assert!(Malformed::new(&"é".repeat(MAX_VALUE), "x").line.len() <= MAX_VALUE);
+        assert_eq!(l.name.len(), MAX_VALUE - 1);
+        assert_eq!(l.name, expected);
+        // Also check cutting on read when a peer sends an uncut straddling value.
+        let raw_line = format!("ev=listener.opened\tproto=tcp\taddr=::\tport=80\tname={name}");
+        let Ok(EventKind::ListenerOpened(l)) = parse_line(&raw_line) else { panic!("{raw_line}") };
+        assert_eq!(l.name.len(), MAX_VALUE - 1);
+        assert_eq!(l.name, expected);
+        let m = Malformed::new(&name, "x");
+        assert_eq!(m.line.len(), MAX_VALUE - 1);
+        assert_eq!(m.line, expected);
     }
 
     /// A peer that does not cut or clean its values does not make the

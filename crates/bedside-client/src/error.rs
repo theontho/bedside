@@ -487,6 +487,11 @@ mod tests {
         assert_eq!(ConnError::Auth(AuthError::Rejected).to_string(), "auth failed");
         assert_eq!(chain(&ConnError::Auth(AuthError::Rejected)), "auth failed: token rejected (unknown name, wrong or revoked secret)");
         assert_eq!(ConnError::corrupt("live sample").to_string(), "Corrupt (live sample)");
+        // Version Display must distinguish older, equal, and newer daemon versions
+        assert!(ConnError::Version { daemon: bedside_proto::VERSION - 1 }.to_string().contains("older"));
+        assert!(ConnError::Version { daemon: bedside_proto::VERSION + 1 }.to_string().contains("newer"));
+        let same = ConnError::Version { daemon: bedside_proto::VERSION }.to_string();
+        assert!(!same.contains("newer") && !same.contains("older"), "{same}");
     }
 
     /// What a peer sends as an error does not reach the terminal as it is,
@@ -527,11 +532,6 @@ mod tests {
         assert_eq!(ConnError::corrupt("x").failure(), Failure::Protocol);
         assert_eq!(ConnError::Timeout.failure(), Failure::Timeout);
         assert!(ConnError::Closed.is_closed() && io(io::ErrorKind::ConnectionReset).is_closed() && !ConnError::Timeout.is_closed());
-        // Version Display must distinguish older, equal, and newer daemon versions
-        assert!(ConnError::Version { daemon: bedside_proto::VERSION - 1 }.to_string().contains("older"));
-        assert!(ConnError::Version { daemon: bedside_proto::VERSION + 1 }.to_string().contains("newer"));
-        let same = ConnError::Version { daemon: bedside_proto::VERSION }.to_string();
-        assert!(!same.contains("newer") && !same.contains("older"), "{same}");
     }
 
     #[cfg(windows)]

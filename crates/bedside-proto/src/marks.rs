@@ -264,7 +264,16 @@ mod tests {
     fn text_is_one_clean_line() {
         assert_eq!(clean_text(" a\tb\u{1b}[31m\u{9b}\u{202e}c\n"), "a b [31m  c");
         let long = clean_text(&"é".repeat(300));
-        assert_eq!((long.len(), long.chars().count()), (200, 100));
+        assert_eq!((long.len(), long.chars().count()), (MAX_TEXT, MAX_TEXT / 2));
+        // Prepend one ASCII byte so a 2-byte UTF-8 char straddles the even MAX_TEXT boundary.
+        let odd = clean_text(&format!("a{}", "é".repeat(MAX_TEXT)));
+        assert_eq!((odd.len(), odd.chars().count()), (MAX_TEXT - 1, 1 + (MAX_TEXT - 1) / 2));
+        assert_eq!(odd, format!("a{}", "é".repeat((MAX_TEXT - 1) / 2)));
+        // Trailing whitespace exposed by truncation at MAX_TEXT is trimmed.
+        let spaced = clean_text(&format!("{}   tail", "x".repeat(MAX_TEXT - 2)));
+        assert_eq!(spaced, "x".repeat(MAX_TEXT - 2));
+        let ctrl_edge = clean_text(&format!("{}\t\ntail", "x".repeat(MAX_TEXT - 1)));
+        assert_eq!(ctrl_edge, "x".repeat(MAX_TEXT - 1));
         assert_eq!(clean_text("\n\t"), "");
     }
 

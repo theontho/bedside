@@ -931,11 +931,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires elevation"]
     fn only_monitoring_falls_back_after_missing_pipe_or_closed_hello() {
-        if !elevated() {
-            eprintln!("creating a trusted administrators-owned test service requires elevation");
-            return;
-        }
+        assert!(elevated(), "creating a trusted administrators-owned test service requires elevation");
         let _scratch = Scratch::enter();
         let user = default_name();
         let system = hello_server(shared(&scratch_address(SYSTEM_PIPE)), &[true, true]);
@@ -953,10 +951,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires elevation"]
     fn full_user_pipe_never_falls_back_to_the_system_service() {
-        if !elevated() {
-            return; // a trusted scratch system listener must be administrators-owned
-        }
+        assert!(elevated(), "a trusted scratch system listener must be administrators-owned");
         let _scratch = Scratch::enter();
         let user = default_name();
         let system = shared(&scratch_address(SYSTEM_PIPE));
@@ -1031,11 +1028,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires elevation"]
     fn fifth_reader_gets_a_full_error() {
-        if !elevated() {
-            eprintln!("a non-admin listener cannot create multiple shared pipe instances");
-            return;
-        }
+        assert!(elevated(), "a non-admin listener cannot create multiple shared pipe instances");
         let name = format!(r"\\.\pipe\bedside-full-{}", std::process::id());
         let listener = shared(&name);
         let connect = || medium_client(&name);

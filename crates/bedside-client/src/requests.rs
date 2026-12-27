@@ -644,6 +644,10 @@ mod tests {
         let (ty, body) = d.request().unwrap();
         assert_eq!((ty, proto::listening::decode_request(&body).unwrap()), (proto::req::LISTENING, vec!["A".to_string(), "B".to_string()]));
         assert_eq!(d.request().unwrap(), (proto::req::LISTENING, vec![0, 0]));
+        // a corrupt listening answer fails decode with its named label
+        d.frame(resp::LISTENING, b"t=5\n\ntcp\tnot an address\t1\n").unwrap();
+        assert!(matches!(c.listening(), Err(ConnError::Corrupt { what: "listening sockets" })));
+        assert_eq!(d.request().unwrap(), (proto::req::LISTENING, vec![0, 0]));
         // names the protocol cannot carry fail before anything is sent
         let e = c.listening_with(&ListeningRequest::new().env(["A=B"])).unwrap_err();
         assert!(matches!(&e, ConnError::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput), "{e:?}");
@@ -827,7 +831,9 @@ mod tests {
         let Ok(mut s) = c.subscribe() else { panic!("subscribed") };
         assert_eq!(d.request().unwrap().0, proto::req::SUBSCRIBE);
         d.sample(10, &[Some(1.0)]).unwrap();
+        assert_eq!(s.with_timeout(quick).timeout(), quick);
         assert!(matches!(s.with_timeout(quick).processes(SortKey::Cpu, 5), Err(ConnError::Timeout)));
+        assert_eq!(s.timeout(), Some(Duration::from_secs(5)));
         d.frame(resp::PROCS, b"sort=cpu\n\n").unwrap();
         d.sample(11, &[Some(2.0)]).unwrap();
         d.frame(resp::RELOADED, b"retention raw 7d\n").unwrap();

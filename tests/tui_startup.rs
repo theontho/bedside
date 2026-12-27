@@ -8,7 +8,7 @@
 //! features).
 #![cfg(all(unix, feature = "tui", feature = "net"))]
 mod common;
-use common::{Daemon as Kill, Scratch, bin, chmod, scratch_args, spawn_daemon};
+use common::{Daemon as Kill, Scratch, bin, chmod, scratch_args, spawn_daemon, wait_for};
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
@@ -69,7 +69,7 @@ fn first_data_frame_is_near_instant() {
     config(dir);
     let sock = dir.join("sock");
     let _daemon = spawn_daemon(dir);
-    wait_for_daemon(dir, &sock);
+    wait_for("the daemon's socket", dir, || std::os::unix::net::UnixStream::connect(&sock).is_ok(), 20);
     // a sample or two (and some history) to show
     std::thread::sleep(Duration::from_millis(2500));
     // the best of three: one slow start on a busy runner is not the TUI's
@@ -200,14 +200,6 @@ impl Tui {
     }
 }
 
-fn wait_for_daemon(dir: &Path, sock: &Path) {
-    let until = Instant::now() + Duration::from_secs(20);
-    while std::os::unix::net::UnixStream::connect(sock).is_err() {
-        assert!(Instant::now() < until, "the daemon did not start: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 /// The live loop through what a terminal and a daemon do to it: a window
 /// being resized, ^Z and fg, a paste, a daemon that stops and comes back,
 /// and `q`.
@@ -218,7 +210,7 @@ fn the_loop_survives_resize_suspend_paste_and_a_daemon_restart() {
     config(dir);
     let sock = dir.join("sock");
     let daemon = spawn_daemon(dir);
-    wait_for_daemon(dir, &sock);
+    wait_for("the daemon's socket", dir, || std::os::unix::net::UnixStream::connect(&sock).is_ok(), 20);
     let mut t = Tui::start(dir, &[]);
     assert!(t.read(15_000, |t| t.shows("%") && t.shows("q quits")), "no data:\n{:?}", t.screen());
 
@@ -266,7 +258,7 @@ fn the_loop_survives_resize_suspend_paste_and_a_daemon_restart() {
     assert!(t.read(15_000, |t| t.shows("no daemon on")), "{:?}", t.screen());
     let _ = std::fs::remove_file(&sock);
     let _daemon = spawn_daemon(dir);
-    wait_for_daemon(dir, &sock);
+    wait_for("the daemon's socket", dir, || std::os::unix::net::UnixStream::connect(&sock).is_ok(), 20);
     assert!(t.read(30_000, |t| t.shows("q quits") && !t.shows("no daemon on")), "{:?}", t.screen());
 
     t.type_keys(b"q");

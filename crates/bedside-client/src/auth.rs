@@ -773,15 +773,59 @@ mod tests {
         assert!(run(Conn::new(Stream::Local(b)), Handshake::with_key(None), Some(Duration::MAX)).is_ok());
     }
 
-    /// Regression (CRT-007): the handshake timeout bounds the exchange.
+    /// Regression (CRT-007): the handshake timeout bounds the whole exchange,
+    /// including sending the key-exchange response after a delayed challenge.
+    #[cfg(feature = "remote")]
     #[test]
     fn handshake_timeout_bounds_exchange() {
         use crate::transport::{LocalStream, Stream};
+        use std::io::{Read, Write};
         let (a, b) = LocalStream::pair().unwrap();
-        let _keep = a;
+        let mut filler = Stream::Local(b.try_clone().unwrap());
+        let mut peer = Stream::Local(a);
+        let budget = Duration::from_millis(350);
+        let delay = Duration::from_millis(200);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let t0 = Instant::now();
-        let r = run(Conn::new(Stream::Local(b)), Handshake::with_key(None), Some(Duration::from_millis(60)));
-        assert!(matches!(r, Err(ConnError::Timeout)));
-        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        let server = std::thread::spawn(move || {
+            // Let the initial 9-byte hello succeed, then fill the client's send
+            // buffer so the follow-up key-exchange write must wait on its timeout.
+            let mut hello = [0u8; 9];
+            peer.read_exact(&mut hello).unwrap();
+            filler.set_nonblocking(true).unwrap();
+            let chunk = vec![0u8; 65536];
+            for size in [chunk.len(), 64, 1] {
+                loop {
+                    match filler.write(&chunk[..size]) {
+                        Ok(0) => panic!("peer closed"),
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => panic!("unexpected error filling socket buffer: {e}"),
+                    }
+                }
+            }
+            filler.set_nonblocking(false).unwrap();
+            drop(filler);
+            if let Some(wait) = delay.checked_sub(t0.elapsed()) {
+                std::thread::sleep(wait);
+            }
+            let mut ch = Vec::new();
+            challenge_frame(&mut ch, Mode::Required, Some(&N1));
+            let _ = peer.write_all(&ch);
+            // Keep the peer open (unread) until the client returns.
+            let _ = done_rx.recv();
+            drop(peer);
+        });
+        let key = Key::new("laptop", S1);
+        let r = run(Conn::new(Stream::Local(b)), Handshake::with_key(Some(key)), Some(budget));
+        let took = t0.elapsed();
+        let _ = done_tx.send(());
+        server.join().unwrap();
+        let err = r.err();
+        assert!(matches!(err, Some(ConnError::Timeout)), "{err:?}");
+        // Without CRT-007, send_req(&out, timeout) restarts a fresh `budget` after `delay`
+        // (>= delay + budget = 550 ms). With CRT-007 it times out near `budget` (350 ms).
+        assert!(took >= delay, "timed out before challenge arrived: {took:?}");
+        assert!(took < delay + budget - Duration::from_millis(50), "took {took:?} (budget {budget:?}, delay {delay:?})");
     }
 }

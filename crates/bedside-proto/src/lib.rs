@@ -571,6 +571,12 @@ pub struct Query<'a> {
     pub names: Vec<&'a [u8]>,
 }
 
+/// Bound a wire-declared element count's initial allocation by the remaining
+/// payload bytes (`min_entry_bytes` is the smallest valid encoded entry).
+fn capped_capacity(declared: usize, remaining_bytes: usize, min_entry_bytes: usize) -> usize {
+    declared.min(remaining_bytes / min_entry_bytes)
+}
+
 /// Read a `c` payload: Corrupt when it is not exactly the fields
 /// [`query_frame`] writes. The range and size rules are
 /// [`check_query`]'s.
@@ -578,7 +584,7 @@ pub fn decode_query(payload: &[u8]) -> Result<Query<'_>, Corrupt> {
     let mut r = Reader::new(payload);
     let (start, stop, step) = (r.i64le()?, r.i64le()?, r.u32le()?);
     let n = r.u16le()?;
-    let mut names = Vec::with_capacity((n as usize).min(r.rest() / 2));
+    let mut names = Vec::with_capacity(capped_capacity(n as usize, r.rest(), 2));
     for _ in 0..n {
         let len = r.u16le()? as usize;
         names.push(r.take(len)?);
@@ -607,7 +613,7 @@ pub fn decode_directory(payload: &[u8]) -> Result<Directory, Corrupt> {
     let mut r = Reader::new(payload);
     let generation = r.u32le()?;
     let n = r.u16le()?;
-    let mut series = Vec::with_capacity((n as usize).min(r.rest() / 6));
+    let mut series = Vec::with_capacity(capped_capacity(n as usize, r.rest(), 6));
     for _ in 0..n {
         let name = read_str16(&mut r)?.to_string();
         series.push((name, r.u32le()?));
@@ -1273,12 +1279,20 @@ mod tests {
         assert_eq!(history_frame(&mut out, &res, None), Err(TooLarge));
         assert!(out.is_empty());
 
-        let mut res_nb = QueryResult::new(&["x"], 1000, 1010, 10, "raw");
-        res_nb.nb = u32::MAX as usize + 1;
-        assert_eq!(history_frame(&mut out, &res_nb, None), Err(TooLarge));
-        assert!(out.is_empty());
+        #[cfg(target_pointer_width = "64")]
+        {
+            let mut res_nb = QueryResult::new(&["x"], 1000, 1010, 10, "raw");
+            res_nb.nb = u32::MAX as usize + 1;
+            assert_eq!(history_frame(&mut out, &res_nb, None), Err(TooLarge));
+            assert!(out.is_empty());
+        }
 
-        // Malformed huge counts with tiny payloads fail cleanly
+        // CRT-035: pre-allocation capacity is capped by remaining wire bytes
+        assert_eq!(capped_capacity(u16::MAX as usize, 0, 2), 0);
+        assert_eq!(capped_capacity(u16::MAX as usize, 10, 6), 1);
+        assert_eq!(capped_capacity(3, 100, 6), 3);
+
+        // Truncated huge-count payloads fail cleanly with Corrupt
         let mut tiny_q = Vec::new();
         tiny_q.i64le(1000);
         tiny_q.i64le(1060);

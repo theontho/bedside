@@ -42,12 +42,7 @@ fn start_daemon_listening(dir: &Path, cfg: impl Fn(u16) -> String) -> (u16, Daem
     start_daemon_on_port(
         dir,
         |p| std::fs::write(dir.join("config.toml"), cfg(p)).unwrap(),
-        |d| {
-            let mut cmd = Command::new(bin());
-            cmd.args(["daemon", "--interval", "1"]);
-            common::scratch_args(&mut cmd, d);
-            cmd
-        },
+        |d| common::command(d, &["daemon", "--interval", "1"]),
         |sock| bedside_client::Client::open(sock, None).is_ok(),
         |d, p| listening_on(d, &format!("127.0.0.1:{p}")),
     )
@@ -203,12 +198,7 @@ fn auth_optional_is_a_config_error() {
     // every command reads the config: `token add` fails the same way
     let o = bedside(dir, &["token", "add", "laptop"]);
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("\"required\" or \"off\""), "{}", text(&o));
-    let o = Command::new(bin())
-        .args(["daemon", "--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
-        .args(["--socket", dir.join("sock").to_str().unwrap()])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let o = common::command(dir, &["daemon"]).output().unwrap();
     assert!(!o.status.success(), "{}", text(&o));
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("\"optional\"") && err.contains("\"required\" or \"off\""), "{}", text(&o));
@@ -223,12 +213,7 @@ fn a_tokens_file_others_can_read_stops_the_daemon() {
     std::fs::write(dir.join("config.toml"), format!("[api]\nlisten = [\"127.0.0.1:{}\"]\ntokens = \"{}\"\n", free_port(), tokens.display())).unwrap();
     assert!(bedside(dir, &["token", "add", "laptop"]).status.success());
     chmod(&tokens, 0o644);
-    let o = Command::new(bin())
-        .args(["daemon", "--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
-        .args(["--socket", dir.join("sock").to_str().unwrap()])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let o = common::command(dir, &["daemon"]).output().unwrap();
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     assert!(String::from_utf8_lossy(&o.stderr).contains("readable by others"), "{}", text(&o));
     // and `token` refuses to touch it
@@ -246,14 +231,7 @@ fn connect_stdio_bridges_to_the_local_daemon() {
     let _d = spawn_daemon(dir);
     wait_for("the daemon's socket", dir, || std::os::unix::net::UnixStream::connect(&sock).is_ok(), 20);
 
-    let mut child = Command::new(bin())
-        .args(["connect", "--stdio", "--socket", sock.to_str().unwrap()])
-        .args(["--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = common::command(dir, &["connect", "--stdio"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut to = child.stdin.take().unwrap();
     let mut from = child.stdout.take().unwrap();
     // the hello, then two pipelined requests: the answers come back, in order
