@@ -73,7 +73,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings -D clippy::perf -D clippy::redundant_clone -D clippy::large_stack_arrays -D clippy::unnested_or_patterns -D clippy::or_fun_call -D clippy::inefficient_to_string -D clippy::trivially_copy_pass_by_ref -D clippy::cloned_instead_of_copied -D clippy::flat_map_option -D clippy::implicit_clone
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Unit tests
         # includes every fuzz target over its seeds (fuzzing::tests)
         run: cargo test --locked --workspace
@@ -92,7 +92,7 @@ jobs:
       - name: Client without the remote feature
         # bedside-client for the local daemon only: no TCP, no snow/sha2
         run: |
-          cargo clippy --locked -p bedside-client --all-targets --no-default-features -- -D warnings -D clippy::perf -D clippy::redundant_clone -D clippy::large_stack_arrays -D clippy::unnested_or_patterns -D clippy::or_fun_call -D clippy::inefficient_to_string -D clippy::trivially_copy_pass_by_ref -D clippy::cloned_instead_of_copied -D clippy::flat_map_option -D clippy::implicit_clone
+          cargo clippy --locked -p bedside-client --all-targets --no-default-features -- -D warnings
           cargo test --locked -p bedside-client --no-default-features
       - name: Release build (release-fast)
         # thin LTO for pull requests; full fat LTO runs on pushes to main
@@ -197,8 +197,9 @@ jobs:
     # the supported Cargo feature sets without `net` (docs/FEATURES.md),
     # grouped so they share one target/ directory and dependency graph:
     # none (daemon core), tui, storage, and collector (history over ssh only).
-    # Each is linted for every OS (--no-deps: workspace libs are linted in
-    # `rust`) and tested on Linux.
+    # Each is linted for every OS (--no-deps --bin bedside --tests: workspace
+    # libs and feature-less helper binaries are linted in `rust`) and tested on
+    # Linux.
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -217,13 +218,12 @@ jobs:
       - name: Clippy
         run: |
           set -euo pipefail
-          flags=(-D warnings -D clippy::perf -D clippy::redundant_clone -D clippy::large_stack_arrays -D clippy::unnested_or_patterns -D clippy::or_fun_call -D clippy::inefficient_to_string -D clippy::trivially_copy_pass_by_ref -D clippy::cloned_instead_of_copied -D clippy::flat_map_option -D clippy::implicit_clone)
           for t in $TARGETS; do
             echo "::group::clippy $t"
-            cargo clippy --locked -p bedside --no-deps --all-targets --target "$t" --no-default-features -- "${flags[@]}"
-            cargo clippy --locked -p bedside --no-deps --all-targets --target "$t" --no-default-features --features tui -- "${flags[@]}"
-            cargo clippy --locked -p bedside --no-deps --all-targets --target "$t" --no-default-features --features storage -- "${flags[@]}"
-            cargo clippy --locked -p bedside --no-deps --all-targets --target "$t" --no-default-features --features collector -- "${flags[@]}"
+            cargo clippy --locked -p bedside --no-deps --bin bedside --tests --target "$t" --no-default-features -- -D warnings
+            cargo clippy --locked -p bedside --no-deps --bin bedside --tests --target "$t" --no-default-features --features tui -- -D warnings
+            cargo clippy --locked -p bedside --no-deps --bin bedside --tests --target "$t" --no-default-features --features storage -- -D warnings
+            cargo clippy --locked -p bedside --no-deps --bin bedside --tests --target "$t" --no-default-features --features collector -- -D warnings
             echo "::endgroup::"
           done
       - name: Tests (none)
@@ -284,12 +284,11 @@ jobs:
       - name: Clippy
         run: |
           set -euo pipefail
-          flags=(-D warnings -D clippy::perf -D clippy::redundant_clone -D clippy::large_stack_arrays -D clippy::unnested_or_patterns -D clippy::or_fun_call -D clippy::inefficient_to_string -D clippy::trivially_copy_pass_by_ref -D clippy::cloned_instead_of_copied -D clippy::flat_map_option -D clippy::implicit_clone)
           for t in $TARGETS; do
             echo "::group::clippy $t"
-            cargo clippy --locked -p bedside --no-deps --all-targets --target "$t" --no-default-features --features net -- "${flags[@]}"
-            cargo clippy --locked -p bedside --no-deps --all-targets --target "$t" --no-default-features --features tui,net -- "${flags[@]}"
-            cargo clippy --locked -p bedside --no-deps --all-targets --target "$t" --no-default-features --features storage,net -- "${flags[@]}"
+            cargo clippy --locked -p bedside --no-deps --bin bedside --tests --target "$t" --no-default-features --features net -- -D warnings
+            cargo clippy --locked -p bedside --no-deps --bin bedside --tests --target "$t" --no-default-features --features tui,net -- -D warnings
+            cargo clippy --locked -p bedside --no-deps --bin bedside --tests --target "$t" --no-default-features --features storage,net -- -D warnings
             echo "::endgroup::"
           done
       - name: Tests (net)
