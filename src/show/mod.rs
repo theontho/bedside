@@ -1583,7 +1583,10 @@ mod tests {
         let now = sys::now();
         let mut cfg = Config { data_dir: dir.0.clone(), socket: dir.0.join("no.sock").to_string_lossy().into_owned(), interval: 1, ..Config::default() };
         cfg.tiers.raw.retention = 3600;
-        cfg.tiers.m1.retention = 86_400;
+        // Place the 1m retention cutoff 30 s into a minute so `orig` (+5 s) stays
+        // inside 1m even across a 1 s clock tick while its 60 s floor (-30 s) always
+        // falls strictly into 15m.
+        cfg.tiers.m1.retention = 86_400 + now.rem_euclid(60) - 30;
         let boundary = now - cfg.tiers.m1.retention;
         let mut scratch = crate::codec::Scratch::new();
         let day = (boundary - 86_400) - (boundary - 86_400).rem_euclid(86_400);
@@ -1601,9 +1604,7 @@ mod tests {
         std::fs::write(m15_dir.join(crate::store::chunk_name(week)), mk(week, 900)).unwrap();
 
         let src = Source::open(&cfg, None).unwrap();
-        // Pick an unaligned timestamp just inside the 1m retention window whose
-        // 60 s floor falls strictly before the 1m retention cutoff (every `now`).
-        let orig = if (boundary + 1).rem_euclid(60) == 0 { boundary + 2 } else { boundary + 1 };
+        let orig = boundary + 5;
         assert_eq!(crate::store::pick_tier(&cfg.tiers, orig, 1, now).name, "1m");
         assert_eq!(crate::store::pick_tier(&cfg.tiers, orig - orig.rem_euclid(60), 60, now).name, "15m");
         let (start, step) = src.local_fetch_grid(orig, 1);
