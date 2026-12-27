@@ -39,7 +39,7 @@ const MAX_CORETEMPS: usize = 1024;
 /// How long the temperature of a spinning disk that does no I/O is held:
 /// reading it can restart the disk's standby timer.
 const IDLE_DRIVE_NS: u64 = 1_800_000_000_000;
-const PHASES: [&str; 9] = ["temps", "rapl", "nvml", "amd", "procs", "stat", "psi", "mem", "disk+net"];
+const PHASES: [&str; 9] = ["temps", "rapl", "nvml", "gpu", "procs", "stat", "psi", "mem", "disk+net"];
 
 struct DiskState {
     name: String,
@@ -265,9 +265,10 @@ pub struct Linux {
     npu_u_id: Option<u32>,
     /// Qualcomm Hexagon CDSP remoteproc `state` file (for sensors panel + `npu=` info)
     cdsp_state: Option<File>,
-    /// Qualcomm multi-zone CPU thermal files (maximum -> `t.cpu`)
+    /// Qualcomm multi-zone CPU thermal files (maximum -> `t.cpu`, cached on `medium_tick`)
     cpu_multi_files: Vec<File>,
     cpu_multi_id: Option<u32>,
+    cpu_multi_last: Option<i64>,
     /// Qualcomm per-core thermal sensors: `(cpu_idx, t.c.N id, indices into cpu_multi_files, last_max)`
     qcom_core_temps: Vec<(usize, u32, Vec<usize>, Option<i64>)>,
     /// this is a container's network namespace
@@ -521,6 +522,7 @@ impl Linux {
             cdsp_state: discover_qcom_cdsp_state(Path::new("/sys/class/remoteproc")).and_then(open),
             cpu_multi_files: Vec::new(),
             cpu_multi_id: None,
+            cpu_multi_last: None,
             qcom_core_temps: Vec::new(),
             in_container: false,
             nv_ids: Vec::new(),
@@ -1467,6 +1469,187 @@ mod tests {
         // Counter reset is safely ignored without underflow
         assert_eq!(adreno_busy_pct((2000, 5000), (100, 5000)), None);
         assert_eq!(adreno_busy_pct((2000, 5000), (2000, 5000)), None);
+    }
+
+    #[test]
+    fn adreno_suspended_skips_fdinfo_on_fast_ticks_refreshes_on_medium_and_resumes_on_activity() {
+        assert_eq!(PHASES[3], "gpu");
+        let tmp = crate::store::TmpDir::new("adreno-idle-skip");
+        let root = &tmp.0;
+        std::fs::create_dir_all(root.join("drivers/adreno")).unwrap();
+        put(root, "devfreq/3d00000.gpu/cur_freq", "680000000\n");
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_active_time", "1000\n");
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_suspended_time", "9000\n");
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_status", "suspended\n");
+        std::os::unix::fs::symlink(root.join("drivers/adreno"), root.join("devfreq/3d00000.gpu/device/driver")).unwrap();
+
+        let proc_root = root.join("proc");
+        let p1 = proc_root.join("100");
+        std::fs::create_dir_all(p1.join("fd")).unwrap();
+        std::fs::create_dir_all(p1.join("fdinfo")).unwrap();
+        std::os::unix::fs::symlink("/dev/dri/renderD128", p1.join("fd/3")).unwrap();
+        put(&p1, "fdinfo/3", "drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t200 MiB\ndrm-engine-gpu:\t1000000000 ns\n");
+
+        let found = discover_adreno_in(&root.join("devfreq"));
+        let mut reg = Registry::new();
+        let mut gpu = open_adreno_gpu(&found[0], 0, false, &mut reg).unwrap();
+        let mut scan = MsmGpuScan::new_at(proc_root.to_str().unwrap());
+        let mut s = Sample::new();
+        let host_mem = 16u64 << 30;
+        let id_u = reg.find("q0.u").unwrap();
+        let id_mem = reg.find("q0.mem").unwrap();
+        let id_sm = reg.find("q0.sm").unwrap();
+
+        // Sample 0 (t=10s, medium_tick): establishes PM + fdinfo baseline even if GPU starts suspended.
+        let t0 = 10_000_000_000u64;
+        s.reset(reg.count(), 0);
+        sample_adreno_with_scan(
+            &mut gpu,
+            Some(&mut scan),
+            AdrenoSampleCtx { temp: None, gem_res_bytes: None, host_mem_bytes: host_mem, now_ns: t0, medium_tick: true },
+            &mut s,
+        );
+        assert_eq!(scan.discover_calls(), 1);
+        assert_eq!(scan.fdinfo_reads(), 1);
+        assert_eq!(s.get(id_u), crate::codec::MISSING);
+        assert_eq!(s.get(id_mem), 200);
+        assert_eq!(s.get(id_sm), 0);
+
+        // Sample 1 (t=11s, fast tick): GPU still suspended with d_active_ms == 0.
+        // Mutate fdinfo memory on disk to 300 MiB to verify fdinfo is not touched.
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_suspended_time", "10000\n");
+        put(&p1, "fdinfo/3", "drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t300 MiB\ndrm-engine-gpu:\t1000000000 ns\n");
+        s.reset(reg.count(), 0);
+        sample_adreno_with_scan(
+            &mut gpu,
+            Some(&mut scan),
+            AdrenoSampleCtx { temp: None, gem_res_bytes: None, host_mem_bytes: host_mem, now_ns: t0 + 1_000_000_000, medium_tick: false },
+            &mut s,
+        );
+        assert_eq!(scan.fdinfo_reads(), 1, "fast tick while suspended with d_active_ms == 0 must skip fdinfo");
+        assert_eq!(s.get(id_u), 0);
+        assert_eq!(s.get(id_mem), 200, "cached q0.mem held on skipped fast tick");
+        assert_eq!(s.get(id_sm), 0);
+
+        // Sample 2 (t=15s, medium_tick, no gem_res_bytes): refreshes q0.mem from fdinfo without re-discovering.
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_suspended_time", "14000\n");
+        s.reset(reg.count(), 0);
+        sample_adreno_with_scan(
+            &mut gpu,
+            Some(&mut scan),
+            AdrenoSampleCtx { temp: None, gem_res_bytes: None, host_mem_bytes: host_mem, now_ns: t0 + 5_000_000_000, medium_tick: true },
+            &mut s,
+        );
+        assert_eq!(scan.fdinfo_reads(), 2, "medium_tick without gem_res_bytes refreshes q0.mem");
+        assert_eq!(scan.discover_calls(), 1, "suspended GPU skips discovery when targets exist");
+        assert_eq!(s.get(id_u), 0);
+        assert_eq!(s.get(id_mem), 300);
+
+        // Sample 3 (t=20s, medium_tick, gem_res_bytes present): skips fdinfo completely.
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_suspended_time", "19000\n");
+        s.reset(reg.count(), 0);
+        sample_adreno_with_scan(
+            &mut gpu,
+            Some(&mut scan),
+            AdrenoSampleCtx { temp: None, gem_res_bytes: Some(450 << 20), host_mem_bytes: host_mem, now_ns: t0 + 10_000_000_000, medium_tick: true },
+            &mut s,
+        );
+        assert_eq!(scan.fdinfo_reads(), 2, "medium_tick with authoritative gem_res_bytes skips fdinfo");
+        assert_eq!(s.get(id_u), 0);
+        assert_eq!(s.get(id_mem), 450);
+
+        // Sample 4 (t=21s, fast tick): GPU wakes up (d_active_ms = 400 > 0) -> resumes immediately.
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_status", "active\n");
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_active_time", "1400\n");
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_suspended_time", "19600\n");
+        put(&p1, "fdinfo/3", "drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t500 MiB\ndrm-engine-gpu:\t1400000000 ns\n");
+        s.reset(reg.count(), 0);
+        sample_adreno_with_scan(
+            &mut gpu,
+            Some(&mut scan),
+            AdrenoSampleCtx { temp: None, gem_res_bytes: None, host_mem_bytes: host_mem, now_ns: t0 + 11_000_000_000, medium_tick: false },
+            &mut s,
+        );
+        assert_eq!(scan.fdinfo_reads(), 3, "d_active_ms > 0 resumes fdinfo scanning immediately");
+        assert_eq!(s.get(id_u), 40, "idle baseline advance preserves exact 40% busy on wake");
+        assert_eq!(s.get(id_mem), 500);
+        assert_eq!(s.get(id_sm), 680);
+
+        // Sample 5 (t=22s, fast tick): GPU ran 250 ms then re-suspended before the tick (d_active_ms > 0).
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_status", "suspended\n");
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_active_time", "1650\n");
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_suspended_time", "20350\n");
+        put(&p1, "fdinfo/3", "drm-driver:\tmsm\ndrm-client-id:\t10\ndrm-resident-memory:\t510 MiB\ndrm-engine-gpu:\t1650000000 ns\n");
+        s.reset(reg.count(), 0);
+        sample_adreno_with_scan(
+            &mut gpu,
+            Some(&mut scan),
+            AdrenoSampleCtx { temp: None, gem_res_bytes: None, host_mem_bytes: host_mem, now_ns: t0 + 12_000_000_000, medium_tick: false },
+            &mut s,
+        );
+        assert_eq!(scan.fdinfo_reads(), 4, "suspended with d_active_ms > 0 must still scan fdinfo");
+        assert_eq!(s.get(id_u), 25);
+        assert_eq!(s.get(id_mem), 510);
+        assert_eq!(s.get(id_sm), 0);
+    }
+
+    #[test]
+    fn cpu_multi_thermals_pace_to_medium_tick_and_hold_between_ticks() {
+        let tmp = crate::store::TmpDir::new("cpu-multi-pace");
+        let root = &tmp.0;
+        put(root, "z0", "45000\n");
+        put(root, "z1", "52000\n");
+        put(root, "z2", "48000\n");
+        let files = vec![open(root.join("z0")).unwrap(), open(root.join("z1")).unwrap(), open(root.join("z2")).unwrap()];
+        let mut reg = Registry::new();
+        let id_cpu = reg.add("t.cpu", 1);
+        let id_c0 = reg.add("t.c.0", 1);
+        let id_c1 = reg.add("t.c.1", 1);
+        let mut cpu_last = None;
+        let mut qcom_cores = vec![(0, id_c0, vec![0, 1], None), (1, id_c1, vec![2], None)];
+        let mut s = Sample::new();
+
+        // Medium tick reads all zones and populates both t.cpu max and per-core maxima.
+        s.reset(reg.count(), 0);
+        sample_cpu_multi_temps(&files, Some(id_cpu), &mut cpu_last, &mut qcom_cores, true, &mut s);
+        assert_eq!(s.get(id_cpu), 52);
+        assert_eq!(qcom_cores[0].3, Some(52));
+        assert_eq!(qcom_cores[1].3, Some(48));
+
+        // Non-medium fast tick holds the cached maximum without re-reading the zone files.
+        put(root, "z0", "67000\n");
+        put(root, "z1", "61000\n");
+        put(root, "z2", "59000\n");
+        s.reset(reg.count(), 0);
+        sample_cpu_multi_temps(&files, Some(id_cpu), &mut cpu_last, &mut qcom_cores, false, &mut s);
+        assert_eq!(s.get(id_cpu), 52);
+        assert_eq!(qcom_cores[0].3, Some(52));
+
+        // Next medium tick picks up the new temperatures.
+        s.reset(reg.count(), 0);
+        sample_cpu_multi_temps(&files, Some(id_cpu), &mut cpu_last, &mut qcom_cores, true, &mut s);
+        assert_eq!(s.get(id_cpu), 67);
+        assert_eq!(qcom_cores[0].3, Some(67));
+        assert_eq!(qcom_cores[1].3, Some(59));
+
+        // Also works without per-core map (qcom_core_temps empty).
+        let mut empty_cores = Vec::new();
+        put(root, "z0", "71000\n");
+        s.reset(reg.count(), 0);
+        sample_cpu_multi_temps(&files, Some(id_cpu), &mut cpu_last, &mut empty_cores, false, &mut s);
+        assert_eq!(s.get(id_cpu), 67);
+        s.reset(reg.count(), 0);
+        sample_cpu_multi_temps(&files, Some(id_cpu), &mut cpu_last, &mut empty_cores, true, &mut s);
+        assert_eq!(s.get(id_cpu), 71);
+
+        // Unreadable zones on medium tick clear cached value instead of publishing stale data.
+        put(root, "z0", "");
+        put(root, "z1", "");
+        put(root, "z2", "");
+        s.reset(reg.count(), 0);
+        sample_cpu_multi_temps(&files, Some(id_cpu), &mut cpu_last, &mut qcom_cores, true, &mut s);
+        assert_eq!(s.get(id_cpu), crate::codec::MISSING);
+        assert_eq!(qcom_cores[0].3, None);
     }
 
     #[test]
