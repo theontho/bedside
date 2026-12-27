@@ -783,8 +783,8 @@ mod tests {
         let (a, b) = LocalStream::pair().unwrap();
         let mut filler = Stream::Local(b.try_clone().unwrap());
         let mut peer = Stream::Local(a);
-        let budget = Duration::from_millis(350);
-        let delay = Duration::from_millis(200);
+        let budget = Duration::from_millis(110);
+        let delay = Duration::from_millis(60);
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let t0 = Instant::now();
         let server = std::thread::spawn(move || {
@@ -824,8 +824,8 @@ mod tests {
         let err = r.err();
         assert!(matches!(err, Some(ConnError::Timeout)), "{err:?}");
         // Without CRT-007, send_req(&out, timeout) restarts a fresh `budget` after `delay`
-        // (>= delay + budget = 550 ms). With CRT-007 it times out near `budget` (350 ms).
+        // (>= delay + budget = 170 ms). With CRT-007 it times out near `budget` (110 ms).
         assert!(took >= delay, "timed out before challenge arrived: {took:?}");
-        assert!(took < delay + budget - Duration::from_millis(50), "took {took:?} (budget {budget:?}, delay {delay:?})");
+        assert!(took < delay + budget - Duration::from_millis(10), "took {took:?} (budget {budget:?}, delay {delay:?})");
     }
 }

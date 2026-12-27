@@ -119,6 +119,13 @@ pub fn request_stop() {
 
 /// Exclusive lock on <data>/lock (held for the life of the returned file).
 pub fn lock_data_dir(cfg: &Config) -> io::Result<File> {
+    #[cfg(all(windows, not(test)))]
+    const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+    #[cfg(all(unix, not(test)))]
+    const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+    #[cfg(test)]
+    const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(1);
+
     sys::mkdirp(&cfg.data_dir)?;
     let mut o = OpenOptions::new();
     sys::private(o.read(true).write(true).create(true).truncate(false));
@@ -138,7 +145,7 @@ pub fn lock_data_dir(cfg: &Config) -> io::Result<File> {
                 Err(e) if e.raw_os_error() == Some(32) => return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning")),
                 r => break r?,
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(LOCK_RETRY_DELAY);
         }
     };
     #[cfg(unix)]
@@ -155,7 +162,7 @@ pub fn lock_data_dir(cfg: &Config) -> io::Result<File> {
         if tries == 10 {
             return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning"));
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(LOCK_RETRY_DELAY);
     }
     Ok(f)
 }

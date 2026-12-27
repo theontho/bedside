@@ -1300,10 +1300,12 @@ mod tests {
         }
         let (mut c, i) = attach_tcp(&mut d, "100.64.0.20");
         assert!(login(&mut d, i, &mut c, "laptop", &SECRET).is_ok());
-        // a source that used up its second, which began just now
+        // a source that used up its second
         d.limiter = auth::Limiter::default();
         let ip: IpAddr = "100.64.0.22".parse().unwrap();
-        let t0 = sys::mono_ns();
+        let now = sys::mono_ns();
+        let can_shift = now >= 1_000_000_000;
+        let t0 = if can_shift { now.saturating_add(60_000_000_000) } else { now };
         while d.limiter.attempt(ip, t0).is_ok() {}
         let (mut c, i) = attach_tcp(&mut d, "100.64.0.22");
         let h = hello_bytes();
@@ -1314,14 +1316,28 @@ mod tests {
         auth::key_exchange_frame(&mut x, "laptop", &m1);
         c.write_all(&x).unwrap();
         d.read_client(i);
+        let polled = vec![sys::PollFd { fd: 0, events: 0, revents: 0 }; i + 1];
         if sys::mono_ns() < t0 + 1_000_000_000 {
             assert_eq!((d.clients[i].held_ns, d.clients[i].pending()), (t0 + 1_000_000_000, 0), "waits, not refused");
+            // Still held while the second has not elapsed.
+            d.serve_clients(&polled, u64::MAX);
+            assert_eq!((d.clients[i].held_ns, d.clients[i].pending()), (t0 + 1_000_000_000, 0));
         }
-        while sys::mono_ns() < t0 + 1_000_000_000 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        if can_shift {
+            // Shift the exhausted second 1 s into the past (equivalent to
+            // advancing `mono_ns` past `t0 + 1 s` without sleeping 1 s).
+            let prev_sec = sys::mono_ns().saturating_sub(1_000_000_000);
+            d.limiter = auth::Limiter::default();
+            while d.limiter.attempt(ip, prev_sec).is_ok() {}
+            assert_eq!(d.limiter.attempt(ip, prev_sec + 999_999_999), Err(prev_sec + 1_000_000_000));
+            d.clients[i].held_ns = prev_sec + 1_000_000_000;
+        } else {
+            while sys::mono_ns() < t0 + 1_000_000_000 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         }
         // what the loop does once the time is up, with nothing new to read
-        d.serve_clients(&vec![sys::PollFd { fd: 0, events: 0, revents: 0 }; i + 1], u64::MAX);
+        d.serve_clients(&polled, u64::MAX);
         let (ty, m2) = read_answer_of(&mut d, i, &mut c);
         assert_eq!(ty, auth::resp::KEY_EXCHANGE);
         assert!(init.finish(&m2).is_ok());
@@ -1629,11 +1645,13 @@ mod tests {
             if d.clients[0].closing {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(d.clients[0].closing);
         let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let ready = std::sync::Arc::new(AtomicBool::new(false));
         let s1 = stop.clone();
+        let r1 = ready.clone();
         let w = c.try_clone().unwrap();
         let writer = std::thread::spawn(move || {
             let junk = vec![0x41u8; 1 << 16];
@@ -1642,9 +1660,35 @@ mod tests {
                 if (&w).write_all(&junk).is_err() {
                     break;
                 }
+                r1.store(true, Relaxed);
             }
         });
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        let wait_t0 = std::time::Instant::now();
+        #[cfg(unix)]
+        {
+            let mut prev = 0;
+            let mut stable = 0u8;
+            while wait_t0.elapsed() < std::time::Duration::from_millis(50) {
+                let cur = unread();
+                if ready.load(Relaxed) && cur > 2 << 20 {
+                    break;
+                }
+                if ready.load(Relaxed) && cur >= (256 << 10) && cur == prev {
+                    stable += 1;
+                    if stable >= 3 {
+                        break;
+                    }
+                } else {
+                    prev = cur;
+                    stable = 0;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        #[cfg(not(unix))]
+        while !ready.load(Relaxed) && wait_t0.elapsed() < std::time::Duration::from_millis(50) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         // one turn reads at most READS_PER_TURN x 16 KiB of what is waiting
         #[cfg(unix)]
         {
@@ -1657,7 +1701,7 @@ mod tests {
         }
         let t0 = std::time::Instant::now();
         let (mut turns, mut longest) = (0, std::time::Duration::ZERO);
-        while t0.elapsed().as_millis() < 500 && !d.clients[0].dead {
+        while turns < 25 && t0.elapsed().as_secs() < 3 && !d.clients[0].dead {
             let t = std::time::Instant::now();
             d.read_client(0);
             longest = longest.max(t.elapsed());
