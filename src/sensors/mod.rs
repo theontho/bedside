@@ -199,9 +199,12 @@ pub fn parse_uevent(text: &str) -> Battery {
     build_battery(raw).unwrap_or_default()
 }
 
+mod battery;
 mod hwmon;
 mod smc;
 
+#[cfg(any(target_os = "linux", test))]
+pub use battery::*;
 #[cfg(any(target_os = "linux", test))]
 pub use hwmon::*;
 #[cfg(any(target_os = "macos", test))]

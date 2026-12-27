@@ -79,6 +79,9 @@ impl Linux {
             self.hw.set_core_labels(build_qcom_core_labels(Path::new("/sys/devices/system/cpu"), &self.core_tiers));
             let found = self.hw.scan_with_temps();
             self.hw.scan_ns = sys::mono_ns();
+            self.hw_gen = self.hw_gen.wrapping_add(1);
+            self.slow_hw_ready = !self.hw.has_slow();
+            self.hw_in_flight_gen = 0;
             self.scan_temps(reg, found);
             self.ct_scanned = true; // coretemp inputs are fixed; map them once
         }
@@ -193,15 +196,23 @@ impl Linux {
                 self.truncate("fans", MAX_FANS);
             }
         }
-        // Only discover when no live battery reading is held: the 10 s
-        // `sample_battery_and_wifi` loop already detects removal and reopens,
-        // so 60 s rescans skip a redundant EC/PMIC liveness probe.
-        if (self.batt_file.is_none() || self.batt_last.is_none())
-            && let Some((f, b)) = sensors::BatteryFile::find()
-        {
-            self.batt_file = Some(f);
-            self.batt_last = Some(b);
-            self.batt_fresh = true;
+        // Keep the open battery while the background slow poller gets answers
+        // from it; only probe `/sys/class/power_supply` at startup or after a
+        // failed background read, and reuse the reading `find()` already took.
+        if self.batt_file.is_none() || self.batt_lost {
+            self.batt_lost = false;
+            match sensors::BatteryFile::find() {
+                Some((f, b)) => {
+                    self.batt_file = Some(std::sync::Arc::new(f));
+                    self.batt_last = Some(b);
+                    self.batt_seeded = true;
+                }
+                None => {
+                    self.batt_file = None;
+                    self.batt_last = None;
+                    self.batt_seeded = false;
+                }
+            }
         }
         if self.batt_id.is_none() && self.batt_file.is_some() {
             self.batt_id = Some(reg.add("batt.w", 10));
@@ -209,28 +220,97 @@ impl Linux {
         }
     }
 
-    /// The battery found at the last rescan, read through its open sysfs
-    /// handles; searched for anew if it stops answering.
-    pub(super) fn battery(&mut self) -> Option<sensors::Battery> {
-        if let Some(b) = self.batt_file.as_ref().and_then(sensors::BatteryFile::read) {
-            return Some(b);
+    pub(super) fn apply_slow_snapshot_sensors(&mut self, snap: slow_poller::SlowSnapshot) {
+        if let Some(b) = snap.batt {
+            self.batt_lost = b.is_none();
+            self.batt_last = b;
         }
-        match sensors::BatteryFile::find() {
-            Some((f, b)) => {
-                self.batt_file = Some(f);
-                Some(b)
+        for (path, deg) in snap.temps {
+            if let Some(t) = self.temps.iter_mut().find(|t| t.path == path) {
+                t.last = deg;
             }
-            None => {
-                self.batt_file = None;
-                None
+        }
+        if snap.hw_gen == self.hw_gen {
+            for (idx, val) in snap.hw_items {
+                self.hw.set_value(idx, val);
             }
+            if snap.hw_done {
+                self.slow_hw_ready = true;
+            }
+        }
+        if let Some(w) = snap.wifi {
+            self.pending_wifi = Some(w);
+        }
+        if let Some(ps) = snap.ps_sensors {
+            self.ps_sensors = ps;
+            self.ps_sensors_ready = true;
+            self.ps_in_flight_ns = 0;
+        }
+    }
+
+    pub(super) fn drain_slow_sensors(&mut self) {
+        if let Some(snap) = self.slow_poller.as_ref().and_then(slow_poller::SlowPoller::take_result) {
+            self.apply_slow_snapshot_sensors(snap);
+        }
+    }
+
+    pub(super) fn drain_slow(&mut self, reg: &mut Registry) {
+        self.drain_slow_sensors();
+        if let Some(raw) = self.pending_wifi.take() {
+            apply_wifi_raw(&mut self.wifi, raw, reg);
+        }
+    }
+
+    pub(super) fn submit_slow_job(&mut self, job: slow_poller::SlowJob) {
+        if job.is_empty() {
+            return;
+        }
+        if self.slow_poller.is_none() {
+            self.slow_poller = slow_poller::SlowPoller::spawn();
+        }
+        if let Some(p) = &self.slow_poller {
+            p.submit(job);
         }
     }
 
     /// Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`).
     pub fn sensor_list(&mut self, reg: &Registry, s: &Sample, out: &mut String) {
+        let now_ns = sys::mono_ns();
+        self.sensors_demanded_ns = now_ns;
+        self.drain_slow_sensors();
+        let need_hw = !self.slow_hw_ready && self.hw.has_slow();
+        let need_ps = !self.ps_sensors_ready;
+        let submit_hw = need_hw && self.hw_in_flight_gen != self.hw_gen;
+        let submit_ps = need_ps && (self.ps_in_flight_ns == 0 || now_ns.saturating_sub(self.ps_in_flight_ns) >= SLOW_DEV_NS);
+        if submit_hw || submit_ps {
+            let hw_items = if submit_hw {
+                self.hw_in_flight_gen = self.hw_gen;
+                self.hw.slow_items().into_iter().map(|(idx, path, kind, file)| slow_poller::SlowHwReq { idx, path, kind, file }).collect()
+            } else {
+                Vec::new()
+            };
+            if submit_ps {
+                self.ps_in_flight_ns = now_ns;
+            }
+            self.submit_slow_job(slow_poller::SlowJob {
+                hw_gen: self.hw_gen,
+                batt_file: None,
+                temps: Vec::new(),
+                hw_items,
+                poll_wifi: false,
+                wifi_ifaces: Vec::new(),
+                wireless_file: None,
+                poll_ps_sensors: submit_ps,
+            });
+        }
+        if need_hw
+            && let Some(p) = &self.slow_poller
+            && let Some(snap) = p.wait_hw_gen(self.hw_gen, std::time::Duration::from_millis(15))
+        {
+            self.apply_slow_snapshot_sensors(snap);
+        }
         let sval = |id: u32| crate::collect::sval(reg, s, id);
-        self.hw.refresh_all(sys::mono_ns());
+        self.hw.refresh_fast(now_ns);
         self.hw.write(out);
         if let Some(cpu) = self.temps.iter().find(|t| t.name == "cpu" && t.path.starts_with("/sys/class/thermal/")) {
             sensors::write_row(out, "cpu", "CPU", "C", sval(cpu.id), None);
@@ -277,13 +357,8 @@ impl Linux {
                 sensors::write_row(out, "gpu", &format!("{name} power"), "W", sval(pw_id), g.id_pl.and_then(sval));
             }
         }
-        if let Some(b) = self.batt_last.as_ref() {
+        if let Some(b) = &self.batt_last {
             b.write(out);
-        } else if self.batt_file.is_some() {
-            self.batt_last = self.battery();
-            if let Some(b) = self.batt_last.as_ref() {
-                b.write(out);
-            }
         }
         if let Some(v) = self.vcio_last.core_volts() {
             sensors::write_row(out, "voltage", "Core", "V", Some(v), None);
@@ -343,14 +418,19 @@ impl Linux {
                 sensors::write_text(out, "soc", "Thermal throttle", "none");
             }
         }
-        write_linux_extra_sensors(
-            Path::new("/sys/class/devfreq"),
-            Path::new("/sys/class/power_supply"),
-            Path::new("/sys/class/backlight"),
-            Path::new("/sys/devices/system/cpu"),
-            Path::new("/sys/firmware/acpi/platform_profile"),
-            out,
-        );
+        if self.extra_sensors_ns == 0 || now_ns.saturating_sub(self.extra_sensors_ns) >= EXTRA_SENSORS_TTL_NS {
+            self.extra_sensors.clear();
+            write_linux_fast_extra_sensors(
+                Path::new("/sys/class/devfreq"),
+                Path::new("/sys/class/backlight"),
+                Path::new("/sys/devices/system/cpu"),
+                Path::new("/sys/firmware/acpi/platform_profile"),
+                &mut self.extra_sensors,
+            );
+            self.extra_sensors_ns = now_ns;
+        }
+        out.push_str(&self.extra_sensors);
+        out.push_str(&self.ps_sensors);
         self.storage_health.write_sensors(out);
     }
 

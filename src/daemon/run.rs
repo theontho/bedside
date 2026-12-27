@@ -264,6 +264,9 @@ impl<'a> Daemon<'a> {
             self.refresh_tokens();
         }
         self.listening.sweep();
+        if self.sensors_cache.as_ref().is_some_and(|c| sys::mono_ns().saturating_sub(c.at_ns) >= SENSORS_TTL_NS) {
+            self.sensors_cache = None;
+        }
     }
 
     fn broadcast_live_sample(&mut self) {

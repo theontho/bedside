@@ -1,10 +1,8 @@
 use super::*;
 
-/// Write Linux devfreq memory/cache sensors (`ddr`, `llcc`, `ddr-qos`),
-/// display backlight, CPU governor / ACPI platform profile, online USB-C PD
-/// power supplies, and peripheral (`scope=Device`) Bluetooth/HID batteries
-/// into the sensors panel output.
-pub(super) fn write_linux_extra_sensors(devfreq_root: &Path, ps_root: &Path, bl_root: &Path, cpu_root: &Path, acpi_profile: &Path, out: &mut String) {
+/// Write fast Linux sysfs sensors: devfreq memory/cache (`ddr`, `llcc`,
+/// `ddr-qos`), display backlight, ACPI platform profile, and CPU governor/EPP.
+pub(super) fn write_linux_fast_extra_sensors(devfreq_root: &Path, bl_root: &Path, cpu_root: &Path, acpi_profile: &Path, out: &mut String) {
     let read_mhz = |p: &Path| sys::read_small(p).and_then(|s| parse::parse_u64(&s)).filter(|&hz| hz > 0).map(|hz| hz as f64 / 1e6);
     if let Some(cur) = read_mhz(&devfreq_root.join("ddr/cur_freq")) {
         let max = read_mhz(&devfreq_root.join("ddr/max_freq"));
@@ -46,8 +44,14 @@ pub(super) fn write_linux_extra_sensors(devfreq_root: &Path, ps_root: &Path, bl_
             sensors::write_text(out, "power", "Power preference", t);
         }
     }
-    // Online USB-C Power Delivery sources, battery charge-limit threshold, and
-    // peripheral (Bluetooth/HID, `scope == "Device"`) batteries.
+}
+
+/// Write Linux `/sys/class/power_supply` extra sensors: online USB-C PD
+/// supplies, battery charge-limit threshold (`charge_control_end_threshold`,
+/// which can block up to ~200 ms on EC/PMIC-GLINK firmware), and peripheral
+/// (`scope=Device`) Bluetooth/HID batteries. Run on the background slow worker
+/// so it never stalls the main daemon event loop.
+pub(super) fn write_linux_power_supply_sensors(ps_root: &Path, out: &mut String) {
     let mut ps_names = sys::list_dir(ps_root);
     ps_names.sort_unstable();
     let mut pd_idx = 0usize;
@@ -112,6 +116,16 @@ pub(super) fn write_linux_extra_sensors(devfreq_root: &Path, ps_root: &Path, bl_
             _ => {}
         }
     }
+}
+
+/// Write Linux devfreq memory/cache sensors (`ddr`, `llcc`, `ddr-qos`),
+/// display backlight, CPU governor / ACPI platform profile, online USB-C PD
+/// power supplies, and peripheral (`scope=Device`) Bluetooth/HID batteries
+/// into the sensors panel output.
+#[cfg(test)]
+pub(super) fn write_linux_extra_sensors(devfreq_root: &Path, ps_root: &Path, bl_root: &Path, cpu_root: &Path, acpi_profile: &Path, out: &mut String) {
+    write_linux_fast_extra_sensors(devfreq_root, bl_root, cpu_root, acpi_profile, out);
+    write_linux_power_supply_sensors(ps_root, out);
 }
 
 /// Discovered sysfs paths for a Qualcomm Adreno GPU under `/sys/class/devfreq`.
