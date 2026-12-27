@@ -567,14 +567,20 @@ fn pull_tier_pipelined(
 
             let is_15m_for_1m = tier.interval < 900 && f.tier == "15m";
             if is_15m_for_1m {
-                // Warm 1m pull hit 15m-backed history: drain this wave and
-                // binary-search forward to where real 1m history begins.
+                // Warm 1m pull hit 15m-backed history: flush any already-collected
+                // 1m batches of this chunk, drain this wave, and binary-search
+                // forward to where real 1m history begins.
+                if !chunk_frames.is_empty()
+                    && let Err(e) = flush_chunk_frames(&mut chunk_frames, scratch, dir, tier, task.cstart, task.first, task.nb as usize, p)
+                {
+                    drain_pipelined(sub, timeout, crate::proto::resp::COMPACT, in_flight.len())?;
+                    return Err(e);
+                }
                 drain_pipelined(sub, timeout, crate::proto::resp::COMPACT, in_flight.len())?;
                 in_flight.clear();
-                chunk_frames.clear();
                 st.next[k] = task.c_to;
                 st.bytes = st.bytes.saturating_add(chunk_bytes);
-                let next_1m = find_1m_start(sub, timeout, task.c_to, done_to, probe_name, p, true)?.unwrap_or(done_to);
+                let next_1m = find_1m_start(sub, timeout, task.c_to, done_to, probe_name, p, true)?.unwrap_or(done_to).max(task.c_to);
                 from = next_1m;
                 st.next[k] = next_1m;
                 jump_from = Some(next_1m);
@@ -674,9 +680,9 @@ fn pull_top_procs_history(
             st.next_top = host_now;
             return Ok(());
         }
-        from = got.snapshots[0].t.max(floor);
+        from = got.snapshots[0].t.clamp(floor, host_now);
         if let Some(last) = got.snapshots.last() {
-            active_end = last.t.saturating_add(1).min(host_now);
+            active_end = last.t.saturating_add(1).clamp(from, host_now);
         }
     }
 
@@ -861,7 +867,7 @@ pub(super) fn pull_connected(opts: &Opts, t: &Target, dir: &Path, st: &mut State
     let floor_m15 = host_now.saturating_sub(t.m15_retention).div_euclid(900) * 900;
     let want_probe_m1 = t.m1_retention > 0 && st.next[0] == 0 && floor_m1 < done_m1;
     let want_probe_m15 = t.m15_retention > 0 && st.next[1] == 0 && floor_m15 < done_m15;
-    let want_probe = want_probe_m1 || want_probe_m15;
+    let mut want_probe = want_probe_m1 || want_probe_m15;
     let want_marks = host_info.serves_marks() && keep_ret > 0;
     let marks_floor = host_now.saturating_sub(keep_ret.max(86400));
     let top_floor = host_now.saturating_sub(top_ret);
@@ -883,7 +889,11 @@ pub(super) fn pull_connected(opts: &Opts, t: &Target, dir: &Path, st: &mut State
             (false, false) => unreachable!(),
         };
         let p_start = p_floor.div_euclid(86400) * 86400;
-        crate::proto::query_frame(&mut pre_frames, p_start, p_to, 86400, &PROBE);
+        if crate::proto::check_query(p_start, p_to, 86400, &PROBE).is_ok() {
+            crate::proto::query_frame(&mut pre_frames, p_start, p_to, 86400, &PROBE);
+        } else {
+            want_probe = false;
+        }
     }
     if want_marks {
         crate::proto::marks::request_frame(&mut pre_frames, marks_floor, host_now.saturating_add(60));

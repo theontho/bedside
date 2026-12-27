@@ -287,11 +287,15 @@ impl Pending {
     /// Wait up to `wait` for a non-live answer frame (or EOF) to become
     /// buffered, holding interleaved live frames. Never marks a request stale.
     pub(crate) fn wait_answer_ready(&mut self, conn: &mut Conn, wait: Duration) -> Result<bool, ConnError> {
-        let until = Instant::now() + wait;
+        let until = deadline(Some(wait));
         loop {
             while let Some(ty) = conn.peek_complete_type()? {
                 if self.hello {
-                    return Ok(true);
+                    if let Some((ty, p)) = conn.poll_frame()? {
+                        self.hello = false;
+                        auth::check_open(ty, &p)?;
+                    }
+                    continue;
                 }
                 if matches!(ty, resp::LIVE | resp::DIRECTORY | resp::EVENTS) {
                     if let Some((ty, p)) = conn.poll_frame()? {
@@ -306,11 +310,17 @@ impl Pending {
                 }
                 return Ok(true);
             }
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(false);
-            }
-            match conn.fill(Some(left))? {
+            let left = match until {
+                Some(u) => {
+                    let rem = u.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Ok(false);
+                    }
+                    Some(rem)
+                }
+                None => None,
+            };
+            match conn.fill(left)? {
                 Fill::Ready => {}
                 Fill::Eof => return Ok(true),
                 Fill::WouldBlock => return Ok(false),

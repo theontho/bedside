@@ -89,6 +89,14 @@ struct Source {
     m1_ret_override: Arc<AtomicI64>,
     /// optional extra series count beyond `NAMES` (for multi-batch chunk tests)
     extra_series: Arc<AtomicU64>,
+    /// if > 0, return `Server(Sys)` on the Nth `req::QUERY` (1-based)
+    fail_query_at: Arc<AtomicU64>,
+    /// if > 0, drop the socket on the Nth `req::QUERY` (1-based)
+    close_query_at: Arc<AtomicU64>,
+    /// if > 0, return `Server(Sys)` on the Nth `req::TOP_PROCS` (1-based)
+    fail_top_at: Arc<AtomicU64>,
+    /// if true, inject extra `DIRECTORY` + `LIVE` frames before each `req::QUERY` reply
+    interleave_live: Arc<AtomicBool>,
 }
 
 impl Source {
@@ -115,6 +123,10 @@ impl Source {
             serve_extras: Arc::default(),
             m1_ret_override: Arc::default(),
             extra_series: Arc::default(),
+            fail_query_at: Arc::default(),
+            close_query_at: Arc::default(),
+            fail_top_at: Arc::default(),
+            interleave_live: Arc::default(),
         };
         s.listen();
         s
@@ -137,6 +149,8 @@ impl Source {
         );
         let (fault, machine, serve_extras, m1_ret_override, extra_series) =
             (self.fault.clone(), self.machine.clone(), self.serve_extras.clone(), self.m1_ret_override.clone(), self.extra_series.clone());
+        let (fail_query_at, close_query_at, fail_top_at, interleave_live) =
+            (self.fail_query_at.clone(), self.close_query_at.clone(), self.fail_top_at.clone(), self.interleave_live.clone());
         std::thread::spawn(move || {
             while up.load(Ordering::SeqCst) {
                 match l.accept() {
@@ -144,14 +158,18 @@ impl Source {
                         dials.fetch_add(1, Ordering::SeqCst);
                         last_dial_ns.store(sys::mono_ns(), Ordering::SeqCst);
                         let (root, now, queries, top_queries) = (root.clone(), now.clone(), queries.clone(), top_queries.clone());
-                        let (fault, machine, extras, m1_ret, n_extra) = (
-                            fault.load(Ordering::SeqCst),
-                            machine.load(Ordering::SeqCst),
-                            serve_extras.load(Ordering::SeqCst),
-                            m1_ret_override.load(Ordering::SeqCst),
-                            extra_series.load(Ordering::SeqCst) as usize,
-                        );
-                        std::thread::spawn(move || serve(c, &root, &now, &queries, &top_queries, fault, machine, extras, m1_ret, n_extra));
+                        let cfg = ServeCfg {
+                            fault: fault.load(Ordering::SeqCst),
+                            machine: machine.load(Ordering::SeqCst),
+                            serve_extras: serve_extras.load(Ordering::SeqCst),
+                            m1_ret_override: m1_ret_override.load(Ordering::SeqCst),
+                            extra_series: extra_series.load(Ordering::SeqCst) as usize,
+                            fail_query_at: fail_query_at.load(Ordering::SeqCst),
+                            close_query_at: close_query_at.load(Ordering::SeqCst),
+                            fail_top_at: fail_top_at.load(Ordering::SeqCst),
+                            interleave_live: interleave_live.load(Ordering::SeqCst),
+                        };
+                        std::thread::spawn(move || serve(c, &root, &now, &queries, &top_queries, cfg));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
@@ -189,21 +207,39 @@ impl Drop for Source {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn serve(
-    mut c: crate::sys::LocalStream,
-    root: &Path,
-    now: &AtomicI64,
-    queries: &AtomicU64,
-    top_queries: &AtomicU64,
+#[derive(Clone, Copy)]
+struct ServeCfg {
     fault: u64,
     machine: u64,
     serve_extras: bool,
     m1_ret_override: i64,
     extra_series: usize,
-) {
+    fail_query_at: u64,
+    close_query_at: u64,
+    fail_top_at: u64,
+    interleave_live: bool,
+}
+
+fn write_directory(out: &mut Vec<u8>, extra_series: usize) {
+    let at = proto::begin(out, resp::DIRECTORY);
+    out.u32le(1);
+    out.u16le((NAMES.len() + extra_series) as u16);
+    for (n, sc) in NAMES {
+        proto::str16(out, n);
+        out.u32le(sc);
+    }
+    for i in 0..extra_series {
+        proto::str16(out, &format!("c.{i}"));
+        out.u32le(10);
+    }
+    proto::end(out, at);
+}
+
+fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: &AtomicU64, top_queries: &AtomicU64, cfg: ServeCfg) {
     let _ = c.set_nonblocking(false);
     let mut blackholed = false;
+    let mut conn_queries = 0u64;
+    let mut conn_top_queries = 0u64;
     loop {
         let mut hdr = [0u8; 4];
         if c.read_exact(&mut hdr).is_err() {
@@ -223,38 +259,35 @@ fn serve(
             req::INFO => {
                 let at = proto::begin(&mut out, resp::INFO);
                 out.extend_from_slice(format!("clients=1 from pid {t}\nclients.full=0\n").as_bytes());
-                let interval = if fault == SILENT { 3600 } else { 1 };
+                let interval = if cfg.fault == SILENT { 3600 } else { 1 };
                 out.extend_from_slice(format!("host=src\nversion=0.4.0\nproto={}\ninterval={interval}\nbaseline_watts=30\n", proto::VERSION).as_bytes());
-                if serve_extras {
+                if cfg.serve_extras {
                     out.extend_from_slice(b"caps=marks,top-procs\n");
                 }
-                if machine != 0 {
-                    out.extend_from_slice(format!("machine_id=m-{machine}\n").as_bytes());
+                if cfg.machine != 0 {
+                    out.extend_from_slice(format!("machine_id=m-{}\n", cfg.machine).as_bytes());
                 }
                 proto::end(&mut out, at);
             }
             req::SUBSCRIBE => {
-                let at = proto::begin(&mut out, resp::DIRECTORY);
-                out.u32le(1);
-                out.u16le((NAMES.len() + extra_series) as u16);
-                for (n, sc) in NAMES {
-                    proto::str16(&mut out, n);
-                    out.u32le(sc);
-                }
-                for i in 0..extra_series {
-                    proto::str16(&mut out, &format!("c.{i}"));
-                    out.u32le(10);
-                }
-                proto::end(&mut out, at);
-                if fault != SILENT {
-                    proto::live_frame(&mut out, t * 1000, (0..(NAMES.len() + extra_series)).map(|k| val(k, t)));
+                write_directory(&mut out, cfg.extra_series);
+                if cfg.fault != SILENT {
+                    proto::live_frame(&mut out, t * 1000, (0..(NAMES.len() + cfg.extra_series)).map(|k| val(k, t)));
                 }
             }
             req::QUERY => {
                 queries.fetch_add(1, Ordering::SeqCst);
-                if fault == BLACKHOLE_AFTER_LIVE {
+                conn_queries += 1;
+                if cfg.fault == BLACKHOLE_AFTER_LIVE {
                     blackholed = true;
                     continue;
+                }
+                if cfg.close_query_at > 0 && conn_queries == cfg.close_query_at {
+                    return;
+                }
+                if cfg.interleave_live {
+                    write_directory(&mut out, cfg.extra_series);
+                    proto::live_frame(&mut out, t * 1000, (0..(NAMES.len() + cfg.extra_series)).map(|k| val(k, t)));
                 }
                 let mut r = crate::codec::Reader::new(&body[1..]);
                 let (start, stop, step) = (r.i64le().unwrap(), r.i64le().unwrap(), r.u32le().unwrap());
@@ -262,15 +295,15 @@ fn serve(
                 let names: Vec<String> = (0..n).map(|_| proto::read_str16(&mut r).unwrap().to_string()).collect();
                 let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                 let mut tiers = store::Tiers::default();
-                if m1_ret_override != 0 {
-                    tiers.m1.retention = m1_ret_override.max(0);
+                if cfg.m1_ret_override != 0 {
+                    tiers.m1.retention = cfg.m1_ret_override.max(0);
                     tiers.raw.retention = 0;
                 }
                 let tier = store::pick_tier(&tiers, start, step, t);
-                let by = if fault == SHIFTED && step < 86400 { step as i64 } else { 0 };
+                let by = if cfg.fault == SHIFTED && step < 86400 { step as i64 } else { 0 };
                 let mut res = QueryResult::new(&refs, start + by, stop + by, step, tier.name);
                 store::query_files(root, &tier, &mut res);
-                if matches!(fault, NO_1M | NO_1M_AND_NO_MARKS) && step == 60 {
+                if (matches!(cfg.fault, NO_1M | NO_1M_AND_NO_MARKS) && step == 60) || (cfg.fail_query_at > 0 && conn_queries == cfg.fail_query_at) {
                     let at = proto::begin(&mut out, resp::ERR);
                     out.extend_from_slice(b"Sys");
                     proto::end(&mut out, at);
@@ -280,11 +313,11 @@ fn serve(
                 proto::history_frame(&mut out, &res, None).unwrap();
             }
             req::MARKS => {
-                if fault == BLACKHOLE_AFTER_LIVE {
+                if cfg.fault == BLACKHOLE_AFTER_LIVE {
                     blackholed = true;
                     continue;
                 }
-                if fault == NO_1M_AND_NO_MARKS {
+                if cfg.fault == NO_1M_AND_NO_MARKS {
                     let at = proto::begin(&mut out, resp::ERR);
                     out.extend_from_slice(b"UnknownRequest");
                     proto::end(&mut out, at);
@@ -298,8 +331,16 @@ fn serve(
             }
             req::TOP_PROCS => {
                 top_queries.fetch_add(1, Ordering::SeqCst);
-                if fault == BLACKHOLE_AFTER_LIVE {
+                conn_top_queries += 1;
+                if cfg.fault == BLACKHOLE_AFTER_LIVE {
                     blackholed = true;
+                    continue;
+                }
+                if cfg.fail_top_at > 0 && conn_top_queries == cfg.fail_top_at {
+                    let at = proto::begin(&mut out, resp::ERR);
+                    out.extend_from_slice(b"Sys");
+                    proto::end(&mut out, at);
+                    let _ = c.write_all(&out);
                     continue;
                 }
                 let mut r = crate::codec::Reader::new(&body[1..]);
@@ -1564,4 +1605,195 @@ fn multi_batch_chunk_coalesces_writes_and_pipelines_catchup() {
         let want = src.query(&check, T0, T0 + 2 * 86400, 60);
         assert_eq!(buckets(&got), buckets(&want), "pause_ms={pause_ms}: multi-batch chunk parity mismatch");
     }
+}
+
+/// A `ConnError::Server` error mid-pipeline drains the rest of the in-flight
+/// wave cleanly so the connection stays synchronized for the next tier, and
+/// `st.next` advances only through the last contiguously merged chunk (never
+/// skipping the failed chunk).
+#[test]
+fn mid_pipeline_server_error_drains_wave_and_keeps_cursor_at_last_contiguous_chunk() {
+    let td = TmpDir::new("coll-mid-srv");
+    let now = T0 + 5 * 86400 + 600;
+    let src = Source::start(&td.0, now);
+    seed(&src.root, T0, now);
+    let o = opts(&td.0, &src);
+
+    // Query #1 = shared probe (86400s), #2 = 1m tier check at lo,
+    // #3 = 1m day 0, #4 = 1m day 1, #5 = 1m day 2 (FAIL with Server(Sys)!).
+    // Meanwhile days 3, 4, 5 are already pipelined in flight behind day 2.
+    src.fail_query_at.store(5, Ordering::SeqCst);
+    let r1 = round(&o, never);
+    let err = r1[0].as_ref().unwrap_err();
+    assert!(err.starts_with("1m history: ") && !err.contains("15m"), "{err}");
+
+    let st = state(&o);
+    // Days 0 and 1 merged contiguously; day 2 failed so cursor stops at T0 + 2d.
+    assert_eq!(st.next[0], T0 + 2 * 86400, "cursor must stop before failed chunk 2: {st:?}");
+    // Connection stayed in sync after draining in-flight 1m wave: 15m succeeded!
+    assert_eq!(st.next[1], (now - 4).div_euclid(900) * 900, "15m tier must succeed after mid-pipeline 1m Server error: {st:?}");
+
+    // Clear fault: next round resumes cleanly from day 2 with exact parity.
+    src.fail_query_at.store(0, Ordering::SeqCst);
+    assert!(round(&o, never)[0].is_ok());
+    let end = (now - 4).div_euclid(60) * 60;
+    assert_eq!(state(&o).next[0], end);
+    let names = ["cpu", "mem.total"];
+    assert_eq!(buckets(&copy_of(&o).query(&names, T0, end, 60, now)), buckets(&src.query(&names, T0, end, 60)));
+}
+
+/// Partial multi-batch failure and mid-pipeline socket EOF never advance
+/// `st.next` past an unmerged chunk, and a mid-pipeline EOF aborts without
+/// retrying subsequent tiers on the dead socket.
+#[test]
+fn mid_pipeline_disconnect_and_partial_batch_failure_preserve_exact_cursor() {
+    let td = TmpDir::new("coll-partial-eof");
+    let now = T0 + 3 * 86400 + 600;
+    let extra = 400usize;
+    let src = Source::start(&td.0, now);
+    src.extra_series.store(extra as u64, Ordering::SeqCst);
+
+    let mut all_names: Vec<(String, u32)> = vec![("cpu".into(), 10), ("mem.total".into(), 1)];
+    for i in 0..extra {
+        all_names.push((format!("c.{i}"), 10));
+    }
+    let mut scratch = crate::codec::Scratch::new();
+    for day in 0..3 {
+        let cstart = T0 + day * 86400;
+        let cols: Vec<Vec<Bucket>> = (0..all_names.len())
+            .map(|k| (0..1440).map(|m| Bucket { n: 60, min: (k + m) as i32, avg: (k + m) as i32, max: (k + m) as i32 }).collect())
+            .collect();
+        let pulled: Vec<store::Pulled> =
+            all_names.iter().zip(&cols).map(|((name, scale), b)| store::Pulled { name: name.as_str(), scale: *scale, first: 0, b, secs: &[] }).collect();
+        store::merge_pulled(&mut scratch, &src.root, &copy::M1, cstart, &pulled).unwrap();
+    }
+    let m15_b: Vec<Bucket> = (0..(3 * 86400 / 900)).map(|_| Bucket { n: 900, min: 7, avg: 7, max: 7 }).collect();
+    let m15_p = [store::Pulled { name: "cpu", scale: 10, first: 0, b: &m15_b, secs: &[] }];
+    store::merge_pulled(&mut scratch, &src.root, &copy::M15, copy::M15.chunk_start(T0), &m15_p).unwrap();
+
+    // 1. Multi-batch partial failure:
+    // #1 = shared probe, #2 = 1m tier check, #3/#4 = day 0 batch 0/1 (OK),
+    // #5 = day 1 batch 0 (OK), #6 = day 1 batch 1 (FAIL with Server(Sys)!).
+    let o = opts(&td.0, &src);
+    src.fail_query_at.store(6, Ordering::SeqCst);
+    let r1 = round(&o, never);
+    let err = r1[0].as_ref().unwrap_err();
+    assert!(err.starts_with("1m history: ") && !err.contains("15m"), "{err}");
+    let st = state(&o);
+    // Day 0 succeeded completely; day 1 batch 1 failed -> cursor MUST stay at T0 + 1d!
+    assert_eq!(st.next[0], T0 + 86400, "partial multi-batch chunk must not advance cursor: {st:?}");
+    // 15m still succeeded on the same connection.
+    assert_eq!(st.next[1], (now - 4).div_euclid(900) * 900);
+
+    // 2. Mid-pipeline EOF on a warm pull:
+    // #1 = day 1 batch 0 (OK), #2 = day 1 batch 1 (OK -> advances to T0 + 2d),
+    // #3 = day 2 batch 0 (socket closes!).
+    src.fail_query_at.store(0, Ordering::SeqCst);
+    src.close_query_at.store(3, Ordering::SeqCst);
+    src.serve_extras.store(true, Ordering::SeqCst);
+    let r2 = round(&o, never);
+    let err2 = r2[0].as_ref().unwrap_err();
+    assert!(err2.contains("1m history:") && !err2.contains("top_procs"), "EOF must abort without trying later endpoints: {err2}");
+    assert_eq!(state(&o).next[0], T0 + 2 * 86400, "completed day 1 must persist before EOF on day 2");
+
+    // 3. Clear faults -> finishes day 2 cleanly with exact parity across both batches.
+    src.close_query_at.store(0, Ordering::SeqCst);
+    assert!(round(&o, never)[0].is_ok());
+    let check = ["cpu", "c.360", "c.363", "c.399"];
+    assert_eq!(buckets(&copy_of(&o).query(&check, T0, T0 + 3 * 86400, 60, now)), buckets(&src.query(&check, T0, T0 + 3 * 86400, 60)));
+}
+
+/// Interleaved `LIVE` and `DIRECTORY` frames arriving mid-pipeline (including
+/// during `wait_answer_ready` when `pause_ms > 0`) never corrupt answers or
+/// desynchronize the pipelined stream.
+#[test]
+fn interleaved_live_and_directory_frames_during_paced_pipeline_do_not_corrupt_answers() {
+    let td = TmpDir::new("coll-interleave");
+    let now = T0 + 5 * 86400 + 600;
+    let src = Source::start(&td.0, now);
+    seed(&src.root, T0, now);
+    src.interleave_live.store(true, Ordering::SeqCst);
+
+    let mut o = opts(&td.0, &src);
+    o.pause_ms = 5;
+    let r = round(&o, never);
+    assert!(r[0].is_ok(), "{r:?}");
+    let end = (now - 4).div_euclid(60) * 60;
+    let names = ["cpu", "mem.total"];
+    assert_eq!(buckets(&copy_of(&o).query(&names, T0, end, 60, now)), buckets(&src.query(&names, T0, end, 60)));
+}
+
+/// `top_procs` pipelining handles both:
+/// 1) a late density spike inside a pipelined 16h wave (first window sparse,
+///    later window > 1024 snapshots -> drains wave, halves 16h -> 8h -> 4h,
+///    preserves 100% of snapshots), and
+/// 2) a mid-pipeline `Server(Sys)` error (keeps `st.next_top` strictly at the
+///    last contiguously merged window and resumes cleanly on the next round).
+#[test]
+fn top_procs_mid_pipeline_server_error_and_late_density_spike_keep_cursor_contiguous() {
+    let td = TmpDir::new("coll-top-adv");
+    let now = T0 + 5 * 86400;
+    let src = Source::start(&td.0, now);
+    src.serve_extras.store(true, Ordering::SeqCst);
+
+    // Day 0..1 (first 24h): sparse (1 snapshot/hour = 24 snapshots -> confirms 16h window!).
+    // Day 1..2 (next 20h): dense (1 snapshot every 24s = 3,000 snapshots -> exceeds 1024 in 16h/8h!).
+    let mut snaps = Vec::new();
+    for h in 0..24 {
+        snaps.push(proto::top_procs::TopSnapshot::new(T0 + h * 3600, vec![proto::top_procs::TopProc::new(10, "u", "idle").with_cpu(1.0)]));
+    }
+    let dense_start = T0 + 24 * 3600;
+    for i in 0..3000 {
+        snaps.push(proto::top_procs::TopSnapshot::new(dense_start + i * 24, vec![proto::top_procs::TopProc::new(20, "u", "spike").with_cpu(90.0)]));
+    }
+    let total_snaps = snaps.len();
+    crate::top_procs::merge_snapshots(&src.root.join(crate::top_procs::DIR), &snaps).unwrap();
+
+    // 1. Late density spike during pipelined 16h wave (start warm at T0 so Step 1
+    // confirms 16h on the sparse first 16h, then Step 2 pipelines 16h windows and
+    // hits the dense spike!).
+    let mut o = opts(&td.0, &src);
+    o.targets[0].m15_retention = 0;
+    let st_init = State { next: [now, now], next_top: T0, ..State::default() };
+    st_init.save(&o.dir.join("src")).unwrap();
+    assert!(round(&o, never)[0].is_ok());
+    let top_dir = o.dir.join("src").join(crate::top_procs::DIR);
+    let count_ts = |d: &Path| {
+        let mut set = std::collections::HashSet::new();
+        for (_, fname, _) in crate::top_procs::list_day_files(d) {
+            for line in std::fs::read_to_string(d.join(fname)).unwrap().lines() {
+                if let Some(ts) = line.split('\t').next().and_then(|s| s.parse::<i64>().ok()) {
+                    set.insert(ts);
+                }
+            }
+        }
+        set.len()
+    };
+    assert_eq!(count_ts(&top_dir), total_snaps, "late density spike in pipelined wave must remain 100% lossless");
+    assert_eq!(state(&o).next_top, now);
+
+    // 2. Mid-pipeline Server error on the 3rd `top_procs` request during a fresh warm pull:
+    // #1 = [T0, T0+16h) (Step 1 confirm, OK -> next_top = T0+16h),
+    // #2 = [T0+16h, T0+32h) (Step 2 wave[0], dense -> drains wave, halves to 8h? Or use sparse range!).
+    let td2 = TmpDir::new("coll-top-err");
+    let src2 = Source::start_named(&td2.0, "src2", now);
+    src2.serve_extras.store(true, Ordering::SeqCst);
+    let sparse: Vec<proto::top_procs::TopSnapshot> =
+        (0..100).map(|h| proto::top_procs::TopSnapshot::new(T0 + h * 3600, vec![proto::top_procs::TopProc::new(1, "u", "p").with_cpu(2.0)])).collect();
+    crate::top_procs::merge_snapshots(&src2.root.join(crate::top_procs::DIR), &sparse).unwrap();
+    let mut o2 = opts_for(&td2.0, vec![target("src2", &src2, "", false)], 2);
+    o2.targets[0].m15_retention = 0;
+    State { next: [now, now], next_top: T0, ..State::default() }.save(&o2.dir.join("src2")).unwrap();
+
+    // #1 = [T0, T0+16h) OK, #2 = [T0+16h, T0+32h) OK, #3 = [T0+32h, T0+48h) FAIL!
+    src2.fail_top_at.store(3, Ordering::SeqCst);
+    let r = round(&o2, never);
+    assert!(r[0].as_ref().unwrap_err().contains("top_procs:"));
+    assert_eq!(State::load(&o2.dir.join("src2")).next_top, T0 + 32 * 3600, "cursor must stop right before failed top_procs window #3");
+
+    // Clear fault: next round resumes from T0 + 32h and finishes with all 100 snapshots!
+    src2.fail_top_at.store(0, Ordering::SeqCst);
+    assert!(round(&o2, never)[0].is_ok());
+    assert_eq!(State::load(&o2.dir.join("src2")).next_top, now);
+    assert_eq!(count_ts(&o2.dir.join("src2").join(crate::top_procs::DIR)), 100);
 }
