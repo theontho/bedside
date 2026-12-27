@@ -642,8 +642,9 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, 
     let cores = info.num("cores").unwrap_or(1.0);
     let per_core = cx.o.proc_per_core;
     let grouped = pv.grouped;
-    let view = if grouped { Vec::new() } else { PanelState::view_of(&pv.rows, pv, cx) };
-    let groups = if grouped { PanelState::groups_of(&pv.rows, pv, cx) } else { Vec::new() };
+    pv.ensure_filter_cache(cx);
+    let view = if grouped { Vec::new() } else { PanelState::view_of_matched(&pv.rows, pv, &pv.filter_cache.matched, pv.filter_cache.pat.is_empty()) };
+    let groups = if grouped { PanelState::groups_of_matched(&pv.rows, pv, &pv.filter_cache.matched) } else { Vec::new() };
     let mut glines: Vec<GroupLine<'_>> = Vec::new();
     pv.view_pids.clear();
     pv.view_groups.clear();

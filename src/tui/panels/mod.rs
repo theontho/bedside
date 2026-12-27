@@ -8,7 +8,7 @@ use super::fmt::Typed;
 use super::graph;
 use super::input::{Act, GraphHover, GraphKind, GraphZones};
 use super::model::Src;
-use super::pattern::Pattern;
+use super::pattern::{Pattern, RegexScratch};
 use super::term::{Ink, Screen};
 use super::{BLOCKS, Info, State, btheme, cut, sf, ulen};
 use crate::procs::{self, KEY_NAMES, Key};
@@ -163,6 +163,10 @@ pub struct PanelState {
     wake_prev: Option<(i32, u64, u64)>,
     /// Last displayed PID order (for sticky / lazy sort and selection cursor).
     pub view_pids: Vec<i32>,
+    /// Monotonic counter bumped whenever `rows` is replaced or updated.
+    rows_gen: u64,
+    /// Cached compiled filter pattern, NFA scratch buffer, and filtered row indices.
+    filter_cache: view::FilterCache,
     /// Last displayed group identities in Group mode (for sticky sort, cursor, clicks).
     pub view_groups: Vec<GroupId>,
     /// Rendered line index of each group header (parallel to `view_groups`).
@@ -211,6 +215,7 @@ impl PanelState {
     /// The host's process and sensor data, moved out for the host cache.
     pub fn take_data(&mut self) -> PanelData {
         self.rows.truncate(self.top_rows());
+        self.bump_rows_gen();
         PanelData {
             hdr: std::mem::take(&mut self.hdr),
             rows: std::mem::take(&mut self.rows),
@@ -226,6 +231,7 @@ impl PanelState {
     pub fn restore_data(&mut self, d: PanelData) {
         self.hdr = d.hdr;
         self.rows = d.rows;
+        self.bump_rows_gen();
         self.have_procs = d.have_procs;
         self.ents = d.ents;
         self.have_sensors = d.have_sensors;
@@ -235,6 +241,7 @@ impl PanelState {
     /// Another host: nothing of the previous one stays.
     pub fn reset(&mut self) {
         self.rows.clear();
+        self.bump_rows_gen();
         self.ents.clear();
         self.have_procs = false;
         self.have_sensors = false;
@@ -446,6 +453,12 @@ impl PanelState {
         below.sort_by(|a, b| row_rank(b, self.key).partial_cmp(&row_rank(a, self.key)).unwrap_or(std::cmp::Ordering::Equal));
         self.extra = below.len();
         self.rows.extend(below);
+        self.bump_rows_gen();
+    }
+
+    fn bump_rows_gen(&mut self) {
+        self.rows_gen = self.rows_gen.wrapping_add(1);
+        self.filter_cache.invalidate_rows();
     }
 
     /// Text to have the daemon look for among the processes below the top
@@ -1562,5 +1575,112 @@ mod tests {
         st.pv.detail = true;
         let _ = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 80, 17);
         assert!(st.pv.scroll + st.pv.visible > 12, "selected row 12 off-screen: scroll={} visible={}", st.pv.scroll, st.pv.visible);
+    }
+
+    #[test]
+    fn filter_cache_reuses_across_redraws_and_invalidates_on_every_mutation() {
+        let cfg = crate::config::Config::default();
+        let mut st = State::new(&cfg);
+        st.have_data = true;
+        st.info.set(b"host=srv\nos=linux\ncores=8\nprocs=cpu,mem\n");
+        st.pv.me = "alice".into();
+        let p1 = b"sort=cpu\nkeys=cpu,mem\nprocs=4\nwindow=2.00\n\n\
+            10\talice\t50.0\t2048\t-\t-\t-\t-\t-\tpython3\tpython3 /home/alice/secret.py\t1\tR\t2\t10.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\tapp.service\n\
+            11\tbob\t30.0\t1024\t-\t-\t-\t-\t-\tworker\t/usr/bin/worker --prod\t1\tS\t1\t5.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\tworker.service\n\
+            2\troot\t0.1\t0\t-\t-\t-\t-\t-\tkthreadd\t\t0\tS\t1\t0.10\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n\
+            12\talice\t10.0\t4096\t-\t-\t-\t-\t-\tnode\t/usr/bin/node server.js\t1\tS\t1\t2.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n";
+        st.pv.on_procs(p1);
+        st.pv.filter = "!python|node".into();
+
+        // First draw compiles pattern and builds matched rows once.
+        let out1 = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 100, 14);
+        assert!(out1.contains("python3") && out1.contains("node") && !out1.contains("worker"));
+        let (c0, r0) = (st.pv.filter_cache.pat_compiles, st.pv.filter_cache.filter_rebuilds);
+        assert_eq!((c0, r0), (1, 1));
+
+        // Repeated redraws (scrolling, reverse, tree, grouped, sort key) reuse BOTH pattern and matched cache.
+        st.pv.scroll_by(1);
+        let _ = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 100, 14);
+        let info = st.info.clone();
+        assert!(st.pv.on_key(b't', &info));
+        let _ = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 100, 14);
+        assert!(st.pv.on_key(b'G', &info));
+        let out_g = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 100, 14);
+        assert!(out_g.contains("app.service") && out_g.contains("node") && !out_g.contains("worker"));
+        assert!(st.pv.on_key(b'G', &info));
+        assert!(st.pv.on_key(b'm', &info));
+        let _ = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 100, 14);
+        assert_eq!((st.pv.filter_cache.pat_compiles, st.pv.filter_cache.filter_rebuilds), (1, 1), "redraws/view toggles must not recompile or re-filter");
+
+        // Filter edit invalidates both pattern and matched cache.
+        st.pv.filter = "!worker|kthreadd".into();
+        let out2 = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 100, 14);
+        assert!(out2.contains("worker") && out2.contains("kthreadd") && !out2.contains("python3"));
+        assert_eq!((st.pv.filter_cache.pat_compiles, st.pv.filter_cache.filter_rebuilds), (2, 2));
+
+        // hide_kernel invalidates matched cache without recompiling pattern.
+        assert!(st.pv.on_key(b'H', &info));
+        let out_hk = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 100, 14);
+        assert!(out_hk.contains("worker") && st.pv.view_pids == [11], "kthreadd must be hidden: pids={:?}", st.pv.view_pids);
+        assert_eq!((st.pv.filter_cache.pat_compiles, st.pv.filter_cache.filter_rebuilds), (2, 3));
+        assert!(st.pv.on_key(b'H', &info));
+
+        // scope_mine invalidates matched cache without recompiling pattern.
+        assert!(st.pv.on_key(b'o', &info));
+        let out_mine = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 100, 14);
+        assert!(out_mine.contains("no matching processes"));
+        assert_eq!((st.pv.filter_cache.pat_compiles, st.pv.filter_cache.filter_rebuilds), (2, 4));
+        assert!(st.pv.on_key(b'o', &info));
+
+        // Privacy change invalidates matched cache without recompiling pattern.
+        st.pv.filter = "secret".into();
+        let out_p0 = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 100, 14);
+        assert!(out_p0.contains("python3"));
+        let (cp, rp) = (st.pv.filter_cache.pat_compiles, st.pv.filter_cache.filter_rebuilds);
+        let anon = crate::tui::anon::Anon::new();
+        let cx_priv1 = btop::Ctx::new(&btheme::DEFAULT_THEME, &btheme::Opts::DEFAULT, 1, &anon);
+        let out_p1 = render_proc_box(&mut st, &cx_priv1, 100, 14);
+        assert!(out_p1.contains("no matching processes"), "privacy=1 must hide args match:\n{out_p1}");
+        assert_eq!((st.pv.filter_cache.pat_compiles, st.pv.filter_cache.filter_rebuilds), (cp, rp + 1));
+
+        // Bad regex compiles once and nothing_shown() reuses cached Bad state without recompiling.
+        st.pv.filter = "!(".into();
+        let out_bad = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 100, 14);
+        assert!(out_bad.contains("not a regular expression"));
+        let (cb, rb) = (st.pv.filter_cache.pat_compiles, st.pv.filter_cache.filter_rebuilds);
+        let _ = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 100, 14);
+        assert_eq!((st.pv.filter_cache.pat_compiles, st.pv.filter_cache.filter_rebuilds), (cb, rb));
+
+        // New on_procs snapshot invalidates matched cache without recompiling pattern.
+        st.pv.filter = "fresh".into();
+        let _ = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 100, 14);
+        let (cn, rn) = (st.pv.filter_cache.pat_compiles, st.pv.filter_cache.filter_rebuilds);
+        let p2 = b"sort=cpu\nkeys=cpu,mem\nprocs=1\nwindow=2.00\n\n99\talice\t12.0\t1024\t-\t-\t-\t-\t-\tfreshproc\tfreshproc\t1\tR\t1\n";
+        st.pv.on_procs(p2);
+        let out_new = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 100, 14);
+        assert!(out_new.contains("freshproc"));
+        assert_eq!((st.pv.filter_cache.pat_compiles, st.pv.filter_cache.filter_rebuilds), (cn, rn + 1));
+
+        // take_data / restore_data / reset invalidate matched cache cleanly.
+        let saved = st.pv.take_data();
+        st.pv.reset();
+        st.pv.restore_data(saved);
+        let out_restored = render_proc_box(&mut st, &btop::Ctx::DEFAULT, 100, 14);
+        assert!(out_restored.contains("freshproc"));
+        assert_eq!(st.pv.filter_cache.filter_rebuilds, rn + 2);
+    }
+
+    #[test]
+    fn urgent_sensors_with_1024_distinct_units_preserves_first_seen_order() {
+        let mut p = String::from("t=1\n\n");
+        for i in 0..1024 {
+            p.push_str(&format!("board\ts_{i:04}\tu{i}\t{}.0\t\n", 10 + (i % 50)));
+        }
+        let mut st = PanelState::new();
+        st.on_sensors(p.as_bytes());
+        assert_eq!(st.ents.len(), 1024);
+        let ord = by_urgency(&st.ents);
+        // Every reading has a unique tier-1 unit, so first-seen unit index dominates -> exact 0..1024 order.
+        assert_eq!(ord, (0..1024).collect::<Vec<_>>());
     }
 }

@@ -68,11 +68,19 @@ fn value_style(cx: &btop::Ctx, e: &Reading) -> Style {
     PLAIN
 }
 
+fn first_unit_positions(group: &[Reading]) -> HashMap<&Unit, usize, sys::FastBuildHasher> {
+    let mut first = HashMap::default();
+    for (i, o) in group.iter().enumerate() {
+        first.entry(&o.unit).or_insert(i);
+    }
+    first
+}
+
 /// What a group's reading is sorted by when not all fit, the one to show
 /// first highest: an alarm now, temperatures, then readings with a limit
 /// by how near they are to it, and the others, unit by unit in the order
 /// they came (volts do not compare with watts).
-fn urgency(group: &[Reading], e: &Reading) -> (u8, isize, f64) {
+fn urgency<'a>(group: &'a [Reading], first_units: &mut Option<HashMap<&'a Unit, usize, sys::FastBuildHasher>>, e: &Reading) -> (u8, isize, f64) {
     if let Some(txt) = e.text()
         && is_drive_warn(txt)
     {
@@ -91,14 +99,16 @@ fn urgency(group: &[Reading], e: &Reading) -> (u8, isize, f64) {
     if e.unit == Unit::Percent {
         return (2, 0, v / 100.0);
     }
-    let first = group.iter().position(|o| o.unit == e.unit).unwrap_or(0) as isize;
+    let map = first_units.get_or_insert_with(|| first_unit_positions(group));
+    let first = map.get(&e.unit).copied().unwrap_or(0) as isize;
     // of past alarms the latest
     (1, -first, if e.unit == Unit::SecondsAgo { -v } else { v })
 }
 
 /// A group's readings by [`urgency`], as indexes into it.
 pub(super) fn by_urgency(group: &[Reading]) -> Vec<usize> {
-    let key: Vec<_> = group.iter().map(|e| urgency(group, e)).collect();
+    let mut first_units = None;
+    let key: Vec<_> = group.iter().map(|e| urgency(group, &mut first_units, e)).collect();
     let mut v: Vec<usize> = (0..group.len()).collect();
     v.sort_by(|&a, &b| key[b].partial_cmp(&key[a]).unwrap_or(std::cmp::Ordering::Equal));
     v
@@ -413,7 +423,8 @@ fn build_solo_sensor_lines<'a>(
             }
         }
         SensorSort::Value => {
-            let keys: Vec<_> = matched.iter().map(|&(idx, _, _)| urgency(ents, &ents[idx])).collect();
+            let mut first_units = None;
+            let keys: Vec<_> = matched.iter().map(|&(idx, _, _)| urgency(ents, &mut first_units, &ents[idx])).collect();
             let mut order: Vec<usize> = (0..matched.len()).collect();
             order.sort_by(|&a, &b| keys[b].partial_cmp(&keys[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
             for oi in order {
