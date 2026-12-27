@@ -2,7 +2,10 @@
 //! data directory and socket): info, history, the daemon's errors as typed
 //! errors, live samples taken with next(), latest() and try_next(), and
 //! the child-process transport through the real `bedside connect --stdio`.
-use crate::common::{Scratch, bin, command, listening, read_frame, sock, start_daemon, start_daemon_on_port, start_daemon_ready, wait_sample_after};
+use crate::common::{
+    Scratch, bin, command, listening, read_frame, sock, start_daemon_interval, start_daemon_on_port, start_daemon_ready, wait_sample_after,
+    wait_sample_after_ms,
+};
 use bedside_client::proto::{self, req, resp};
 use bedside_client::{Client, ConnError, ServerError};
 use std::path::Path;
@@ -72,28 +75,28 @@ fn exercise(dir: &Path, mut c: Client) {
 
     // latest() and try_next() never wait
     let t0 = Instant::now();
-    let baseline = live.latest().unwrap().map_or_else(|| first.time(), |s| s.time());
+    let baseline = live.latest().unwrap().map_or_else(|| first.time_ms(), |s| s.time_ms());
     assert!(live.latest().unwrap().is_none(), "nothing new right after draining");
     assert!(live.try_next().unwrap().is_none());
     assert!(t0.elapsed() < Duration::from_millis(500), "{:?}", t0.elapsed());
 
     // wait for a newer sample on the daemon, then take the newest buffered one
-    let target = wait_sample_after(dir, baseline, 15);
+    let target = wait_sample_after_ms(dir, baseline, 15);
     let until = Instant::now() + Duration::from_secs(10);
     let newest = loop {
         if let Some(s) = live.latest().unwrap()
-            && s.time() >= target
+            && s.time_ms() >= target
         {
             break s.to_owned();
         }
-        assert!(Instant::now() < until, "samples did not reach client after {target}");
+        assert!(Instant::now() < until, "samples did not reach client after {target} ms");
         std::thread::sleep(Duration::from_millis(10));
     };
-    assert!(newest.time() > first.time(), "{} after {}", newest.time(), first.time());
+    assert!(newest.time_ms() > first.time_ms(), "{} after {}", newest.time_ms(), first.time_ms());
     assert!(live.latest().unwrap().is_none(), "all taken");
 
-    // a short timeout runs out between samples (one a second)
-    live.set_timeout(Some(Duration::from_millis(50)));
+    // a short timeout runs out between samples (100 ms interval)
+    live.set_timeout(Some(Duration::from_millis(30)));
     let timed_out = (0..10).any(|_| matches!(live.next(), Err(ConnError::Timeout)));
     assert!(timed_out);
 
@@ -117,7 +120,7 @@ fn mark_without_a_daemon_explains_where_marks_are_kept() {
 #[test]
 fn client_on_the_local_socket() {
     let s = scratch("local");
-    let _d = start_daemon(&s.0);
+    let _d = start_daemon_interval(&s.0, "0.1");
     exercise(&s.0, Client::open(&sock(&s.0), None).unwrap());
 }
 
@@ -179,7 +182,7 @@ fn status_names_holders_without_displacing_any_of_64_subscriptions() {
 #[test]
 fn client_over_connect_stdio() {
     let s = scratch("stdio");
-    let _d = start_daemon(&s.0);
+    let _d = start_daemon_interval(&s.0, "0.1");
     exercise(&s.0, Client::over_command(stdio_command(&s.0)).unwrap());
     // the hello's answer is read before the first answer, whichever
     // request comes first
@@ -228,7 +231,7 @@ fn client_over_connect_stdio() {
 #[test]
 fn requests_while_subscribed() {
     let s = scratch("subreq");
-    let _d = start_daemon(&s.0);
+    let _d = start_daemon_interval(&s.0, "0.1");
     // a listener of ours, which the daemon (same user) must find
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
@@ -245,9 +248,9 @@ fn requests_while_subscribed() {
     assert!(matches!(c.with_timeout(zero).request(&b, resp::INFO), Err(ConnError::Timeout)));
     let mut live = c.subscribe().unwrap();
     live.set_timeout(Some(Duration::from_secs(10)));
-    let mut times = vec![live.next().unwrap().time()];
+    let mut times = vec![live.next().unwrap().time_ms()];
     // let a sample pile up unread, then ask: it comes after the answer
-    wait_sample_after(&s.0, times[0], 15);
+    wait_sample_after_ms(&s.0, times[0], 15);
     for round in 0..3 {
         let t = now();
         let h = live.history(t - 60, t + 1, 1, &["cpu", "mem.used"]).unwrap();
@@ -262,9 +265,9 @@ fn requests_while_subscribed() {
         let me = me.unwrap_or_else(|| panic!("port {port} not in {:?}", ls.listeners));
         assert!(me.args.is_some(), "the local socket gets command lines");
         while let Some(x) = live.try_next().unwrap() {
-            times.push(x.time());
+            times.push(x.time_ms());
         }
-        times.push(live.latest_or_wait(Some(Duration::from_secs(10))).unwrap().time());
+        times.push(live.latest_or_wait(Some(Duration::from_secs(10))).unwrap().time_ms());
     }
     assert!(times.len() >= 5, "{times:?}");
     assert!(times.windows(2).all(|w| w[0] < w[1]), "samples in order, none repeated: {times:?}");
@@ -423,7 +426,7 @@ fn changes_follow_a_cursor_across_restarts() {
         let mut c = Client::open(&sock(&s.0), None).unwrap();
         c.changes(cursor).unwrap()
     };
-    let d = start_daemon(&s.0);
+    let d = start_daemon_interval(&s.0, "0.1");
     // wait for a sample in the store
     let until = Instant::now() + Duration::from_secs(10);
     let mut delay = Duration::from_millis(10);
@@ -457,7 +460,7 @@ fn changes_follow_a_cursor_across_restarts() {
     // a restart: the cursor still holds (without storage nothing is kept:
     // a full sync)
     drop(d);
-    let d = start_daemon(&s.0);
+    let d = start_daemon_interval(&s.0, "0.1");
     let after = ask(&second.cursor);
     if !cfg!(feature = "storage") {
         assert!(after.full, "{after:?}");
@@ -471,7 +474,7 @@ fn changes_follow_a_cursor_across_restarts() {
     assert!(ask(&alien).full);
     drop(d);
     std::fs::remove_file(s.0.join("data").join("changes")).unwrap();
-    let _d = start_daemon(&s.0);
+    let _d = start_daemon_interval(&s.0, "0.1");
     let lost = ask(&second.cursor);
     assert!(lost.full, "{lost:?}");
 }

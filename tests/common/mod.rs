@@ -137,20 +137,26 @@ pub fn wait_for(what: &str, dir: &Path, mut f: impl FnMut() -> bool, secs: u64) 
     panic!("timed out waiting for {what}: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
 }
 
-/// Spawn a scratch daemon (`--interval 1`) logging to `dir/daemon.log`,
-/// without waiting for readiness.
-pub fn spawn_daemon(dir: &Path) -> Daemon {
+/// Spawn a scratch daemon with `--interval <interval>` logging to
+/// `dir/daemon.log`, without waiting for readiness.
+pub fn spawn_daemon_interval(dir: &Path, interval: &str) -> Daemon {
     let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
     let mut cmd = Command::new(bin());
-    cmd.args(["daemon", "--interval", "1"]).stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log);
+    cmd.args(["daemon", "--interval", interval]).stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log);
     scratch_args(&mut cmd, dir);
     Daemon(cmd.spawn().unwrap())
 }
 
-/// Start a scratch daemon and return it together with the first connected
-/// `Client` once the local socket answers.
-pub fn start_daemon_ready(dir: &Path) -> (Daemon, Client) {
-    let d = spawn_daemon(dir);
+/// Spawn a scratch daemon (`--interval 1`) logging to `dir/daemon.log`,
+/// without waiting for readiness.
+pub fn spawn_daemon(dir: &Path) -> Daemon {
+    spawn_daemon_interval(dir, "1")
+}
+
+/// Start a scratch daemon with `--interval <interval>` and return it together
+/// with the first connected `Client` once the local socket answers.
+pub fn start_daemon_ready_interval(dir: &Path, interval: &str) -> (Daemon, Client) {
+    let d = spawn_daemon_interval(dir, interval);
     let s = sock(dir);
     let until = Instant::now() + Duration::from_secs(20);
     let mut delay = Duration::from_millis(10);
@@ -167,13 +173,27 @@ pub fn start_daemon_ready(dir: &Path) -> (Daemon, Client) {
     (d, first)
 }
 
-/// Start a scratch daemon and wait until its local socket answers.
+/// Start a scratch daemon (`--interval 1`) and return it together with the
+/// first connected `Client` once the local socket answers.
+pub fn start_daemon_ready(dir: &Path) -> (Daemon, Client) {
+    start_daemon_ready_interval(dir, "1")
+}
+
+/// Start a scratch daemon with `--interval <interval>` and wait until its
+/// local socket answers.
+pub fn start_daemon_interval(dir: &Path, interval: &str) -> Daemon {
+    start_daemon_ready_interval(dir, interval).0
+}
+
+/// Start a scratch daemon (`--interval 1`) and wait until its local socket
+/// answers.
 pub fn start_daemon(dir: &Path) -> Daemon {
     start_daemon_ready(dir).0
 }
 
 /// Wait via a live subscription until the daemon at `dir` emits a sample with
-/// timestamp strictly greater than `after_t`, returning its timestamp.
+/// timestamp strictly greater than `after_t` (whole seconds), returning its
+/// timestamp in seconds.
 pub fn wait_sample_after(dir: &Path, after_t: i64, secs: u64) -> i64 {
     let c = Client::open(&sock(dir), None).unwrap();
     let mut live = c.subscribe().unwrap();
@@ -188,6 +208,27 @@ pub fn wait_sample_after(dir: &Path, after_t: i64, secs: u64) -> i64 {
             .time();
         if t > after_t {
             return t;
+        }
+    }
+}
+
+/// Wait via a live subscription until the daemon at `dir` emits a sample with
+/// Unix millisecond timestamp strictly greater than `after_ms`, returning its
+/// timestamp in milliseconds.
+pub fn wait_sample_after_ms(dir: &Path, after_ms: i64, secs: u64) -> i64 {
+    let c = Client::open(&sock(dir), None).unwrap();
+    let mut live = c.subscribe().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for sample after {after_ms} ms: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
+        live.set_timeout(Some(rem));
+        let ms = live
+            .next()
+            .unwrap_or_else(|e| panic!("sample after {after_ms} ms failed ({e:?}): {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default()))
+            .time_ms();
+        if ms > after_ms {
+            return ms;
         }
     }
 }

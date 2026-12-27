@@ -40,7 +40,7 @@ fn start_daemon_listening(dir: &Path, cfg: impl Fn(u16) -> String) -> (u16, Daem
     start_daemon_on_port(
         dir,
         |p| std::fs::write(dir.join("config.toml"), cfg(p)).unwrap(),
-        |d| common::command(d, &["daemon", "--interval", "1"]),
+        |d| common::command(d, &["daemon", "--interval", "0.1"]),
         |sock| bedside_client::Client::open(sock, None).is_ok(),
         |d, p| listening_on(d, &format!("127.0.0.1:{p}")),
     )

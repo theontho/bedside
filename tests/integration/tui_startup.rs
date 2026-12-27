@@ -6,12 +6,13 @@
 //!
 //! Unix only (a pty); needs the TUI and `[hosts]` (the `tui` and `net`
 //! features).
-use crate::common::{Daemon as Kill, Scratch, bin, chmod, scratch_args, spawn_daemon, wait_for, wait_history_samples};
+use crate::common::{Daemon as Kill, Scratch, bin, chmod, scratch_args, sock, spawn_daemon_interval, wait_for};
+use bedside_client::Client;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long the first data frame may take: generous for a loaded CI
 /// runner and a debug build; on a desktop it takes some 20-50 ms.
@@ -65,11 +66,25 @@ fn first_data_frame_is_near_instant() {
     let scratch = Scratch::new("tuistart");
     let dir = scratch.0.as_path();
     config(dir);
-    let sock = dir.join("sock");
-    let _daemon = spawn_daemon(dir);
-    wait_for("the daemon's socket", dir, || std::os::unix::net::UnixStream::connect(&sock).is_ok(), 20);
+    let sock_path = dir.join("sock");
+    let _daemon = spawn_daemon_interval(dir, "0.1");
+    wait_for("the daemon's socket", dir, || std::os::unix::net::UnixStream::connect(&sock_path).is_ok(), 20);
     // wait until at least one sample is in history (and a live sample has been taken)
-    wait_history_samples(dir, &["cpu"], 1, 15);
+    let c = Client::open(&sock(dir), None).unwrap();
+    let mut live = c.subscribe().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let h = live.history(now - 300, now + 1, 1, &["cpu"]).unwrap();
+        if h.series.first().is_some_and(|s| s.buckets.iter().any(|b| b.n > 0)) {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for first history sample: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
+        live.set_timeout(Some(rem));
+        live.next().unwrap();
+    }
+    drop(live);
     // the best of three: one slow start on a busy runner is not the TUI's
     let mut times = Vec::new();
     for _ in 0..3 {
@@ -207,7 +222,7 @@ fn the_loop_survives_resize_suspend_paste_and_a_daemon_restart() {
     let dir = scratch.0.as_path();
     config(dir);
     let sock = dir.join("sock");
-    let daemon = spawn_daemon(dir);
+    let daemon = spawn_daemon_interval(dir, "0.1");
     wait_for("the daemon's socket", dir, || std::os::unix::net::UnixStream::connect(&sock).is_ok(), 20);
     let mut t = Tui::start(dir, &[]);
     assert!(t.read(15_000, |t| t.shows("%") && t.shows("q quits")), "no data:\n{:?}", t.screen());
@@ -255,7 +270,7 @@ fn the_loop_survives_resize_suspend_paste_and_a_daemon_restart() {
     drop(daemon);
     assert!(t.read(15_000, |t| t.shows("no daemon on")), "{:?}", t.screen());
     let _ = std::fs::remove_file(&sock);
-    let _daemon = spawn_daemon(dir);
+    let _daemon = spawn_daemon_interval(dir, "0.1");
     wait_for("the daemon's socket", dir, || std::os::unix::net::UnixStream::connect(&sock).is_ok(), 20);
     assert!(t.read(30_000, |t| t.shows("q quits") && !t.shows("no daemon on")), "{:?}", t.screen());
 
