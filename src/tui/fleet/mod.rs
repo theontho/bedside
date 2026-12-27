@@ -2604,8 +2604,13 @@ pub(crate) mod tests {
     fn fleet_gather_exits_early_once_live_hosts_report_and_standby_or_failed_hosts_settle() {
         #[cfg(unix)]
         let (standby_dir, standby_sock, standby_hold) = {
-            let dir = crate::store::TmpDir::new("fleet-standby");
-            let sock = dir.0.join("standby.sock");
+            // Keep the Unix socket path under `/tmp` so macOS stays well below
+            // its 104-byte `SUN_LEN` limit (`$TMPDIR` is `/var/folders/...`).
+            let dir = std::path::PathBuf::from(format!("/tmp/bs-fstdby-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            crate::sys::mkdirp(&dir).unwrap();
+            let dir = crate::store::TmpDir(dir);
+            let sock = dir.0.join("s.sock");
             let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
             let (tx, rx) = std::sync::mpsc::channel::<()>();
             let handle = std::thread::spawn(move || {
