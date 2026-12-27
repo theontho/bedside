@@ -10,7 +10,7 @@ use super::btop::{self, Ctx, Rect, Reg, st_, tag, tag_r};
 use super::conn::missed;
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, GraphHover, GraphKind, GraphZones, Hint, Hits, Nav};
-use super::opener::{FLEET_OFFLINE_FOLD_MS, Opener, fleet_lost_wait_ms, refusal, refused_wait_ms, retryable};
+use super::opener::{FLEET_OFFLINE_FOLD_MS, Opener, WAKE, fleet_lost_wait_ms, refusal, refused_wait_ms, retryable};
 use super::term::{Ink, Screen, Style};
 use super::{Dir, GpuKind, Hist, Info, gpus_of, power_of, sf, short_gpu_name, ulen, watts_est_str};
 use crate::config::Host as CfgHost;
@@ -130,13 +130,17 @@ pub struct FHost {
     /// the energy at the wall over the period asked for last
     energy: Option<table::Energy>,
     /// the collector's copy of its history, while it does not answer
-    /// (`[collector]` on this machine); read again every minute
+    /// (`[collector]` on this machine); checked at most once a minute
     copy: Option<Box<CopyView>>,
     copy_at_ns: u64,
+    /// async collector-copy load currently in flight for this host
+    #[cfg(feature = "collector")]
+    copy_loading: Option<CopyInFlight>,
 }
 
 mod card;
 mod cards;
+mod copy;
 mod host;
 
 use card::*;
@@ -193,6 +197,12 @@ pub struct Fleet {
     /// `o`: show long-offline, disconnected, and multi-boot standby hosts inline
     /// instead of folding them into the compact offline strip
     pub show_offline: bool,
+    /// background worker thread for offline collector-copy disk I/O (lazy)
+    #[cfg(feature = "collector")]
+    copy_loader: Option<CopyLoader>,
+    /// monotonic request id for collector-copy jobs
+    #[cfg(feature = "collector")]
+    copy_req_seq: u64,
 }
 
 impl Fleet {
@@ -226,6 +236,10 @@ impl Fleet {
             p_host_row: Vec::new(),
             show_offline: false,
             copies: None,
+            #[cfg(feature = "collector")]
+            copy_loader: None,
+            #[cfg(feature = "collector")]
+            copy_req_seq: 0,
         }
     }
 
@@ -516,29 +530,6 @@ impl Fleet {
         }
     }
 
-    /// Read the collector's copies of the hosts that do not answer (at
-    /// most once a minute each, or at once for another period): their
-    /// recent history for the cards, and with `period` the energy of that
-    /// many days for the period view.
-    pub(crate) fn refresh_copies(&mut self, period: Option<u16>) {
-        #[cfg(feature = "collector")]
-        if let Some(root) = &self.copies {
-            let now_ns = sys::mono_ns();
-            let now = sys::now();
-            for h in self.hosts.iter_mut().filter(|h| !h.dup && matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_))) {
-                let period = period.map(|d| table::host_period_start(h.zone.as_ref(), d, now));
-                let new_period = period.is_some_and(|p| h.copy.as_ref().is_some_and(|c| c.period != p));
-                if h.copy_at_ns != 0 && now_ns.saturating_sub(h.copy_at_ns) < 60_000_000_000 && !new_period {
-                    continue;
-                }
-                h.copy_at_ns = now_ns.max(1);
-                load_copy(root, h, period);
-            }
-        }
-        #[cfg(not(feature = "collector"))]
-        let _ = period;
-    }
-
     /// Start connecting to every non-disconnected host (non-blocking).
     pub fn open(&mut self) {
         self.open = true;
@@ -560,10 +551,18 @@ impl Fleet {
     /// Close every connection (values and history stay for the next open).
     pub fn close(&mut self) {
         self.open = false;
+        #[cfg(feature = "collector")]
+        {
+            self.copy_loader = None;
+        }
         for h in &mut self.hosts {
             h.drop_conn();
             h.opener.stop();
             h.reconnect_at_ns = 0;
+            #[cfg(feature = "collector")]
+            {
+                h.copy_loading = None;
+            }
             h.state = if h.disconnected { HostState::Disconnected } else { HostState::Idle };
         }
     }
@@ -646,7 +645,7 @@ impl Fleet {
         }
         let now = sys::mono_ns();
         let shows_top = self.shows_top();
-        let mut changed = false;
+        let mut changed = self.drain_copies();
         for hi in 0..self.hosts.len() {
             if self.hosts[hi].dup || self.hosts[hi].is_disconnected() {
                 // Drain any stopped in-flight opener so a late connection is
@@ -786,6 +785,8 @@ impl Fleet {
             sys::poll(&mut pfds, if opening { left_ms.clamp(1, 5) } else { left_ms.max(1) });
             self.handle(&pfds);
         }
+        let rem_ms = until.saturating_sub(sys::mono_ns()) / 1_000_000;
+        self.wait_copies(rem_ms.max(1));
     }
 
     /// Show the cards (or table) or the period view. Called before each wait
@@ -837,6 +838,8 @@ impl Fleet {
             self.handle(&pfds);
             self.set_sub(sub);
         }
+        let rem_ms = until.saturating_sub(sys::mono_ns()) / 1_000_000;
+        self.wait_copies(rem_ms.max(1));
     }
 
     /// Hide every host that reports the same name as an earlier, visible
@@ -1728,7 +1731,7 @@ pub(crate) mod tests {
         seed_hover_host(&mut f, 1, b'n', 1, 0, 64.0, 0.0);
         f.hosts[1].state = HostState::Down;
         let until = (now - 600) - (now - 600).rem_euclid(60);
-        f.hosts[1].copy = Some(Box::new(CopyView { pulled: now - 300, until, period: 0 }));
+        f.hosts[1].copy = Some(Box::new(CopyView::new(now - 300, until, 0)));
 
         // 1. Collector copy card graph hover uses 60s buckets anchored to `until`.
         let mut s = Screen::default();
@@ -1968,7 +1971,7 @@ pub(crate) mod tests {
         f.hosts[0].info.set(b"host=offline-nas\ncpu=Ryzen 3 PRO 5350GE\n");
         f.hosts[0].state = HostState::Down;
         let until = (now - 600) - (now - 600).rem_euclid(60);
-        f.hosts[0].copy = Some(Box::new(CopyView { pulled: now - 300, until, period: 0 }));
+        f.hosts[0].copy = Some(Box::new(CopyView::new(now - 300, until, 0)));
 
         // 1. Full 300-bucket collector copy at 80w (in_w = 78): Braille 156 * 60s = 2h36m; Block 78 * 60s = 1h18m.
         let mut s = Screen::default();
@@ -2912,5 +2915,207 @@ pub(crate) mod tests {
                 assert_eq!(f.host_status_summary_with_live(idx, privacy, &lm), f.host_status_summary(idx, privacy), "mismatch at idx={idx}, privacy={privacy}");
             }
         }
+    }
+
+    #[cfg(feature = "collector")]
+    fn seed_test_copy(root: &std::path::Path, host_name: &str, now: i64, watts_x10: i32, pulled_ago_s: i64) {
+        let start = now - now.rem_euclid(60) - 6 * 3600;
+        let dir = root.join(crate::collector::copy::dir_name(host_name));
+        let b: Vec<proto::Bucket> = (0..6 * 60 + 1).map(|i| proto::Bucket { n: 60, min: 400 + i, avg: 500 + i, max: 600 + i }).collect();
+        let w: Vec<proto::Bucket> = (0..6 * 60 + 1).map(|_| proto::Bucket { n: 60, min: watts_x10, avg: watts_x10, max: watts_x10 }).collect();
+        let mut scratch = crate::codec::Scratch::new();
+        let t = crate::collector::copy::M1;
+        let mut from = start;
+        while from < start + 6 * 3600 + 60 {
+            let cstart = t.chunk_start(from);
+            let to = (cstart + 86400).min(start + 6 * 3600 + 60);
+            let (i0, i1) = (((from - start) / 60) as usize, ((to - start) / 60) as usize);
+            let first = ((from - cstart) / 60) as usize;
+            let p = [
+                crate::store::Pulled { name: "cpu", scale: 10, first, b: &b[i0..i1], secs: &[] },
+                crate::store::Pulled { name: "p.sys", scale: 10, first, b: &w[i0..i1], secs: &[] },
+            ];
+            crate::store::merge_pulled(&mut scratch, &dir, &t, cstart, &p).unwrap();
+            from = to;
+        }
+        std::fs::write(dir.join("info"), format!("host={host_name}\ninterval=1\nprice_per_kwh=0.25\n")).unwrap();
+        std::fs::write(dir.join("state"), format!("next.1m={}\nok={}\n", start + 6 * 3600, now - pulled_ago_s)).unwrap();
+    }
+
+    #[cfg(feature = "collector")]
+    #[test]
+    fn fleet_copy_stamp_and_period_caches_skip_unchanged_reloads_and_invalidate_on_update() {
+        let td = crate::store::TmpDir::new("fleet-copy-cache");
+        let now = sys::now();
+        seed_test_copy(&td.0, "nas", now, 1200, 600);
+
+        let mut f = Fleet::new(&hosts(&[("nas", "127.0.0.1:1"), ("nocopy", "127.0.0.1:2")]));
+        f.copies = Some(td.0.clone());
+        f.hosts[0].state = HostState::Down;
+        f.hosts[1].state = HostState::Down;
+
+        // 1. Initial cards load populates CopyView + stamp; power_inputs & energies stay lazy.
+        f.refresh_copies(None);
+        let cv = f.hosts[0].copy.as_ref().expect("copy loaded");
+        let stamp0 = cv.stamp.expect("state stamp recorded");
+        assert!(cv.power_inputs.is_none() && cv.energies.is_empty());
+        assert_eq!(cv.pulled, now - 600);
+        assert!(f.hosts[1].copy.is_none());
+
+        // 2. Period 1d -> 7d -> 30d caches power_inputs once and caches all 3 Energy windows.
+        f.refresh_copies(Some(1));
+        let e1 = f.hosts[0].energy.expect("1d energy");
+        f.refresh_copies(Some(7));
+        let e7 = f.hosts[0].energy.expect("7d energy");
+        f.refresh_copies(Some(30));
+        let e30 = f.hosts[0].energy.expect("30d energy");
+        {
+            let cv = f.hosts[0].copy.as_ref().unwrap();
+            assert_eq!(cv.power_inputs.as_deref(), Some(["p.sys".to_string()].as_slice()));
+            assert_eq!(cv.energies.len(), 3);
+        }
+
+        // 3. Remove chunks on disk while leaving `state` untouched:
+        //    both 60s steady-state refresh (copy_at_ns = 0) AND repeat 1d/7d/30d toggles
+        //    MUST hit the stamp + period cache with ZERO disk reads!
+        let m1_dir = td.0.join("nas").join("1m");
+        std::fs::remove_dir_all(&m1_dir).unwrap();
+        f.hosts[0].copy_at_ns = 0;
+        f.refresh_copies(None);
+        assert!(f.hosts[0].copy.is_some(), "unchanged state stamp skips disk reload");
+        f.hosts[0].copy_at_ns = 0;
+        f.refresh_copies(Some(1));
+        assert_eq!(f.hosts[0].energy, Some(e1));
+        f.refresh_copies(Some(7));
+        assert_eq!(f.hosts[0].energy, Some(e7));
+        f.refresh_copies(Some(30));
+        assert_eq!(f.hosts[0].energy, Some(e30));
+
+        // 4. Write updated chunks and a new `state` file (atomic replace changes mtime/size/ino):
+        //    stamp changes -> invalidates cache and reloads updated `pulled` + fresh 240 W energy!
+        seed_test_copy(&td.0, "nas", now, 2400, 120);
+        // Ensure distinct file size/inode via atomic rewrite even within 1ms clock ticks.
+        crate::sys::write_atomic(td.0.join("nas"), "state", format!("next.1m={}\nok={}\nextra=updated\n", now - now.rem_euclid(60), now - 120).as_bytes())
+            .unwrap();
+        f.hosts[0].copy_at_ns = 0;
+        f.refresh_copies(Some(1));
+        let cv2 = f.hosts[0].copy.as_ref().expect("reloaded after state update");
+        assert_ne!(cv2.stamp, Some(stamp0));
+        assert_eq!(cv2.pulled, now - 120);
+        assert_eq!(cv2.energies.len(), 1, "old period cache invalidated on new stamp");
+        let e_new = f.hosts[0].energy.expect("reloaded energy");
+        assert!(e_new.covered_s > 0.0 && (e_new.wh * 3600.0 / e_new.covered_s - 240.0).abs() < 0.01, "{e_new:?}");
+    }
+
+    #[cfg(feature = "collector")]
+    #[test]
+    fn fleet_copy_async_worker_loads_without_blocking_draw_and_shuts_down_cleanly() {
+        use std::io::Read;
+        let td = crate::store::TmpDir::new("fleet-copy-async");
+        let now = sys::now();
+        seed_test_copy(&td.0, "nas", now, 1200, 600);
+
+        let (mut wake_r, wake_w) = LocalStream::pair().unwrap();
+        wake_r.set_nonblocking(true).unwrap();
+        let mut f = Fleet::new(&hosts(&[("nas", "127.0.0.1:1"), ("livebox", "127.0.0.1:2")]));
+        f.copies = Some(td.0.clone());
+        f.wake = Some(wake_w);
+        f.open = true;
+        f.hosts[0].state = HostState::Down;
+        f.hosts[1].state = HostState::Down;
+
+        // Cards draw queues async copy load without blocking UI thread.
+        let mut s = Screen::default();
+        s.resize(100, 20);
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert!(f.copy_loader.is_some(), "async worker spawned lazily");
+        f.wait_copies(5000);
+        assert!(f.hosts[0].copy_shown(), "copy applied after worker finished");
+        assert!(f.hosts[0].h_cpu.len() > 0);
+        let mut wb = [0u8; 16];
+        assert!(wake_r.read(&mut wb).unwrap_or(0) > 0, "worker woke the main loop");
+
+        // Period 1d loads asynchronously and caches; switching 1d -> 7d -> 1d hits cache synchronously.
+        f.period_on = true;
+        f.pperiod = 0;
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        f.wait_copies(5000);
+        let e1 = f.hosts[0].energy.expect("async 1d energy");
+        assert!(e1.covered_s > 0.0);
+
+        f.pperiod = 1; // 7d
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        f.wait_copies(5000);
+        assert_eq!(f.hosts[0].copy.as_ref().unwrap().energies.len(), 2);
+
+        f.pperiod = 0; // back to 1d -> instant synchronous cache hit, no in-flight job!
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert!(f.hosts[0].copy_loading.is_none(), "repeat 1d toggle must hit cache without queueing I/O");
+        assert_eq!(f.hosts[0].energy, Some(e1));
+
+        // If a host comes back Live before a stale CopyResp arrives, apply_copy_resp ignores it.
+        fake_host(&mut f, 1, b'n');
+        let stale = CopyResp {
+            hi: 1,
+            req_id: 999,
+            stamp: None,
+            data: Some(CopyLoaded { pulled: 1, until: 1, info: Info::default(), cards: None, power_inputs: None, energy: Some(e1) }),
+        };
+        assert!(!apply_copy_resp(&mut f.hosts[1], stale));
+        assert!(f.hosts[1].copy.is_none());
+
+        // close() and Drop shut down the background worker cleanly without hanging.
+        f.close();
+        assert!(f.copy_loader.is_none());
+        drop(f);
+    }
+
+    #[cfg(feature = "collector")]
+    #[test]
+    fn superseded_copy_resp_caches_same_stamp_without_overwriting_active_period() {
+        let mut f = Fleet::new(&hosts(&[("nas", "127.0.0.1:1")]));
+        f.hosts[0].state = HostState::Down;
+        let stamp = Some(host::CopyStamp {
+            mtime_ns: 123,
+            size: 456,
+            #[cfg(unix)]
+            ino: 789,
+        });
+        let e_prev = table::Energy { start: 1000, wh: 10.0, covered_s: 3600.0, estimated: false, gpu_only: false };
+        let e_1d = table::Energy { start: 2000, wh: 24.0, covered_s: 86400.0, estimated: false, gpu_only: false };
+        let e_7d = table::Energy { start: 3000, wh: 168.0, covered_s: 604800.0, estimated: false, gpu_only: false };
+        f.hosts[0].copy = Some(Box::new(CopyView { pulled: 5000, until: 5000, period: e_prev.start, stamp, power_inputs: None, energies: vec![e_prev] }));
+        f.hosts[0].energy = Some(e_prev);
+        // Simulate rapid 1d (req_id=1) -> 7d (req_id=2) toggle: req_id=2 is now in flight.
+        f.hosts[0].copy_loading = Some(host::CopyInFlight { req_id: 2, stamp, need_cards: false, period_days: Some(7), period_start: Some(e_7d.start) });
+
+        // Stale 1d reply arrives while 7d is still in flight: must cache 1d, NOT overwrite active energy/period.
+        let stale_1d = CopyResp {
+            hi: 0,
+            req_id: 1,
+            stamp,
+            data: Some(CopyLoaded { pulled: 5000, until: 5000, info: Info::default(), cards: None, power_inputs: None, energy: Some(e_1d) }),
+        };
+        assert!(!apply_copy_resp(&mut f.hosts[0], stale_1d));
+        assert!(f.hosts[0].copy_loading.is_some_and(|inf| inf.req_id == 2), "in-flight 7d request must stay active");
+        assert_eq!(f.hosts[0].energy, Some(e_prev), "stale 1d reply must not overwrite h.energy");
+        let cv = f.hosts[0].copy.as_ref().unwrap();
+        assert_eq!(cv.period, e_prev.start, "stale 1d reply must not overwrite cv.period");
+        assert_eq!(cv.energy_for(e_1d.start), Some(e_1d), "stale 1d reply with same stamp should still populate cache");
+
+        // Current 7d reply arrives: clears copy_loading and updates cv.period + h.energy.
+        let cur_7d = CopyResp {
+            hi: 0,
+            req_id: 2,
+            stamp,
+            data: Some(CopyLoaded { pulled: 5000, until: 5000, info: Info::default(), cards: None, power_inputs: None, energy: Some(e_7d) }),
+        };
+        assert!(apply_copy_resp(&mut f.hosts[0], cur_7d));
+        assert!(f.hosts[0].copy_loading.is_none());
+        assert_eq!(f.hosts[0].energy, Some(e_7d));
+        let cv = f.hosts[0].copy.as_ref().unwrap();
+        assert_eq!(cv.period, e_7d.start);
+        assert_eq!(cv.energy_for(e_1d.start), Some(e_1d));
+        assert_eq!(cv.energy_for(e_7d.start), Some(e_7d));
     }
 }

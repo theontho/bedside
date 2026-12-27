@@ -1,6 +1,172 @@
 //! Layout presets, the `?` overlay options and their persistence, the storage page.
 
 use super::*;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+
+/// Wake byte written when an async storage load/apply finishes, requesting an
+/// immediate redraw (distinct from `opener::WAKE`).
+const STORAGE_WAKE: u8 = b's';
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StorageOp {
+    Load,
+    Apply,
+}
+
+enum StorageJob {
+    LoadDaemon {
+        req_id: u64,
+        addr: String,
+        persist: bool,
+        raw_every_fallback: f64,
+    },
+    LoadLocal {
+        req_id: u64,
+        data_dir: PathBuf,
+        config_path: PathBuf,
+        persist_cfg: Option<PathBuf>,
+        fallback_storage: crate::config::Storage,
+        fallback_auto: crate::config::StorageAuto,
+        raw_every_fallback: f64,
+    },
+    ApplyDaemon {
+        req_id: u64,
+        addr: String,
+        settings: proto::storage::Settings,
+        persist: bool,
+        raw_every_fallback: f64,
+    },
+    ApplyFile {
+        req_id: u64,
+        path: PathBuf,
+        reload_addr: String,
+        st: crate::config::Storage,
+        auto: crate::config::StorageAuto,
+        data_dir: PathBuf,
+        raw_every_fallback: f64,
+    },
+}
+
+impl StorageJob {
+    fn req_id(&self) -> u64 {
+        match *self {
+            StorageJob::LoadDaemon { req_id, .. }
+            | StorageJob::LoadLocal { req_id, .. }
+            | StorageJob::ApplyDaemon { req_id, .. }
+            | StorageJob::ApplyFile { req_id, .. } => req_id,
+        }
+    }
+}
+
+struct StorageReply {
+    req_id: u64,
+    op: StorageOp,
+    input: Option<crate::storageplan::Input>,
+    src: storageview::Src,
+    msg: String,
+    apply_failed: bool,
+}
+
+pub(super) struct StoragePending {
+    req_id: u64,
+    rx: Receiver<StorageReply>,
+}
+
+fn load_daemon_storage(addr: &str, persist: bool, raw_every_fallback: f64) -> (Option<crate::storageplan::Input>, storageview::Src, String) {
+    use storageview::Src;
+    let mut b = Vec::new();
+    proto::empty_frame(&mut b, proto::req::STORAGE);
+    let r = proto::open_exact(addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::STORAGE, proto::ms(3000)));
+    match r {
+        Ok(t) => {
+            let mut input = crate::storageplan::Input::from_facts(&proto::storage::parse(&t));
+            if input.raw_every <= 0.0 {
+                input.raw_every = raw_every_fallback;
+            }
+            // --dump writes nothing, not even through the daemon
+            let src = if persist { Src::Daemon(addr.to_string()) } else { Src::File(None) };
+            (Some(input), src, String::new())
+        }
+        Err(e) => (None, Src::None, format!("cannot read the daemon's storage figures: {}", proto::conn_why(&e))),
+    }
+}
+
+fn load_local_storage(
+    data_dir: &std::path::Path,
+    config_path: &std::path::Path,
+    persist_cfg: Option<PathBuf>,
+    fallback_storage: crate::config::Storage,
+    fallback_auto: crate::config::StorageAuto,
+    raw_every_fallback: f64,
+) -> (Option<crate::storageplan::Input>, storageview::Src, String) {
+    use storageview::Src;
+    let file = persist_cfg.as_deref().unwrap_or(config_path);
+    let (st, marks) = match persist_cfg.as_deref() {
+        Some(p) => match crate::config::load_storage(p) {
+            Ok(x) => x,
+            Err(e) => return (None, Src::None, format!("cannot edit: {e}")),
+        },
+        None => (fallback_storage, fallback_auto),
+    };
+    let mut input = crate::storageplan::resolve(data_dir, file, &st, marks, sys::now()).0;
+    if input.raw_every <= 0.0 {
+        input.raw_every = raw_every_fallback;
+    }
+    (Some(input), Src::File(persist_cfg), String::new())
+}
+
+fn run_storage_job(job: StorageJob) -> StorageReply {
+    use storageview::Src;
+    match job {
+        StorageJob::LoadDaemon { req_id, addr, persist, raw_every_fallback } => {
+            let (input, src, msg) = load_daemon_storage(&addr, persist, raw_every_fallback);
+            StorageReply { req_id, op: StorageOp::Load, input, src, msg, apply_failed: false }
+        }
+        StorageJob::LoadLocal { req_id, data_dir, config_path, persist_cfg, fallback_storage, fallback_auto, raw_every_fallback } => {
+            let (input, src, msg) = load_local_storage(&data_dir, &config_path, persist_cfg, fallback_storage, fallback_auto, raw_every_fallback);
+            StorageReply { req_id, op: StorageOp::Load, input, src, msg, apply_failed: false }
+        }
+        StorageJob::ApplyDaemon { req_id, addr, settings, persist, raw_every_fallback } => {
+            let mut b = Vec::new();
+            proto::storage::set_frame(&mut b, &settings);
+            match proto::open_exact(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, proto::ms(5000))) {
+                Ok(_) => {
+                    let (input, src, _) = load_daemon_storage(&addr, persist, raw_every_fallback);
+                    StorageReply {
+                        req_id,
+                        op: StorageOp::Apply,
+                        input,
+                        src,
+                        msg: "applied: the daemon wrote its config file and reloaded".to_string(),
+                        apply_failed: false,
+                    }
+                }
+                Err(e) => StorageReply {
+                    req_id,
+                    op: StorageOp::Apply,
+                    input: None,
+                    src: Src::None,
+                    msg: format!("not applied: {}", proto::conn_why(&e)),
+                    apply_failed: true,
+                },
+            }
+        }
+        StorageJob::ApplyFile { req_id, path, reload_addr, st, auto, data_dir, raw_every_fallback } => {
+            if let Err(e) = crate::config::load_storage(&path).and_then(|(old, _)| crate::config::save_storage_marked(&path, &old, &st, Some(auto))) {
+                return StorageReply { req_id, op: StorageOp::Apply, input: None, src: Src::None, msg: format!("save failed: {e}"), apply_failed: true };
+            }
+            let mut b = Vec::new();
+            proto::empty_frame(&mut b, proto::req::RELOAD);
+            let msg = match proto::open_exact(&reload_addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, proto::ms(3000))) {
+                Ok(_) => format!("saved to {}; the daemon reloaded it", path.display()),
+                Err(e) => format!("saved to {}; daemon not reached ({}): applies when it starts", path.display(), proto::conn_why(&e)),
+            };
+            let (input, src, _) = load_local_storage(&data_dir, &path, Some(path.clone()), st, auto, raw_every_fallback);
+            StorageReply { req_id, op: StorageOp::Apply, input, src, msg, apply_failed: false }
+        }
+    }
+}
 
 impl<'c> State<'c> {
     /// All recorded interfaces selectable in the net box: physical NICs first,
@@ -142,33 +308,55 @@ impl<'c> State<'c> {
         }
     }
 
+    /// Cancel any in-flight async storage request so stale replies are discarded.
+    pub(super) fn cancel_storage(&mut self) {
+        self.storage_req_id = self.storage_req_id.wrapping_add(1);
+        self.storage_pending = None;
+        self.storage.busy = None;
+    }
+
+    fn storage_raw_every_fallback(&self) -> f64 {
+        // the stored spacing: a sub-second sampling period stores one a second
+        self.info
+            .get("interval")
+            .and_then(|i| i.trim().parse::<f64>().ok())
+            .filter(|&i| i > 0.0)
+            .map(|i| i.max(1.0))
+            .unwrap_or_else(|| crate::storageplan::raw_every(self.cfg))
+    }
+
     /// Open the storage page. A daemon that serves `v` on a local socket
     /// sends what the planner needs and takes changes itself (`u`); a
     /// local daemon without it, or no daemon at all, has the files measured
     /// and the config file written here; over TCP the page is read-only.
     pub(super) fn open_storage(&mut self) {
+        self.cancel_storage();
         self.overlay = Overlay::Storage;
         self.hover = None;
-        let mut v = storageview::View { row: self.storage.row, col: self.storage.col, ..storageview::View::default() };
+        let mut v = storageview::View::default();
+        v.row = self.storage.row;
+        v.col = self.storage.col;
         v.memory = self.live_only_storage();
-        if v.memory.is_none() && cfg!(feature = "storage") {
-            self.storage_source(&mut v);
-            // the stored spacing: a sub-second sampling period stores one a second
-            let every = self.info.get("interval").and_then(|i| i.trim().parse::<f64>().ok()).filter(|&i| i > 0.0).map(|i| i.max(1.0));
-            if let Some(i) = v.input.as_mut().filter(|i| i.raw_every <= 0.0) {
-                i.raw_every = every.unwrap_or_else(|| crate::storageplan::raw_every(self.cfg));
-            }
-            if let Some(i) = &v.input {
-                v.choice = Some(crate::storageplan::Choice::current(i));
-            }
+        if v.memory.is_some() || !cfg!(feature = "storage") {
+            self.storage = v;
+            self.info_refresh_soon();
+            return;
         }
+        let Some(job) = self.build_storage_load_job(&mut v) else {
+            self.storage = v;
+            self.info_refresh_soon();
+            return;
+        };
+        v.busy = Some("loading storage…");
         self.storage = v;
         self.info_refresh_soon();
+        self.dispatch_storage_job(job);
     }
 
-    /// Where the page's figures come from and where a change goes.
-    fn storage_source(&self, v: &mut storageview::View) {
-        use storageview::Src;
+    /// Build the background load job for the storage page, or return `None`
+    /// when nothing needs I/O (read-only over TCP or Windows admin guard).
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn build_storage_load_job(&self, v: &mut storageview::View) -> Option<StorageJob> {
         let sock = match self.hosts.get(self.host_i) {
             _ if self.local.is_some() => None,
             Some(h) if sys::is_socket_path(&h.addr) => Some(h.addr.clone()),
@@ -177,7 +365,7 @@ impl<'c> State<'c> {
         #[cfg(windows)]
         if self.hosts.get(self.host_i).is_some_and(|h| proto::system_pipe(&h.addr)) && (sock.is_none() || self.info.get("storage_cfg") != Some("1")) {
             v.msg = "system storage: AdminRequired".into();
-            return;
+            return None;
         }
         #[cfg(windows)]
         let sock = sock.filter(|addr| {
@@ -185,41 +373,123 @@ impl<'c> State<'c> {
             // Its planner is not the user's planner, even when elevated.
             proto::system_pipe(addr) || !matches!(self.conn.as_ref().map(|c| c.stream()), Some(proto::Stream::Local(p)) if p.system_pipe().is_some())
         });
+        let raw_every_fallback = self.storage_raw_every_fallback();
+        let req_id = self.storage_req_id;
         if let Some(addr) = sock
             && self.info.get("storage_cfg") == Some("1")
         {
-            let mut b = Vec::new();
-            proto::empty_frame(&mut b, proto::req::STORAGE);
-            let r = proto::open_exact(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::STORAGE, proto::ms(3000)));
-            match r {
-                Ok(t) => {
-                    v.input = Some(crate::storageplan::Input::from_facts(&proto::storage::parse(&t)));
-                    // --dump writes nothing, not even through the daemon
-                    v.src = if self.persist_cfg.is_some() { Src::Daemon(addr) } else { Src::File(None) };
-                }
-                Err(e) => v.msg = format!("cannot read the daemon's storage figures: {}", proto::conn_why(&e)),
-            }
-            return;
+            return Some(StorageJob::LoadDaemon { req_id, addr, persist: self.persist_cfg.is_some(), raw_every_fallback });
         }
         if !self.is_local_host() {
-            return;
+            return None;
         }
-        // this machine, measured here
-        let path = self.persist_cfg.clone();
-        let file = path.clone().unwrap_or_else(|| self.cfg.config_path.clone());
-        let (st, marks) = match path.as_ref() {
-            Some(p) => match crate::config::load_storage(p) {
-                Ok(x) => x,
-                Err(e) => {
-                    v.msg = format!("cannot edit: {e}");
-                    return;
+        Some(StorageJob::LoadLocal {
+            req_id,
+            data_dir: self.cfg.data_dir.clone(),
+            config_path: self.cfg.config_path.clone(),
+            persist_cfg: self.persist_cfg.clone(),
+            fallback_storage: crate::config::Storage::of(self.cfg),
+            fallback_auto: self.cfg.storage_auto,
+            raw_every_fallback,
+        })
+    }
+
+    fn dispatch_storage_job(&mut self, job: StorageJob) {
+        let req_id = job.req_id();
+        if self.tty || self.wake.is_some() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wake = self.wake.as_ref().and_then(|w| w.try_clone().ok());
+            self.storage_pending = Some(StoragePending { req_id, rx });
+            let spawned = std::thread::Builder::new().name("storage".into()).stack_size(512 << 10).spawn(move || {
+                let reply = run_storage_job(job);
+                if tx.send(reply).is_ok()
+                    && let Some(mut w) = wake
+                {
+                    let _ = std::io::Write::write(&mut w, &[STORAGE_WAKE]);
                 }
-            },
-            None => (crate::config::Storage::of(self.cfg), self.cfg.storage_auto),
+            });
+            if spawned.is_err() {
+                self.storage_pending = None;
+                self.storage.busy = None;
+                self.storage.msg = "cannot start background storage task".into();
+            }
+        } else {
+            let reply = run_storage_job(job);
+            self.apply_storage_reply(reply);
+        }
+    }
+
+    fn apply_storage_reply(&mut self, reply: StorageReply) -> bool {
+        if reply.req_id != self.storage_req_id || self.overlay != Overlay::Storage {
+            return false;
+        }
+        if self.live_only_storage().is_some() {
+            self.storage.busy = None;
+            return false;
+        }
+        self.storage.busy = None;
+        if reply.apply_failed {
+            self.storage.msg = reply.msg;
+            return true;
+        }
+        self.storage.choice = reply.input.as_ref().map(crate::storageplan::Choice::current);
+        self.storage.input = reply.input;
+        self.storage.src = reply.src;
+        self.storage.msg = reply.msg;
+        self.storage.invalidate_summary();
+        if reply.op == StorageOp::Apply {
+            self.info_refresh_soon();
+        }
+        true
+    }
+
+    /// Non-blocking poll for a completed async storage load/apply reply.
+    pub(super) fn poll_storage(&mut self) -> bool {
+        let Some(pend) = self.storage_pending.as_ref() else {
+            return false;
         };
-        // what the daemon applies: the planner's settings planned
-        v.input = Some(crate::storageplan::resolve(&self.cfg.data_dir, &file, &st, marks, sys::now()).0);
-        v.src = Src::File(path);
+        match pend.rx.try_recv() {
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                let req_id = pend.req_id;
+                self.storage_pending = None;
+                if req_id == self.storage_req_id && self.overlay == Overlay::Storage {
+                    self.storage.busy = None;
+                    self.storage.msg = "storage request failed".into();
+                    true
+                } else {
+                    false
+                }
+            }
+            Ok(reply) => {
+                self.storage_pending = None;
+                self.apply_storage_reply(reply)
+            }
+        }
+    }
+
+    /// Headless (`--dump`) / test helper: wait up to `timeout_ms` for any
+    /// in-flight async storage task to finish and apply its reply.
+    pub(super) fn wait_storage(&mut self, timeout_ms: u64) -> bool {
+        let Some(pend) = self.storage_pending.take() else {
+            return false;
+        };
+        match pend.rx.recv_timeout(std::time::Duration::from_millis(timeout_ms)) {
+            Ok(reply) => self.apply_storage_reply(reply),
+            Err(RecvTimeoutError::Timeout) => {
+                self.storage_pending = Some(pend);
+                false
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                if pend.req_id == self.storage_req_id && self.overlay == Overlay::Storage {
+                    self.storage.busy = None;
+                    self.storage.msg = "storage request failed".into();
+                    true
+                } else {
+                    false
+                }
+            }
+        }
     }
 
     /// The history a live-only daemon keeps (seconds), from its info
@@ -239,7 +509,7 @@ impl<'c> State<'c> {
 
     pub(super) fn storage_step(&mut self, dir: i32) {
         if !self.storage.editable() {
-            if self.storage.memory.is_none() && !self.storage.confirm {
+            if self.storage.busy.is_none() && self.storage.memory.is_none() && !self.storage.confirm {
                 self.storage.msg = "read-only: set it on that host".into();
             }
             return;
@@ -268,7 +538,7 @@ impl<'c> State<'c> {
     }
 
     /// `y` on the summary: write the settings and have the daemon reload
-    /// them, then read the figures again.
+    /// them, then read the figures again (off the UI thread when interactive).
     pub(super) fn storage_apply(&mut self) {
         use storageview::Src;
         if !self.storage.confirm || !self.storage.editable() {
@@ -281,42 +551,32 @@ impl<'c> State<'c> {
         self.storage.confirm = false;
         let (Some(input), Some(choice)) = (self.storage.input.as_ref(), self.storage.choice) else { return };
         let (st, auto) = crate::storageplan::plan(input, &choice).storage(&choice);
-        let msg = match self.storage.src.clone() {
-            Src::Daemon(addr) => {
-                let mut b = Vec::new();
-                proto::storage::set_frame(&mut b, &crate::storageplan::settings(&st, auto));
-                match proto::open_exact(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, proto::ms(5000))) {
-                    Ok(_) => "applied: the daemon wrote its config file and reloaded".to_string(),
-                    Err(e) => {
-                        self.storage.msg = format!("not applied: {}", proto::conn_why(&e));
-                        return;
-                    }
-                }
-            }
+        let raw_every_fallback = self.storage_raw_every_fallback();
+        self.storage_req_id = self.storage_req_id.wrapping_add(1);
+        let req_id = self.storage_req_id;
+        let job = match self.storage.src.clone() {
+            Src::Daemon(addr) => StorageJob::ApplyDaemon {
+                req_id,
+                addr,
+                settings: crate::storageplan::settings(&st, auto),
+                persist: self.persist_cfg.is_some(),
+                raw_every_fallback,
+            },
             Src::File(Some(path)) => {
-                if let Err(e) = crate::config::load_storage(&path).and_then(|(old, _)| crate::config::save_storage_marked(&path, &old, &st, Some(auto))) {
-                    self.storage.msg = format!("save failed: {e}");
-                    return;
-                }
-                let addr = match self.hosts.get(self.host_i) {
+                let reload_addr = match self.hosts.get(self.host_i) {
                     Some(h) if sys::is_socket_path(&h.addr) => h.addr.clone(),
                     _ => self.cfg.socket.clone(),
                 };
-                let mut b = Vec::new();
-                proto::empty_frame(&mut b, proto::req::RELOAD);
-                match proto::open_exact(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, proto::ms(3000))) {
-                    Ok(_) => format!("saved to {}; the daemon reloaded it", path.display()),
-                    Err(e) => format!("saved to {}; daemon not reached ({}): applies when it starts", path.display(), proto::conn_why(&e)),
-                }
+                StorageJob::ApplyFile { req_id, path, reload_addr, st, auto, data_dir: self.cfg.data_dir.clone(), raw_every_fallback }
             }
             _ => {
                 self.storage.msg = "nothing written (--dump)".into();
                 return;
             }
         };
-        // the new settings, as written, are the page's starting point
-        self.open_storage();
-        self.storage.msg = msg;
+        self.storage.busy = Some("applying…");
+        self.storage.msg = "applying…".into();
+        self.dispatch_storage_job(job);
     }
 
     /// Zero-allocation fingerprint of the inputs that determine `hosts_rows`

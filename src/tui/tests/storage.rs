@@ -311,3 +311,181 @@ fn storage_page_of_a_live_only_daemon_is_read_only() {
         }
     }
 }
+
+/// `storageview::View` caches `summary(i, &ch)` across repeated frames (such as
+/// 1 s live ticks while the confirm review screen is open) and automatically
+/// invalidates when edits or input facts change.
+#[cfg(feature = "storage")]
+#[test]
+fn storage_summary_cache_computes_once_per_edit_and_matches_fresh_summary() {
+    let (_dir, cfg) = storage_cfg("tui-storage-sumcache");
+    let mut st = fake_state(&cfg, false);
+    assert!(st.on_keys(b"?S"));
+    ensure_spacious_storage_fs(&mut st);
+
+    // Edit disk limit and open confirm review.
+    assert!(st.on_keys(b"-"));
+    assert!(st.on_keys(b"\r") && st.storage.confirm);
+    let mut s = Screen::default();
+    s.resize(100, 30);
+    assert_eq!(st.storage.summary_computes(), 0);
+
+    // 10 consecutive draws (previously 20 summary() calls!) compute summary() exactly ONCE.
+    for _ in 0..10 {
+        s.clear();
+        st.draw(&mut s);
+    }
+    assert_eq!(st.storage.summary_computes(), 1, "confirm screen must compute summary once across idle ticks");
+    let fresh1 = storageview::summary(st.storage.input.as_ref().unwrap(), st.storage.choice.as_ref().unwrap());
+    let frame1 = s.frame_text();
+    assert!(frame1.contains(&fresh1[0][..24]), "rendered review matches fresh summary:\n{frame1}");
+
+    // Leave review, edit another notch, re-enter review -> recomputes exactly once more.
+    assert!(st.on_keys(b"n-"));
+    assert!(st.on_keys(b"\r") && st.storage.confirm);
+    for _ in 0..10 {
+        s.clear();
+        st.draw(&mut s);
+    }
+    assert_eq!(st.storage.summary_computes(), 2, "new edit invalidates cache once");
+    let fresh2 = storageview::summary(st.storage.input.as_ref().unwrap(), st.storage.choice.as_ref().unwrap());
+    let frame2 = s.frame_text();
+    assert!(frame2.contains(&fresh2[0][..24]), "updated review matches fresh summary:\n{frame2}");
+    assert_ne!(fresh1, fresh2);
+
+    // Direct mutation to input.now invalidates cache automatically even without helper calls.
+    st.storage.input.as_mut().unwrap().now += 3600;
+    s.clear();
+    st.draw(&mut s);
+    assert_eq!(st.storage.summary_computes(), 3);
+}
+
+/// Interactive storage modal opens and applies asynchronously without blocking
+/// the UI thread, and discards stale replies on Esc/q close or host switch.
+#[cfg(all(unix, feature = "storage"))]
+#[test]
+fn storage_modal_async_open_apply_and_stale_cancellation() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = crate::store::TmpDir::new("tui-storage-async");
+    let sock = dir.0.join("slow.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let now = sys::now();
+    let storage_payload = format!(
+        "now={now}\ndata=/tmp/d\nconfig=/tmp/c.toml\nfs.mount=/\nfs.size={}\nfs.free={}\n\
+         store.raw=10485760,3145728,2592000,,10\nstore.1m=1048576,307200,63072000,,5\n\
+         store.15m=102400,20480,315360000,,2\nstore.total=11636736,3473408,,268435456,17\n\
+         auto=raw,1m,15m\nauto.retention=raw,1m,15m\nauto.total=1\ninterval_ms=1000\n",
+        2u64 << 40,
+        1u64 << 40
+    );
+
+    let srv = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut cli, _)) => {
+                    let payload = storage_payload.clone();
+                    std::thread::spawn(move || {
+                        let _ = cli.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                        let mut hdr = [0u8; 5];
+                        while cli.read_exact(&mut hdr).is_ok() {
+                            let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                            let ty = hdr[4];
+                            let mut body = vec![0u8; len.saturating_sub(1)];
+                            if !body.is_empty() && cli.read_exact(&mut body).is_err() {
+                                break;
+                            }
+                            let mut resp_buf = Vec::new();
+                            if ty == b'a' {
+                                crate::proto::auth::challenge_frame(&mut resp_buf, crate::proto::auth::Mode::Off, None);
+                            } else if ty == proto::req::STORAGE {
+                                std::thread::sleep(std::time::Duration::from_millis(120));
+                                let at = proto::begin(&mut resp_buf, resp::STORAGE);
+                                resp_buf.extend_from_slice(payload.as_bytes());
+                                proto::end(&mut resp_buf, at);
+                            } else if ty == proto::req::SET_STORAGE {
+                                std::thread::sleep(std::time::Duration::from_millis(120));
+                                proto::empty_frame(&mut resp_buf, resp::RELOADED);
+                            } else {
+                                proto::empty_frame(&mut resp_buf, resp::ERR);
+                            }
+                            if cli.write_all(&resp_buf).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let cfg = Config { data_dir: dir.0.join("data"), config_path: dir.0.join("config.toml"), ..Config::default() };
+    let mut st = fake_state(&cfg, false);
+    let (mut wake_r, wake_w) = LocalStream::pair().unwrap();
+    wake_r.set_nonblocking(true).unwrap();
+    st.tty = true;
+    st.wake = Some(wake_w);
+    st.persist_cfg = Some(cfg.config_path.clone());
+    st.hosts[0].addr = sock.to_string_lossy().into_owned();
+    st.hosts.push(Host { name: "remote".into(), addr: "192.0.2.9:7777".into(), ..Default::default() });
+    st.info.set(b"host=slow\ninterval=1\nstorage_cfg=1\n");
+
+    // 1. Opening `? -> S` returns immediately (< 60 ms despite 120 ms server stall) and draws "loading storage…".
+    let t0 = std::time::Instant::now();
+    st.open_storage();
+    assert!(t0.elapsed() < std::time::Duration::from_millis(60), "open_storage blocked UI thread: {:?}", t0.elapsed());
+    assert_eq!(st.overlay, Overlay::Storage);
+    assert_eq!(st.storage.busy, Some("loading storage…"));
+    assert!(!st.storage.editable());
+    let mut s = Screen::default();
+    s.resize(100, 24);
+    st.draw(&mut s);
+    let loading_txt = s.frame_text();
+    assert!(loading_txt.contains("loading storage…") && !loading_txt.contains("read-only"), "{loading_txt}");
+
+    // 2. Closing via Esc before the reply arrives cancels the request and discards stale reply.
+    assert!(st.on_esc() && st.overlay == Overlay::None && st.storage.busy.is_none());
+    std::thread::sleep(std::time::Duration::from_millis(160));
+    assert!(!st.poll_storage());
+    assert!(st.storage.input.is_none(), "stale reply must be discarded after Esc");
+
+    // 3. Reopening and switching host before reply arrives discards the stale reply.
+    st.open_storage();
+    assert_eq!(st.storage.busy, Some("loading storage…"));
+    st.switch_host(1);
+    std::thread::sleep(std::time::Duration::from_millis(160));
+    assert!(!st.poll_storage());
+    assert!(st.storage.input.is_none(), "stale reply must be discarded after host switch");
+
+    // 4. Reopening on host 0 completes asynchronously, wakes pipe, and supports non-blocking apply (`y`).
+    st.host_i = 0;
+    st.want_connect = false;
+    st.open_storage();
+    assert!(st.wait_storage(2000), "async load reply applied");
+    assert!(st.storage.busy.is_none() && st.storage.editable());
+    let mut wb = [0u8; 16];
+    let _ = wake_r.read(&mut wb);
+
+    assert!(st.on_keys(b"-"));
+    assert!(st.on_keys(b"\r") && st.storage.confirm);
+    st.draw(&mut s);
+    let t_apply = std::time::Instant::now();
+    assert!(st.on_keys(b"y"));
+    assert!(t_apply.elapsed() < std::time::Duration::from_millis(60), "storage_apply blocked UI thread: {:?}", t_apply.elapsed());
+    assert_eq!(st.storage.busy, Some("applying…"));
+    assert!(st.wait_storage(2000), "async apply reply applied");
+    assert!(st.storage.busy.is_none() && st.storage.msg.starts_with("applied:"), "{}", st.storage.msg);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+}

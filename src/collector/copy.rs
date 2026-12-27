@@ -120,14 +120,17 @@ impl Copy {
     /// The series the copy holds: those of the newest chunks of each tier.
     pub fn names(&self) -> Vec<String> {
         let mut list: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String, crate::sys::FastBuildHasher> = std::collections::HashSet::default();
         for (t, n) in [(M1, 2), (M15, 1)] {
             let dir = store::tier_dir(&self.dir, t.name);
             for &start in store::list_chunks(&dir).iter().rev().take(n) {
                 let Ok(data) = store::read_chunk(&dir, start) else { continue };
                 let Ok(mut cr) = store::ChunkReader::open(&data) else { continue };
                 while let Ok(Some(e)) = cr.next_entry() {
-                    if !list.iter().any(|x| *x == e.name) {
-                        list.push(e.name.to_string());
+                    if !seen.contains(e.name.as_ref()) {
+                        let name = e.name.into_owned();
+                        seen.insert(name.clone());
+                        list.push(name);
                     }
                 }
             }
@@ -152,5 +155,26 @@ mod tests {
         let tiers = c.tiers(now);
         assert_eq!(store::pick_tier(&tiers, now + 60, 1, now).name, "15m");
         assert_eq!(store::pick_tier(&tiers, now + 60, 60, now).name, "15m");
+    }
+
+    #[test]
+    fn names_deduplicates_across_chunks_preserving_order() {
+        let td = store::TmpDir::new("copy-names-dedup");
+        let now = 1_800_000_000i64;
+        let b = [crate::proto::Bucket { n: 60, min: 10, avg: 20, max: 30 }];
+        let mut scratch = crate::codec::Scratch::new();
+        let d0 = M1.chunk_start(now - 86400);
+        let d1 = M1.chunk_start(now);
+        let p0 = [store::Pulled { name: "cpu", scale: 10, first: 0, b: &b, secs: &[] }, store::Pulled { name: "p.sys", scale: 10, first: 0, b: &b, secs: &[] }];
+        let p1 =
+            [store::Pulled { name: "p.sys", scale: 10, first: 0, b: &b, secs: &[] }, store::Pulled { name: "g0.pw", scale: 10, first: 0, b: &b, secs: &[] }];
+        store::merge_pulled(&mut scratch, &td.0, &M1, d0, &p0).unwrap();
+        store::merge_pulled(&mut scratch, &td.0, &M1, d1, &p1).unwrap();
+        let w0 = M15.chunk_start(now);
+        let p2 =
+            [store::Pulled { name: "cpu", scale: 10, first: 0, b: &b, secs: &[] }, store::Pulled { name: "batt.w", scale: 10, first: 0, b: &b, secs: &[] }];
+        store::merge_pulled(&mut scratch, &td.0, &M15, w0, &p2).unwrap();
+        let c = Copy { dir: td.0.clone(), info: String::new(), state: String::new() };
+        assert_eq!(c.names(), vec!["p.sys", "g0.pw", "cpu", "batt.w"]);
     }
 }

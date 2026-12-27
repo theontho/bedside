@@ -1707,7 +1707,7 @@ mod tests {
         ];
         let mut fc = Fleet::new(&hs);
         fc.hosts[0].state = HostState::Down;
-        fc.hosts[0].copy = Some(Box::new(CopyView { pulled: 100, until: 100, period: 0 }));
+        fc.hosts[0].copy = Some(Box::new(CopyView::new(100, 100, 0)));
         assert!(fc.hosts[0].copy_shown());
         let meta = group_meta(&fc, &[0, 1])[0];
         let mut cs = Screen::default();

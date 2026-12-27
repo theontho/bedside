@@ -183,6 +183,9 @@ impl App<'_> {
         wake_w.set_nonblocking(true)?;
         term::install_signals(wake_w.as_raw_fd());
         self.st.wake = wake_w.try_clone().ok();
+        if let Some(f) = self.st.fleet.as_mut() {
+            f.wake = wake_w.try_clone().ok();
+        }
         self.st.connect_host();
         let mut next_local_ns = 0;
         let mut had_local = false;
@@ -265,6 +268,9 @@ impl App<'_> {
                     dirty = true;
                 }
             }
+            if self.st.poll_storage() {
+                dirty = true;
+            }
             if dirty && resize.is_none() {
                 // While settling on a brand-new connection before INFO or live
                 // data has arrived, a draw would only paint a throwaway
@@ -285,6 +291,9 @@ impl App<'_> {
                     dirty = true;
                     continue; // and draw them at once
                 }
+            }
+            if self.st.poll_storage() {
+                dirty = true;
             }
             // ask for what the frame just drawn shows (the drawing decides
             // which boxes are on screen) before waiting: right after connecting
@@ -337,6 +346,9 @@ impl App<'_> {
             if self.st.finish_connect() {
                 dirty = true;
             }
+            if self.st.poll_storage() {
+                dirty = true;
+            }
             if self.st.prefill.as_ref().is_some_and(|pf| sys::mono_ns().saturating_sub(pf.at_ns) > self.st.prefill_ns) {
                 self.st.timeout_prefill();
                 dirty = true;
@@ -383,6 +395,9 @@ impl App<'_> {
                 // a signal; a connection that opened says itself what to draw
                 let n = io::Read::read(&mut &wake_r, &mut kb).unwrap_or(0);
                 dirty |= kb[..n].iter().any(|&b| b != WAKE);
+            }
+            if self.st.poll_storage() {
+                dirty = true;
             }
             let net = rev(2);
             let show_fleet = self.st.view == View::Fleet;
@@ -621,6 +636,7 @@ impl App<'_> {
                 if std::mem::take(&mut st.want_connect) {
                     st.connect_host();
                 }
+                st.wait_storage(6000);
                 st.draw(&mut self.scr);
                 i += n;
             }
@@ -638,6 +654,8 @@ impl App<'_> {
             Self::gather_asked(st);
             st.draw(&mut self.scr);
         }
+        // any async storage load/apply completes before the final dump frame
+        st.wait_storage(6000);
         // the process and sensors boxes ask once they are on screen
         Self::gather_panels(st);
         st.draw(&mut self.scr);
