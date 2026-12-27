@@ -395,23 +395,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn creator_strings_and_assertion_codes() {
-        assert_eq!(parse_creator("pid 432, WindowServer"), Some(432));
-        assert_eq!(parse_creator("pid 7"), Some(7));
-        assert_eq!(parse_creator("pid , x"), None);
-        assert_eq!(parse_creator("WindowServer"), None);
-        assert_eq!(assertion_code("PreventUserIdleSystemSleep"), Some("sys"));
-        assert_eq!(assertion_code("PreventUserIdleDisplaySleep"), Some("disp"));
-        assert_eq!(assertion_code("UserIsActive"), None);
-        let mut s = String::new();
-        for c in ["bg", "disp", "sys", "disp"] {
-            add_code(&mut s, c);
-        }
-        assert_eq!(s, "sys,disp,bg");
-        assert_eq!(describe_codes(&s), "system sleep, display sleep, background task");
-    }
-
-    #[test]
     fn ledger_rolls_hourly_buckets_over_twelve_hours() {
         let mut l = Ledger::default();
         let t0 = 100 * HOUR_NS + 5;

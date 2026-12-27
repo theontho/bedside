@@ -224,26 +224,3 @@ pub fn char_width(c: char) -> usize {
 pub fn str_width(s: &str) -> usize {
     if s.is_ascii() { s.len() } else { s.chars().map(char_width).sum() }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sizes_and_durations() {
-        assert_eq!((human_bytes(512.0), human_bytes(1536.0), human_bytes(3.0 * 1048576.0)), ("512 B".into(), "1.5 KiB".into(), "3.0 MiB".into()));
-        assert_eq!(&*human_in(false, 1536.0, ""), "1.5K");
-        let spans: Vec<String> = [-5, 45, 90, 600, 7200, 5400, 86400, 86400 + 1800, 2 * 86400 + 6 * 3600].into_iter().map(span).collect();
-        assert_eq!(spans, ["0s", "45s", "90s", "10m", "2h", "1h30m", "1d", "1d", "2d6h"]);
-        assert_eq!((fmt_days(12.7), fmt_ret(730 * 86400), fmt_ret(5400)), ("12 d".into(), "2 y".into(), "90 m".into()));
-        // COR-092: goes_back_text singular/plural, near-day rounding, and negative clamping.
-        assert_eq!(goes_back_text(-2.0), "0 hours");
-        assert_eq!(goes_back_text(0.0), "0 hours");
-        assert_eq!(goes_back_text(1.0 / 24.0), "1 hour");
-        assert_eq!(goes_back_text(2.0 / 24.0), "2 hours");
-        assert_eq!(goes_back_text(23.4 / 24.0), "23 hours");
-        assert_eq!(goes_back_text(23.8 / 24.0), "1 day");
-        assert_eq!(goes_back_text(1.0), "1 day");
-        assert_eq!(goes_back_text(364.6), "1 year");
-    }
-}

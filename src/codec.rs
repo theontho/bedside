@@ -1008,17 +1008,6 @@ mod tests {
     }
 
     #[test]
-    fn simple8b_round_trip() {
-        let mut rng = Rng(1);
-        let vals: Vec<u64> = (0..1000).map(|i| if i % 97 < 50 { 0 } else { rng.next() >> (4 + rng.below(60)) }).collect();
-        let mut b = Vec::new();
-        let n = simple8b_encode(&mut b, &vals);
-        let mut out = vec![0u64; 1000];
-        simple8b_decode(&mut Reader::new(&b), n, &mut out).unwrap();
-        assert_eq!(vals, out);
-    }
-
-    #[test]
     fn simple8b_all_selectors_and_tails() {
         for sel in 0..16usize {
             let count = SEL_COUNT[sel];

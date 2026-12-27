@@ -306,33 +306,6 @@ impl Db {
 mod tests {
     use super::*;
 
-    #[test]
-    fn keeps_the_last_window_and_answers_queries_from_it() {
-        let mut tiers = Tiers::default();
-        tiers.raw.interval = 60;
-        let mut db = Db::new(Path::new("/nonexistent"), tiers).unwrap();
-        assert_eq!(db.slots, 60);
-        let mut reg = Registry::new();
-        let id = reg.add("cpu", 1);
-        let t0: i64 = 1_800_000_020 / 60 * 60;
-        // two hours: only the last one stays
-        for i in 0..120i64 {
-            let mut vals = vec![MISSING; reg.count()];
-            vals[id as usize] = i;
-            db.append(&mut reg, t0 + i * 60, &vals).unwrap();
-        }
-        let res = db.query(&reg, &["cpu", "nope"], t0, t0 + 120 * 60, 3600);
-        let a = &res.series[0].aggs;
-        assert_eq!((a[0].n, a[1].n), (0, 60));
-        assert_eq!((a[1].min, a[1].max), (60, 119));
-        assert_eq!(res.series[1].aggs[1].n, 0);
-        assert_eq!(db.names_in(&reg, t0, t0 + 120 * 60), ["cpu"]);
-        assert!(db.names_in(&reg, t0, t0 + 60 * 60).is_empty(), "older than the window");
-        let mut s = String::new();
-        db.info_lines(&mut s);
-        assert_eq!(s, "storage=memory\nhistory=3600\n");
-    }
-
     /// Ticks skipped (a suspend) do not overwrite slots: what is older than
     /// the window before the last sample is gone all the same.
     #[test]

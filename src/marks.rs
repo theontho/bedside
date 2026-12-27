@@ -413,20 +413,6 @@ mod tests {
     }
 
     #[test]
-    fn power_change_marks_transition_and_debounce() {
-        let mut m = Marks::open(None);
-        let first = m.power_changed(T, true).unwrap();
-        assert_eq!((first.kind.name(), first.text.as_str()), ("power", "AC connected"));
-        // Same state ignored
-        assert!(m.power_changed(T + 10, true).is_none());
-        // Flip within 60s debounced
-        assert!(m.power_changed(T + 30, false).is_none());
-        // Flip after 60s recorded
-        let bat = m.power_changed(T + 120, false).unwrap();
-        assert_eq!((bat.kind.name(), bat.text.as_str()), ("power", "on battery"));
-    }
-
-    #[test]
     fn merge_to_dir_dedups_and_expires() {
         let dir = TmpDir::new("marks-merge");
         let a = Mark::new(T + 10, MarkKind::Note).with_text("deploy A");

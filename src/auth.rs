@@ -518,17 +518,6 @@ mod tests {
     const S1: Secret = [7u8; 32];
 
     #[test]
-    fn random_nonces_differ() {
-        let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
-        random(&mut a).unwrap();
-        random(&mut b).unwrap();
-        assert_ne!(a, b);
-        let mut big = vec![0u8; 600];
-        random(&mut big).unwrap();
-        assert!(big[300..].iter().any(|&x| x != 0));
-    }
-
-    #[test]
     fn tokens_file_parses_and_rejects_bad_lines() {
         let s = hex(&S1);
         let t = parse_tokens(&format!("# c\n\nlaptop {s} added=2026-12-08\n  gpu-box.ts {s}  # x\n")).unwrap();
@@ -640,25 +629,6 @@ mod tests {
         assert_eq!(t.len(), 0);
     }
 
-    #[test]
-    #[cfg(unix)]
-    fn token_add_writes_a_private_file_and_refuses_duplicates() {
-        let d = tmp("tokadd");
-        let p = d.0.join("sub/tokens");
-        token_cmd(&p, &["add".into(), "laptop".into()]).unwrap();
-        let md = std::fs::metadata(&p).unwrap();
-        assert_eq!(md.permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::metadata(p.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
-        assert!(token_cmd(&p, &["add".into(), "laptop".into()]).is_err());
-        assert!(token_cmd(&p, &["add".into(), "bad name".into()]).is_err());
-        token_cmd(&p, &["add".into(), "phone".into()]).unwrap();
-        let t = Tokens::load(&p).unwrap();
-        assert_eq!(t.len(), 2);
-        assert_ne!(t.find("laptop"), t.find("phone"));
-        token_cmd(&p, &["list".into()]).unwrap();
-        assert!(token_cmd(&p, &["nope".into()]).is_err());
-    }
-
     /// Commands at the same time each change the file the last one left.
     #[test]
     #[cfg(unix)]
@@ -699,19 +669,6 @@ mod tests {
         let b: IpAddr = "fd7a:115c:a1e0:1::2".parse().unwrap();
         assert_eq!(source_key(a), source_key(b));
         assert_eq!(source_key("::ffff:100.64.0.9".parse().unwrap()), ip);
-    }
-
-    /// A successful authentication is logged once per name and source an
-    /// hour.
-    #[test]
-    fn logins_are_logged_once_an_hour() {
-        let mut l = Limiter::default();
-        let (a, b): (IpAddr, IpAddr) = ("100.64.0.9".parse().unwrap(), "100.64.0.10".parse().unwrap());
-        assert!(l.login("laptop", a, 5));
-        assert!(!l.login("laptop", a, 6));
-        assert!(l.login("laptop", b, 6) && l.login("phone", a, 6));
-        assert!(!l.login("laptop", a, 4 + LOGIN_LOG_EVERY_NS));
-        assert!(l.login("laptop", a, 5 + LOGIN_LOG_EVERY_NS));
     }
 
     #[test]

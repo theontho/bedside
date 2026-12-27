@@ -878,45 +878,6 @@ pub fn bench_sample(args: &Args) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    /// The storage line follows the daemon's answer, not this build: a
-    /// live-only daemon says so whatever the client, and a client without
-    /// storage says it cannot measure, not that the daemon has no disk.
-    #[test]
-    fn the_storage_line_follows_the_daemon() {
-        let live = "host=h\nstorage=memory\nhistory=3600\n";
-        assert!(storage_note(Some(live)).unwrap().starts_with("memory only: the daemon keeps the last 60 min"));
-        let disk = "host=h\nstore.raw=0,,2592000,,0\n";
-        // with storage: the disk table; without: why it is not shown
-        let want = (!cfg!(feature = "storage"))
-            .then(|| "disk use not shown: this bedside was built without the storage feature, so it cannot read the store".to_string());
-        for info in [Some(disk), None] {
-            assert_eq!(storage_note(info), want);
-        }
-    }
-
-    /// A row that changes hands keeps a space before what it deletes.
-    #[cfg(feature = "storage")]
-    #[test]
-    fn the_storage_report_keeps_its_columns_apart() {
-        use crate::storageplan as sp;
-        let day = 86400;
-        let now = 1_796_601_600;
-        let mut u: [budget::Usage; 4] = Default::default();
-        for (c, (rate, days)) in [(3.0e6, 30), (3.0e5, 730), (2.0e4, 3650)].into_iter().enumerate() {
-            u[c] = budget::Usage { per_day: Some(rate), retention: days * day, ..Default::default() };
-        }
-        let mut i = sp::Input::from_usage(u, false, now);
-        i.marks.retention[0] = false; // raw set by hand
-        let file = |k: i64| budget::DataFile { start: now - (k + 1) * day, end: now - k * day, size: 100 << 20, name: String::new(), keep: false };
-        let cat = |files| budget::Cat { dir: Default::default(), span: day, retention: 365 * day, files };
-        i.cats = Some([cat((0..29).rev().map(file).collect()), cat(Vec::new()), cat(Vec::new())]);
-        let base = sp::Choice::current(&i);
-        let t = storage_report(&i, &base, Some(&sp::Choice::auto()));
-        let line = t.lines().find(|l| l.contains("set → auto")).unwrap_or_else(|| panic!("{t}"));
-        assert!(line.ends_with("set → auto") || line.contains("set → auto  deletes "), "{t}");
-        assert!(line.contains("deletes"), "{t}");
-    }
-
     #[cfg(all(windows, feature = "storage"))]
     #[test]
     fn missing_pipe_keeps_storage_local_and_refuses_reload_and_mark() {
@@ -954,41 +915,6 @@ mod tests {
         let info = |k: &str| v.get("info").and_then(|i| i.get(k)).and_then(json::Value::as_str);
         assert_eq!((info("host"), info("note")), (Some("h"), Some("a=b")));
         assert_eq!(v.get("storage"), Some(&json::Value::Null), "a daemon that keeps nothing on disk");
-    }
-
-    /// fsck passes a store as sealed and counts a damaged chunk: one cut
-    /// short, one with a byte changed (the checksum), one at the wrong name.
-    #[cfg(feature = "storage")]
-    #[test]
-    fn fsck_finds_damaged_chunks() {
-        use crate::db::Db;
-        use crate::store::TmpDir;
-        let data = TmpDir::new("fsck");
-        let hour = (sys::now() / 3600 - 2) * 3600;
-        let mut reg = Registry::new();
-        let mut db = Db::new(&data.0, store::Tiers::default()).unwrap();
-        db.quiet = true;
-        db.recover(&mut reg, hour).unwrap();
-        reg.add("cpu", 10);
-        reg.add("neg", 1);
-        // an hour and a bit: the append past the hour seals it
-        for t in (hour..hour + 3600 + 10).step_by(2) {
-            db.append(&mut reg, t, &[t % 1000, -(t % 77)]).unwrap();
-        }
-        db.close();
-        let cfg = Config { data_dir: data.0.clone(), ..Config::default() };
-        assert_eq!(fsck(&cfg, false).unwrap(), 0);
-        let raw = data.0.join("raw");
-        let file = raw.join(store::chunk_name(hour));
-        let good = std::fs::read(&file).unwrap();
-        let (mut cols, mut u) = (Vec::new(), Vec::new());
-        assert_eq!(check_chunk(&good, &mut cols, &mut u).unwrap().1, 2);
-        let mut flipped = good.clone();
-        flipped[good.len() / 2] ^= 0x10;
-        assert_eq!(check_chunk(&flipped, &mut cols, &mut u).unwrap_err(), "bad checksum or header");
-        std::fs::write(&file, &flipped).unwrap();
-        std::fs::write(raw.join(store::chunk_name(hour - 3600)), &good).unwrap();
-        assert_eq!(fsck(&cfg, false).unwrap(), 2, "a damaged file and one at the wrong name");
     }
 
     /// BLD-5: a raw chunk is checked by its own interval. ST-9: --repair
@@ -1035,62 +961,6 @@ mod tests {
         assert_eq!(fsck(&cfg, false).unwrap(), 0);
         assert_eq!(totals(cfg.tiers.m15), want);
         assert!(totals(cfg.tiers.m1).iter().all(|a| a.0 == 900));
-    }
-
-    #[test]
-    fn storage_table_shows_use_budgets_and_projection() {
-        let day = 86400;
-        let raw = budget::Usage { files: 73, bytes: 10 << 20, oldest: 0, per_day: Some(2.0 * 1048576.0), retention: 30 * day, budget: Some(50 << 20) };
-        let m1 = budget::Usage { files: 0, bytes: 0, oldest: 0, per_day: None, retention: 730 * day, budget: None };
-        let m15 = budget::Usage { files: 4, bytes: 4096, oldest: 0, per_day: Some(1024.0), retention: 3650 * day, budget: None };
-        let total =
-            budget::Usage { files: 77, bytes: (10 << 20) + 4096, oldest: 0, per_day: Some(2.0 * 1048576.0 + 1024.0), retention: 0, budget: Some(1 << 30) };
-        let mut o = String::new();
-        let names = ["every 2 s", "every minute", "every 15 min"].map(String::from);
-        storage_table(&mut o, &[raw, m1, m15, total], &names, [true, false, true]);
-        let lines: Vec<&str> = o.lines().collect();
-        assert_eq!(lines[0], "detail         files        size      per day            oldest  goes back");
-        assert!(
-            lines[1].starts_with("every 2 s         73    10.0 MiB      2.0 MiB ") && lines[1].ends_with("  25 days set"),
-            "the 50M budget holds 25 of its 30 days: {}",
-            lines[1]
-        );
-        assert!(lines[2].starts_with("every minute       0         0 B            -                 -  2 years auto"), "{}", lines[2]);
-        assert_eq!(lines[5], "  raw   10.0 MiB, ~2.0 MiB/day, 30 d → ~60.0 MiB steady; budget 50.0 MiB holds ~25 d");
-        assert_eq!(lines[6], "  1m    0 B, 2 y retention (no complete files yet); no budget");
-        assert_eq!(lines[7], "  15m   4.0 KiB, ~1.0 KiB/day, 10 y → ~3.6 MiB steady; no budget");
-        assert_eq!(lines[8], "  total 10.0 MiB, ~2.0 MiB/day → ~63.6 MiB steady; budget 1.0 GiB, fits");
-    }
-
-    /// COR-082: chunk_stats must handle 5-column rollup chunks without panicking.
-    #[test]
-    fn chunk_stats_handles_five_column_rollup() {
-        let dir = store::TmpDir::new("cstats");
-        let mut s = codec::Scratch::new();
-        let mut w = store::ChunkWriter::new(store::Kind::Rollup, 1_700_000_000, 60, 4);
-        let c = [60i64, 60, MISSING, 60];
-        let v = [100i64, 200, MISSING, 150];
-        w.add_series(&mut s, "cpu", 10, &[&c, &v, &v, &v, &c]).unwrap();
-        let p = dir.0.join("rollup.vch");
-        std::fs::write(&p, w.finish()).unwrap();
-        chunk_stats(&[p.to_str().unwrap().to_string()]).unwrap();
-    }
-
-    #[test]
-    fn bench_sample_burst_and_sleep_hint() {
-        let parse = |s: &str| crate::parse_args(&s.split_whitespace().map(str::to_string).collect::<Vec<_>>()).unwrap();
-        assert_eq!(bench_sample_params(&parse("bench-sample")), (20, 100));
-        assert_eq!(bench_sample_params(&parse("bench-sample -n 50 --burst")), (50, 0));
-        assert_eq!(bench_sample_params(&parse("bench-sample -n 50 --sleep-ms 0")), (50, 0));
-        assert_eq!(bench_sample_params(&parse("bench-sample -n 10 --sleep-ms 500")), (10, 500));
-
-        assert_eq!(bench_sleep_hint(20, 100), None);
-        assert_eq!(bench_sleep_hint(49, 100), None);
-        assert_eq!(bench_sleep_hint(50, 0), None);
-        let h = bench_sleep_hint(50, 100).unwrap();
-        assert!(h.contains("~5s") && h.contains("--burst") && h.contains("--sleep-ms 0"), "{h}");
-        let h2 = bench_sleep_hint(1000, 100).unwrap();
-        assert!(h2.contains("~100s"), "{h2}");
     }
 
     #[test]

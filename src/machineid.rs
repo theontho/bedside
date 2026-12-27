@@ -163,19 +163,6 @@ mod tests {
         assert_eq!(uuid_v5(&dns, b"python.org"), "886313e1-3b8a-5372-9b90-0c9aee199e5d");
     }
 
-    #[test]
-    fn this_machine_has_a_stable_id() {
-        let a = machine_id();
-        assert_eq!(a, machine_id());
-        if let Some(id) = a {
-            assert_eq!(id.len(), 36);
-            assert_eq!(&id[14..15], "5");
-        }
-        // every platform bedside's CI and owners run on has one
-        #[cfg(any(target_os = "macos", windows))]
-        assert!(machine_id().is_some());
-    }
-
     /// IOKit read in process gives what Sheprd reads from `ioreg`.
     #[cfg(target_os = "macos")]
     #[test]

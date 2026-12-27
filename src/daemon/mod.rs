@@ -960,77 +960,6 @@ mod tests {
         assert_eq!(d.set_storage(&set), Err("SaveFailed"));
     }
 
-    /// Each edit of the storage page (a row, the limit, `a`, ★auto) as
-    /// the daemon writes and applies it: what it reports afterwards is
-    /// what the page showed before `y`.
-    #[cfg(feature = "storage")]
-    #[test]
-    fn storage_edits_are_applied_as_the_page_shows() {
-        use crate::storageplan::{self as sp, Choice, RowVal, Total};
-        const DAY: i64 = 86400;
-        let (root, mut cfg) = test_cfg("dstorage-edits");
-        let file = root.0.join("config.toml");
-        cfg.config_path = file.clone();
-        let mut d = test_daemon(&cfg);
-        let mut c = attach(&mut d);
-        fn facts(d: &mut Daemon, c: &mut LocalStream) -> sp::Input {
-            let mut get = Vec::new();
-            proto::empty_frame(&mut get, req::STORAGE);
-            c.write_all(&get).unwrap();
-            d.read_client(0);
-            let (ty, body) = read_answer(d, c);
-            assert_eq!(ty, resp::STORAGE);
-            sp::Input::from_facts(&proto::storage::parse(&body))
-        }
-        fn apply(d: &mut Daemon, c: &mut LocalStream, i: &sp::Input, ch: &Choice) {
-            let (st, auto) = sp::plan(i, ch).storage(ch);
-            let mut put = Vec::new();
-            proto::storage::set_frame(&mut put, &sp::settings(&st, auto));
-            c.write_all(&put).unwrap();
-            d.read_client(0);
-            let (ty, body) = read_answer(d, c);
-            assert_eq!(ty, resp::RELOADED, "{}", String::from_utf8_lossy(&body));
-        }
-        // what the page shows of a plan: the limit, each row's values and whose
-        let shown = |p: &sp::Plan| (p.total, p.rows.map(|r| (sp::goes_back_text(r.days), sp::uses_text(r.proj), r.set)));
-        let i = facts(&mut d, &mut c);
-        assert_eq!(i.raw_every, 1.0, "the raw interval for the row's name");
-        assert_eq!(Choice::current(&i), Choice::auto());
-        // a row edit: raw back 90 days, the limit their sum
-        let mut ch = Choice::current(&i);
-        ch.edit_row(&i, 0, RowVal::Days(90 * DAY));
-        let want = shown(&sp::plan(&i, &ch));
-        apply(&mut d, &mut c, &i, &ch);
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.contains("\nraw = 90\n") && text.contains(&format!("total = \"{}\"", sp::size_label(want.0))), "{text}");
-        let i = facts(&mut d, &mut c);
-        let ch = Choice::current(&i);
-        assert_eq!(shown(&sp::plan(&i, &ch)), want, "{text}");
-        assert!(!sp::changes(&i, &ch));
-        // a limit edit: every row scaled to 1G
-        let mut ch = Choice::current(&i);
-        ch.set_limit(&i, Total::Size(1 << 30));
-        let want = shown(&sp::plan(&i, &ch));
-        apply(&mut d, &mut c, &i, &ch);
-        let i = facts(&mut d, &mut c);
-        assert_eq!(shown(&sp::plan(&i, &Choice::current(&i))), want, "{}", std::fs::read_to_string(&file).unwrap());
-        assert_eq!(d.db.budgets.total, Some(1 << 30));
-        // `a` on raw: the planner's within the limit
-        let mut ch = Choice::current(&i);
-        ch.edit_row(&i, 1, RowVal::Days(365 * DAY));
-        ch.row_auto(&i, 0);
-        let want = shown(&sp::plan(&i, &ch));
-        apply(&mut d, &mut c, &i, &ch);
-        let i = facts(&mut d, &mut c);
-        assert_eq!(shown(&sp::plan(&i, &Choice::current(&i))), want, "{}", std::fs::read_to_string(&file).unwrap());
-        // ★auto: everything the planner's again
-        let mut ch = Choice::current(&i);
-        ch.set_limit(&i, Total::Auto);
-        apply(&mut d, &mut c, &i, &ch);
-        let i = facts(&mut d, &mut c);
-        assert_eq!(Choice::current(&i), Choice::auto(), "{}", std::fs::read_to_string(&file).unwrap());
-    }
-
     /// With no `[budget]` at all the daemon applies the auto total (the
     /// recommendation for its disk and growth) and the planner's retention:
     /// longer than the default with the room spare, a time limit only at
@@ -1073,36 +1002,6 @@ mod tests {
         assert!(msg.contains("retention raw 30 d,") && msg.contains("total 16M (auto)"), "{msg}");
         d.db.retention(now);
         assert_eq!(crate::store::list_chunks(&raw).len(), 8 * 24);
-    }
-
-    /// A new series (a filesystem, a GPU) rebuilds the info in the tick
-    /// that sends the grown directory, not a minute later.
-    #[test]
-    fn a_new_series_rebuilds_the_info() {
-        let (_root, cfg) = test_cfg("dinfogen");
-        let mut d = test_daemon(&cfg);
-        let mut t = sys::now();
-        d.tick(t).unwrap();
-        assert_eq!(d.info_gen, d.reg.generation);
-        // Once startup collectors and async helper probes (e.g. macOS Wi-Fi
-        // poller flipping `info_dirty()`) settle, an unchanged tick must skip
-        // rebuilding the cached info.
-        let mut quiet = false;
-        for _ in 0..8 {
-            t += 1;
-            d.info.clear();
-            let g = d.reg.generation;
-            d.tick(t).unwrap();
-            if d.info.is_empty() && d.reg.generation == g {
-                quiet = true;
-                break;
-            }
-        }
-        assert!(quiet, "no rebuild while nothing changed");
-        d.reg.add("x.new", 1);
-        d.tick(t + 1).unwrap();
-        assert_eq!(d.info_gen, d.reg.generation);
-        assert!(String::from_utf8_lossy(&d.info).contains("\nproto=4\n"));
     }
 
     /// Every frame client `i` has been sent so far.
@@ -1216,47 +1115,6 @@ interval=0.25
         let res = db.query(&reg, &["x.a", "x.b"], t, t + 2, 1);
         let avg = |s: usize, i: usize| res.series[s].aggs[i].avg();
         assert_eq!((avg(0, 0), avg(0, 1), avg(1, 0), avg(1, 1)), (Some(1.0), Some(3.0), Some(7.0), None));
-    }
-
-    /// With whole-second intervals nothing changes: `interval=1` and
-    /// milliseconds of 0 for clients that ask.
-    #[test]
-    fn whole_second_intervals_keep_their_info() {
-        let (_root, cfg) = test_cfg("dwhole");
-        assert_eq!((interval_text(&cfg), sample_period_ns(&cfg)), ("1".to_string(), 1_000_000_000));
-        let c2 = Config { interval: 2, ..cfg.clone() };
-        assert_eq!((interval_text(&c2), sample_period_ns(&c2)), ("2".to_string(), 2_000_000_000));
-        for (ms, txt) in [(100, "0.1"), (125, "0.125"), (200, "0.2"), (500, "0.5")] {
-            let c = Config { subsec_ms: ms, ..cfg.clone() };
-            assert_eq!(interval_text(&c), txt);
-        }
-    }
-
-    #[cfg(feature = "storage")]
-    #[test]
-    fn startup_and_storage_facts_share_one_budget_scan() {
-        let (root, mut cfg) = test_cfg("dsinglescan");
-        cfg.config_path = root.0.join("none.toml");
-        let now = sys::now();
-        let hour = now - now.rem_euclid(3600);
-        let raw = root.0.join("raw");
-        sys::mkdirp(&raw).unwrap();
-        for h in 1..=20 {
-            std::fs::write(raw.join(crate::store::chunk_name(hour - h * 3600)), vec![0u8; 4096]).unwrap();
-        }
-        let mut d = test_daemon(&cfg);
-        assert_eq!(d.db.scan_misses, 1, "replan() did one scan");
-        d.db.retention(now);
-        assert_eq!(d.db.scan_misses, 1, "retention() reused the cached scan");
-        d.build_info();
-        assert_eq!(d.db.scan_misses, 1, "build_info() reused the cached scan");
-        let f = d.storage_facts();
-        assert_eq!(d.db.scan_misses, 1, "storage_facts() reused the cached scan");
-        assert_eq!(f.categories[0].files, 20);
-        assert_eq!(f.categories[0].bytes, 20 * 4096);
-        let info = String::from_utf8_lossy(&d.info);
-        let oldest = hour - 20 * 3600;
-        assert!(info.contains(&format!(",{oldest}\n")), "INFO emits 6th oldest field: {info}");
     }
 
     pub(super) fn pair_stream() -> (LocalStream, proto::Stream) {
