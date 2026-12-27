@@ -333,12 +333,14 @@ impl Daemon<'_> {
     /// Wake clients paused by the global output budget once headroom returns.
     pub(super) fn resume_out_paused(&mut self) {
         let (total, tcp, local) = self.pending_totals();
+        let now = sys::mono_ns();
         for c in &mut self.clients {
             if c.dead || !c.out_paused {
                 continue;
             }
             if !global_out_full(c, total, tcp, local) {
                 c.out_paused = false;
+                c.active_ns = now;
                 if !c.unanswered().is_empty() && c.held_ns == 0 {
                     c.held_ns = 1;
                 }
@@ -375,11 +377,24 @@ impl Daemon<'_> {
                 break;
             }
             served = true;
-            // gone with its handshake held back, or peer closed while input
-            // is paused by the per-client or global output cap
-            if re & (POLLHUP | POLLERR) != 0 && (held && c.gate != Gate::Open || c.output_blocked() || c.out_paused) {
+            // gone with its handshake held back, or socket error while paused
+            if (re & (POLLHUP | POLLERR) != 0 && held && c.gate != Gate::Open) || (re & POLLERR != 0 && (c.output_blocked() || c.out_paused)) {
                 c.dead = true;
                 c.release_buffers();
+                continue;
+            }
+            // Paused by the global output budget: do not kill on POLLHUP alone
+            // (macOS/BSD report POLLHUP on half-closed `connect --stdio` sockets
+            // whose read half is still open). Flush any pending output so truly
+            // disconnected peers fail immediately on EPIPE/ECONNRESET and drop
+            // their buffers while half-closed clients stay alive.
+            if c.out_paused {
+                if c.pending() > 0 && re & (POLLOUT | POLLHUP) != 0 {
+                    c.flush();
+                }
+                if c.dead {
+                    c.release_buffers();
+                }
                 continue;
             }
             self.turn_ends_ns = now.saturating_add(TURN_NS).min(tick_ns);
@@ -394,7 +409,7 @@ impl Daemon<'_> {
                 }
             }
             // the peer is gone while output is held back: nothing to read
-            if re & (POLLHUP | POLLERR) != 0 && (self.clients[i].output_blocked() || self.clients[i].out_paused) {
+            if re & (POLLHUP | POLLERR) != 0 && self.clients[i].output_blocked() {
                 self.clients[i].dead = true;
             }
             if self.clients[i].dead {

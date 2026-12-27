@@ -92,7 +92,10 @@ impl<'a> Daemon<'a> {
             pfds.clear();
             pfds.extend(self.listeners.iter().map(|l| crate::sys::PollFd { fd: l.fd(), events: crate::sys::POLLIN, revents: 0 }));
             pfds.extend(self.clients.iter().map(|c| crate::sys::PollFd {
-                fd: c.stream.as_raw_fd(),
+                // Skip polling clients paused on global budget with no pending
+                // output so peer POLLHUP/disconnect cannot spin poll() while
+                // events == 0; resume_out_paused() wakes them once headroom returns.
+                fd: if c.out_paused && c.pending() == 0 { -1 } else { c.stream.as_raw_fd() },
                 // over the per-client or global output cap: only write until
                 // output drains; after EOF there is nothing more to read, and
                 // while requests are held back nothing is

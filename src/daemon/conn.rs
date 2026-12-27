@@ -637,7 +637,7 @@ pub(super) fn make_room(clients: &mut Vec<Client>, incoming: &Client, mode: Mode
     let mut freed = 0usize;
     clients.retain(|c| {
         if c.dead {
-            freed = freed.saturating_add(c.out_capacity());
+            freed = freed.saturating_add(c.freed_bytes).saturating_add(c.out_capacity());
             false
         } else {
             true
@@ -656,16 +656,19 @@ pub(super) fn make_room(clients: &mut Vec<Client>, incoming: &Client, mode: Mode
             && pending().count() >= MAX_PENDING_PER_SOURCE
             && let Some((i, _)) = pending().min_by_key(|(_, c)| c.born_ns)
         {
-            freed = freed.saturating_add(clients.swap_remove(i).out_capacity());
+            let evicted = clients.swap_remove(i);
+            freed = freed.saturating_add(evicted.freed_bytes).saturating_add(evicted.out_capacity());
         }
         if clients.iter().filter(|c| mine(c)).count() >= MAX_PER_SOURCE {
             let v = oldest_idle(clients, mine).ok_or("Full")?;
-            freed = freed.saturating_add(clients.swap_remove(v).out_capacity());
+            let evicted = clients.swap_remove(v);
+            freed = freed.saturating_add(evicted.freed_bytes).saturating_add(evicted.out_capacity());
         }
     }
     if clients.len() >= MAX_CLIENTS || tcp && tcp_count(clients) >= TCP_SLOTS {
         let v = victim(clients, tcp, key).ok_or("Full")?;
-        freed = freed.saturating_add(clients.swap_remove(v).out_capacity());
+        let evicted = clients.swap_remove(v);
+        freed = freed.saturating_add(evicted.freed_bytes).saturating_add(evicted.out_capacity());
     }
     Ok(freed)
 }
@@ -721,7 +724,7 @@ pub(super) fn sweep_at(clients: &mut [Client], now: u64, awake: u64) {
         } else {
             c.stalled_since = None;
         }
-        if !c.subscribed && now.saturating_sub(c.active_ns) >= IDLE_NS {
+        if !c.subscribed && !c.out_paused && now.saturating_sub(c.active_ns) >= IDLE_NS {
             c.dead = true;
         }
         // a handshake that does not finish, a close that lingers
@@ -1588,8 +1591,15 @@ mod tests {
         // global TCP budget is saturated (stops small-frame floods).
         let mut tcp2_peer = attach(&mut d);
         d.clients[2].tcp = true;
-        d.clients[2].out.resize(2 << 20, b'I');
-        d.clients[2].flush();
+        for _ in 0..256 {
+            if d.clients[2].pending() >= SMALL_OUT_RESERVE {
+                break;
+            }
+            let new_len = d.clients[2].out.len() + (256 << 10);
+            d.clients[2].out.resize(new_len, b'I');
+            d.clients[2].flush();
+            assert!(!d.clients[2].dead, "socket buffer fill hit hard cap");
+        }
         assert!(d.clients[2].pending() >= SMALL_OUT_RESERVE);
         tcp2_peer.write_all(&info_req).unwrap();
         d.read_client(2);
@@ -1648,12 +1658,20 @@ mod tests {
 
         // Second client already saw EOF (connect --stdio) with a queued QUERY.
         let mut peer = attach(&mut d);
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
         d.clients[1].inbuf = query_bytes(now - 600, now, 1, &["cpu"]);
         d.clients[1].eof = true;
         peer.shutdown(std::net::Shutdown::Write).unwrap();
         d.answer(1);
         assert!(!d.clients[1].dead, "EOF client paused on global budget must stay alive");
         assert!(d.clients[1].eof && d.clients[1].out_paused);
+
+        // macOS/BSD report POLLHUP on half-closed Unix sockets while the peer's
+        // read half is still open: serve_clients must not kill the paused client.
+        let hup_polled = [sys::PollFd { fd: 0, events: 0, revents: 0 }, sys::PollFd { fd: 0, events: 0, revents: sys::POLLHUP }];
+        d.serve_clients(&hup_polled, sys::mono_ns() + 1_000_000_000);
+        assert_eq!(d.clients.len(), 2, "half-closed out_paused client must survive POLLHUP");
+        assert!(!d.clients[1].dead && d.clients[1].out_paused);
 
         // Once the stalled client leaves, resume delivers the full answer and closes.
         d.clients[0].dead = true;
@@ -1664,7 +1682,6 @@ mod tests {
 
         let polled = [sys::PollFd { fd: 0, events: 0, revents: 0 }];
         d.serve_clients(&polled, sys::mono_ns() + 1_000_000_000);
-        peer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
         let mut got = Vec::new();
         peer.read_to_end(&mut got).unwrap();
         let n = proto::frame_size(&got, proto::MAX_FRAME as usize).unwrap().unwrap();
@@ -1691,11 +1708,13 @@ mod tests {
     }
 
     #[test]
-    fn dead_out_paused_clients_release_buffers_without_answering_on_pollhup() {
+    fn dead_out_paused_clients_release_buffers_without_answering_on_disconnect() {
         let (_root, cfg) = test_cfg("dhuprelease");
         let mut d = test_daemon(&cfg);
         let now = sys::now();
         let q = query_bytes(now - 600, now, 1, &["cpu"]);
+        // On POLLERR (all platforms), dead out_paused clients drop immediately
+        // and release their output buffers without answering queued requests.
         for _ in 0..4 {
             let mut peer = attach(&mut d);
             peer.write_all(&q).unwrap();
@@ -1704,8 +1723,55 @@ mod tests {
             c.out_paused = true;
             drop(peer);
         }
-        let polled = vec![sys::PollFd { fd: 0, events: 0, revents: sys::POLLHUP }; 4];
+        let polled = vec![sys::PollFd { fd: 0, events: 0, revents: sys::POLLERR }; 4];
         d.serve_clients(&polled, sys::mono_ns() + 1_000_000_000);
         assert!(d.clients.is_empty());
+
+        // On Unix AF_UNIX sockets, drop(peer) tears down the peer synchronously,
+        // so POLLHUP triggers flush -> EPIPE -> immediate drop and buffer release
+        // without answering (while half-closed sockets stay alive, tested above).
+        #[cfg(unix)]
+        {
+            for _ in 0..4 {
+                let mut peer = attach(&mut d);
+                peer.write_all(&q).unwrap();
+                let c = d.clients.last_mut().unwrap();
+                c.out.resize(2 << 20, b'X');
+                c.out_paused = true;
+                drop(peer);
+            }
+            let polled = vec![sys::PollFd { fd: 0, events: 0, revents: sys::POLLHUP }; 4];
+            d.serve_clients(&polled, sys::mono_ns() + 1_000_000_000);
+            assert!(d.clients.is_empty());
+        }
+    }
+
+    #[test]
+    fn healthy_out_paused_client_is_not_expired_as_idle_and_make_room_credits_freed_bytes() {
+        let (_p1, s1) = pair_stream();
+        let (_p2, s2) = pair_stream();
+        s1.set_nonblocking(true).unwrap();
+        s2.set_nonblocking(true).unwrap();
+        let mut c_paused = Client::new(s1, true, 0);
+        c_paused.open();
+        c_paused.out_paused = true;
+        let mut c_idle = Client::new(s2, true, 0);
+        c_idle.open();
+        let mut clients = vec![c_paused, c_idle];
+
+        sweep_at(&mut clients, IDLE_NS * 2, IDLE_NS * 2);
+        assert!(!clients[0].dead, "healthy out_paused client must not expire as idle while waiting on global budget");
+        assert!(clients[1].dead, "regular idle client still expires");
+
+        // Dead client whose buffers were already released carries freed_bytes:
+        // make_room must credit freed_bytes when removing it.
+        clients[1].out.resize(2 << 20, b'Z');
+        clients[1].release_buffers();
+        assert_eq!(clients[1].out_capacity(), 0);
+        assert!(clients[1].freed_bytes >= (2 << 20));
+        let (_p3, s3) = pair_stream();
+        let incoming = Client::new(s3, false, 0);
+        let freed = make_room(&mut clients, &incoming, Mode::Off).unwrap();
+        assert!(freed >= (2 << 20), "make_room dropped freed_bytes: {freed}");
     }
 }

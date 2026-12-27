@@ -70,7 +70,7 @@ fn pipelined_listening_requests_do_not_hold_up_the_samples() {
 #[test]
 fn stalled_clients_do_not_starve_healthy_info_and_resume_when_drained() {
     let s = Scratch::new("outcap");
-    let _d = spawn_daemon(&s.0);
+    let _d = spawn_daemon_interval(&s.0, "0.1");
     let sock = s.0.join("sock");
 
     // Wait for at least one sample so queries return live series data.
