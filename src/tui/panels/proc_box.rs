@@ -614,10 +614,12 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, 
     let in_ = btop::box_(cx, s, r, col, btop::BOX_PROCS, "proc");
     let has_cgroups = st.dir.names.iter().any(|n| n.starts_with("cg."));
     if st.pv.units_mode && has_cgroups {
+        st.pv.custom_view_len = true;
         draw_cgroups_box(st, cx, s, r, in_, col);
         return;
     }
     if st.mode != super::super::Mode::Live && st.info.serves_top_procs() {
+        st.pv.custom_view_len = true;
         draw_top_history_box(st, cx, s, r, in_, col, has_cgroups);
         return;
     }

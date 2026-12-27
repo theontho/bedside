@@ -39,6 +39,8 @@ pub(super) struct Drained {
 /// State of a host switched away from, restored on return within the TTL.
 pub(super) struct HostCache {
     saved: i64,
+    /// Monotonic sequence number breaking same-second eviction ties (oldest first).
+    used_seq: u64,
     /// Wall time through which `h_*`/`tracks.hist` hold completed history
     /// (`None` when initial backfill never completed or a gap prefill failed).
     hist_upto: Option<i64>,
@@ -83,13 +85,19 @@ impl<'c> State<'c> {
         // Keep the previous snapshot timestamp when no fresh live frame
         // arrived during this visit (e.g. rapid Tab sweeping across a cached
         // host before it reconnects), so cache age and TTL stay truthful.
-        let saved = if self.cached_at != 0 { self.cached_at } else { sys::now() };
+        let now = sys::now();
+        let saved = if self.cached_at != 0 { self.cached_at } else { now };
         // Only mark history complete via the full-ring fallback once `HIST`
         // contiguous post-gap live samples have replaced every older slot; an
         // interrupted/failed initial or gap prefill otherwise stays `None`.
         let hist_upto = self.hist_upto.or_else(|| (self.hist_fresh >= HIST).then_some(saved));
+        // Zoom buffers are always re-queried after switching hosts (`z_dirty = true`),
+        // so drop them before stashing `tracks` into the cache.
+        let mut freed = self.tracks.clear_zoom();
+        self.cache_seq = self.cache_seq.wrapping_add(1);
         self.cache[i] = Some(Box::new(HostCache {
             saved,
+            used_seq: self.cache_seq,
             hist_upto,
             hist_fresh: self.hist_fresh,
             last_t: self.last_t,
@@ -105,6 +113,40 @@ impl<'c> State<'c> {
             h_tx: self.h_tx.clone(),
             panels: self.pv.take_data(),
         }));
+        // Enforce TTL and MAX_CACHED cap so tabbing across many hosts cannot
+        // grow RSS unboundedly.
+        let mut active = 0usize;
+        for slot in &mut self.cache {
+            if let Some(hc) = slot.as_ref() {
+                if now - hc.saved > self.cache_ttl {
+                    *slot = None;
+                    freed = true;
+                } else {
+                    active += 1;
+                }
+            }
+        }
+        while active > MAX_CACHED {
+            let victim = self
+                .cache
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, slot)| {
+                    if idx == i {
+                        return None;
+                    }
+                    slot.as_ref().map(|hc| (idx, hc.saved, hc.used_seq))
+                })
+                .min_by_key(|&(_, s, seq)| (s, seq))
+                .map(|(idx, _, _)| idx);
+            let Some(victim) = victim else { break };
+            self.cache[victim] = None;
+            active -= 1;
+            freed = true;
+        }
+        if freed {
+            sys::release_heap();
+        }
     }
 
     /// Restore host `i` from the cache if it is younger than the TTL;
@@ -166,6 +208,11 @@ impl<'c> State<'c> {
         if !same_host {
             self.local = None;
             self.z.n = 0;
+            self.marks.clear();
+            self.clear_top_hist();
+            self.top_hist_asked = false;
+            self.top_hist_out = 0;
+            self.z_req_window = (0, 0);
             self.reconnect_at_ns = 0;
             self.backoff_ms = 0;
         }
@@ -295,7 +342,10 @@ impl<'c> State<'c> {
         self.local = None;
         self.hist_oldest = None;
         self.marks.clear();
-        self.top_hist.clear();
+        self.clear_top_hist();
+        self.top_hist_asked = false;
+        self.top_hist_out = 0;
+        self.z_req_window = (0, 0);
         self.hist_asked = false;
         let mut b = Vec::with_capacity(16);
         proto::empty_frame(&mut b, proto::req::INFO);
@@ -477,7 +527,7 @@ impl<'c> State<'c> {
     /// Standalone mode: the process and sensors boxes from in-process readers.
     pub(super) fn local_panels(&mut self) {
         let Some(l) = self.local.as_mut() else { return };
-        if !self.pv.want_procs && !self.pv.want_sensors {
+        if !self.pv.wants_live_procs() && !self.pv.want_sensors {
             return;
         }
         let cpu_w = self
@@ -487,7 +537,7 @@ impl<'c> State<'c> {
             .or_else(|| self.dir.get("p.cpu"))
             .or_else(|| self.dir.get("batt.w").filter(|&w| w < -0.05).map(|w| -w));
         let l = &mut **l;
-        if self.pv.want_procs {
+        if self.pv.wants_live_procs() {
             l.procs_w.add(cpu_w);
         }
         self.pv.local_refresh(&mut l.procs, &mut l.procs_w, &mut l.col, &l.reg, &l.sample, cpu_w);
@@ -705,13 +755,22 @@ impl<'c> State<'c> {
                     self.late_prefill = None;
                 }
                 resp::ERR if self.z_out > 0 => self.zoom_answered(),
+                resp::ERR if self.top_hist_out > 0 => self.top_hist_out -= 1,
                 proto::resp::PROCS => self.pv.on_procs(&p),
                 proto::resp::SENSORS => self.pv.on_sensors(&p),
                 proto::resp::CHANGES => self.on_changes(&p),
                 proto::resp::MARKS => self.set_marks(proto::marks::parse(&p).map(|m| m.marks).unwrap_or_default()),
-                proto::resp::TOP_PROCS => self.top_hist = proto::top_procs::parse(&p).map(|h| h.snapshots).unwrap_or_default(),
+                proto::resp::TOP_PROCS => {
+                    let snaps = proto::top_procs::parse(&p).map(|h| h.snapshots).unwrap_or_default();
+                    self.set_top_hist(snaps);
+                }
                 _ => {}
             }
+        }
+        const DRAIN_FRAME_BUF_KEEP: usize = 256 * 1024;
+        if p.capacity() > DRAIN_FRAME_BUF_KEEP {
+            p = Vec::new();
+            sys::release_heap();
         }
         self.frame_buf = p;
         got
@@ -910,5 +969,51 @@ mod tests {
         st.draw(&mut scr);
         let frame: String = scr.back.iter().map(|c| c.ch).collect();
         assert!(frame.contains("mem") && (frame.contains("GiB") || frame.contains("MiB") || frame.contains("G") || frame.contains("M")), "{frame}");
+    }
+
+    #[test]
+    fn host_cache_enforces_max_cached_and_ttl_and_drops_zoom_buffers() {
+        let cfg = Config::default();
+        let mut st = State::new(&cfg);
+        st.cache_ttl = 60;
+        let now = sys::now();
+
+        // Save 64 distinct hosts: active HostCache slots must never exceed MAX_CACHED,
+        // and zoom buffers (`tracks.z`) must be cleared before saving.
+        for i in 0..64usize {
+            st.loaded = Some(i);
+            st.have_data = true;
+            st.cached_at = now - (64 - i as i64).min(30);
+            st.dir.set_all([("cpu", 10), ("c.0", 10)].into_iter());
+            st.tracks.sync(&st.dir.names);
+            for zv in &mut st.tracks.z {
+                zv.resize(512, 42.0);
+            }
+            st.save_host();
+            let active = st.cache.iter().filter(|c| c.is_some()).count();
+            assert!(active <= MAX_CACHED, "active cache {active} exceeded MAX_CACHED={MAX_CACHED} at host {i}");
+        }
+        let active = st.cache.iter().filter(|c| c.is_some()).count();
+        assert_eq!(active, MAX_CACHED);
+        // The 10 most recently saved hosts (54..64) remain cached with zero zoom buffer capacity.
+        for (i, slot) in st.cache.iter().enumerate().take(54) {
+            assert!(slot.is_none(), "expected older host {i} evicted");
+        }
+        for (i, slot) in st.cache.iter().enumerate().take(64).skip(54) {
+            let hc = slot.as_ref().expect("recent host retained");
+            assert!(hc.tracks.z.iter().all(|v| v.capacity() == 0), "cached host {i} retained tracks.z");
+        }
+
+        // Expired entries (older than cache_ttl) are evicted eagerly on next save_host.
+        st.cache[54].as_mut().unwrap().saved = now - st.cache_ttl - 10;
+        st.loaded = Some(64);
+        st.have_data = true;
+        st.cached_at = now;
+        st.dir.set_all([("cpu", 10)].into_iter());
+        st.tracks.sync(&st.dir.names);
+        st.save_host();
+        assert!(st.cache[54].is_none(), "expired cache entry must be evicted");
+        assert!(st.cache[64].is_some());
+        assert_eq!(st.cache.iter().filter(|c| c.is_some()).count(), MAX_CACHED);
     }
 }

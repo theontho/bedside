@@ -85,6 +85,7 @@ impl<'c> State<'c> {
         if self.view == View::Host && active_focus.is_some() {
             self.focus_panel = None;
             self.vscroll = 0;
+            self.maybe_fetch_top_procs();
             return true;
         }
         self.clear_notice()
@@ -400,9 +401,7 @@ impl<'c> State<'c> {
             b'h' => self.scroll(1),
             b'l' => self.scroll(-1),
             b'L' | b'g' => {
-                self.mode = Mode::Live;
-                self.offset = 0;
-                self.z_stale = false;
+                self.leave_zoom();
                 self.hover = None;
                 self.clear_zoom_notice();
             }

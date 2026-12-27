@@ -128,6 +128,10 @@ impl App<'_> {
             let left = self.st.status_until_ns.saturating_sub(sys::mono_ns());
             timeout = timeout.min((left / 1_000_000).min(i32::MAX as u64 - 1) as i32 + 1);
         }
+        if self.st.pv.p_debounce_ns != 0 {
+            let left = self.st.pv.p_debounce_ns.saturating_sub(sys::mono_ns());
+            timeout = timeout.min((left / 1_000_000).min(i32::MAX as u64 - 1) as i32 + 1);
+        }
         if self.st.build.dev && self.st.build.time.is_some() && self.st.privacy == 0 {
             timeout = timeout.min(1000);
         }
@@ -218,6 +222,7 @@ impl App<'_> {
             {
                 self.st.refresh_zoom(self.scr.w);
             }
+            self.st.maybe_fetch_top_procs();
             if self.st.expire_notice(sys::mono_ns()) {
                 dirty = true;
             }
@@ -443,15 +448,15 @@ impl App<'_> {
     /// Headless: the process and sensors boxes on screen ask for their
     /// rows (two answers, for rates), at most 4 s.
     fn gather_panels(st: &mut State) {
-        if st.view != View::Host || !(st.pv.want_procs || st.pv.want_sensors) {
+        if st.view != View::Host || !(st.pv.wants_live_procs() || st.pv.want_sensors) {
             return;
         }
         if st.local.is_some() {
-            let need_procs = st.pv.want_procs && (!st.pv.have_procs || st.pv.hdr.window == 0.0);
+            let need_procs = st.pv.wants_live_procs() && (!st.pv.have_procs || st.pv.hdr.window == 0.0);
             let need_sensors = st.pv.want_sensors && !st.pv.have_sensors;
             if need_procs || need_sensors {
                 st.local_panels();
-                if st.pv.want_procs && st.pv.hdr.window == 0.0 {
+                if st.pv.wants_live_procs() && st.pv.hdr.window == 0.0 {
                     std::thread::sleep(std::time::Duration::from_nanos(FIRST_LOCAL_NS)); // a second scan: rates
                     st.local_panels();
                 }
@@ -461,7 +466,7 @@ impl App<'_> {
             let t_end = sys::mono_ns() + 4_000_000_000;
             loop {
                 let pv = &st.pv;
-                let waiting = (pv.want_procs && panels::supports_procs(&st.info) && (!pv.have_procs || pv.hdr.window == 0.0))
+                let waiting = (pv.wants_live_procs() && panels::supports_procs(&st.info) && (!pv.have_procs || pv.hdr.window == 0.0))
                     || (pv.want_sensors && panels::supports_sensors(&st.info) && !pv.have_sensors);
                 if !waiting || sys::mono_ns() >= t_end {
                     break;

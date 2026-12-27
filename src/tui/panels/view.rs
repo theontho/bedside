@@ -79,7 +79,6 @@ impl PanelState {
             b'/' => {
                 self.filter_edit = true;
                 self.cancel_prompt();
-                self.p_req_ns = 0;
                 true
             }
             b' ' => {
@@ -100,7 +99,7 @@ impl PanelState {
                     self.selected_group = None;
                 }
                 self.scroll = 0;
-                self.p_req_ns = 0;
+                self.request_if_more_rows_needed();
                 true
             }
             b'G' => {
@@ -114,7 +113,7 @@ impl PanelState {
                 }
                 self.detail = false;
                 self.scroll = 0;
-                self.p_req_ns = 0;
+                self.request_if_more_rows_needed();
                 true
             }
             b'%' => {
@@ -124,13 +123,13 @@ impl PanelState {
             b'o' => {
                 self.scope_mine = !self.scope_mine;
                 self.scroll = 0;
-                self.p_req_ns = 0;
+                self.request_if_more_rows_needed();
                 true
             }
             b'H' => {
                 self.hide_kernel = !self.hide_kernel;
                 self.scroll = 0;
-                self.p_req_ns = 0;
+                self.request_if_more_rows_needed();
                 true
             }
             b'x' => {
@@ -199,7 +198,6 @@ impl PanelState {
             }
             let max = self.max_scroll() as isize;
             self.scroll = (self.scroll as isize + n).clamp(0, max) as usize;
-            self.p_req_ns = 0;
             return;
         }
         if let Some(pid) = self.selected_pid
@@ -217,7 +215,7 @@ impl PanelState {
         }
         let max = self.max_scroll() as isize;
         self.scroll = (self.scroll as isize + n).clamp(0, max) as usize;
-        self.p_req_ns = 0;
+        self.request_if_more_rows_needed();
     }
 
     pub(super) fn total(&self) -> usize {
