@@ -191,12 +191,12 @@ pub fn export(cfg: &Config, host: Option<&str>, a: ExportArgs) -> io::Result<()>
     if a.format == Format::Prom && (a.since.is_some() || a.until.is_some() || a.step.is_some()) {
         return Err(bad_args("--prom writes the newest values: --since, --until and --step do not apply".into()));
     }
-    let mut src = Source::open_unlisted(cfg, host)?;
     if a.format == Format::Prom {
-        src.list_live()?;
+        let mut src = Source::open(cfg, host)?;
         let text = prometheus(&mut src, a.metrics, a.wall, sys::now())?;
         return write_out(&text);
     }
+    let mut src = Source::open_unlisted(cfg, host)?;
     let (start_raw, end) = range_in(a.since, "1d", a.until, &src.zone())?;
     src.list_recorded(start_raw, end)?;
     let names = match a.metrics {
@@ -226,8 +226,10 @@ pub(super) fn export_grid(src: &mut Source, start_raw: i64, end: i64, step_arg: 
         return src.grid(start_raw, pick_step(src.interval, span, MAX_ROWS - 1));
     };
     let asked = parse_step(arg).map_err(bad_args)?;
-    // an answer to buckets finer than the slots has the same rows
-    let step = asked.max(src.interval).max(src.slot(start_raw - start_raw.rem_euclid(asked as i64), asked)?);
+    // an answer to buckets finer than the slots has the same rows; no tier
+    // has slots coarser than 15m (900 s) or the daemon's own interval
+    let slot = if asked >= 900.max(src.interval) { src.interval } else { src.slot(start_raw - start_raw.rem_euclid(asked as i64), asked)? };
+    let step = asked.max(src.interval).max(slot);
     check_rows(arg, step, src.interval, span).map_err(bad_args)?;
     if step > asked {
         elog!("--step {arg}: the history from {} on has one value every {step} s, so the rows are that far apart", fmt_in(&src.zone(), start_raw));
