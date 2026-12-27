@@ -462,6 +462,341 @@ fn read_words(r: &mut Reader, out: &mut [u64]) -> Result<(), Corrupt> {
     simple8b_decode(r, nw as usize, out)
 }
 
+/// Scatter `vals` into `out` according to validated 1-byte alternating
+/// `(present, missing)` run lengths `runs` (`sum(present) == vals.len()`,
+/// `sum(present + missing) == out.len()`).
+fn scatter_runs_1b(runs: &[u8], vals: &[u64], out: &mut [i64]) {
+    let (pairs, rem) = runs.as_chunks::<2>();
+    if vals.len() <= out.len() / 2 {
+        out.fill(MISSING);
+        let mut pos = 0usize;
+        let mut j = 0usize;
+        for &[p, m] in pairs {
+            let p = p as usize;
+            if p == 1 {
+                out[pos] = vals[j] as i64;
+                j = j.wrapping_add(1);
+            } else if p > 0 {
+                for (o, &v) in out[pos..pos + p].iter_mut().zip(&vals[j..j + p]) {
+                    *o = v as i64;
+                }
+                j = j.wrapping_add(p);
+            }
+            pos = pos.wrapping_add(p).wrapping_add(m as usize);
+        }
+        if let Some(&p) = rem.first() {
+            let p = p as usize;
+            if p == 1 {
+                out[pos] = vals[j] as i64;
+            } else if p > 0 {
+                for (o, &v) in out[pos..pos + p].iter_mut().zip(&vals[j..j + p]) {
+                    *o = v as i64;
+                }
+            }
+        }
+    } else {
+        let mut pos = 0usize;
+        let mut j = 0usize;
+        for &[p, m] in pairs {
+            let p = p as usize;
+            let m = m as usize;
+            if p == 1 {
+                out[pos] = vals[j] as i64;
+                j = j.wrapping_add(1);
+            } else if p > 0 {
+                for (o, &v) in out[pos..pos + p].iter_mut().zip(&vals[j..j + p]) {
+                    *o = v as i64;
+                }
+                j = j.wrapping_add(p);
+            }
+            pos = pos.wrapping_add(p);
+            if m == 1 {
+                out[pos] = MISSING;
+            } else if m > 0 {
+                out[pos..pos + m].fill(MISSING);
+            }
+            pos = pos.wrapping_add(m);
+        }
+        if let Some(&p) = rem.first() {
+            let p = p as usize;
+            if p == 1 {
+                out[pos] = vals[j] as i64;
+            } else if p > 0 {
+                for (o, &v) in out[pos..pos + p].iter_mut().zip(&vals[j..j + p]) {
+                    *o = v as i64;
+                }
+            }
+        }
+    }
+}
+
+/// Fill `out` with constant `c` on present runs and `MISSING` on missing runs
+/// according to validated 1-byte alternating run lengths `runs`.
+fn fill_const_runs_1b(runs: &[u8], c: i64, npresent: usize, out: &mut [i64]) {
+    let (pairs, rem) = runs.as_chunks::<2>();
+    if npresent <= out.len() / 2 {
+        out.fill(MISSING);
+        let mut pos = 0usize;
+        for &[p, m] in pairs {
+            let p = p as usize;
+            if p == 1 {
+                out[pos] = c;
+            } else if p > 0 {
+                out[pos..pos + p].fill(c);
+            }
+            pos = pos.wrapping_add(p).wrapping_add(m as usize);
+        }
+        if let Some(&p) = rem.first() {
+            let p = p as usize;
+            if p == 1 {
+                out[pos] = c;
+            } else if p > 0 {
+                out[pos..pos + p].fill(c);
+            }
+        }
+    } else {
+        let mut pos = 0usize;
+        for &[p, m] in pairs {
+            let p = p as usize;
+            let m = m as usize;
+            if p == 1 {
+                out[pos] = c;
+            } else if p > 0 {
+                out[pos..pos + p].fill(c);
+            }
+            pos = pos.wrapping_add(p);
+            if m == 1 {
+                out[pos] = MISSING;
+            } else if m > 0 {
+                out[pos..pos + m].fill(MISSING);
+            }
+            pos = pos.wrapping_add(m);
+        }
+        if let Some(&p) = rem.first() {
+            let p = p as usize;
+            if p == 1 {
+                out[pos] = c;
+            } else if p > 0 {
+                out[pos..pos + p].fill(c);
+            }
+        }
+    }
+}
+
+/// Read a bounds-checked LEB128 varint from `bytes` starting at `*k`.
+#[inline(always)]
+fn read_varint_checked(bytes: &[u8], k: &mut usize) -> Result<u64, Corrupt> {
+    let &b = bytes.get(*k).ok_or(Corrupt)?;
+    *k = k.wrapping_add(1);
+    if b < 0x80 {
+        return Ok(b as u64);
+    }
+    read_varint_checked_slow(bytes, k, b)
+}
+
+#[cold]
+fn read_varint_checked_slow(bytes: &[u8], k: &mut usize, first: u8) -> Result<u64, Corrupt> {
+    let mut v = (first & 0x7f) as u64;
+    let mut shift = 7u32;
+    loop {
+        let &b = bytes.get(*k).ok_or(Corrupt)?;
+        *k = k.wrapping_add(1);
+        if shift == 63 && b > 1 {
+            return Err(Corrupt);
+        }
+        v |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Ok(v);
+        }
+        shift += 7;
+    }
+}
+
+/// Read a pre-validated LEB128 varint from `bytes` starting at `*k`.
+/// Fast-paths 1-byte varints (< 128) inline and outlines multi-byte varints.
+#[inline(always)]
+fn read_validated_run(bytes: &[u8], k: &mut usize) -> usize {
+    let b = bytes[*k];
+    *k = k.wrapping_add(1);
+    if b < 0x80 {
+        return b as usize;
+    }
+    read_validated_run_slow(bytes, k, b)
+}
+
+#[cold]
+fn read_validated_run_slow(bytes: &[u8], k: &mut usize, first: u8) -> usize {
+    let mut v = (first & 0x7f) as u64;
+    let mut shift = 7u32;
+    loop {
+        let b = bytes[*k];
+        *k = k.wrapping_add(1);
+        v |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return v as usize;
+        }
+        shift += 7;
+    }
+}
+
+/// Validate `nruns` alternating LEB128 varint runs in `tail`, returning
+/// `(npresent, bytes_consumed)`.
+fn validate_runs_varint(tail: &[u8], nruns: usize, total: usize) -> Result<(usize, usize), Corrupt> {
+    let mut k = 0usize;
+    let mut pos = 0usize;
+    let mut npresent = 0usize;
+    for _ in 0..nruns / 2 {
+        let p = read_varint_checked(tail, &mut k)?;
+        if p > (total - pos) as u64 {
+            return Err(Corrupt);
+        }
+        let p = p as usize;
+        npresent = npresent.wrapping_add(p);
+        pos = pos.wrapping_add(p);
+        let m = read_varint_checked(tail, &mut k)?;
+        if m > (total - pos) as u64 {
+            return Err(Corrupt);
+        }
+        pos = pos.wrapping_add(m as usize);
+    }
+    if nruns & 1 != 0 {
+        let p = read_varint_checked(tail, &mut k)?;
+        if p > (total - pos) as u64 {
+            return Err(Corrupt);
+        }
+        let p = p as usize;
+        npresent = npresent.wrapping_add(p);
+        pos = pos.wrapping_add(p);
+    }
+    if pos != total {
+        return Err(Corrupt);
+    }
+    Ok((npresent, k))
+}
+
+/// Scatter `vals` into `out` according to pre-validated alternating
+/// `(present, missing)` LEB128 varint runs in `runs_bytes`.
+fn scatter_runs_varint(runs_bytes: &[u8], nruns: usize, vals: &[u64], out: &mut [i64]) {
+    let npairs = nruns / 2;
+    let has_rem = nruns & 1 != 0;
+    let mut k = 0usize;
+    let mut pos = 0usize;
+    let mut j = 0usize;
+    if vals.len() <= out.len() / 2 {
+        out.fill(MISSING);
+        for _ in 0..npairs {
+            let p = read_validated_run(runs_bytes, &mut k);
+            let m = read_validated_run(runs_bytes, &mut k);
+            if p == 1 {
+                out[pos] = vals[j] as i64;
+                j = j.wrapping_add(1);
+            } else if p > 0 {
+                for (o, &v) in out[pos..pos + p].iter_mut().zip(&vals[j..j + p]) {
+                    *o = v as i64;
+                }
+                j = j.wrapping_add(p);
+            }
+            pos = pos.wrapping_add(p).wrapping_add(m);
+        }
+        if has_rem {
+            let p = read_validated_run(runs_bytes, &mut k);
+            if p == 1 {
+                out[pos] = vals[j] as i64;
+            } else if p > 0 {
+                for (o, &v) in out[pos..pos + p].iter_mut().zip(&vals[j..j + p]) {
+                    *o = v as i64;
+                }
+            }
+        }
+    } else {
+        for _ in 0..npairs {
+            let p = read_validated_run(runs_bytes, &mut k);
+            let m = read_validated_run(runs_bytes, &mut k);
+            if p == 1 {
+                out[pos] = vals[j] as i64;
+                j = j.wrapping_add(1);
+            } else if p > 0 {
+                for (o, &v) in out[pos..pos + p].iter_mut().zip(&vals[j..j + p]) {
+                    *o = v as i64;
+                }
+                j = j.wrapping_add(p);
+            }
+            pos = pos.wrapping_add(p);
+            if m == 1 {
+                out[pos] = MISSING;
+            } else if m > 0 {
+                out[pos..pos + m].fill(MISSING);
+            }
+            pos = pos.wrapping_add(m);
+        }
+        if has_rem {
+            let p = read_validated_run(runs_bytes, &mut k);
+            if p == 1 {
+                out[pos] = vals[j] as i64;
+            } else if p > 0 {
+                for (o, &v) in out[pos..pos + p].iter_mut().zip(&vals[j..j + p]) {
+                    *o = v as i64;
+                }
+            }
+        }
+    }
+}
+
+/// Fill `out` with constant `c` on present runs and `MISSING` on missing runs
+/// according to pre-validated alternating LEB128 varint runs in `runs_bytes`.
+fn fill_const_runs_varint(runs_bytes: &[u8], nruns: usize, c: i64, npresent: usize, out: &mut [i64]) {
+    let npairs = nruns / 2;
+    let has_rem = nruns & 1 != 0;
+    let mut k = 0usize;
+    let mut pos = 0usize;
+    if npresent <= out.len() / 2 {
+        out.fill(MISSING);
+        for _ in 0..npairs {
+            let p = read_validated_run(runs_bytes, &mut k);
+            let m = read_validated_run(runs_bytes, &mut k);
+            if p == 1 {
+                out[pos] = c;
+            } else if p > 0 {
+                out[pos..pos + p].fill(c);
+            }
+            pos = pos.wrapping_add(p).wrapping_add(m);
+        }
+        if has_rem {
+            let p = read_validated_run(runs_bytes, &mut k);
+            if p == 1 {
+                out[pos] = c;
+            } else if p > 0 {
+                out[pos..pos + p].fill(c);
+            }
+        }
+    } else {
+        for _ in 0..npairs {
+            let p = read_validated_run(runs_bytes, &mut k);
+            let m = read_validated_run(runs_bytes, &mut k);
+            if p == 1 {
+                out[pos] = c;
+            } else if p > 0 {
+                out[pos..pos + p].fill(c);
+            }
+            pos = pos.wrapping_add(p);
+            if m == 1 {
+                out[pos] = MISSING;
+            } else if m > 0 {
+                out[pos..pos + m].fill(MISSING);
+            }
+            pos = pos.wrapping_add(m);
+        }
+        if has_rem {
+            let p = read_validated_run(runs_bytes, &mut k);
+            if p == 1 {
+                out[pos] = c;
+            } else if p > 0 {
+                out[pos..pos + p].fill(c);
+            }
+        }
+    }
+}
+
 /// Decode a column into `out` (whose length is the slot count). `u` is scratch.
 pub fn decode_column(r: &mut Reader, out: &mut [i64], u: &mut Vec<u64>) -> Result<(), Corrupt> {
     let nruns = r.varint()?;
@@ -469,7 +804,8 @@ pub fn decode_column(r: &mut Reader, out: &mut [i64], u: &mut Vec<u64>) -> Resul
         return Err(Corrupt);
     }
     let all_present = nruns == 1;
-    let runs_reader = r.clone();
+    let mut runs_1b: Option<&[u8]> = None;
+    let mut runs_varint: &[u8] = &[];
     let mut npresent = 0usize;
     if all_present {
         let run = r.varint()?;
@@ -478,22 +814,41 @@ pub fn decode_column(r: &mut Reader, out: &mut [i64], u: &mut Vec<u64>) -> Resul
         }
         npresent = out.len();
     } else {
-        let mut pos = 0usize;
-        let mut present = true;
-        for _ in 0..nruns {
-            let run = r.varint()?;
-            if run > (out.len() - pos) as u64 {
-                return Err(Corrupt);
-            }
-            let n = run as usize;
-            if present {
-                npresent += n;
-            }
-            pos += n;
-            present = !present;
-        }
-        if pos != out.len() {
+        let nruns_usize = nruns as usize;
+        if r.rest() < nruns_usize {
             return Err(Corrupt);
+        }
+        // Fast path when all presence runs are 1-byte varints (< 128), which
+        // covers periodic sparse sampling (every=2s, 10s, 60s) and avoids
+        // parsing every run varint twice.
+        if nruns_usize <= (1 << 30) {
+            let cand = r.clone().take(nruns_usize)?;
+            let mut hi = 0u8;
+            let mut pres = 0u64;
+            let mut miss = 0u64;
+            let (pairs, rem) = cand.as_chunks::<2>();
+            for &[p, m] in pairs {
+                hi |= p | m;
+                pres = pres.wrapping_add(p as u64);
+                miss = miss.wrapping_add(m as u64);
+            }
+            if let Some(&p) = rem.first() {
+                hi |= p;
+                pres = pres.wrapping_add(p as u64);
+            }
+            if hi & 0x80 == 0 {
+                if pres.checked_add(miss) != Some(out.len() as u64) {
+                    return Err(Corrupt);
+                }
+                npresent = pres as usize;
+                runs_1b = Some(r.take(nruns_usize)?);
+            }
+        }
+        if runs_1b.is_none() {
+            let tail = r.clone().take(r.rest())?;
+            let (np, consumed) = validate_runs_varint(tail, nruns_usize, out.len())?;
+            npresent = np;
+            runs_varint = r.take(consumed)?;
         }
     }
     let mode = r.byte()?;
@@ -511,16 +866,10 @@ pub fn decode_column(r: &mut Reader, out: &mut [i64], u: &mut Vec<u64>) -> Resul
         let c = r.svarint()?;
         if all_present {
             out.fill(c);
+        } else if let Some(runs) = runs_1b {
+            fill_const_runs_1b(runs, c, npresent, out);
         } else {
-            let mut rr = runs_reader;
-            let mut pos = 0usize;
-            let mut present = true;
-            for _ in 0..nruns {
-                let n = rr.varint()? as usize;
-                out[pos..pos + n].fill(if present { c } else { MISSING });
-                pos += n;
-                present = !present;
-            }
+            fill_const_runs_varint(runs_varint, nruns as usize, c, npresent, out);
         }
         return Ok(());
     }
@@ -530,27 +879,15 @@ pub fn decode_column(r: &mut Reader, out: &mut [i64], u: &mut Vec<u64>) -> Resul
         let vals = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u64>(), out.len()) };
         return decode_values(r, mode, vals);
     }
-    u.clear();
-    u.resize(npresent, 0);
-    decode_values(r, mode, u)?;
-    // Replay the validated presence runs in a single contiguous write pass:
-    // avoids zeroing present slots beforehand and eliminates the per-slot branch.
-    let mut rr = runs_reader;
-    let mut pos = 0usize;
-    let mut j = 0usize;
-    let mut present = true;
-    for _ in 0..nruns {
-        let n = rr.varint()? as usize;
-        if present {
-            for (o, &v) in out[pos..pos + n].iter_mut().zip(&u[j..j + n]) {
-                *o = v as i64;
-            }
-            j += n;
-        } else {
-            out[pos..pos + n].fill(MISSING);
-        }
-        pos += n;
-        present = !present;
+    if u.len() < npresent {
+        u.resize(npresent, 0);
+    }
+    let vals = &mut u[..npresent];
+    decode_values(r, mode, vals)?;
+    if let Some(runs) = runs_1b {
+        scatter_runs_1b(runs, vals, out);
+    } else {
+        scatter_runs_varint(runs_varint, nruns as usize, vals, out);
     }
     Ok(())
 }
@@ -783,5 +1120,86 @@ mod tests {
             let m = 1 + rng.below(500) as usize;
             let _ = decode_column(&mut Reader::new(&bytes), &mut out[..m], &mut u);
         }
+    }
+
+    #[test]
+    fn decode_column_sparse_1b_and_mixed_varint_parity() {
+        let mut scratch = Scratch::new();
+        let mut u = Vec::new();
+        let mut check = |slots: &[i64]| {
+            let mut enc = Vec::new();
+            encode_column(&mut scratch, &mut enc, slots).unwrap();
+            let mut out = vec![-123456i64; slots.len()];
+            let mut r = Reader::new(&enc);
+            decode_column(&mut r, &mut out, &mut u).unwrap();
+            assert_eq!(r.pos(), enc.len());
+            assert_eq!(&out, slots);
+        };
+
+        // Periodic sparse sampling: every=2s, every=10s, every=60s (both varying and constant)
+        for k in [2usize, 10, 60] {
+            let varying: Vec<i64> = (0..3600).map(|i| if i % k == 0 { 100 + (i as i64 * 7) % 500 } else { MISSING }).collect();
+            let constant: Vec<i64> = (0..3600).map(|i| if i % k == 0 { 42 } else { MISSING }).collect();
+            check(&varying);
+            check(&constant);
+        }
+
+        // Leading MISSING (runs[0] == 0), odd & even nruns, both <=50% and >50% present
+        for &len in &[3599usize, 3600, 3601] {
+            let lead_sparse: Vec<i64> = (0..len).map(|i| if i % 2 == 1 { i as i64 } else { MISSING }).collect();
+            let lead_dense: Vec<i64> = (0..len).map(|i| if i % 3 == 0 { MISSING } else { i as i64 }).collect();
+            let lead_const_sparse: Vec<i64> = (0..len).map(|i| if i % 2 == 1 { 77 } else { MISSING }).collect();
+            let lead_const_dense: Vec<i64> = (0..len).map(|i| if i % 3 == 0 { MISSING } else { 77 }).collect();
+            check(&lead_sparse);
+            check(&lead_dense);
+            check(&lead_const_sparse);
+            check(&lead_const_dense);
+        }
+
+        // Mixed 1-byte + multi-byte varint runs (every=2s with a 300-slot gap >= 128)
+        let mut mixed_sparse = vec![MISSING; 3600];
+        let mut mixed_const = vec![MISSING; 3600];
+        for i in (0..3600).step_by(2) {
+            if !(1500..1800).contains(&i) {
+                mixed_sparse[i] = 500 + (i as i64 % 97);
+                mixed_const[i] = 99;
+            }
+        }
+        check(&mixed_sparse);
+        check(&mixed_const);
+
+        // Mixed mostly-present (>50% present) with a 200-slot present run + 1-slot gaps
+        let mut mixed_dense: Vec<i64> = (0..3600).map(|i| if i < 200 || i % 3 != 0 { i as i64 } else { MISSING }).collect();
+        check(&mixed_dense);
+        for v in &mut mixed_dense {
+            if *v != MISSING {
+                *v = 5;
+            }
+        }
+        check(&mixed_dense);
+
+        // Reuse scratch `u` from large npresent down to small npresent (no stale values leak)
+        check(&vec![1i64; 3600]);
+        let tiny: Vec<i64> = (0..3600).map(|i| if i == 17 { 999 } else { MISSING }).collect();
+        check(&tiny);
+
+        // Corrupt inputs targeting both 1-byte fast path and multi-byte varint path
+        let mut out = vec![0i64; 10];
+        // 1-byte runs sum != out.len()
+        let bad_1b_short = [4u8, 1, 1, 1, 1, 1, 0]; // sum=4 != 10
+        assert_eq!(decode_column(&mut Reader::new(&bad_1b_short), &mut out, &mut u), Err(Corrupt));
+        let bad_1b_long = [4u8, 5, 5, 5, 5, 1, 0]; // sum=20 != 10
+        assert_eq!(decode_column(&mut Reader::new(&bad_1b_long), &mut out, &mut u), Err(Corrupt));
+        // Multi-byte varint exceeding out.len()
+        let bad_mv = [2u8, 0x80, 0x01, 0, 1, 0]; // p=128 > 10
+        assert_eq!(decode_column(&mut Reader::new(&bad_mv), &mut out, &mut u), Err(Corrupt));
+        // 10-byte overflowing varint in run
+        let bad_ovf = [2u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, 0];
+        assert_eq!(decode_column(&mut Reader::new(&bad_ovf), &mut out, &mut u), Err(Corrupt));
+        // Empty mode with npresent > 0, and non-Empty mode with npresent == 0
+        let bad_empty = [2u8, 5, 5, 0];
+        assert_eq!(decode_column(&mut Reader::new(&bad_empty), &mut out, &mut u), Err(Corrupt));
+        let bad_nonempty = [2u8, 0, 10, 1, 0];
+        assert_eq!(decode_column(&mut Reader::new(&bad_nonempty), &mut out, &mut u), Err(Corrupt));
     }
 }
