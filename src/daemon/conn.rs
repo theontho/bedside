@@ -1,7 +1,7 @@
 //! Connections: the listeners, each client's buffered input and output,
 //! and the limits that keep one client from holding up the rest.
 use super::api::Session;
-use super::{MAX_OUT, MAX_REQ};
+use super::{LOCAL_OUT_RESERVE, MAX_OUT, MAX_REQ, MAX_TCP_OUT, MAX_TOTAL_OUT, SMALL_OUT_RESERVE};
 use crate::auth::{self, Mode};
 use crate::proto;
 use crate::sys;
@@ -68,11 +68,41 @@ pub(super) const SEAL_AHEAD: usize = 256 << 10;
 pub(super) const OUT_BUF_KEEP: usize = 64 * 1024;
 pub(super) const IN_BUF_KEEP: usize = 16 * 1024;
 
-pub(super) fn clear_and_shrink(buf: &mut Vec<u8>, keep: usize) {
+pub(super) fn clear_and_shrink(buf: &mut Vec<u8>, keep: usize) -> usize {
+    let before = buf.capacity();
     buf.clear();
-    if buf.capacity() > keep {
+    if before > keep {
         buf.shrink_to(keep);
+        return before.saturating_sub(buf.capacity());
     }
+    0
+}
+
+/// Requests whose answer can be large (up to `proto::MAX_FRAME`): gated by
+/// the global pending-output budget even when a client's own output buffer is
+/// empty so many simultaneous slow clients cannot each enqueue megabytes.
+pub(super) fn bulk_request(ty: u8) -> bool {
+    use proto::req;
+    matches!(ty, req::QUERY | req::TOP_PROCS | req::PROCS | req::NAMES)
+}
+
+/// True when the global pending-output budget applicable to `c` is saturated.
+pub(super) fn global_out_full(c: &Client, total: usize, tcp: usize, local: usize) -> bool {
+    if c.tcp {
+        tcp > MAX_TCP_OUT || total > MAX_TOTAL_OUT
+    } else if c.read_only_pipe {
+        total > MAX_TOTAL_OUT
+    } else {
+        total > MAX_TOTAL_OUT && local > LOCAL_OUT_RESERVE
+    }
+}
+
+/// True when answering a frame of type `ty` for client `c` must wait for the
+/// global pending-output budget to drain. Small control/live frames from
+/// unbacked clients (`pending() < SMALL_OUT_RESERVE`) remain unblocked so
+/// healthy clients are never starved by stalled peers.
+pub(super) fn global_frame_blocked(c: &Client, ty: u8, total: usize, tcp: usize, local: usize) -> bool {
+    global_out_full(c, total, tcp, local) && (c.pending() >= SMALL_OUT_RESERVE || bulk_request(ty))
 }
 
 /// An encrypted client's session: its records, and the sealed output not
@@ -154,6 +184,11 @@ pub(super) struct Client {
     /// held): its turn was over, or its source is past its handshakes a
     /// second. Nothing is read meanwhile.
     pub(super) held_ns: u64,
+    /// an unanswered request in `inbuf` is paused waiting for the global
+    /// pending-output budget to drain
+    pub(super) out_paused: bool,
+    /// freed `out` / `wire` heap capacity not yet reported to `Daemon`
+    pub(super) freed_bytes: usize,
     /// largest request frame accepted now
     pub(super) limit: usize,
     pub(super) born_ns: u64,
@@ -201,6 +236,8 @@ impl Client {
             user: String::new(),
             secret: None,
             held_ns: 0,
+            out_paused: false,
+            freed_bytes: 0,
             limit: PREAUTH_REQ,
             born_ns: now,
             closing: false,
@@ -232,6 +269,7 @@ impl Client {
     /// End the connection once the queued output is sent.
     pub(super) fn close(&mut self, now: u64) {
         self.closing = true;
+        self.out_paused = false;
         self.close_at_ns = now + LINGER_NS;
         clear_and_shrink(&mut self.inbuf, IN_BUF_KEEP);
         self.in_pos = 0;
@@ -240,6 +278,31 @@ impl Client {
     /// Buffered input not answered yet.
     pub(super) fn unanswered(&self) -> &[u8] {
         &self.inbuf[self.in_pos..]
+    }
+
+    /// Allocated output buffer capacity (plaintext + sealed wire).
+    pub(super) fn out_capacity(&self) -> usize {
+        #[cfg(feature = "net")]
+        if let Some(s) = &self.sec {
+            return self.out.capacity() + s.wire.capacity();
+        }
+        self.out.capacity()
+    }
+
+    /// Release large heap buffers immediately once a client is dead so a burst
+    /// of disconnecting clients cannot stack buffers until `retain_clients`.
+    pub(super) fn release_buffers(&mut self) {
+        self.freed_bytes = self.freed_bytes.saturating_add(self.out.capacity());
+        self.out = Vec::new();
+        self.out_pos = 0;
+        self.inbuf = Vec::new();
+        self.in_pos = 0;
+        #[cfg(feature = "net")]
+        if let Some(s) = &mut self.sec {
+            self.freed_bytes = self.freed_bytes.saturating_add(s.wire.capacity());
+            s.wire = Vec::new();
+            s.wire_pos = 0;
+        }
     }
 
     /// Unread output.
@@ -269,7 +332,8 @@ impl Client {
     #[cfg(feature = "net")]
     pub(super) fn start_sealed(&mut self, ch: bedside_client::secure::Channel) {
         let mut s = Sealed { ch, wire: self.out[self.out_pos..].to_vec(), wire_pos: 0 };
-        clear_and_shrink(&mut self.out, OUT_BUF_KEEP);
+        let freed = clear_and_shrink(&mut self.out, OUT_BUF_KEEP);
+        self.freed_bytes = self.freed_bytes.saturating_add(freed);
         self.out_pos = 0;
         s.ch.push(&self.inbuf[self.in_pos..]);
         clear_and_shrink(&mut self.inbuf, IN_BUF_KEEP);
@@ -329,7 +393,8 @@ impl Client {
             }
         }
         if s.wire.is_empty() && s.wire.capacity() > OUT_BUF_KEEP {
-            s.wire.shrink_to(OUT_BUF_KEEP);
+            let freed = clear_and_shrink(&mut s.wire, OUT_BUF_KEEP);
+            self.freed_bytes = self.freed_bytes.saturating_add(freed);
         } else if s.wire_pos >= 1 << 20 && s.wire_pos >= s.wire.len() - s.wire_pos {
             s.wire.drain(..s.wire_pos);
             s.wire_pos = 0;
@@ -368,7 +433,8 @@ impl Client {
     /// a closing connection down once all is sent.
     pub(super) fn after_flush(&mut self) {
         if self.out_pos == self.out.len() {
-            clear_and_shrink(&mut self.out, OUT_BUF_KEEP);
+            let freed = clear_and_shrink(&mut self.out, OUT_BUF_KEEP);
+            self.freed_bytes = self.freed_bytes.saturating_add(freed);
             self.out_pos = 0;
         } else if self.out_pos >= 1 << 20 && self.out_pos >= self.out.len() - self.out_pos {
             // only once at least as much was sent as is left: each compaction
@@ -423,7 +489,7 @@ impl Client {
         if self.sec.is_some() {
             return self.read_sealed(buf);
         }
-        while !self.eof && !self.output_blocked() && self.inbuf.len() < 4 + self.limit {
+        while !self.eof && !self.output_blocked() && !self.out_paused && self.inbuf.len() < 4 + self.limit {
             let room = buf.len().min(4 + self.limit - self.inbuf.len());
             match self.stream.read(&mut buf[..room]) {
                 Ok(0) => {
@@ -458,7 +524,7 @@ impl Client {
             if !self.unseal() {
                 return;
             }
-            if self.eof || self.output_blocked() || self.inbuf.len() >= 4 + self.limit {
+            if self.eof || self.output_blocked() || self.out_paused || self.inbuf.len() >= 4 + self.limit {
                 return;
             }
             match proto::frame_size(self.unanswered(), self.limit) {
@@ -565,9 +631,18 @@ pub(super) fn pending_victim(clients: &[Client], new: Option<IpAddr>, among: imp
 }
 
 /// Make room before adding a client. A refusal keeps its stream so the
-/// daemon can send the reason before closing it.
-pub(super) fn make_room(clients: &mut Vec<Client>, incoming: &Client, mode: Mode) -> Result<(), &'static str> {
-    clients.retain(|c| !c.dead);
+/// daemon can send the reason before closing it. Returns output buffer
+/// capacity freed by removed dead/evicted clients.
+pub(super) fn make_room(clients: &mut Vec<Client>, incoming: &Client, mode: Mode) -> Result<usize, &'static str> {
+    let mut freed = 0usize;
+    clients.retain(|c| {
+        if c.dead {
+            freed = freed.saturating_add(c.out_capacity());
+            false
+        } else {
+            true
+        }
+    });
     // Unprivileged local users cannot evict a fleet or admin connection.
     if incoming.read_only_pipe && clients.len() >= MAX_CLIENTS - 4 {
         return Err("Full");
@@ -581,18 +656,18 @@ pub(super) fn make_room(clients: &mut Vec<Client>, incoming: &Client, mode: Mode
             && pending().count() >= MAX_PENDING_PER_SOURCE
             && let Some((i, _)) = pending().min_by_key(|(_, c)| c.born_ns)
         {
-            clients.swap_remove(i);
+            freed = freed.saturating_add(clients.swap_remove(i).out_capacity());
         }
         if clients.iter().filter(|c| mine(c)).count() >= MAX_PER_SOURCE {
             let v = oldest_idle(clients, mine).ok_or("Full")?;
-            clients.swap_remove(v);
+            freed = freed.saturating_add(clients.swap_remove(v).out_capacity());
         }
     }
     if clients.len() >= MAX_CLIENTS || tcp && tcp_count(clients) >= TCP_SLOTS {
         let v = victim(clients, tcp, key).ok_or("Full")?;
-        clients.swap_remove(v);
+        freed = freed.saturating_add(clients.swap_remove(v).out_capacity());
     }
-    Ok(())
+    Ok(freed)
 }
 
 #[cfg(test)]
@@ -600,7 +675,7 @@ pub(super) fn add_peer(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, p
     s.set_nonblocking(true).map_err(|_| "Sys")?;
     let mut c = Client::new(s, tcp, now);
     c.peer = peer;
-    make_room(clients, &c, mode)?;
+    let _ = make_room(clients, &c, mode)?;
     clients.push(c);
     Ok(())
 }
@@ -631,15 +706,20 @@ pub(super) fn sweep_idle(clients: &mut [Client], now: u64) {
 
 pub(super) fn sweep_at(clients: &mut [Client], now: u64, awake: u64) {
     for c in clients {
-        // Requests are not evidence of output progress. A quiet subscriber
-        // with nothing to send, however, can stay connected indefinitely.
-        if c.subscribed && c.pending() > 0 && awake.saturating_sub(*c.stalled_since.get_or_insert(awake)) >= IDLE_NS {
-            // The daemon itself may have been paused in poll. Give a reader
-            // that caught up meanwhile a chance before expiring its slot.
-            c.flush();
-            if c.stalled_since.is_some() {
-                c.dead = true;
+        // Requests are not evidence of output progress. Any client with unsent
+        // output that makes no write progress for IDLE_NS of awake time is
+        // expired; a quiet subscriber with nothing to send stays connected.
+        if c.pending() > 0 {
+            if awake.saturating_sub(*c.stalled_since.get_or_insert(awake)) >= IDLE_NS {
+                // The daemon itself may have been paused in poll. Give a reader
+                // that caught up meanwhile a chance before expiring its slot.
+                c.flush();
+                if c.stalled_since.is_some() {
+                    c.dead = true;
+                }
             }
+        } else {
+            c.stalled_since = None;
         }
         if !c.subscribed && now.saturating_sub(c.active_ns) >= IDLE_NS {
             c.dead = true;
@@ -1472,5 +1552,160 @@ mod tests {
         let wire = &cl.sec.as_ref().unwrap().wire;
         assert!(wire.is_empty());
         assert!(wire.capacity() <= OUT_BUF_KEEP, "wire cap={}", wire.capacity());
+    }
+
+    #[test]
+    fn global_output_budget_caps_stalled_clients_without_starving_healthy_info_or_local() {
+        let (_root, cfg) = test_cfg("dglobalout");
+        let mut d = test_daemon(&cfg);
+        d.build_info();
+        let now = sys::now();
+        let q = query_bytes(now - 3600, now, 1, &["cpu"]);
+
+        // Client 0 (TCP): backed up past MAX_TOTAL_OUT.
+        let _tcp0_peer = attach(&mut d);
+        d.clients[0].tcp = true;
+        d.clients[0].out.resize(MAX_TOTAL_OUT + 1, b'R');
+
+        // Client 1 (TCP): empty output buffer -> INFO answers immediately,
+        // while bulk QUERY pauses on MAX_TCP_OUT.
+        let mut tcp1_peer = attach(&mut d);
+        d.clients[1].tcp = true;
+        let mut info_req = Vec::new();
+        proto::empty_frame(&mut info_req, proto::req::INFO);
+        tcp1_peer.write_all(&info_req).unwrap();
+        d.read_client(1);
+        assert!(!d.clients[1].out_paused);
+        assert_eq!(read_answer_of(&mut d, 1, &mut tcp1_peer).0, resp::INFO);
+
+        tcp1_peer.write_all(&q).unwrap();
+        d.read_client(1);
+        assert!(d.clients[1].out_paused, "TCP bulk query must pause past MAX_TCP_OUT");
+        assert_eq!(d.clients[1].pending(), 0);
+
+        // Client 2 (TCP): already backed up past SMALL_OUT_RESERVE even after
+        // flushing the kernel socket buffer -> even INFO pauses while the
+        // global TCP budget is saturated (stops small-frame floods).
+        let mut tcp2_peer = attach(&mut d);
+        d.clients[2].tcp = true;
+        d.clients[2].out.resize(2 << 20, b'I');
+        d.clients[2].flush();
+        assert!(d.clients[2].pending() >= SMALL_OUT_RESERVE);
+        tcp2_peer.write_all(&info_req).unwrap();
+        d.read_client(2);
+        assert!(d.clients[2].out_paused, "backed-up TCP client must pause even on INFO");
+
+        // Client 3 (trusted local): even though total > MAX_TOTAL_OUT, local
+        // pending is 0 <= LOCAL_OUT_RESERVE so a local QUERY still answers!
+        let mut loc0_peer = attach(&mut d);
+        loc0_peer.write_all(&q).unwrap();
+        d.read_client(3);
+        assert!(!d.clients[3].out_paused);
+        assert_eq!(read_answer_of(&mut d, 3, &mut loc0_peer).0, resp::COMPACT);
+
+        // Once local clients also exceed LOCAL_OUT_RESERVE, another local
+        // client's QUERY pauses, while a fresh local client's INFO still runs.
+        d.clients[3].out.resize(LOCAL_OUT_RESERVE + 1, b'L');
+        let mut loc1_peer = attach(&mut d);
+        loc1_peer.write_all(&q).unwrap();
+        d.read_client(4);
+        assert!(d.clients[4].out_paused, "local bulk query pauses once local reserve is full");
+        assert_eq!(d.clients[4].pending(), 0);
+
+        let mut loc2_peer = attach(&mut d);
+        loc2_peer.write_all(&info_req).unwrap();
+        d.read_client(5);
+        assert!(!d.clients[5].out_paused, "healthy local INFO is never starved");
+        assert_eq!(read_answer_of(&mut d, 5, &mut loc2_peer).0, resp::INFO);
+
+        // Dropping the backed-up clients releases their buffers and wakes paused peers.
+        d.clients[0].dead = true;
+        d.clients[2].dead = true;
+        d.clients[3].dead = true;
+        d.retain_clients();
+        d.resume_out_paused();
+        // Remaining clients: former 1 (tcp1), former 4 (loc1), former 5 (loc2).
+        assert_eq!(d.clients.len(), 3);
+        assert!(!d.clients[0].out_paused && d.clients[0].held_ns != 0);
+        assert!(!d.clients[1].out_paused && d.clients[1].held_ns != 0);
+
+        let polled = [0, 1, 2].map(|_| sys::PollFd { fd: 0, events: 0, revents: 0 });
+        d.serve_clients(&polled, sys::mono_ns() + 1_000_000_000);
+        assert_eq!(read_answer_of(&mut d, 0, &mut tcp1_peer).0, resp::COMPACT);
+        assert_eq!(read_answer_of(&mut d, 1, &mut loc1_peer).0, resp::COMPACT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eof_client_paused_by_global_output_budget_still_receives_answer_on_resume() {
+        let (_root, cfg) = test_cfg("dglobaleof");
+        let mut d = test_daemon(&cfg);
+        let now = sys::now();
+
+        // Saturate both global and local output budgets with a stalled client.
+        let _stalled = attach(&mut d);
+        d.clients[0].out.resize(MAX_TOTAL_OUT + 1, b'S');
+
+        // Second client already saw EOF (connect --stdio) with a queued QUERY.
+        let mut peer = attach(&mut d);
+        d.clients[1].inbuf = query_bytes(now - 600, now, 1, &["cpu"]);
+        d.clients[1].eof = true;
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        d.answer(1);
+        assert!(!d.clients[1].dead, "EOF client paused on global budget must stay alive");
+        assert!(d.clients[1].eof && d.clients[1].out_paused);
+
+        // Once the stalled client leaves, resume delivers the full answer and closes.
+        d.clients[0].dead = true;
+        d.retain_clients();
+        d.resume_out_paused();
+        assert_eq!(d.clients.len(), 1);
+        assert!(!d.clients[0].out_paused && d.clients[0].held_ns != 0);
+
+        let polled = [sys::PollFd { fd: 0, events: 0, revents: 0 }];
+        d.serve_clients(&polled, sys::mono_ns() + 1_000_000_000);
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).unwrap();
+        let n = proto::frame_size(&got, proto::MAX_FRAME as usize).unwrap().unwrap();
+        assert_eq!(got[4], resp::COMPACT);
+        assert_eq!(got.len(), n);
+        assert!(d.clients.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_subscribed_client_with_stalled_output_expires_even_if_active() {
+        let (_peer, stream) = pair_stream();
+        stream.set_nonblocking(true).unwrap();
+        let mut clients = [Client::new(stream, true, 0)];
+        clients[0].open();
+        clients[0].out.resize(4 << 20, 0);
+        clients[0].flush();
+        assert!(clients[0].pending() > 0);
+        sweep_at(&mut clients, 0, 0);
+        // Keeping active_ns fresh with small requests must not pin unsent output forever.
+        clients[0].active_ns = IDLE_NS;
+        sweep_at(&mut clients, IDLE_NS, IDLE_NS);
+        assert!(clients[0].dead);
+    }
+
+    #[test]
+    fn dead_out_paused_clients_release_buffers_without_answering_on_pollhup() {
+        let (_root, cfg) = test_cfg("dhuprelease");
+        let mut d = test_daemon(&cfg);
+        let now = sys::now();
+        let q = query_bytes(now - 600, now, 1, &["cpu"]);
+        for _ in 0..4 {
+            let mut peer = attach(&mut d);
+            peer.write_all(&q).unwrap();
+            let c = d.clients.last_mut().unwrap();
+            c.out.resize(2 << 20, b'X');
+            c.out_paused = true;
+            drop(peer);
+        }
+        let polled = vec![sys::PollFd { fd: 0, events: 0, revents: sys::POLLHUP }; 4];
+        d.serve_clients(&polled, sys::mono_ns() + 1_000_000_000);
+        assert!(d.clients.is_empty());
     }
 }

@@ -162,7 +162,13 @@ impl Daemon<'_> {
     }
 
     pub(super) fn admit(&mut self, mut c: Client) {
-        if make_room(&mut self.clients, &c, self.mode).is_ok() {
+        if let Ok(freed) = make_room(&mut self.clients, &c, self.mode) {
+            if freed >= super::OUT_TRIM_MIN_BYTES {
+                self.out_freed = 0;
+                sys::release_heap();
+            } else {
+                self.out_freed = self.out_freed.saturating_add(freed);
+            }
             self.clients.push(c);
             return;
         }
@@ -285,6 +291,61 @@ impl Daemon<'_> {
         self.pending_listen = still;
     }
 
+    /// Aggregate unread output across live clients: `(total, tcp, trusted_local)`.
+    pub(super) fn pending_totals(&self) -> (usize, usize, usize) {
+        let (mut total, mut tcp, mut local) = (0usize, 0usize, 0usize);
+        for c in &self.clients {
+            if c.dead {
+                continue;
+            }
+            let p = c.pending();
+            total += p;
+            if c.tcp {
+                tcp += p;
+            } else if !c.read_only_pipe {
+                local += p;
+            }
+        }
+        (total, tcp, local)
+    }
+
+    /// Drop dead clients and return large freed output buffers to the OS.
+    pub(super) fn retain_clients(&mut self) {
+        let mut dropped_bytes = 0usize;
+        self.clients.retain_mut(|c| {
+            let freed = std::mem::take(&mut c.freed_bytes);
+            if c.dead {
+                dropped_bytes = dropped_bytes.saturating_add(freed).saturating_add(c.out_capacity());
+                false
+            } else {
+                self.out_freed = self.out_freed.saturating_add(freed);
+                true
+            }
+        });
+        if dropped_bytes >= super::OUT_TRIM_MIN_BYTES {
+            self.out_freed = 0;
+            sys::release_heap();
+        } else {
+            self.out_freed = self.out_freed.saturating_add(dropped_bytes);
+        }
+    }
+
+    /// Wake clients paused by the global output budget once headroom returns.
+    pub(super) fn resume_out_paused(&mut self) {
+        let (total, tcp, local) = self.pending_totals();
+        for c in &mut self.clients {
+            if c.dead || !c.out_paused {
+                continue;
+            }
+            if !global_out_full(c, total, tcp, local) {
+                c.out_paused = false;
+                if !c.unanswered().is_empty() && c.held_ns == 0 {
+                    c.held_ns = 1;
+                }
+            }
+        }
+    }
+
     /// When to poll again for the requests held back, in ms from `now`
     /// (None: no client has any).
     pub(super) fn held_ms(&self, now: u64) -> Option<i32> {
@@ -314,9 +375,11 @@ impl Daemon<'_> {
                 break;
             }
             served = true;
-            // gone with its handshake held back
-            if held && c.gate != Gate::Open && re & (POLLHUP | POLLERR) != 0 {
+            // gone with its handshake held back, or peer closed while input
+            // is paused by the per-client or global output cap
+            if re & (POLLHUP | POLLERR) != 0 && (held && c.gate != Gate::Open || c.output_blocked() || c.out_paused) {
                 c.dead = true;
+                c.release_buffers();
                 continue;
             }
             self.turn_ends_ns = now.saturating_add(TURN_NS).min(tick_ns);
@@ -331,12 +394,16 @@ impl Daemon<'_> {
                 }
             }
             // the peer is gone while output is held back: nothing to read
-            if re & (POLLHUP | POLLERR) != 0 && self.clients[i].output_blocked() {
+            if re & (POLLHUP | POLLERR) != 0 && (self.clients[i].output_blocked() || self.clients[i].out_paused) {
                 self.clients[i].dead = true;
+            }
+            if self.clients[i].dead {
+                self.clients[i].release_buffers();
             }
         }
         self.turn_ends_ns = u64::MAX;
-        self.clients.retain(|c| !c.dead);
+        self.retain_clients();
+        self.resume_out_paused();
     }
 
     /// Read and answer what client `i` sent, for at most `READS_PER_TURN`
@@ -358,7 +425,7 @@ impl Daemon<'_> {
             self.answer(i);
             // stop when its turn is over, the socket had nothing new or
             // output is over the cap
-            if self.clients[i].held_ns != 0 || self.clients[i].unanswered().len() == before || self.clients[i].output_blocked() {
+            if self.clients[i].held_ns != 0 || self.clients[i].out_paused || self.clients[i].unanswered().len() == before || self.clients[i].output_blocked() {
                 break;
             }
         }
@@ -371,8 +438,26 @@ impl Daemon<'_> {
     /// it would turn a client with the right key away.
     pub(super) fn answer(&mut self, i: usize) {
         self.clients[i].held_ns = 0;
+        self.clients[i].out_paused = false;
         let mut first = true;
         while let Some(size) = self.clients[i].next_frame() {
+            let ty = self.clients[i].unanswered()[4];
+            let (mut total_out, mut tcp_out, mut local_out) = self.pending_totals();
+            // Send the answers so far before a slow request or before pausing
+            // on the global budget: a healthy pipelined client drains here so
+            // it keeps moving at full speed, while a stalled peer stays backed
+            // up and pauses cleanly.
+            if self.clients[i].pending() > 0 && (slow_request(ty) || global_frame_blocked(&self.clients[i], ty, total_out, tcp_out, local_out)) {
+                self.clients[i].flush();
+                if self.clients[i].dead {
+                    break;
+                }
+                (total_out, tcp_out, local_out) = self.pending_totals();
+            }
+            if global_frame_blocked(&self.clients[i], ty, total_out, tcp_out, local_out) {
+                self.clients[i].out_paused = true;
+                break;
+            }
             let now = sys::mono_ns();
             if !first && now >= self.turn_ends_ns {
                 self.clients[i].held_ns = now;
@@ -383,7 +468,7 @@ impl Daemon<'_> {
             {
                 let c = &mut self.clients[i];
                 if matches!(c.gate, Gate::Challenged(_))
-                    && c.unanswered()[4] == auth::req::KEY_EXCHANGE
+                    && ty == auth::req::KEY_EXCHANGE
                     && let Some(ip) = c.peer
                     && let Err(until) = self.limiter.attempt(ip, now)
                 {
@@ -393,13 +478,6 @@ impl Daemon<'_> {
             }
             let inbuf = std::mem::take(&mut self.clients[i].inbuf);
             let pos = self.clients[i].in_pos;
-            // send the answers so far before a request that can take a
-            // while (a cold process scan, a long query): it must not hold
-            // back the info, directory and live sample a client that just
-            // connected asked for first
-            if self.clients[i].pending() > 0 && slow_request(inbuf[pos + 4]) {
-                self.clients[i].flush();
-            }
             let mut out = std::mem::take(&mut self.clients[i].out);
             if let Err(e) = self.handle(i, inbuf[pos + 4], &inbuf[pos + 5..pos + size], &mut out) {
                 let at = proto::begin(&mut out, resp::ERR);
@@ -424,7 +502,7 @@ impl Daemon<'_> {
         c.flush();
         // its input ended: done once every request is answered and sent (a
         // request held back by the output cap is answered after a flush)
-        if c.eof && c.pending() == 0 && c.next_frame().is_none() {
+        if c.eof && c.pending() == 0 && !c.out_paused && c.held_ns == 0 && c.next_frame().is_none() {
             c.dead = true;
         }
     }
