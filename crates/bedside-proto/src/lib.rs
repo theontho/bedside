@@ -160,7 +160,9 @@ use std::time::UNIX_EPOCH;
 use std::time::{Duration, SystemTime};
 
 use codec::{Corrupt, Put, Reader};
-pub use history::{Bucket, BucketStats, RFrame, RSeries, TooLarge, align, decode_history, decode_history_into, history_frame, system_time, unix_secs};
+pub use history::{
+    Bucket, BucketStats, RFrame, RFrameIndex, RSeries, TooLarge, align, decode_history, decode_history_into, history_frame, system_time, unix_secs,
+};
 pub use query::{Agg, QueryResult, SeriesResult};
 
 /// Largest frame a daemon sends (length field; type and payload).

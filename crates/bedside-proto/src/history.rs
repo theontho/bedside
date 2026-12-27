@@ -365,6 +365,27 @@ impl RFrame {
         move |name| self.find(name).and_then(|s| s.avg(i))
     }
 
+    /// Build a sorted name index for `O(log S)` lookups across many buckets
+    /// ([`RFrameIndex`]).
+    ///
+    /// Prefer this over [`RFrame::find`] / [`RFrame::at`] when reading many
+    /// series or iterating over every bucket of a wide answer.
+    ///
+    /// ```
+    /// # let res = bedside_proto::QueryResult::new(&["mem.used", "cpu"], 60, 180, 60, "raw");
+    /// # let f = bedside_proto::RFrame::from_result(&res);
+    /// let idx = f.index();
+    /// assert_eq!(idx.find("cpu").map(|s| s.name.as_str()), Some("cpu"));
+    /// assert!(idx.find("missing").is_none());
+    /// ```
+    pub fn index(&self) -> RFrameIndex<'_> {
+        let n = u32::try_from(self.series.len()).expect("RFrame has more than u32::MAX series");
+        let mut by_name: Vec<u32> = (0..n).collect();
+        // stable: equal names stay in the order stored, matching RFrame::find
+        by_name.sort_by(|&a, &b| self.series[a as usize].name.cmp(&self.series[b as usize].name));
+        RFrameIndex { frame: self, by_name }
+    }
+
     /// The start of bucket i, Unix seconds (`start + i * step`; buckets
     /// past `nb` are not checked).
     pub fn bucket_start(&self, i: usize) -> i64 {
@@ -518,4 +539,128 @@ pub fn decode_history(payload: &[u8]) -> Result<RFrame, Corrupt> {
     let mut out = RFrame::new(0, 1, 0, "", Vec::new());
     decode_history_into(payload, &mut out)?;
     Ok(out)
+}
+
+/// A sorted name index over an [`RFrame`], built by [`RFrame::index`].
+///
+/// [`RFrame::find`] and [`RFrame::at`] scan [`RFrame::series`] linearly on
+/// every lookup. Building an `RFrameIndex` once takes `O(S log S)` time and
+/// answers [`RFrameIndex::find`] and [`RFrameIndex::at`] in `O(log S)` time,
+/// matching [`RFrame::find`]'s first-match semantics on duplicate names.
+#[derive(Clone, Debug)]
+pub struct RFrameIndex<'a> {
+    frame: &'a RFrame,
+    /// positions in `frame.series`, sorted stably by series name
+    by_name: Vec<u32>,
+}
+
+impl<'a> RFrameIndex<'a> {
+    /// The underlying [`RFrame`].
+    pub fn frame(&self) -> &'a RFrame {
+        self.frame
+    }
+
+    /// The first series named `name`, in `O(log S)` time.
+    pub fn find(&self, name: &str) -> Option<&'a RSeries> {
+        let at = self.by_name.partition_point(|&i| self.frame.series[i as usize].name.as_str() < name);
+        let s = self.frame.series.get(*self.by_name.get(at)? as usize)?;
+        (s.name == name).then_some(s)
+    }
+
+    /// Lookup closure over bucket `i` (real values), using `O(log S)` name
+    /// lookups.
+    pub fn at(&self, i: usize) -> impl Fn(&str) -> Option<f64> + '_ {
+        move |name| self.find(name).and_then(|s| s.avg(i))
+    }
+
+    /// Each bucket of the series `name` with the time it starts, like
+    /// [`RFrame::buckets`] with an `O(log S)` name lookup.
+    pub fn buckets(&self, name: &str) -> impl Iterator<Item = (SystemTime, Option<BucketStats>)> + 'a {
+        let s = self.find(name);
+        let frame = self.frame;
+        let n = if s.is_some() { frame.nb as usize } else { 0 };
+        (0..n).map(move |i| (frame.bucket_time(i), s.and_then(|s| s.bucket(i))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_series(name: &str, scale: u32, vals: &[Option<i32>]) -> RSeries {
+        let buckets = vals
+            .iter()
+            .map(|&v| match v {
+                Some(x) => Bucket { n: 1, min: x, avg: x, max: x },
+                None => Bucket { n: 0, min: NONE, avg: NONE, max: NONE },
+            })
+            .collect();
+        RSeries { name: name.to_string(), scale, buckets, secs: Vec::new() }
+    }
+
+    #[test]
+    fn rframe_index_empty_frame() {
+        let f = RFrame::new(1000, 60, 0, "raw", Vec::new());
+        let idx = f.index();
+        assert!(idx.find("cpu").is_none());
+        assert!(idx.find("").is_none());
+        assert_eq!(idx.at(0)("cpu"), None);
+        assert_eq!(idx.buckets("cpu").count(), 0);
+        assert_eq!(idx.frame(), &f);
+    }
+
+    #[test]
+    fn rframe_index_duplicate_names_match_first() {
+        let f = RFrame::new(
+            1000,
+            60,
+            2,
+            "raw",
+            vec![
+                mk_series("mem.used", 1, &[Some(500), Some(600)]),
+                mk_series("cpu", 10, &[Some(123), None]),
+                mk_series("cpu", 10, &[Some(999), Some(888)]),
+                mk_series("a.first", 1, &[Some(7), Some(8)]),
+                mk_series("cpu", 10, &[Some(444), Some(555)]),
+            ],
+        );
+        let idx = f.index();
+        for name in ["cpu", "mem.used", "a.first", "missing", "a", "z", ""] {
+            assert_eq!(idx.find(name), f.find(name), "find mismatch for {name:?}");
+            for b in 0..3 {
+                assert_eq!(idx.at(b)(name), f.at(b)(name), "at({b}) mismatch for {name:?}");
+            }
+        }
+        assert_eq!(idx.at(0)("cpu"), Some(12.3));
+        assert_eq!(idx.at(1)("cpu"), None);
+    }
+
+    #[test]
+    fn rframe_index_large_512_series_parity() {
+        let mut series = Vec::with_capacity(512);
+        // Deliberately unsorted order (reverse + interleaved prefixes)
+        for i in (0..512).rev() {
+            let name = match i % 4 {
+                0 => format!("cg.pod-{i:04}.cpu"),
+                1 => format!("n.eth{i}.rx"),
+                2 => format!("c.{i}"),
+                _ => format!("d.nvme{i}.u"),
+            };
+            series.push(mk_series(&name, 10, &[Some(i * 10), (i % 7 != 0).then_some(i * 5)]));
+        }
+        let f = RFrame::new(1_700_000_000, 60, 2, "1m", series);
+        let idx = f.index();
+        for s in &f.series {
+            assert_eq!(idx.find(&s.name), f.find(&s.name));
+            assert_eq!(idx.at(0)(&s.name), f.at(0)(&s.name));
+            assert_eq!(idx.at(1)(&s.name), f.at(1)(&s.name));
+        }
+        for absent in ["", "a", "c.9999", "cg.pod-0000", "n.eth0.tx", "zzz"] {
+            assert_eq!(idx.find(absent), None);
+            assert_eq!(idx.at(0)(absent), None);
+        }
+        let b_idx: Vec<_> = idx.buckets(&f.series[42].name).collect();
+        let b_lin: Vec<_> = f.buckets(&f.series[42].name).collect();
+        assert_eq!(b_idx, b_lin);
+    }
 }

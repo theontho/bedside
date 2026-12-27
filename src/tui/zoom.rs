@@ -140,11 +140,14 @@ impl<'c> State<'c> {
         z.end = f.start.saturating_add((f.nb as i64).saturating_mul(f.step as i64));
         z.tier.clear();
         z.tier.push_str(&f.tier);
+        let idx = f.index();
+        let net_series = self.phys_net_series(&idx);
+        let pwr_series = crate::energy::power_series(&f);
         let to = |x: Option<f64>| x.map_or(f32::NAN, |v| v as f32);
         let mut kwh = 0.0;
         let (mut any_draw, mut any_charging, mut any_est) = (false, false, false);
         for i in 0..n {
-            let d = self.derive(&f.at(i));
+            let d = self.derive_with_net(&idx.at(i), model::phys_net_at(&net_series, i));
             z.cpu[i] = to(d.cpu);
             for g in 0..MAX_GPUS {
                 z.gpu[g][i] = to(d.gpu[g]);
@@ -157,7 +160,7 @@ impl<'c> State<'c> {
                 any_charging = true;
             }
             if let Some(w) = d.draw_watts {
-                let secs = crate::energy::answer_secs(&f, i, self.interval_s);
+                let secs = crate::energy::answer_secs_of(&pwr_series, i, self.interval_s, f.step);
                 if secs > 0.0 {
                     kwh += w * secs / 3.6e6;
                     any_draw = true;
@@ -171,7 +174,7 @@ impl<'c> State<'c> {
         self.z = z;
         for (name, zv) in self.tracks.names.iter().zip(self.tracks.z.iter_mut()) {
             zv.clear();
-            let Some(sr) = f.find(name) else { continue };
+            let Some(sr) = idx.find(name) else { continue };
             zv.extend((0..n).map(|i| to(sr.avg(i))));
         }
     }

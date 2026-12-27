@@ -489,14 +489,15 @@ pub(super) fn summary_text(s: &Summary) -> String {
 /// series order; each series once.
 pub(super) fn expand_metrics(list: &str, names: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&str, sys::FastBuildHasher> = std::collections::HashSet::default();
     for item in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
         if crate::series::is_glob(item) {
             for n in names.iter().filter(|n| crate::series::glob_match(item.as_bytes(), n.as_bytes())) {
-                if !out.contains(n) {
+                if seen.insert(n.as_str()) {
                     out.push(n.clone());
                 }
             }
-        } else if !out.iter().any(|o| o == item) {
+        } else if seen.insert(item) {
             out.push(item.to_string());
         }
     }

@@ -533,18 +533,21 @@ impl<'c> State<'c> {
                 return Some(false);
             }
         }
-        for i in 0..f.nb as usize {
-            let look = f.at(i);
-            let d = self.derive(&look);
+        let idx = f.index();
+        let net_series = self.phys_net_series(&idx);
+        let nb = f.nb as usize;
+        for i in 0..nb {
+            let look = idx.at(i);
+            let d = self.derive_with_net(&look, model::phys_net_at(&net_series, i));
             self.push_derived(d);
-            self.tracks.push(&look);
         }
+        self.tracks.push_frame(&idx, nb);
         for di in 0..self.dir.names.len() {
             if self.dir.vals[di] != MISSING {
                 continue;
             }
-            let Some(sr) = f.find(&self.dir.names[di]) else { continue };
-            if let Some(v) = (0..f.nb as usize).rev().find_map(|k| sr.avg(k)) {
+            let Some(sr) = idx.find(&self.dir.names[di]) else { continue };
+            if let Some(v) = (0..nb).rev().find_map(|k| sr.avg(k)) {
                 self.dir.vals[di] = (v * self.dir.scales[di] as f64).round() as i64;
                 self.have_data = true;
             }
