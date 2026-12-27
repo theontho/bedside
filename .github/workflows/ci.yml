@@ -57,7 +57,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
-      BEDSIDE_BIN: ${{ github.event_name == 'pull_request' && './target/release-fast/bedside' || './target/release/bedside' }}
+      SMOKE_BIN: ${{ github.event_name == 'pull_request' && './target/release-fast/bedside' || './target/release/bedside' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
@@ -104,16 +104,16 @@ jobs:
       - name: Collector smoke test
         shell: bash
         run: |
-          "$BEDSIDE_BIN" bench-sample -n 3
+          "$SMOKE_BIN" bench-sample -n 3
       - name: Daemon smoke test
         shell: bash
         run: |
           set -euo pipefail
           d=$(mktemp -d)
           : > "$d/empty.toml"
-          v() { "$BEDSIDE_BIN" "$@" --config "$d/empty.toml" --data "$d/data" --socket "$d/sock"; }
+          v() { "$SMOKE_BIN" "$@" --config "$d/empty.toml" --data "$d/data" --socket "$d/sock"; }
           # not through v: $! must be bedside itself, or TERM stops only the subshell
-          "$BEDSIDE_BIN" daemon --config "$d/empty.toml" --data "$d/data" --socket "$d/sock" > "$d/log" 2>&1 &
+          "$SMOKE_BIN" daemon --config "$d/empty.toml" --data "$d/data" --socket "$d/sock" > "$d/log" 2>&1 &
           pid=$!
           # until it has three samples (under a header and a date), 30 s at most
           for _ in $(seq 60); do
