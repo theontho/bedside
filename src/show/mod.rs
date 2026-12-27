@@ -4,8 +4,10 @@
 //! Samples come through the daemon (the local socket, or `--host`), which
 //! includes the open hour; without a daemon from the chunk files and the
 //! WAL, so the seconds before a crash are there right after the reboot.
-//! `tail` prints the last few, then polls for new ones every interval,
-//! waiting for the daemon while it is away.
+//! `tail` prints the last few, then streams pushed live samples over a single
+//! `SUBSCRIBE` connection, waiting for the daemon while it is away.
+mod tail;
+
 use crate::config::Config;
 use crate::proto::RFrame;
 use crate::report::{self, Source};
@@ -774,6 +776,38 @@ impl Printer {
         out.push(b'}');
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn print_one(
+        &mut self,
+        out: &mut dyn Write,
+        t: i64,
+        raw: &[i32],
+        scales: &[u32],
+        vals: &mut Vec<Option<f64>>,
+        cell: &mut String,
+        line: &mut String,
+        jbuf: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        if self.style == Style::Table {
+            vals.clear();
+            vals.extend(raw.iter().zip(scales).map(|(&v, &sc)| (v != proto::NONE).then(|| v as f64 / sc as f64)));
+            line.clear();
+            let tm = self.clock.at(t);
+            if self.day != Some((tm.year, tm.mon, tm.mday)) {
+                self.day = Some((tm.year, tm.mon, tm.mday));
+                let _ = writeln!(line, "-- {:04}-{:02}-{:02}", tm.year, tm.mon, tm.mday);
+            }
+            self.cols.row_vals_into(&tm, vals, cell, line);
+            line.push('\n');
+            out.write_all(line.as_bytes())
+        } else {
+            jbuf.clear();
+            self.json_row(jbuf, t, raw, scales);
+            jbuf.push(b'\n');
+            out.write_all(jbuf)
+        }
+    }
+
     fn print(&mut self, out: &mut dyn Write, rows: &Rows) -> io::Result<()> {
         let total = rows.len();
         if total == 0 {
@@ -848,149 +882,51 @@ pub fn run(cfg: &Config, host: Option<&str>, opts: Opts) -> io::Result<()> {
     }
 }
 
-/// How often `bedside tail` refreshes `INFO` to pick up live `power_est` updates.
-const INFO_REFRESH_S: i64 = 60;
-
 fn cols_of(src: &Source) -> Cols {
     let mut c = Cols::new(&src.names, &|i| src.get(&format!("if.{i}")).map(str::to_string));
     c.apply_power_info(src);
     c
 }
 
+fn write_preamble(out: &mut dyn Write, src: &Source, cols: &Cols, style: Style) -> io::Result<()> {
+    match style {
+        Style::Table => writeln!(out, "{}", cols.header()),
+        Style::Ndjson => Ok(()),
+        Style::Json => writeln!(out, "{{\"host\":{},\"interval\":{},\"samples\":[", json::quote(&src.label), src.interval),
+    }
+}
+
 pub fn show_to(out: &mut dyn Write, cfg: &Config, host: Option<&str>, opts: Opts) -> io::Result<()> {
-    let mut src = if opts.follow { Source::open_unsubscribed(cfg, host)? } else { Source::open(cfg, host)? };
+    show_to_with_liveness(out, cfg, host, opts, None)
+}
+
+fn show_to_with_liveness(out: &mut dyn Write, cfg: &Config, host: Option<&str>, opts: Opts, liveness_override: Option<std::time::Duration>) -> io::Result<()> {
+    let mut src = if opts.follow { Source::open_subscribed(cfg, host)? } else { Source::open(cfg, host)? };
     let now = report::parse_until_in(opts.until, &Zone::Local)?;
     let mut p = Printer::new(cols_of(&src), opts.style);
+    if opts.follow
+        && opts.n == 1
+        && opts.until.is_none()
+        && opts.style != Style::Json
+        && src.is_remote()
+        && let Some(first_last) = tail::try_print_initial_live(out, &mut src, &mut p)?
+    {
+        return tail::follow(out, cfg, host, src, p, Some(first_last), liveness_override);
+    }
     let rows = latest(&mut src, &p.cols, opts.n, now)?;
     if rows.is_empty() && !opts.follow {
         crate::elog!("no samples {} (is the daemon running? see bedside status)", if opts.until.is_some() { "in the week before that" } else { "yet" });
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoSamples"));
     }
-    match opts.style {
-        Style::Table => writeln!(out, "{}", p.cols.header())?,
-        Style::Ndjson => {}
-        Style::Json => writeln!(out, "{{\"host\":{},\"interval\":{},\"samples\":[", json::quote(&src.label), src.interval)?,
-    }
+    write_preamble(out, &src, &p.cols, opts.style)?;
     p.print(out, &rows)?;
     if opts.style == Style::Json {
         writeln!(out, "]}}")?;
     }
     if opts.follow {
-        let last = rows.last_time().unwrap_or_else(|| sys::now() - src.interval.max(1) as i64);
-        follow(out, cfg, host, src, p, last)?;
+        tail::follow(out, cfg, host, src, p, rows.last_time(), liveness_override)?;
     }
     Ok(())
-}
-
-/// Initial and maximum delay between `bedside tail` reconnect attempts while
-/// the daemon is away (ramps 100 -> 200 -> 400 -> 800 -> 1000 ms).
-const RECONNECT_MIN_MS: u64 = 100;
-const RECONNECT_MAX_MS: u64 = 1000;
-
-fn next_reconnect_ms(cur_ms: u64) -> u64 {
-    cur_ms.saturating_mul(2).clamp(RECONNECT_MIN_MS, RECONNECT_MAX_MS)
-}
-
-/// Wait for `wait_ms` while watching `cn` for peer EOF/error so `tail` notices
-/// a stopped daemon immediately instead of sleeping through the rest of the
-/// sample interval.
-fn wait_live_conn(cn: &mut proto::Conn, wait_ms: u64) -> io::Result<()> {
-    let until = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
-    loop {
-        let rem = until.saturating_duration_since(std::time::Instant::now());
-        if rem.is_zero() {
-            return Ok(());
-        }
-        match cn.fill(Some(rem)) {
-            Ok(proto::Fill::WouldBlock) => return Ok(()),
-            Ok(proto::Fill::Eof) => return Err(cn.eof_error().into()),
-            Ok(proto::Fill::Ready) => {
-                if cn.poll_frame_ref().map_err(io::Error::from)?.is_some() {
-                    return Ok(());
-                }
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
-fn wait_live(src: &mut Source<'_>, wait_ms: u64) -> io::Result<()> {
-    let Some(cn) = &mut src.conn else {
-        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-        return Ok(());
-    };
-    wait_live_conn(cn, wait_ms)
-}
-
-/// `tail`: print each sample after `last` as it comes. While the daemon is
-/// away (it restarts, or never ran) nothing new is recorded, so this waits
-/// for it, then goes on from the last sample printed.
-fn follow<'a>(out: &mut dyn Write, cfg: &'a Config, host: Option<&'a str>, src: Source<'a>, mut p: Printer, mut last: i64) -> io::Result<()> {
-    let mut iv = src.interval.max(1) as i64;
-    let at = host.unwrap_or(&cfg.socket);
-    let mut live = Some(src).filter(Source::is_remote);
-    let mut last_info = sys::now();
-    let mut reconnect_ms = RECONNECT_MIN_MS;
-    if live.is_none() {
-        crate::elog!("no daemon at {at}: waiting for it");
-    }
-    loop {
-        if let Some(s) = &mut live {
-            if let Err(e) = wait_live(s, 1000 * iv as u64) {
-                live = None;
-                reconnect_ms = RECONNECT_MIN_MS;
-                crate::elog!("lost the daemon at {at} ({}): waiting for it", crate::procs::no_controls(proto::why(&e), ' '));
-                continue;
-            }
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(reconnect_ms));
-            reconnect_ms = next_reconnect_ms(reconnect_ms);
-        }
-        let now = sys::now();
-        let src = match &mut live {
-            Some(s) => {
-                if now.saturating_sub(last_info) >= INFO_REFRESH_S {
-                    last_info = now;
-                    if s.refresh_info().is_ok() {
-                        p.cols.apply_power_info(s);
-                    }
-                }
-                s
-            }
-            None => match Source::reconnect(cfg, host) {
-                Ok(s) => {
-                    iv = s.interval.max(1) as i64;
-                    last_info = now;
-                    reconnect_ms = RECONNECT_MIN_MS;
-                    // Refresh columns and power model even when query names are unchanged.
-                    let changed = p.set_cols(cols_of(&s));
-                    if changed && p.style == Style::Table {
-                        writeln!(out, "{}", p.cols.header())?;
-                    }
-                    live.insert(s)
-                }
-                // waiting does not help with these
-                Err(e @ (proto::ConnError::Auth(_) | proto::ConnError::Version { .. })) => return Err(e.into()),
-                Err(_) => continue,
-            },
-        };
-        // what a query reaches at full resolution, after a long absence
-        let from = (last + 1).max(now - MAX_SAMPLES as i64 * iv);
-        match fetch(src, &p.cols, from, now - now.rem_euclid(iv) + iv) {
-            Ok(mut rows) => {
-                rows.drop_le(last);
-                if let Some(t) = rows.last_time() {
-                    last = t;
-                }
-                p.print(out, &rows)?;
-            }
-            Err(e) => {
-                live = None;
-                reconnect_ms = RECONNECT_MIN_MS;
-                crate::elog!("lost the daemon at {at} ({}): waiting for it", crate::procs::no_controls(proto::why(&e), ' '));
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1013,28 +949,6 @@ mod tests {
     fn hms(t: i64) -> String {
         let tm = sys::local_tm(t);
         format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec)
-    }
-
-    #[test]
-    fn tail_reconnect_delay_ramps_to_one_second() {
-        let mut d = RECONNECT_MIN_MS;
-        let mut seq = vec![d];
-        for _ in 0..5 {
-            d = next_reconnect_ms(d);
-            seq.push(d);
-        }
-        assert_eq!(seq, [100, 200, 400, 800, 1000, 1000]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn wait_live_wakes_immediately_on_peer_eof() {
-        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut cn = proto::Conn::new(proto::Stream::Local(a));
-        drop(b);
-        let t0 = std::time::Instant::now();
-        assert!(wait_live_conn(&mut cn, 5_000).is_err());
-        assert!(t0.elapsed() < std::time::Duration::from_secs(1), "woke slowly: {:?}", t0.elapsed());
     }
 
     #[test]

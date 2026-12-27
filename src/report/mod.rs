@@ -1826,20 +1826,20 @@ mod tests {
         assert!(max_in_flight <= max_allowed, "subscribed pipeline burst {max_in_flight} exceeded cap {max_allowed}");
     }
 
-    /// `Source::open_unsubscribed` and `Source::reconnect` fetch `INFO` +
-    /// `DIRECTORY` on conn 1 and then open a clean unsubscribed conn 2 so
-    /// polling callers (`bedside tail`) do not receive unused `LIVE` frames.
+    /// `Source::open_subscribed` and `Source::reconnect_subscribed` keep a
+    /// single subscribed connection (`INFO` + `SUBSCRIBE`), populate `live_dir`,
+    /// and buffer interleaved `LIVE` frames received during `QUERY` calls.
     #[cfg(unix)]
     #[test]
-    fn source_open_unsubscribed_and_reconnect_drop_subscription() {
+    fn source_open_subscribed_and_reconnect_preserve_live_frames() {
         use std::io::Read;
-        let dir = crate::store::TmpDir::new("report-unsub");
-        let sock = std::path::PathBuf::from(format!("/tmp/bs-unsub-{}.sock", std::process::id()));
+        let dir = crate::store::TmpDir::new("report-sub");
+        let sock = std::path::PathBuf::from(format!("/tmp/bs-sub-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock);
         let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         let serve = std::thread::spawn(move || {
             let mut per_conn = Vec::new();
-            for _ in 0..4 {
+            for _ in 0..2 {
                 let (mut c, _) = listener.accept().unwrap();
                 let mut seen = Vec::new();
                 loop {
@@ -1854,12 +1854,13 @@ mod tests {
                     let mut b = Vec::new();
                     match head[4] {
                         proto::auth::req::HELLO => proto::auth::challenge_frame(&mut b, proto::auth::Mode::Off, None),
-                        proto::req::INFO => proto::frame(&mut b, resp::INFO, b"host=poll\nproto=4\ninterval=1\n"),
+                        proto::req::INFO => proto::frame(&mut b, resp::INFO, b"host=sub\nproto=4\ninterval=1\n"),
                         proto::req::SUBSCRIBE => proto::frame(&mut b, resp::DIRECTORY, b"\x01\0\0\0\x01\0\x03\0cpu\x0a\0\0\0"),
                         proto::req::QUERY => {
                             let q = proto::decode_query(&p).unwrap();
                             let qnames: Vec<&str> = q.names.iter().map(|s| std::str::from_utf8(s).unwrap()).collect();
                             let res = QueryResult::new(&qnames, q.start, q.stop, q.step.max(1), "raw");
+                            proto::live_frame(&mut b, 1_700_000_000_000, [123].into_iter());
                             proto::history_frame(&mut b, &res, Some(&q.names)).unwrap();
                         }
                         other => panic!("unexpected req {other}"),
@@ -1872,16 +1873,22 @@ mod tests {
         });
 
         let cfg = Config { socket: sock.to_string_lossy().into_owned(), ..local_cfg(&dir.0) };
-        let mut src = Source::open_unsubscribed(&cfg, None).unwrap();
-        assert!(!src.subscribed);
+        let mut src = Source::open_subscribed(&cfg, None).unwrap();
+        assert!(src.subscribed);
         assert_eq!(src.names, ["cpu"]);
+        assert!(src.live_dir.is_some());
         let _ = src.query(&["cpu"], 1_700_000_000, 1_700_000_001, 1).unwrap();
+        assert_eq!(src.pending_frames.len(), 1);
+        assert_eq!(src.pending_frames[0].0, resp::LIVE);
         drop(src);
 
-        let mut src2 = Source::reconnect(&cfg, None).unwrap();
-        assert!(!src2.subscribed);
+        let mut src2 = Source::reconnect_subscribed(&cfg, None).unwrap();
+        assert!(src2.subscribed);
         assert_eq!(src2.names, ["cpu"]);
+        assert!(src2.live_dir.is_some());
         let _ = src2.query(&["cpu"], 1_700_000_000, 1_700_000_001, 1).unwrap();
+        assert_eq!(src2.pending_frames.len(), 1);
+        assert_eq!(src2.pending_frames[0].0, resp::LIVE);
         drop(src2);
 
         let _ = std::fs::remove_file(&sock);
@@ -1889,10 +1896,8 @@ mod tests {
         assert_eq!(
             conns,
             vec![
-                vec![proto::auth::req::HELLO, proto::req::INFO, proto::req::SUBSCRIBE],
-                vec![proto::auth::req::HELLO, proto::req::QUERY],
-                vec![proto::auth::req::HELLO, proto::req::INFO, proto::req::SUBSCRIBE],
-                vec![proto::auth::req::HELLO, proto::req::QUERY],
+                vec![proto::auth::req::HELLO, proto::req::INFO, proto::req::SUBSCRIBE, proto::req::QUERY],
+                vec![proto::auth::req::HELLO, proto::req::INFO, proto::req::SUBSCRIBE, proto::req::QUERY],
             ]
         );
     }
