@@ -29,6 +29,10 @@ use Counter::*;
 pub(crate) type Spec = (Guid, u32, Counter);
 pub(crate) const ZONES: [Spec; 3] = [(THERMAL, 3, Temperature), (THERMAL, 1, PassiveLimit), (THERMAL, 2, ThrottleReason)];
 pub(crate) const RATES: [Spec; 5] = [(METER, 2, Energy), (METER, 1, Time), (POWER_METER, 1, PowerMeter), (PROCESSOR, 33, Frequency), (PROCESSOR, 34, Base)];
+#[cfg(windows)]
+const FREQ: [Spec; 2] = [(PROCESSOR, 33, Frequency), (PROCESSOR, 34, Base)];
+#[cfg(windows)]
+const ENERGY: [Spec; 3] = [(METER, 2, Energy), (METER, 1, Time), (POWER_METER, 1, PowerMeter)];
 
 /// PERF_COUNTER_IDENTIFIER with a padded L"*" instance name (perflib.h).
 #[repr(C, align(8))]
@@ -129,6 +133,7 @@ fn pair<'a>(map: &'a mut BTreeMap<String, Pair>, name: &str) -> &'a mut Pair {
 }
 
 const SYSTEM_RAIL_IDX: usize = 4;
+const ADAPTER_RAIL_IDX: usize = 5;
 
 const RAILS: [(&str, &str, &str); 6] = [
     ("cpu_cluster_", "p.cpu", "CPU Package"),
@@ -206,6 +211,10 @@ pub(super) struct Readings {
     throttle_reasons: u64,
     watts: [Option<f64>; RAILS.len()],
     extra_watts: [Option<f64>; EXTRA_RAILS.len()],
+    /// True when the last energy query saw at least one recognized rail
+    /// instance (`RAILS`, `EXTRA_RAILS`, or a valid `PowerMeter`), even if
+    /// watts were suppressed (e.g. `psu_usb` while on battery) or still priming.
+    recognized_energy_instances: bool,
     ids: [Option<u32>; RAILS.len()],
     temp_id: Option<u32>,
     cluster_temp_ids: [Option<u32>; 3],
@@ -298,13 +307,14 @@ impl Readings {
         [0, 1, 2].map(|i| (cnt[i] > 0).then(|| sum[i] / f64::from(cnt[i])))
     }
 
-    fn update(&mut self, data: &[u8], order: &[Counter], on_battery: bool) -> Option<f64> {
+    pub(super) fn update(&mut self, data: &[u8], order: &[Counter], on_battery: bool) -> Option<f64> {
         let mut nz = 0;
         let mut min_passive: Option<u64> = None;
         let mut throttle_mask = 0u64;
         let mut pm_total: Option<f64> = None;
         let mut pm_sum = 0.0f64;
         let mut pm_any = false;
+        let mut saw_energy_instance = false;
         // Placeholder zones (constant ACPI `_TMP`) are dropped entirely; their
         // passive limit and throttle reasons wait until the temperature
         // counter has confirmed which zones those are.
@@ -361,9 +371,11 @@ impl Readings {
                     let w = v as f64 / 1000.0;
                     if name == "_total" {
                         pm_total = Some(w);
+                        saw_energy_instance = true;
                     } else if !name.is_empty() {
                         pm_sum += w;
                         pm_any = true;
+                        saw_energy_instance = true;
                     }
                 }
             }
@@ -375,7 +387,12 @@ impl Readings {
                     self.cores.entry((gn, pn)).or_default().cur[usize::from(kind == Base)] = Some(v);
                 }
             }
-            Energy | Time => pair(&mut self.meters, name).cur[usize::from(kind == Time)] = Some(v),
+            Energy | Time => {
+                if rail(name).is_some() || extra_rail(name).is_some() {
+                    saw_energy_instance = true;
+                }
+                pair(&mut self.meters, name).cur[usize::from(kind == Time)] = Some(v);
+            }
         });
         for (name, kind, v) in zone_limits {
             if constant_zones.contains(&name) {
@@ -387,54 +404,62 @@ impl Readings {
                 _ => {}
             }
         }
-        // Only replace the sources this query sampled. A failed thermal
-        // read clears the held zones but must not reset either rate baseline.
+        // Only replace the sources this query sampled. A failed thermal or
+        // energy read clears only its own held values without resetting the
+        // other counter groups' rate baselines.
         let is_zones = order.iter().any(|c| matches!(c, Temperature | PassiveLimit | ThrottleReason));
-        let is_rates = order.iter().any(|c| matches!(c, Energy | Time | PowerMeter | Frequency | Base));
+        let is_energy = order.iter().any(|c| matches!(c, Energy | Time | PowerMeter));
+        let is_freq = order.iter().any(|c| matches!(c, Frequency | Base));
         if is_zones {
             self.zones.truncate(if ok.is_some() { nz } else { 0 });
             self.passive_min = if ok.is_some() { min_passive } else { None };
             self.throttle_reasons = if ok.is_some() { throttle_mask } else { 0 };
             self.recompute_zone_temps();
-            if !is_rates {
-                return None;
-            }
         }
-        self.watts.fill(None);
-        self.extra_watts.fill(None);
-        if ok.is_none() {
-            self.cores.clear();
-            self.meters.clear();
-            return None;
-        }
-        self.meters.retain(|name, meter| {
-            // Energy in pWh, Time in ms: 1 pWh/ms = 3.6e-6 W.
-            if let Some(w) = meter.ratio(false).map(|r| r * 3.6e-6) {
-                if let Some(i) = rail(name) {
-                    if name != "psu_usb" || (!on_battery && w > 0.0) {
-                        *self.watts[i].get_or_insert(0.0) += w;
+        if is_energy {
+            self.watts.fill(None);
+            self.extra_watts.fill(None);
+            self.recognized_energy_instances = ok.is_some() && saw_energy_instance;
+            if ok.is_none() {
+                self.meters.clear();
+            } else {
+                self.meters.retain(|name, meter| {
+                    // Energy in pWh, Time in ms: 1 pWh/ms = 3.6e-6 W.
+                    if let Some(w) = meter.ratio(false).map(|r| r * 3.6e-6) {
+                        if let Some(i) = rail(name) {
+                            if name != "psu_usb" || (!on_battery && w > 0.0) {
+                                *self.watts[i].get_or_insert(0.0) += w;
+                            }
+                        } else if let Some(ei) = extra_rail(name) {
+                            *self.extra_watts[ei].get_or_insert(0.0) += w;
+                        }
                     }
-                } else if let Some(ei) = extra_rail(name) {
-                    *self.extra_watts[ei].get_or_insert(0.0) += w;
+                    meter.prev.is_some()
+                });
+                if self.watts[SYSTEM_RAIL_IDX].is_none() {
+                    self.watts[SYSTEM_RAIL_IDX] = pm_total.or_else(|| pm_any.then_some(pm_sum));
                 }
             }
-            meter.prev.is_some()
-        });
-        if self.watts[SYSTEM_RAIL_IDX].is_none() {
-            self.watts[SYSTEM_RAIL_IDX] = pm_total.or_else(|| pm_any.then_some(pm_sum));
         }
-        // Actual Frequency is PERF_AVERAGE_BULK: delta numerator / delta
-        // 32-bit base, in MHz. A parked core may have no base ticks.
-        let (mut sum, mut n) = (0.0, 0);
-        self.cores.retain(|_, core| {
-            core.last_val = core.ratio(true).filter(|v| (1.0..=20000.0).contains(v));
-            if let Some(mhz) = core.last_val {
-                sum += mhz;
-                n += 1;
+        if is_freq {
+            if ok.is_none() {
+                self.cores.clear();
+                return None;
             }
-            core.prev.is_some()
-        });
-        (n > 0).then(|| sum / f64::from(n))
+            // Actual Frequency is PERF_AVERAGE_BULK: delta numerator / delta
+            // 32-bit base, in MHz. A parked core may have no base ticks.
+            let (mut sum, mut n) = (0.0, 0);
+            self.cores.retain(|_, core| {
+                core.last_val = core.ratio(true).filter(|v| (1.0..=20000.0).contains(v));
+                if let Some(mhz) = core.last_val {
+                    sum += mhz;
+                    n += 1;
+                }
+                core.prev.is_some()
+            });
+            return (n > 0).then(|| sum / f64::from(n));
+        }
+        None
     }
 
     pub(super) fn clear_zones(&mut self) {
@@ -444,6 +469,44 @@ impl Readings {
         self.npu_temp = None;
         self.passive_min = None;
         self.throttle_reasons = 0;
+    }
+
+    pub(super) fn clear_energy(&mut self) {
+        self.watts.fill(None);
+        self.extra_watts.fill(None);
+        self.meters.clear();
+        self.recognized_energy_instances = false;
+    }
+
+    pub(super) fn clear_freq(&mut self) {
+        self.cores.clear();
+    }
+
+    /// Suppress cached AC adapter input (`psu_usb` / `p.in`) immediately when
+    /// fast power status reports battery, even before a new worker snapshot arrives.
+    pub(super) fn suppress_adapter_input(&mut self) {
+        self.watts[ADAPTER_RAIL_IDX] = None;
+    }
+
+    /// Apply a combined `win-helper` `R` reply, clearing whichever counter
+    /// group (`ENERGY` or `FREQ`) the reply omitted after a helper rescan.
+    pub(super) fn update_combined_rates(&mut self, data: &[u8], order: &[Counter], on_battery: bool) -> Option<f64> {
+        let actual = self.update(data, order, on_battery);
+        if !order.iter().any(|c| matches!(c, Energy | Time | PowerMeter)) {
+            self.clear_energy();
+        }
+        if !order.iter().any(|c| matches!(c, Frequency | Base)) {
+            self.clear_freq();
+        }
+        actual
+    }
+
+    pub(super) fn has_recognized_energy_instances(&self) -> bool {
+        self.recognized_energy_instances
+    }
+
+    pub(super) fn has_core_clocks(&self) -> bool {
+        self.cores.values().any(|c| c.last_val.is_some())
     }
 
     pub(super) fn record(&mut self, reg: &mut Registry, s: &mut Sample) {
@@ -556,7 +619,7 @@ fn data(buf: &mut Vec<u64>, mut query: impl FnMut(&mut [u64], &mut u32) -> u32) 
 }
 
 #[cfg(windows)]
-pub(super) use native::Queries;
+pub(super) use native::{Queries, RawPerfSnap};
 
 #[cfg(windows)]
 pub(crate) mod native {
@@ -574,9 +637,57 @@ pub(crate) mod native {
         fn PerfQueryCounterData(query: usize, data: *mut u64, bytes: u32, used: *mut u32) -> u32;
     }
 
+    /// Raw PerfLib V2 / `win-helper` buffers returned by [`Queries::poll_raw`]
+    /// so the background worker does all blocking I/O and the main sampling
+    /// thread parses them into [`Readings`] without stalling.
+    #[derive(Default)]
+    pub(in crate::collect) struct RawPerfSnap {
+        /// `None` = not polled this cycle; `Some(None)` = unavailable/failed;
+        /// `Some(Some((order, bytes)))` = raw PerfLib V2 buffer.
+        pub(in crate::collect) zones: Option<Option<(Vec<Counter>, Vec<u8>)>>,
+        pub(in crate::collect) zones_ns: u64,
+        /// Direct `ENERGY` (`Energy Meter` + `Power Meter`) result when polled
+        /// separately from `FREQ`.
+        pub(in crate::collect) energy: Option<Option<(Vec<Counter>, Vec<u8>)>>,
+        pub(in crate::collect) energy_ns: u64,
+        /// Direct `FREQ` (`Processor Information`) or combined `win-helper` `R`
+        /// (`RATES`) result.
+        pub(in crate::collect) freq: Option<Option<(Vec<Counter>, Vec<u8>)>>,
+        pub(in crate::collect) freq_ns: u64,
+        /// True when `freq` came from a combined `win-helper` `R` reply.
+        pub(in crate::collect) combined_rates: bool,
+        /// True when `energy` came from a direct `ENERGY` query (used to back
+        /// off slow EMI queries on hosts whose instances expose no usable rails).
+        pub(in crate::collect) energy_direct: bool,
+        pub(in crate::collect) using_helper: bool,
+        pub(in crate::collect) access_denied: bool,
+    }
+
+    impl RawPerfSnap {
+        pub(in crate::collect) fn merge(&mut self, newer: RawPerfSnap) {
+            if newer.zones.is_some() {
+                self.zones = newer.zones;
+                self.zones_ns = newer.zones_ns;
+            }
+            if newer.energy.is_some() {
+                self.energy = newer.energy;
+                self.energy_ns = newer.energy_ns;
+                self.energy_direct = newer.energy_direct;
+            }
+            if newer.freq.is_some() {
+                self.freq = newer.freq;
+                self.freq_ns = newer.freq_ns;
+                self.combined_rates = newer.combined_rates;
+            }
+            self.using_helper = newer.using_helper;
+            self.access_denied = newer.access_denied;
+        }
+    }
+
     #[derive(Default)]
     pub(in crate::collect) struct Queries {
-        rates: Option<Query>,
+        freq: Option<Query>,
+        energy: Option<Query>,
         zones: Option<Query>,
         denied: bool,
         helper: crate::win_helper::Client,
@@ -585,55 +696,87 @@ pub(crate) mod native {
     }
 
     impl Queries {
+        fn has_direct(&self) -> bool {
+            self.freq.is_some() || self.energy.is_some() || self.zones.is_some()
+        }
+
         pub(in crate::collect) fn rescan(&mut self) {
             let mut denied = false;
-            Query::refresh_with_denied(&mut self.rates, RATES, &mut denied);
+            Query::refresh_with_denied(&mut self.freq, FREQ, &mut denied);
+            Query::refresh_with_denied(&mut self.energy, ENERGY, &mut denied);
             Query::refresh_with_denied(&mut self.zones, ZONES, &mut denied);
-            self.denied = denied && self.rates.is_none() && self.zones.is_none();
-            if self.rates.is_none() && self.zones.is_none() {
+            self.denied = denied && !self.has_direct();
+            if !self.has_direct() {
                 self.helper.try_connect();
             }
         }
 
         pub(in crate::collect) fn using_helper(&self) -> bool {
-            self.rates.is_none() && self.zones.is_none() && self.helper.connected()
+            !self.has_direct() && self.helper.connected()
         }
 
         pub(in crate::collect) fn access_denied(&self) -> bool {
             self.denied && !self.helper.connected()
         }
 
-        pub(in crate::collect) fn sample(&mut self, readings: &mut Readings, on_battery: bool, medium_tick: bool) -> Option<f64> {
-            if self.rates.is_some() || self.zones.is_some() {
-                if medium_tick {
-                    if let Some(q) = &mut self.zones {
-                        q.sample(readings, on_battery);
-                    } else {
-                        readings.clear_zones();
-                    }
+        pub(in crate::collect) fn poll_raw(&mut self, poll_freq: bool, poll_energy: bool, poll_zones: bool) -> RawPerfSnap {
+            let mut snap = RawPerfSnap { using_helper: self.using_helper(), access_denied: self.access_denied(), ..Default::default() };
+            if self.has_direct() {
+                if poll_zones {
+                    snap.zones = Some(self.zones.as_mut().and_then(|q| q.sample_raw().map(|(o, b)| (o.to_vec(), b.to_vec()))));
+                    snap.zones_ns = crate::sys::mono_ns().max(1);
                 }
-                return self.rates.as_mut()?.sample(readings, on_battery);
+                if poll_energy {
+                    snap.energy_direct = self.energy.is_some();
+                    snap.energy = Some(self.energy.as_mut().and_then(|q| q.sample_raw().map(|(o, b)| (o.to_vec(), b.to_vec()))));
+                    snap.energy_ns = crate::sys::mono_ns().max(1);
+                }
+                if poll_freq {
+                    snap.freq = Some(self.freq.as_mut().and_then(|q| q.sample_raw().map(|(o, b)| (o.to_vec(), b.to_vec()))));
+                    snap.freq_ns = crate::sys::mono_ns().max(1);
+                }
+                return snap;
             }
             if !self.helper.connected() {
-                readings.clear_zones();
-                readings.update(&[], &[Energy, Time, PowerMeter, Frequency, Base], on_battery);
-                return None;
+                let now = crate::sys::mono_ns().max(1);
+                if poll_zones {
+                    snap.zones = Some(None);
+                    snap.zones_ns = now;
+                }
+                if poll_freq || poll_energy {
+                    snap.freq = Some(None);
+                    snap.freq_ns = now;
+                    snap.energy = Some(None);
+                    snap.energy_ns = now;
+                }
+                return snap;
             }
-            if medium_tick {
-                if self.helper.query(b'Z', &mut self.h_order, &mut self.h_data) {
-                    readings.update(&self.h_data, &self.h_order, on_battery);
+            if poll_zones {
+                snap.zones =
+                    Some(if self.helper.query(b'Z', &mut self.h_order, &mut self.h_data) { Some((self.h_order.clone(), self.h_data.clone())) } else { None });
+                snap.zones_ns = crate::sys::mono_ns().max(1);
+            }
+            if poll_freq || poll_energy {
+                let ok = self.helper.query(b'R', &mut self.h_order, &mut self.h_data);
+                let now = crate::sys::mono_ns().max(1);
+                if ok {
+                    snap.freq = Some(Some((self.h_order.clone(), self.h_data.clone())));
+                    snap.freq_ns = now;
+                    snap.combined_rates = true;
                 } else {
-                    readings.clear_zones();
+                    if !self.helper.connected() {
+                        snap.zones = Some(None);
+                        snap.zones_ns = now;
+                    }
+                    snap.freq = Some(None);
+                    snap.freq_ns = now;
+                    snap.energy = Some(None);
+                    snap.energy_ns = now;
                 }
             }
-            if self.helper.query(b'R', &mut self.h_order, &mut self.h_data) {
-                readings.update(&self.h_data, &self.h_order, on_battery)
-            } else {
-                if !self.helper.connected() {
-                    readings.clear_zones();
-                }
-                readings.update(&[], &[Energy, Time, PowerMeter, Frequency, Base], on_battery)
-            }
+            snap.using_helper = self.using_helper();
+            snap.access_denied = self.access_denied();
+            snap
         }
     }
 
@@ -734,14 +877,6 @@ pub(crate) mod native {
             })?;
             Some((&self.order, bytes))
         }
-
-        fn sample(&mut self, readings: &mut Readings, on_battery: bool) -> Option<f64> {
-            let bytes = data(&mut self.buf, |buf, used| {
-                // SAFETY: live query and a writable, 8-aligned buffer of the supplied size.
-                unsafe { PerfQueryCounterData(self.handle, buf.as_mut_ptr(), size_of_val(buf) as u32, used) }
-            });
-            readings.update(bytes.unwrap_or_default(), &self.order, on_battery)
-        }
     }
 }
 
@@ -836,7 +971,10 @@ mod tests {
     fn constant_acpi_zone_is_not_cpu_temperature_or_throttling() {
         // A desktop board's lone zone: constant `_TMP` 2900 (16.9 °C) with
         // `_PSV` at the same value, so Windows reports Throttle Reasons = 1.
-        let acpi = crate::collect::winsensors::AcpiThermalZones { constant_tmp: [("TZ10".into(), 2900)].into(), ..Default::default() };
+        let acpi = crate::collect::winsensors::AcpiThermalZones {
+            constant_tmp: [("TZ10".into(), crate::collect::winsensors::ConstantTmp { value: 2900, may_return_zero: false })].into(),
+            ..Default::default()
+        };
         let mut r = Readings::with_acpi_zones(acpi.clone());
         for _ in 0..3 {
             zone_tick(&mut r, &[(r"\_TZ.TZ10", 2900, 100, 1)]);
@@ -1134,5 +1272,68 @@ mod tests {
         let mut r_x86 = with_names(&[("TZ00", "CPU Thermal Zone"), ("TZ10", "Thermal Zone")]);
         zone_tick(&mut r_x86, &[(r"\_TZ.TZ00", 3232, 100, 0), (r"\_TZ.TZ10", 3100, 100, 0)]);
         assert_eq!(r_x86.cluster_temps(&x2), [None, None, None]);
+    }
+
+    #[test]
+    fn split_freq_and_energy_updates_preserve_each_other_and_zones() {
+        let mut r = Readings::default();
+        // Seed zones with two temperatures so the unlabeled zone is treated as live (`varied`).
+        let z0 = perf_buffer(&[&[(r"\_SB.TZ0", 3150)], &[(r"\_SB.TZ0", 100)], &[(r"\_SB.TZ0", 0)]]);
+        let z1 = perf_buffer(&[&[(r"\_SB.TZ0", 3160)], &[(r"\_SB.TZ0", 100)], &[(r"\_SB.TZ0", 0)]]);
+        assert_eq!(r.update(&z0, &[Temperature, PassiveLimit, ThrottleReason], false), None);
+        assert_eq!(r.update(&z1, &[Temperature, PassiveLimit, ThrottleReason], false), None);
+        assert!(r.cpu_temp.is_some());
+
+        // Seed and update FREQ without touching energy or zones.
+        let f0 = perf_buffer(&[&[("0,0", 1000)], &[("0,0", 1)]]);
+        let f1 = perf_buffer(&[&[("0,0", 3500)], &[("0,0", 2)]]);
+        assert_eq!(r.update(&f0, &[Frequency, Base], false), None);
+        assert_eq!(r.update(&f1, &[Frequency, Base], false), Some(2500.0));
+        assert!(r.has_core_clocks());
+        assert!(!r.has_recognized_energy_instances());
+
+        // Unrecognized desktop EMI instances (`rapl_package0_pkg`) do not count as recognized rails.
+        let unrec = perf_buffer(&[&[("rapl_package0_pkg", 1_000_000)], &[("rapl_package0_pkg", 1000)]]);
+        assert_eq!(r.update(&unrec, &[Energy, Time], false), None);
+        assert!(!r.has_recognized_energy_instances());
+
+        // `psu_usb` on battery suppresses `p.in` watts, yet still counts as a recognized rail instance.
+        let psu0 = perf_buffer(&[&[("psu_usb", 1_000_000)], &[("psu_usb", 1000)]]);
+        let psu1 = perf_buffer(&[&[("psu_usb", 2_000_000)], &[("psu_usb", 2000)]]);
+        assert_eq!(r.update(&psu0, &[Energy, Time], true), None);
+        assert_eq!(r.update(&psu1, &[Energy, Time], true), None);
+        assert!(r.has_recognized_energy_instances());
+        assert_eq!(r.watts[ADAPTER_RAIL_IDX], None);
+
+        // On AC `psu_usb` populates `p.in`, and `suppress_adapter_input` clears it immediately on unplug.
+        let psu2 = perf_buffer(&[&[("psu_usb", 3_000_000)], &[("psu_usb", 3000)]]);
+        assert_eq!(r.update(&psu2, &[Energy, Time], false), None);
+        assert!(r.watts[ADAPTER_RAIL_IDX].is_some());
+        r.suppress_adapter_input();
+        assert_eq!(r.watts[ADAPTER_RAIL_IDX], None);
+
+        // Seed and update ENERGY without clobbering core clocks or zones.
+        let e0 = perf_buffer(&[&[("system", 1_000_000)], &[("system", 1000)]]);
+        let e1 = perf_buffer(&[&[("system", 2_000_000)], &[("system", 2000)]]);
+        assert_eq!(r.update(&e0, &[Energy, Time], false), None);
+        assert_eq!(r.update(&e1, &[Energy, Time], false), None);
+        assert!(r.has_recognized_energy_instances());
+        assert!(r.watts[SYSTEM_RAIL_IDX].is_some());
+        assert!(r.has_core_clocks());
+        assert!(r.cpu_temp.is_some());
+
+        // A combined helper `R` reply omitting ENERGY clears stale watts while updating clocks.
+        let f2 = perf_buffer(&[&[("0,0", 6000)], &[("0,0", 3)]]);
+        assert_eq!(r.update_combined_rates(&f2, &[Frequency, Base], false), Some(2500.0));
+        assert!(r.has_core_clocks());
+        assert_eq!(r.watts[SYSTEM_RAIL_IDX], None);
+        assert!(!r.has_recognized_energy_instances());
+
+        // A combined helper `R` reply omitting FREQ clears stale clocks while updating energy.
+        let e2 = perf_buffer(&[&[("system", 3_000_000)], &[("system", 3000)]]);
+        assert_eq!(r.update_combined_rates(&e2, &[Energy, Time], false), None);
+        assert!(!r.has_core_clocks());
+        assert!(r.has_recognized_energy_instances());
+        assert!(r.cpu_temp.is_some());
     }
 }

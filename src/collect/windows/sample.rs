@@ -656,10 +656,110 @@ impl Win {
         }
     }
 
-    pub(super) fn sample_wifi(&mut self, reg: &mut Registry, s: &mut Sample, slow_tick: bool) {
-        if slow_tick {
-            self.wifi_last = self.wifi.sample();
+    pub(super) fn apply_slow_snap(&mut self, snap: WinSlowSnap, on_battery: bool) -> bool {
+        if self.queries_using_helper != snap.perf.using_helper || self.queries_access_denied != snap.perf.access_denied {
+            self.queries_using_helper = snap.perf.using_helper;
+            self.queries_access_denied = snap.perf.access_denied;
+            self.smart_info_dirty = true;
         }
+        if let Some(zones) = snap.perf.zones {
+            self.last_zones_ns = snap.perf.zones_ns;
+            match zones {
+                Some((order, data)) => {
+                    self.readings.update(&data, &order, on_battery);
+                }
+                None => self.readings.clear_zones(),
+            }
+        }
+        if let Some(energy) = snap.perf.energy {
+            self.last_energy_ns = snap.perf.energy_ns;
+            match energy {
+                Some((order, data)) => {
+                    self.readings.update(&data, &order, on_battery);
+                    if snap.perf.energy_direct {
+                        if self.readings.has_recognized_energy_instances() {
+                            self.energy_empty_streak = 0;
+                        } else {
+                            self.energy_empty_streak = self.energy_empty_streak.saturating_add(1);
+                            if self.energy_empty_streak >= 3 {
+                                self.energy_unused = true;
+                            }
+                        }
+                    }
+                }
+                None => self.readings.clear_energy(),
+            }
+        }
+        let got_actual = match snap.perf.freq {
+            Some(Some((order, data))) => {
+                self.last_freq_ns = snap.perf.freq_ns;
+                if snap.perf.combined_rates {
+                    self.last_energy_ns = snap.perf.freq_ns;
+                }
+                let mhz = if snap.perf.combined_rates {
+                    self.readings.update_combined_rates(&data, &order, on_battery)
+                } else {
+                    self.readings.update(&data, &order, on_battery)
+                };
+                if let Some(v) = mhz {
+                    self.mhz_last = Some(v);
+                    self.last_actual_ns = snap.perf.freq_ns.max(1);
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(None) => {
+                self.last_freq_ns = snap.perf.freq_ns;
+                self.readings.clear_freq();
+                false
+            }
+            None => false,
+        };
+        if let Some(w) = snap.wifi {
+            self.wifi_last = w;
+            self.last_wifi_ns = snap.wifi_ns;
+        }
+        if let Some(b) = snap.batt {
+            self.batt_w_last = b.as_ref().and_then(|x| x.watts);
+            self.batt_t_last = b.as_ref().and_then(|x| x.temp);
+            self.batt_sensor = b;
+            self.batt_sensor_ns = snap.batt_ns;
+        }
+        got_actual
+    }
+
+    /// Clear cached slow-worker readings if the worker stalls past each
+    /// probe's grace window so the daemon never publishes stale telemetry as live.
+    pub(super) fn expire_stale_slow(&mut self, now_ns: u64) {
+        const RATE_GRACE_NS: u64 = 15_000_000_000;
+        const ZONES_GRACE_NS: u64 = 30_000_000_000;
+        const SLOW_DEV_GRACE_NS: u64 = 45_000_000_000;
+        if self.last_freq_ns != 0 && now_ns.saturating_sub(self.last_freq_ns) >= RATE_GRACE_NS {
+            self.readings.clear_freq();
+            self.last_freq_ns = 0;
+        }
+        if !self.energy_unused && self.last_energy_ns != 0 && now_ns.saturating_sub(self.last_energy_ns) >= RATE_GRACE_NS {
+            self.readings.clear_energy();
+            self.last_energy_ns = 0;
+        }
+        if self.last_zones_ns != 0 && now_ns.saturating_sub(self.last_zones_ns) >= ZONES_GRACE_NS {
+            self.readings.clear_zones();
+            self.last_zones_ns = 0;
+        }
+        if self.last_wifi_ns != 0 && now_ns.saturating_sub(self.last_wifi_ns) >= SLOW_DEV_GRACE_NS {
+            self.wifi_last = None;
+            self.last_wifi_ns = 0;
+        }
+        if self.batt_sensor_ns != 0 && now_ns.saturating_sub(self.batt_sensor_ns) >= SLOW_DEV_GRACE_NS {
+            self.batt_w_last = None;
+            self.batt_t_last = None;
+            self.batt_sensor = None;
+            self.batt_sensor_ns = 0;
+        }
+    }
+
+    pub(super) fn write_wifi(&mut self, reg: &mut Registry, s: &mut Sample) {
         if let Some(w) = self.wifi_last {
             let ids = *self.wifi_ids.get_or_insert_with(|| [reg.add("wifi.rssi", 1), reg.add("wifi.rate", 10)]);
             if let Some(rssi) = w.rssi_dbm {
@@ -671,8 +771,8 @@ impl Win {
         }
     }
 
-    pub(super) fn sample_battery(&mut self, reg: &mut Registry, s: &mut Sample, slow_tick: bool, now_ns: u64) {
-        let Some(ids) = self.batt_ids else { return };
+    pub(super) fn sample_battery_fast(&self, s: &mut Sample) -> Option<SystemPowerFallback> {
+        let ids = self.batt_ids?;
         let mut ps = SYSTEM_POWER_STATUS::default();
         // SAFETY: valid out-pointer.
         let ok = unsafe { GetSystemPowerStatus(&mut ps) } != 0;
@@ -687,17 +787,17 @@ impl Win {
                 s.set(ids[2], (ps.BatteryLifeTime / 60) as i64);
             }
         }
-        if slow_tick {
-            let fb = (ok && ps.BatteryFlag != 128 && ps.BatteryFlag != 255).then_some(SystemPowerFallback {
-                ac_line: ps.ACLineStatus,
-                battery_flag: ps.BatteryFlag,
-                life_pct: ps.BatteryLifePercent,
-                life_secs: ps.BatteryLifeTime,
-            });
-            self.batt_sensor = self.batt_reader.read(fb);
-            self.batt_sensor_ns = now_ns;
-            self.batt_w_last = self.batt_sensor.as_ref().and_then(|b| b.watts);
-            self.batt_t_last = self.batt_sensor.as_ref().and_then(|b| b.temp);
+        (ok && ps.BatteryFlag != 128 && ps.BatteryFlag != 255).then_some(SystemPowerFallback {
+            ac_line: ps.ACLineStatus,
+            battery_flag: ps.BatteryFlag,
+            life_pct: ps.BatteryLifePercent,
+            life_secs: ps.BatteryLifeTime,
+        })
+    }
+
+    pub(super) fn write_battery_slow(&mut self, reg: &mut Registry, s: &mut Sample) {
+        if self.batt_ids.is_none() {
+            return;
         }
         if let Some(w) = self.batt_w_last {
             let id = *self.batt_w_id.get_or_insert_with(|| reg.add("batt.w", 10));
@@ -753,9 +853,12 @@ impl Win {
         }
         if self.batt_ids.is_some() {
             let now_ns = sys::mono_ns();
+            let on_battery = self.batt_ids.is_some_and(|ids| s.get(ids[1]) == 0);
+            if let Some(snap) = self.slow_poller.take_ready() {
+                self.apply_slow_snap(snap, on_battery);
+            }
             if self.batt_sensor_ns == 0 || now_ns.saturating_sub(self.batt_sensor_ns) >= 2_000_000_000 {
-                self.batt_sensor = self.batt_reader.read(read_system_power_fallback());
-                self.batt_sensor_ns = now_ns;
+                self.slow_poller.request(WinSlowReq { poll_batt: Some(read_system_power_fallback()), ..Default::default() });
             }
             if let Some(b) = &self.batt_sensor {
                 b.write(out);

@@ -36,7 +36,7 @@ use super::parse::core_summary;
 use super::smart_raw::SmartHealth;
 use super::storage_health::{ROT_SMART_REFRESH_NS, SMART_REFRESH_NS};
 use super::wingpu::{self, WinGpu, WinNpu};
-use super::winperf::{Queries, Readings};
+use super::winperf::{Queries, RawPerfSnap, Readings};
 use super::winsensors::{self, CpuClusters, DriveTemps, SysPerfCounters, SystemPowerFallback, WifiSample, WinBatteryReader, WinWifi};
 use super::{Prof, clean_cpu_name, kib_per_s};
 use crate::collect::fs::Fs;
@@ -334,7 +334,16 @@ pub struct Win {
     tcp_prev: Option<[u32; 3]>,
     power_buf: Vec<PROCESSOR_POWER_INFORMATION>,
     mhz_last: Option<f64>,
-    queries: Queries,
+    last_actual_ns: u64,
+    last_zones_ns: u64,
+    last_energy_ns: u64,
+    last_freq_ns: u64,
+    last_wifi_ns: u64,
+    slow_poller: WinSlowPoller,
+    queries_using_helper: bool,
+    queries_access_denied: bool,
+    energy_empty_streak: u8,
+    energy_unused: bool,
     rapl: crate::win_helper::PowerPoller,
     readings: Readings,
     fs: Fs,
@@ -348,7 +357,6 @@ pub struct Win {
     perf_prev: Option<SysPerfCounters>,
     /// WorkingSetSize (bytes) of Windows' "Memory Compression" process from scan_brief
     mem_comp_bytes: u64,
-    wifi: WinWifi,
     wifi_ids: Option<[u32; 2]>,
     wifi_last: Option<WifiSample>,
     batt_ids: Option<[u32; 3]>,
@@ -356,7 +364,6 @@ pub struct Win {
     batt_w_last: Option<f64>,
     batt_t_id: Option<u32>,
     batt_t_last: Option<f64>,
-    batt_reader: WinBatteryReader,
     batt_sensor: Option<Battery>,
     batt_sensor_ns: u64,
     power_policy: (Option<String>, Option<&'static str>),
@@ -454,7 +461,16 @@ impl Win {
             tcp_prev: None,
             power_buf: Vec::new(),
             mhz_last: None,
-            queries: Queries::default(),
+            last_actual_ns: 0,
+            last_zones_ns: 0,
+            last_energy_ns: 0,
+            last_freq_ns: 0,
+            last_wifi_ns: 0,
+            slow_poller: WinSlowPoller::default(),
+            queries_using_helper: false,
+            queries_access_denied: false,
+            energy_empty_streak: 0,
+            energy_unused: false,
             rapl: crate::win_helper::PowerPoller::new(),
             readings: Readings::with_acpi_zones(winsensors::query_acpi_thermal_zones()),
             fs: Fs::default(),
@@ -468,7 +484,6 @@ impl Win {
             perf_buf: Vec::new(),
             perf_prev: None,
             mem_comp_bytes: 0,
-            wifi: WinWifi::default(),
             wifi_ids: None,
             wifi_last: None,
             batt_ids: None,
@@ -476,7 +491,6 @@ impl Win {
             batt_w_last: None,
             batt_t_id: None,
             batt_t_last: None,
-            batt_reader: WinBatteryReader::default(),
             batt_sensor: None,
             batt_sensor_ns: 0,
             power_policy: winsensors::query_power_policy(),
@@ -534,7 +548,7 @@ impl Win {
             w.batt_ids = Some([r.add("batt", 1), r.add("ac", 1), r.add("batt.min", 1)]);
         }
         w.load_gpus(r);
-        w.rescan(r);
+        w.rescan(r, true);
         w.last_scan = sys::mono_ns();
         let initial_sata: Vec<SataDiskTarget> =
             w.disks.iter().filter(|d| d.is_sata).map(|d| SataDiskTarget { num: d.num, name: d.name.clone(), rotational: d.rotational }).collect();
@@ -590,7 +604,7 @@ impl Win {
         }
     }
 
-    fn rescan(&mut self, reg: &mut Registry) {
+    fn rescan(&mut self, reg: &mut Registry, sync_slow: bool) {
         self.active_cores = active_processor_count();
         self.cpu_clusters = winsensors::query_cpu_clusters();
         // a disk whose last reading failed was unplugged; its number goes to
@@ -602,9 +616,12 @@ impl Win {
             }
         }
         self.scan_disks(reg);
-        self.queries.rescan();
-        self.wifi.try_open();
-        self.batt_reader.refresh_info();
+        self.energy_unused = false;
+        self.energy_empty_streak = 0;
+        if sync_slow && let Some(snap) = self.slow_poller.poll_sync(WinSlowReq { rescan: true, ..Default::default() }) {
+            self.queries_using_helper = snap.perf.using_helper;
+            self.queries_access_denied = snap.perf.access_denied;
+        }
     }
 
     /// The physical drives that answer IOCTL_DISK_PERFORMANCE.
@@ -647,7 +664,7 @@ impl Win {
         let mut pt = self.prof.start();
         let rescan = now_ns - self.last_scan >= RESCAN_NS;
         if rescan {
-            self.rescan(reg);
+            self.rescan(reg, false);
             self.last_scan = now_ns;
         }
         let dt = if self.prev_ns != 0 { (now_ns - self.prev_ns) as f64 / 1e9 } else { 0.0 };
@@ -701,10 +718,29 @@ impl Win {
         }
         self.sample_storage_health(reg, s, now_ns);
         self.sample_drive_temps(reg, s, medium_tick);
-        self.sample_wifi(reg, s, slow_tick);
-        self.sample_battery(reg, s, slow_tick, now_ns);
+        let batt_fb = self.sample_battery_fast(s);
         let on_battery = self.batt_ids.is_some_and(|ids| s.get(ids[1]) == 0);
-        let actual = self.queries.sample(&mut self.readings, on_battery, medium_tick);
+        let req = WinSlowReq {
+            rescan,
+            poll_freq: true,
+            poll_energy: !self.energy_unused,
+            poll_zones: medium_tick,
+            poll_wifi: slow_tick,
+            poll_batt: (self.batt_ids.is_some() && slow_tick).then_some(batt_fb),
+        };
+        let got_actual = if self.prev_ns == 0 {
+            self.slow_poller.poll_sync(req).is_some_and(|snap| self.apply_slow_snap(snap, on_battery))
+        } else {
+            let a = self.slow_poller.take_ready().is_some_and(|snap| self.apply_slow_snap(snap, on_battery));
+            self.slow_poller.request(req);
+            a
+        };
+        self.expire_stale_slow(now_ns);
+        if on_battery {
+            self.readings.suppress_adapter_input();
+        }
+        self.write_wifi(reg, s);
+        self.write_battery_slow(reg, s);
         self.readings.record(reg, s);
         self.readings.record_cluster_temps(&self.cpu_clusters, reg, s);
         self.readings.record_rapl(self.rapl.latest(), reg, s);
@@ -716,13 +752,13 @@ impl Win {
             let tid = *self.generic_gpu_temp_id.get_or_insert_with(|| reg.add(&format!("g{gi}.t"), 1));
             s.set_f(tid, 1, gt);
         }
-        if actual.is_some() || medium_tick {
-            self.mhz_last = actual.or_else(|| cpu_mhz(self.ncores.max(1), &mut self.power_buf));
+        if !got_actual && medium_tick && (self.last_actual_ns == 0 || now_ns.saturating_sub(self.last_actual_ns) >= MEDIUM_NS) {
+            self.mhz_last = cpu_mhz(self.ncores.max(1), &mut self.power_buf);
         }
         if let Some(v) = self.mhz_last {
             s.set_f(self.id.mhz, 1, super::parse::quantize_mhz(v));
         }
-        if actual.is_some() && !self.cpu_clusters.core_keys.is_empty() {
+        if self.readings.has_core_clocks() && !self.cpu_clusters.core_keys.is_empty() {
             const CLUSTER_MHZ_NAMES: [&str; 3] = ["cpu.e.mhz", "cpu.p.mhz", "cpu.s.mhz"];
             for (i, mhz) in self.readings.cluster_mhz(&self.cpu_clusters).into_iter().enumerate() {
                 if let Some(v) = mhz {
@@ -788,9 +824,9 @@ impl Win {
         if self.has_sensors() {
             out.push_str("sensors=1\n");
         }
-        if self.queries.using_helper() || self.rapl.latest().is_some() || self.sata_helper_connected {
+        if self.queries_using_helper || self.rapl.latest().is_some() || self.sata_helper_connected {
             out.push_str("helper=1\n");
-        } else if self.queries.access_denied() {
+        } else if self.queries_access_denied {
             out.push_str("note.power=PerfLib V2 denied; install helper ('bedside service enable --helper' as Administrator)\n");
         }
     }
@@ -806,7 +842,9 @@ impl Win {
 }
 
 mod sample;
+mod slow_poller;
 use sample::*;
+use slow_poller::{WinSlowPoller, WinSlowReq, WinSlowSnap};
 
 /// Update suppression state on a cached interface, clearing `seen` and `prev`
 /// so a VF that pairs after initial discovery stops reporting immediately and

@@ -1327,9 +1327,13 @@ mod tests {
 
     #[test]
     fn constant_tmp_needs_a_single_definition_returning_only_an_integer() {
-        let one = |body: &[u8]| AcpiThermalZones::from_tables([ssdt(&[thermal_zone(b"TZ00", body)]).as_slice()]).constant_tmp.get("TZ00").copied();
+        let one = |body: &[u8]| AcpiThermalZones::from_tables([ssdt(&[thermal_zone(b"TZ00", body)]).as_slice()]).constant_tmp.get("TZ00").map(|c| c.value);
         // Name (_TMP, 0x0BB8) and Method (_TMP) { Return (0x0BB8) }, with each integer encoding.
-        assert_eq!(one(&[&[0x08][..], b"_TMP", &[0x0B, 0xB8, 0x0B]].concat()), Some(3000));
+        let name_tz = AcpiThermalZones::from_tables([ssdt(&[thermal_zone(b"TZ00", &[&[0x08][..], b"_TMP", &[0x0B, 0xB8, 0x0B]].concat())]).as_slice()]);
+        assert_eq!(name_tz.constant_tmp.get("TZ00").map(|c| c.value), Some(3000));
+        // Name (_TMP, 3000) has no Return (Zero) branch, so a 0 reading does not match.
+        assert!(name_tz.is_constant(r"\_tz.tz00", 3000));
+        assert!(!name_tz.is_constant(r"\_tz.tz00", 0));
         assert_eq!(one(&aml_method(*b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B])), Some(3000));
         assert_eq!(one(&aml_method(*b"_TMP", &[0xA4, 0x0A, 0x64])), Some(100));
         assert_eq!(one(&aml_method(*b"_TMP", &[0xA4, 0x0C, 0xB8, 0x0B, 0, 0])), Some(3000));
@@ -1343,6 +1347,20 @@ mod tests {
         assert_eq!(one(&aml_method(*b"_TMP", &[0xA4, 0x72, 0x60, 0x0B, 0xAC, 0x0A, 0x00])), None);
         // A sensor read with a constant fallback: If (ECOK) { Return (Local0) } Return (0x0BB8).
         assert_eq!(one(&aml_method(*b"_TMP", &[0xA0, 0x04, 0x45, 0xA4, 0x60, 0xA4, 0x0B, 0xB8, 0x0B])), None);
+        // Two different non-zero constants in branches still return None.
+        assert_eq!(one(&aml_method(*b"_TMP", &[0xA0, 0x06, 0x45, 0xA4, 0x0B, 0xB8, 0x0B, 0xA4, 0x0B, 0xCC, 0x0B])), None);
+        // Firmware timer placeholder (e.g. ASUS Zenbook A14 TZ91 QC_TZ): early Return (Zero)
+        // branch before a final constant Return (0x0BCC) = 3020 tenths K (28.85 °C).
+        let tz91_terms = [
+            0xA0, 0x07, 0x93, 0x60, 0x01, 0xA4, 0x00, // If (Local0 == 1) { Return (Zero) }
+            0x70, 0x0D, b'T', b'Z', b'9', b'1', 0x00, 0x5B, 0x31, // Debug = "TZ91"
+            0xA4, 0x0B, 0xCC, 0x0B, // Return (0x0BCC)
+        ];
+        assert_eq!(one(&aml_method(*b"_TMP", &tz91_terms)), Some(3020));
+        let tz91 = AcpiThermalZones::from_tables([ssdt(&[thermal_zone(b"TZ91", &aml_method(*b"_TMP", &tz91_terms))]).as_slice()]);
+        assert!(tz91.is_constant(r"\_sb.tz91", 3020));
+        assert!(tz91.is_constant(r"\_sb.tz91", 0));
+        assert!(!tz91.is_constant(r"\_sb.tz91", 3100));
         // Defined twice, not defined, or a trailing term after the Return.
         let twice = [aml_method(*b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B]), aml_method(*b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B])].concat();
         assert_eq!(one(&twice), None);
@@ -1364,7 +1382,7 @@ mod tests {
         let other = ssdt(&[thermal_zone(b"TZ00", &aml_method(*b"_TMP", &[0xA4, 0x0B, 0x00, 0x0C]))]);
         let sensor = ssdt(&[thermal_zone(b"\\\x2E_SB_TZ00", &aml_method(*b"_TMP", &[0xA4, 0x60]))]);
         let agree = AcpiThermalZones::from_tables([constant.as_slice(), constant.as_slice()]);
-        assert_eq!(agree.constant_tmp.get("TZ00"), Some(&3000));
+        assert_eq!(agree.constant_tmp.get("TZ00").map(|c| c.value), Some(3000));
         for tables in [[constant.as_slice(), sensor.as_slice()], [sensor.as_slice(), constant.as_slice()], [constant.as_slice(), other.as_slice()]] {
             assert!(AcpiThermalZones::from_tables(tables).constant_tmp.is_empty());
         }
@@ -1376,8 +1394,8 @@ mod tests {
         let tmp_end = CONSTANT_TZ10.windows(4).rposition(|w| w == [0xA4, 0x0B, 0x54, 0x0B]).unwrap() + 4;
         for n in 0..=CONSTANT_TZ10.len() {
             let zones = AcpiThermalZones::from_tables([&CONSTANT_TZ10[..n]]);
-            let want = if n >= tmp_end { Some(&2900) } else { None };
-            assert_eq!(zones.constant_tmp.get("TZ10"), want, "prefix {n}: {zones:?}");
+            let want = if n >= tmp_end { Some(2900) } else { None };
+            assert_eq!(zones.constant_tmp.get("TZ10").map(|c| c.value), want, "prefix {n}: {zones:?}");
         }
         let mut b = CONSTANT_TZ10.to_vec();
         for i in 36..b.len() {
