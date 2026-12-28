@@ -187,8 +187,12 @@ pub(super) fn aml_integer_const(b: &[u8]) -> Option<u64> {
 /// at any load). `body` is the zone's package after its name.
 ///
 /// Any doubt means `None` (a real sensor): `_TMP` must be defined exactly
-/// once in the zone, as `Name (_TMP, Integer)` or as a method whose only
-/// `ReturnOp` byte is its final `Return (Integer)`. A stray `0xA4` inside
+/// once in the zone, as `Name (_TMP, Integer)` or as a method whose final
+/// `ReturnOp` returns an integer constant and any earlier `ReturnOp` bytes are
+/// `Return (Zero)` (`0xA4 0x00`, inactive 0 K). Some laptop DSDTs (e.g. ASUS
+/// `TZ91` `QC_TZ`) use a fake thermal zone with `_PSV < _TMP` as a periodic
+/// ACPI timer whose `_TMP` has an early `Return (Zero)` branch and otherwise
+/// always returns a fixed constant (`0x0BCC`, 28.85 °C). A stray `0xA4` inside
 /// other data can only hide a constant zone, never invent one.
 pub(crate) fn aml_thermal_zone_constant_tmp(body: &[u8]) -> Option<u64> {
     const METHOD_OP: u8 = 0x14;
@@ -209,7 +213,20 @@ pub(crate) fn aml_thermal_zone_constant_tmp(body: &[u8]) -> Option<u64> {
             let terms = body.get(at + 1..method_end)?;
             [2usize, 3, 4, 6, 10].into_iter().find_map(|k| {
                 let ret = terms.len().checked_sub(k)?;
-                (terms[ret] == RETURN_OP && !terms[..ret].contains(&RETURN_OP)).then(|| aml_integer_const(&terms[ret + 1..]))?
+                if terms[ret] != RETURN_OP {
+                    return None;
+                }
+                let val = aml_integer_const(&terms[ret + 1..])?;
+                let prefix = &terms[..ret];
+                let mut i = 0;
+                while let Some(pos_rel) = prefix[i..].iter().position(|&b| b == RETURN_OP) {
+                    let pos = i + pos_rel;
+                    if prefix.get(pos + 1) != Some(&0x00) {
+                        return None;
+                    }
+                    i = pos + 2;
+                }
+                Some(val)
             })
         } else if seg >= 1 && body[seg - 1] == NAME_OP {
             // Name (_TMP, Integer): the longest integer encoding is 9 bytes.
@@ -260,11 +277,12 @@ impl AcpiThermalZones {
     }
 
     /// Whether the PerfLib zone `zone_path` (`\_TZ.TZ10`) reads `raw` (tenths
-    /// of a kelvin), the constant its ACPI `_TMP` returns: a placeholder, not
-    /// a sensor. Both must agree, so a misread table or a NameSeg shared with
-    /// a real zone keeps the zone.
+    /// of a kelvin), the constant its ACPI `_TMP` returns (or `0`, inactive,
+    /// from an early `Return (Zero)` branch): a placeholder, not a sensor.
+    /// Both must agree, so a misread table or a NameSeg shared with a real
+    /// zone keeps the zone.
     pub(crate) fn is_constant(&self, zone_path: &str, raw: u64) -> bool {
-        !self.constant_tmp.is_empty() && self.constant_tmp.get(&acpi_zone_seg(zone_path)) == Some(&raw)
+        !self.constant_tmp.is_empty() && self.constant_tmp.get(&acpi_zone_seg(zone_path)).is_some_and(|&c| c == raw || (raw == 0 && c > 0))
     }
 }
 

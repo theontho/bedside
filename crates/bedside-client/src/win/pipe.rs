@@ -33,6 +33,7 @@ const SYSTEM_PIPE: &str = r"\\.\pipe\bedside-system";
 // FILE_WRITE_DATA. GENERIC_WRITE would also grant FILE_CREATE_PIPE_INSTANCE.
 const CLIENT_ACCESS: u32 = 0x0012_0083;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
 /// Copy buffer per direction, and the pipe's own buffers.
 const BUF: usize = 32 << 10;
 const PIPE_BUF: u32 = 64 << 10;
@@ -713,9 +714,17 @@ fn serve(name: &str, sd: &Sd, first: Handle, tx: mpsc::Sender<LocalStream>, poke
                 let _pending = slot;
                 let Ok(ev) = event() else { return };
                 let mut byte = 0;
-                if !matches!(pipe_io(&client, &ev, &stop, true, &mut byte, 1, 1000), Ok(1)) {
-                    log_drop("no first byte within one second");
-                    return;
+                match pipe_io(&client, &ev, &stop, true, &mut byte, 1, 1000) {
+                    Ok(1) => {}
+                    // Daemon shutdown or client closed immediately (e.g. a liveness probe):
+                    // not a slow-client timeout, so do not spam the daemon log.
+                    _ if signalled(&stop) => return,
+                    Ok(0) => return,
+                    Err(e) if matches!(e.raw_os_error().map(|n| n as u32), Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED)) => return,
+                    _ => {
+                        log_drop("no first byte within one second");
+                        return;
+                    }
                 }
                 let Some((sid, admin)) = identify(&client) else {
                     log_drop("unidentified client");
@@ -972,6 +981,28 @@ mod tests {
         let name = format!(r"\\.\pipe\bedside-own-{}", std::process::id());
         let listener = shared(&name);
         exchange(&listener, LocalStream::connect_exact(&name).unwrap(), !elevated());
+    }
+
+    #[test]
+    fn shared_listener_skips_drop_log_on_clean_close_and_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        fn count_drop(_: &str) {
+            DROPS.fetch_add(1, Ordering::SeqCst);
+        }
+        DROPS.store(0, Ordering::SeqCst);
+        let name = format!(r"\\.\pipe\bedside-quiet-drop-{}", std::process::id());
+        let listener = LocalListener::listen(Path::new(&name), Some(count_drop)).unwrap();
+        // Immediate client disconnect (like a pipe liveness probe) must not log a timeout drop.
+        drop(LocalStream::open_handle(&name).unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(DROPS.load(Ordering::SeqCst), 0);
+        // An idle client present when the listener shuts down must not log a timeout drop either.
+        let _idle = LocalStream::open_handle(&name).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        drop(listener);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(DROPS.load(Ordering::SeqCst), 0);
     }
 
     #[test]

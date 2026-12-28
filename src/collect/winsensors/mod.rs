@@ -1343,6 +1343,20 @@ mod tests {
         assert_eq!(one(&aml_method(*b"_TMP", &[0xA4, 0x72, 0x60, 0x0B, 0xAC, 0x0A, 0x00])), None);
         // A sensor read with a constant fallback: If (ECOK) { Return (Local0) } Return (0x0BB8).
         assert_eq!(one(&aml_method(*b"_TMP", &[0xA0, 0x04, 0x45, 0xA4, 0x60, 0xA4, 0x0B, 0xB8, 0x0B])), None);
+        // Two different non-zero constants in branches still return None.
+        assert_eq!(one(&aml_method(*b"_TMP", &[0xA0, 0x06, 0x45, 0xA4, 0x0B, 0xB8, 0x0B, 0xA4, 0x0B, 0xCC, 0x0B])), None);
+        // Firmware timer placeholder (e.g. ASUS Zenbook A14 TZ91 QC_TZ): early Return (Zero)
+        // branch before a final constant Return (0x0BCC) = 3020 tenths K (28.85 °C).
+        let tz91_terms = [
+            0xA0, 0x07, 0x93, 0x60, 0x01, 0xA4, 0x00, // If (Local0 == 1) { Return (Zero) }
+            0x70, 0x0D, b'T', b'Z', b'9', b'1', 0x00, 0x5B, 0x31, // Debug = "TZ91"
+            0xA4, 0x0B, 0xCC, 0x0B, // Return (0x0BCC)
+        ];
+        assert_eq!(one(&aml_method(*b"_TMP", &tz91_terms)), Some(3020));
+        let tz91 = AcpiThermalZones::from_tables([ssdt(&[thermal_zone(b"TZ91", &aml_method(*b"_TMP", &tz91_terms))]).as_slice()]);
+        assert!(tz91.is_constant(r"\_sb.tz91", 3020));
+        assert!(tz91.is_constant(r"\_sb.tz91", 0));
+        assert!(!tz91.is_constant(r"\_sb.tz91", 3100));
         // Defined twice, not defined, or a trailing term after the Return.
         let twice = [aml_method(*b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B]), aml_method(*b"_TMP", &[0xA4, 0x0B, 0xB8, 0x0B])].concat();
         assert_eq!(one(&twice), None);
