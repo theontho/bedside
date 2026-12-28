@@ -512,7 +512,15 @@ impl StorageHealth {
     }
 
     /// Emit `"drives"` sensor rows for ZFS pools, mdraid arrays, and SMART drives.
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn write_sensors(&self, out: &mut String) {
+        self.write_sensors_skip_temps(out, |_| false);
+    }
+
+    /// Emit `"drives"` sensor rows, omitting SMART `temp` for drives where
+    /// `skip_temp(dev)` is true (e.g. Windows NVMe drives that already emit
+    /// `DriveTemps` Composite/Sensor rows with warning thresholds).
+    pub fn write_sensors_skip_temps(&self, out: &mut String, skip_temp: impl Fn(&str) -> bool) {
         for e in self.zfs.iter().filter(|e| e.seen) {
             write_text(out, "drives", &format!("ZFS {}", e.pool.name), e.pool.state_name);
         }
@@ -522,7 +530,9 @@ impl StorageHealth {
         for e in self.smart.iter().filter(|e| e.seen) {
             let status = if e.data.healthy { "ok".to_string() } else { format!("warn(0x{:02x})", e.data.critical_warning) };
             write_text(out, "drives", &format!("{} health", e.data.dev), &status);
-            if let Some(t) = e.data.temp_c {
+            if !skip_temp(&e.data.dev)
+                && let Some(t) = e.data.temp_c
+            {
                 write_row(out, "drives", &format!("{} temp", e.data.dev), "C", Some(f64::from(t)), None);
             }
             if let Some(wear) = e.data.wear_pct {
@@ -709,6 +719,11 @@ unused devices: <none>
         assert!(sens.contains("drives\tnvme0 spare\t%\t95\t100"), "{sens}");
         assert!(sens.contains("drives\tnvme0 power-on\th\t500"), "{sens}");
         assert!(sens.contains("drives\tnvme0 media errors\t\t2"), "{sens}");
+
+        let mut skipped = String::new();
+        sh.write_sensors_skip_temps(&mut skipped, |dev| dev == "nvme0");
+        assert!(!skipped.contains("nvme0 temp"), "{skipped}");
+        assert!(skipped.contains("drives\tnvme0 health\t\twarn(0x04)"), "{skipped}");
     }
 
     #[test]

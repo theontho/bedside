@@ -68,6 +68,9 @@ struct Mnt {
 #[derive(Default)]
 pub struct Fs {
     entries: Vec<Entry>,
+    /// labels retired by evicting an entry at MAX_FS in this process so a
+    /// different device mounted later does not reuse an evicted device's series
+    retired_labels: Vec<String>,
     last_ns: u64,
     /// the entry that holds the home directory
     home: Option<usize>,
@@ -221,13 +224,18 @@ impl Fs {
                             self.over = true;
                             continue;
                         };
-                        self.entries.swap_remove(gone);
+                        let evicted = self.entries.swap_remove(gone);
+                        if !self.retired_labels.iter().any(|l| l == &evicted.label) {
+                            self.retired_labels.push(evicted.label);
+                        }
                     }
-                    // a label taken by an earlier filesystem (one that went
-                    // away or was relabelled) gets a numeric suffix
+                    // a label taken by another filesystem in this process (still
+                    // tracked or evicted at MAX_FS) gets a numeric suffix; do not
+                    // check `reg.find` because `db.recover()` pre-registers this
+                    // machine's own persisted `fs.<label>.*` series on restart
                     let mut label = pk.label.clone();
                     let mut k = 2;
-                    while self.entries.iter().any(|e| e.label == label) || reg.find(&format!("fs.{label}.used")).is_some() {
+                    while self.entries.iter().any(|e| e.label == label) || self.retired_labels.iter().any(|l| l == &label) {
                         label = suffixed(&pk.label, k);
                         k += 1;
                     }
@@ -1167,6 +1175,28 @@ mod tests {
         let new_entry = fs.entries.iter().find(|e| e.key == "/dev/new0").unwrap();
         assert_eq!(new_entry.label, "vol0-2");
         assert_ne!(new_entry.used_id, old_id);
+    }
+
+    /// Regression: on daemon restart, `db.recover()` populates `Registry` with
+    /// persisted `fs.<label>.*` series before the first `Fs::sample()`. The
+    /// same mount must reclaim its original label (`root`, `c`, ...) rather
+    /// than colliding with itself and shifting to `root-2`, `c-2`, etc.
+    #[test]
+    fn restart_reuses_persisted_fs_label_from_registry() {
+        let mut reg = Registry::new();
+        let old_used = reg.add("fs.root.used", 1);
+        let old_size = reg.add("fs.root.size", 1);
+        let old_avail = reg.add("fs.root.avail", 1);
+
+        let mut fs = Fs::default();
+        let mnts = [mnt("/dev/nvme0n1p2", "/", false, 100, 40, 60)];
+        let all = ["/".to_string()];
+        fs.refresh_in(&mut reg, &mnts, "/home/u", &all);
+
+        assert_eq!(fs.entries.len(), 1);
+        assert_eq!(fs.entries[0].label, "root");
+        assert_eq!((fs.entries[0].used_id, fs.entries[0].size_id, fs.entries[0].avail_id), (old_used, old_size, old_avail));
+        assert!(reg.find("fs.root-2.used").is_none());
     }
 
     #[cfg(target_os = "macos")]

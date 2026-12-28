@@ -173,7 +173,7 @@ for h in "$@"; do
   fi
   sys=$(lookup_map "$h" "$host_sys_map")
   case $sys in
-    "Linux x86_64") build_linux; dir=$(linux_bin x86_64-unknown-linux-gnu); files="bedside bedside-read bedside-smart bedside-vcio" ;;
+    "Linux x86_64") build_linux; dir=$(linux_bin x86_64-unknown-linux-gnu); files="bedside bedside-read bedside-smart" ;;
     "Linux aarch64") build_linux; dir=$(linux_bin aarch64-unknown-linux-gnu); files="bedside bedside-read bedside-smart bedside-vcio" ;;
     Darwin*)
       if [ -n "$build" ] && [ -z "$built_mac" ]; then

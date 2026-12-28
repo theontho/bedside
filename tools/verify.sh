@@ -120,12 +120,12 @@ rtarg=$4
 
 case $rdir in
   "") rdir="$HOME/.cache/bedside-verify" ;;
-  "~/"*) rdir="$HOME/${rdir#~/}" ;;
+  "~/"*) rdir="$HOME/${rdir#"~/"}" ;;
 esac
 case $rtarget in
   "") rtarget="$HOME/src/bedside/target" ;;
   "~") rtarget="$HOME" ;;
-  "~/"*) rtarget="$HOME/${rtarget#~/}" ;;
+  "~/"*) rtarget="$HOME/${rtarget#"~/"}" ;;
 esac
 
 for p in "$HOME/.cargo/bin" /opt/homebrew/bin /usr/local/bin; do

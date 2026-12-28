@@ -519,6 +519,12 @@ impl DriveTemps {
         self.sensors.iter().find(|s| s.index == 0).or_else(|| self.sensors.first()).map(|s| s.temp_c)
     }
 
+    /// True when a valid sensor 0 (`<disk> Composite`) reading is present.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn has_composite(&self) -> bool {
+        self.sensors.iter().any(|s| s.index == 0)
+    }
+
     /// Append `"drives"` sensor rows for this disk to `out`.
     pub(crate) fn write_sensors(&self, disk_name: &str, out: &mut String) {
         for s in &self.sensors {
@@ -774,6 +780,7 @@ mod tests {
         let parsed = parse_storage_temperature_descriptor(&buf).unwrap();
         assert_eq!(parsed.critical_c, Some(85.0));
         assert_eq!(parsed.primary_temp(), Some(42.0));
+        assert!(parsed.has_composite());
         assert_eq!(parsed.sensors.len(), 2);
 
         let mut rows = String::from("t=1\n\n");
@@ -800,6 +807,7 @@ mod tests {
         let cold = make_temp_descriptor(STORAGE_TEMPERATURE_VALUE_NOT_REPORTED, STORAGE_TEMPERATURE_VALUE_NOT_REPORTED, 1, &[(1, -10, 75)]);
         let parsed = parse_storage_temperature_descriptor(&cold).unwrap();
         assert_eq!(parsed.primary_temp(), Some(-10.0));
+        assert!(!parsed.has_composite());
         let mut rows = String::new();
         parsed.write_sensors("disk1", &mut rows);
         assert_eq!(rows, "drives\tdisk1 Sensor 1\tC\t-10.00\t75.00\n");
