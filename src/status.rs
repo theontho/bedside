@@ -88,6 +88,19 @@ pub fn status(cfg: &Config, as_json: bool) -> io::Result<bool> {
     Ok(st.info.is_some())
 }
 
+/// Resolve the data directory for `bedside status`: when Windows fell back to
+/// the LocalSystem service pipe (`\\.\pipe\bedside-system`), the daemon stores
+/// its data under `%ProgramData%\bedside`, not the calling user's
+/// `%LOCALAPPDATA%\bedside`.
+fn status_data_dir(cfg: &Config, st: &Status) -> PathBuf {
+    #[cfg(windows)]
+    if st.socket.eq_ignore_ascii_case(crate::service::WIN_SYSTEM_PIPE) && !proto::system_pipe(&cfg.socket) {
+        return PathBuf::from(sys::getenv("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join(crate::config::APP);
+    }
+    let _ = st;
+    cfg.data_dir.clone()
+}
+
 fn status_text(cfg: &Config, st: &Status, now: i64) -> String {
     let mut o = String::new();
     let _ = match &st.error {
@@ -100,8 +113,9 @@ fn status_text(cfg: &Config, st: &Status, now: i64) -> String {
     for line in st.info.iter().flat_map(|i| i.split('\n')).filter(|l| !l.is_empty() && !l.starts_with("store.") && !l.starts_with("storage_cfg=")) {
         let _ = writeln!(o, "  {line}");
     }
-    let _ = writeln!(o, "data       {}", cfg.data_dir.display());
-    if let Some(w) = sys::file_size(cfg.data_dir.join("wal")) {
+    let data_dir = status_data_dir(cfg, st);
+    let _ = writeln!(o, "data       {}", data_dir.display());
+    if let Some(w) = sys::file_size(data_dir.join("wal")) {
         let _ = writeln!(o, "wal        {}", crate::textfmt::human_bytes(w as f64));
     }
     match storage_note(st.info.as_deref()) {
@@ -145,12 +159,9 @@ fn status_json(cfg: &Config, st: &Status, now: i64) -> String {
         }
         None => o.push_str("null"),
     }
-    let _ = write!(
-        o,
-        ",\"data_dir\":{},\"wal_bytes\":{},\"storage\":",
-        json::quote(&cfg.data_dir.display().to_string()),
-        num(sys::file_size(cfg.data_dir.join("wal")))
-    );
+    let data_dir = status_data_dir(cfg, st);
+    let _ =
+        write!(o, ",\"data_dir\":{},\"wal_bytes\":{},\"storage\":", json::quote(&data_dir.display().to_string()), num(sys::file_size(data_dir.join("wal"))));
     if storage_note(st.info.as_deref()).is_some() {
         o.push_str("null");
     } else {

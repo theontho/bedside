@@ -81,7 +81,7 @@ pub fn open_exact(addr: &str) -> io::Result<Conn> {
     open(addr)
 }
 
-#[cfg(all(windows, any(feature = "storage", feature = "tui")))]
+#[cfg(windows)]
 pub fn system_pipe(addr: &str) -> bool {
     matches!(self::addr(addr), Ok(Addr::Local(p)) if LocalStream::is_system_address(&p))
 }

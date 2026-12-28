@@ -58,7 +58,7 @@ fn cpu() -> Result<Cpu, State> {
         None
     };
     let mut vendor = [0; 12];
-    for (part, word) in vendor.chunks_exact_mut(4).zip([id.ebx, id.edx, id.ecx]) {
+    for (part, word) in vendor.as_chunks_mut::<4>().0.iter_mut().zip([id.ebx, id.edx, id.ecx]) {
         part.copy_from_slice(&word.to_le_bytes());
     }
     Cpu::detect(&vendor, sig.eax, hypervisor)

@@ -362,7 +362,7 @@ pub fn state_home() -> PathBuf {
 }
 
 pub fn default_path() -> PathBuf {
-    PathBuf::from(format!("{}/config.toml", config_dir()))
+    PathBuf::from(config_dir()).join("config.toml")
 }
 
 /// The daemon's local address: a Unix socket, or on Windows a named pipe
@@ -391,7 +391,7 @@ pub fn load_with(path: Option<&str>, data: Option<&str>, socket: Option<&str>) -
     let mut cfg = Config::default();
     let p = match path {
         Some(p) => p.to_string(),
-        None => format!("{}/config.toml", config_dir()),
+        None => default_path().to_string_lossy().into_owned(),
     };
     // errors name the file: "PATH: No such file or directory", "PATH: line 3: ..."
     let text = match sys::read_file(&p, 1 << 20) {

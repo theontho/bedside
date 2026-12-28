@@ -85,7 +85,9 @@ pub(super) fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
             {
                 if crate::win_helper::probe_pipe(&pipe) {
                     println!("helper pipe {pipe}: active");
-                    println!("PawnIO CPU power: {}", crate::win_helper::power_status(&pipe));
+                    if cfg!(target_arch = "x86_64") {
+                        println!("PawnIO CPU power: {}", crate::win_helper::power_status(&pipe));
+                    }
                 } else {
                     println!("helper pipe {pipe}: not answering");
                     if cfg!(target_arch = "x86_64") {
@@ -113,11 +115,15 @@ pub(super) fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
             let text = capture(&["schtasks", "/Query", "/TN", TASK, "/FO", "LIST"]).unwrap_or_default();
             let state = text.lines().find_map(|l| l.strip_prefix("Status:")).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("not installed");
             println!("task {TASK}: {state}  ·  log {}", env.unit_dir.join(LOG_FILE).display());
+            let mut sys_running = None;
             if let Some((svc_state, start)) = query_win_service() {
-                let (_config, _data, _socket, log) = win_service_paths(env, opts);
+                let (_config, data, socket, log) = win_service_paths(env, opts);
                 match start {
                     Some(st) => println!("service {WIN_SERVICE}: {svc_state} ({st})  ·  log {log}"),
                     None => println!("service {WIN_SERVICE}: {svc_state}  ·  log {log}"),
+                }
+                if svc_state == "running" {
+                    sys_running = Some((socket, data));
                 }
             }
             #[cfg(windows)]
@@ -125,7 +131,9 @@ pub(super) fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
                 let hpipe = crate::win_helper::pipe_path();
                 if crate::win_helper::probe_pipe(&hpipe) {
                     println!("{WIN_HELPER_SERVICE}: active ({hpipe})");
-                    println!("PawnIO CPU power: {}", crate::win_helper::power_status(&hpipe));
+                    if cfg!(target_arch = "x86_64") {
+                        println!("PawnIO CPU power: {}", crate::win_helper::power_status(&hpipe));
+                    }
                 } else {
                     println!("{WIN_HELPER_SERVICE}: not running (optional; 'bedside service enable --helper' as Administrator for PerfLib V2)");
                     if cfg!(target_arch = "x86_64") {
@@ -133,6 +141,12 @@ pub(super) fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
                     }
                 }
                 warn_if_win_helper_stale(&env.bin);
+            }
+            if !state.eq_ignore_ascii_case("running")
+                && let Some((socket, data)) = sys_running
+            {
+                println!("pipe {socket}  ·  data {data}  (bedside status for the daemon's view)");
+                return Ok(());
             }
         }
         Os::Mac => {
@@ -142,7 +156,22 @@ pub(super) fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
             let state = if out.status.success() { launchd_state(&text).unwrap_or("loaded").to_string() } else { "not loaded".into() };
             let file = Path::new(&env.home).join(format!("Library/LaunchAgents/{LABEL}.plist"));
             let installed = if file.exists() { "installed" } else { "not installed" };
-            println!("{LABEL}: {state} ({installed})");
+            let sys_plist = PathBuf::from(format!("/Library/LaunchDaemons/{LABEL}.plist"));
+            let sys_state = if !out.status.success() && sys_plist.exists() {
+                Command::new("launchctl")
+                    .args(["print", &format!("system/{LABEL}")])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| launchd_state(&String::from_utf8_lossy(&o.stdout)).unwrap_or("loaded").to_string())
+            } else {
+                None
+            };
+            if let Some(st) = sys_state {
+                println!("{LABEL} (system): {st} (installed)");
+            } else {
+                println!("{LABEL}: {state} ({installed})");
+            }
             #[cfg(target_os = "macos")]
             {
                 let hsock = crate::macos_helper::socket_path();
@@ -234,6 +263,11 @@ pub(super) fn print_linux_helper_status(bedside_bin: &Path) {
             continue;
         }
         let cap_out = Command::new("getcap").arg(&p).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        // bedside-vcio is Raspberry Pi VideoCore-only: skip it on machines
+        // without /dev/vcio unless capabilities were explicitly granted.
+        if name == "bedside-vcio" && !Path::new("/dev/vcio").exists() && !cap_out.as_deref().is_some_and(|out| getcap_has_effective_caps(out, caps)) {
+            continue;
+        }
         if let Some(line) = linux_helper_status_line(bedside_bin, &p, name, caps, cap_out.as_deref()) {
             println!("{line}");
         }
