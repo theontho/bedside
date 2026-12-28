@@ -159,10 +159,12 @@ pub struct Fleet {
     wake_r: Option<LocalStream>,
     /// hosts in the table beyond MAX_HOSTS (named in the footer)
     pub extra: usize,
-    /// first card row shown (wheel, swipe, arrows, PgUp/PgDn, Home/End)
+    /// first card row shown (desktop), or first terminal line shown (mobile line_mode)
     pub scroll: usize,
     /// the grid of the last frame (scroll limits, drag step)
     pub grid: Grid,
+    /// reusable offscreen canvas for mobile line-by-line card scrolling
+    vscr: Screen,
     /// the sub-view shown (cards/table or period)
     sub: Sub,
     /// cards, table or either by size (`v`)
@@ -221,6 +223,7 @@ impl Fleet {
             extra,
             scroll: 0,
             grid: Grid::default(),
+            vscr: Screen::default(),
             sub: Sub::Cards,
             layout: table::Layout::Auto,
             table_on: false,
@@ -1210,9 +1213,15 @@ pub(crate) mod tests {
                 let g0 = grid_for(w, h, n, 0);
                 assert!(g0.vis >= 1 && g0.vis <= g0.rows);
                 assert!(g0.rows * g0.cols >= n && (g0.rows - 1) * g0.cols < n);
-                // the rows shown share the space exactly
-                let sum: usize = (0..g0.vis).map(|r| g0.row_h(r)).sum();
-                assert_eq!(g0.avail, sum);
+                // desktop card rows share avail exactly; mobile line_mode cards
+                // keep uniform card_h >= min_h and may let the next card peek in
+                if g0.line_mode {
+                    assert!(g0.card_h >= min_h.min(g0.avail));
+                    assert!(g0.rows * g0.card_h > g0.avail);
+                } else {
+                    let sum: usize = (0..g0.vis).map(|r| g0.row_h(r)).sum();
+                    assert_eq!(g0.avail, sum);
+                }
                 if g0.scrolls() {
                     // scrolling instead of squeezing: every card gets card_min(w, h)
                     if g0.avail >= min_h {
@@ -1220,17 +1229,30 @@ pub(crate) mod tests {
                     }
                     assert!(g0.footer); // the "more" counts have a row
                     assert_eq!(g0.above(), 0);
-                    assert!(g0.below(n) > 0);
+                    assert!(g0.below(n) > 0 || g0.line_mode && g0.max_scroll() > 0);
                     // scrolled to the end: the last host is shown, nothing below
                     let ge = grid_for(w, h, n, 1 << 20);
-                    assert_eq!(ge.first, ge.rows - ge.vis);
+                    assert_eq!(ge.scroll_val(), ge.max_scroll());
                     assert_eq!(ge.below(n), 0);
-                    assert!(ge.above() > 0);
-                    // above + shown + below = every host, at every offset
-                    for sc in 0..=ge.first {
-                        let g = grid_for(w, h, n, sc);
-                        let shown = n.min((g.first + g.vis) * g.cols) - g.first * g.cols;
-                        assert_eq!(n, g.above() + shown + g.below(n));
+                    assert!(ge.has_above());
+                    if !g0.line_mode {
+                        assert_eq!(ge.first, ge.rows - ge.vis);
+                        // above + shown + below = every host, at every offset
+                        for sc in 0..=ge.first {
+                            let g = grid_for(w, h, n, sc);
+                            let shown = n.min((g.first + g.vis) * g.cols) - g.first * g.cols;
+                            assert_eq!(n, g.above() + shown + g.below(n));
+                        }
+                    } else {
+                        assert_eq!(ge.line_scroll, ge.max_scroll());
+                        assert!(!ge.has_below(n));
+                        // every card row becomes visible at its top line offset
+                        for r in 0..g0.rows {
+                            let g = grid_for(w, h, n, r * g0.card_h);
+                            let top = g.line_scroll;
+                            let bot = top + g.avail;
+                            assert!((r + 1) * g.card_h > top && r * g.card_h < bot);
+                        }
                     }
                 } else {
                     assert_eq!(g0.below(n), 0);
@@ -1274,23 +1296,24 @@ pub(crate) mod tests {
                     let g = f.grid;
                     let foot = s.row_text(s.h - 1);
                     // no misleading UI: a count only when it scrolls somewhere
-                    assert_eq!(g.above() > 0, foot.contains('▲'), "{foot}");
-                    assert_eq!(g.below(n) > 0, foot.contains('▼'), "{foot}");
+                    assert_eq!(g.has_above(), foot.contains('▲'), "{foot}");
+                    assert_eq!(g.has_below(n), foot.contains('▼'), "{foot}");
                     assert!(!foot.contains("not shown"));
-                    // the top-left card is the first host of the first row shown
-                    assert_eq!(hits.at(1, 1), Some(Act::Host(g.first * g.cols)));
-                    if g.below(n) > 0 {
+                    // the top-left card is the first host at screen row 1
+                    let expect_host = if g.line_mode { ((g.line_scroll + 1) / g.card_h) * g.cols } else { g.first * g.cols };
+                    assert_eq!(hits.at(1, 1), Some(Act::Host(expect_host)));
+                    if g.has_below(n) {
                         assert!(hits.has(Act::Nav(Nav::PageDown)));
                     }
-                    if g.above() > 0 {
+                    if g.has_above() {
                         assert!(hits.has(Act::Nav(Nav::PageUp)));
                     }
                     // a hint is clickable exactly when it is shown whole
                     assert_eq!(foot.contains("f host view"), hits.has(Act::Key(b'f')));
-                    if !g.scrolls() || g.below(n) == 0 {
+                    if !g.scrolls() || !g.has_below(n) {
                         break;
                     }
-                    sc += 1;
+                    sc = if g.line_mode { (sc + g.card_h).min(g.max_scroll()) } else { sc + 1 };
                 }
                 if n == 100 {
                     assert!(f.grid.scrolls());

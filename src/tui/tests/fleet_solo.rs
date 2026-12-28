@@ -422,27 +422,258 @@ fn fleet_hover_motion_scroll_and_esc_clear() {
     assert_eq!(st.hover, None);
     assert!(!st.on_keys(b"\x1b[<35;2;1M"));
 
-    // Wheel scroll scrolls Fleet cards AND clears stale hover; newly scrolled-in card is pixel-accurate!
+    // Wheel scroll scrolls mobile Fleet cards line by line AND clears stale hover;
+    // both the 1-line scrolled view and a paged-down card are pixel-accurate!
     assert!(st.on_keys(format!("\x1b[<35;{mx};{my1}M").as_bytes()));
     assert!(st.hover.is_some());
-    assert!(st.on_keys(b"\x1b[<65;10;5M"), "wheel down scrolls Fleet cards");
+    assert!(st.on_keys(b"\x1b[<65;10;5M"), "wheel down scrolls mobile Fleet cards by 1 line");
     assert_eq!(st.hover, None, "wheel scroll in Fleet must clear stale hover");
     st.draw(&mut s);
+    let f_after_wheel = st.fleet.as_ref().unwrap();
+    assert!(f_after_wheel.grid.line_mode);
+    assert_eq!(f_after_wheel.scroll, 1, "mobile wheel down must scroll 1 line, not a full card");
+    let z0_shifted = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(0)).expect("host 0 graph after 1-line scroll");
+    assert_eq!(z0_shifted.y + 1, z0.y, "1-line scroll must shift graph zones up by exactly 1 row");
+    // PageDown scrolls down into the later cards; hover on a newly scrolled-in card is pixel-accurate.
+    assert!(st.on_keys(b"\x1b[6~"));
+    st.draw(&mut s);
     let scrolled_first = st.fleet.as_ref().unwrap().grid.first;
-    assert!(scrolled_first > 0, "Fleet should have scrolled down");
-    let vis_z = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(scrolled_first)).expect("scrolled-in host card graph");
+    assert!(scrolled_first > 0, "Fleet PageDown should advance past host 0");
+    let (vis_hi, vis_z) = st
+        .graphs
+        .items
+        .iter()
+        .copied()
+        .find_map(|z| match z.kind {
+            GraphKind::FleetCard(hi) if hi > 0 => Some((hi, z)),
+            _ => None,
+        })
+        .expect("scrolled-in host card graph");
     assert!(st.on_keys(format!("\x1b[<35;{};{}M", vis_z.x + vis_z.w, vis_z.y + 1).as_bytes()));
-    assert_eq!(st.hover, Some(GraphHover { kind: GraphKind::FleetCard(scrolled_first), col: vis_z.w - 1 }));
+    assert_eq!(st.hover, Some(GraphHover { kind: GraphKind::FleetCard(vis_hi), col: vis_z.w - 1 }));
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
     let scrolled_txt = s.frame_text();
-    let expect_cpu = format!("CPU {:.0}%", 20.0 + scrolled_first as f64 * 15.0);
+    let expect_cpu = format!("CPU {:.0}%", 20.0 + vis_hi as f64 * 15.0);
     assert!(scrolled_txt.contains("┆ ") && scrolled_txt.contains(&expect_cpu), "scrolled Fleet card hover expected {expect_cpu}:\n{scrolled_txt}");
 
     // Esc clears Fleet hover.
     assert!(st.on_esc());
     assert_eq!(st.hover, None);
+}
+
+#[test]
+fn mobile_fleet_finger_scroll_moves_line_by_line() {
+    let cfg = Config::default();
+    let mut st = fleet_hover_state(&cfg);
+    let mut s = Screen::default();
+    // Narrow phone viewport: mobile card line-scroll mode with 4 hosts.
+    s.resize(45, 28);
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let g = st.fleet.as_ref().unwrap().grid;
+    assert!(g.line_mode && g.scrolls() && g.card_h == fleet::MOBILE_CARD_MIN);
+    assert_eq!(st.fleet.as_ref().unwrap().scroll, 0);
+
+    // 1-row finger drag moves exactly 1 terminal line (not 0 and not a whole card).
+    assert!(st.on_keys(b"\x1b[<0;10;15M\x1b[<32;10;14M\x1b[<0;10;14m"));
+    assert_eq!(st.fleet.as_ref().unwrap().scroll, 1);
+    assert_eq!(st.view, View::Fleet);
+
+    // 4-row finger drag up advances by 4 more lines (total 5 lines).
+    assert!(st.on_keys(b"\x1b[<0;10;16M\x1b[<32;10;12M\x1b[<0;10;12m"));
+    assert_eq!(st.fleet.as_ref().unwrap().scroll, 5);
+
+    // 1 wheel down / wheel up moves 1 line each way.
+    assert!(st.on_keys(b"\x1b[<65;10;10M"));
+    assert_eq!(st.fleet.as_ref().unwrap().scroll, 6);
+    assert!(st.on_keys(b"\x1b[<64;10;10M"));
+    assert_eq!(st.fleet.as_ref().unwrap().scroll, 5);
+
+    // At scroll=5 (host 0 occupies virtual rows 0..12, host 1 rows 12..24),
+    // tapping the visible bottom half of host 0 opens host 0, and tapping host 1 opens host 1.
+    st.draw(&mut s);
+    let h0 = hit_of(&st, Act::Host(0)).expect("host 0 visible");
+    let h1 = hit_of(&st, Act::Host(1)).expect("host 1 visible");
+    assert_eq!(h0.h, fleet::MOBILE_CARD_MIN - 5);
+    assert_eq!(h1.y, h0.y + h0.h);
+    assert!(click(&mut st, &mut s, h1.x + 2, h1.y + 1));
+    assert_eq!(st.view, View::Host);
+    assert_eq!(st.host_i, 1);
+
+    // Every single line offset renders with zero clipping.
+    st.view = View::Fleet;
+    let max_sc = st.fleet.as_ref().unwrap().grid.max_scroll();
+    for sc in 0..=max_sc {
+        st.fleet.as_mut().unwrap().scroll = sc;
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped at mobile line scroll {sc}/{max_sc}");
+    }
+
+    // Resizing from mobile line-scroll (top of host 2) to a compact mobile
+    // viewport (e.g. phone keyboard up) preserves host 2 at the top, and
+    // resizing to a scrolling desktop 2-col card viewport maps host 2 to row 1
+    // and back to host 2 on return to mobile.
+    st.fleet.as_mut().unwrap().scroll = 2 * fleet::MOBILE_CARD_MIN;
+    st.draw(&mut s);
+    assert_eq!(st.fleet.as_ref().unwrap().scroll, 2 * fleet::MOBILE_CARD_MIN);
+    s.resize(45, 18);
+    st.fleet.as_mut().unwrap().layout = fleet::table::Layout::Cards;
+    st.draw(&mut s);
+    let kg = st.fleet.as_ref().unwrap().grid;
+    assert!(kg.line_mode && kg.card_h == fleet::CARD_MIN);
+    assert_eq!(st.fleet.as_ref().unwrap().scroll, (2 * fleet::CARD_MIN).min(kg.max_scroll()));
+    s.resize(45, 28);
+    st.draw(&mut s);
+    st.fleet.as_mut().unwrap().scroll = 2 * fleet::MOBILE_CARD_MIN;
+    st.draw(&mut s);
+    s.resize(80, 10);
+    st.draw(&mut s);
+    let dg = st.fleet.as_ref().unwrap().grid;
+    assert!(!dg.line_mode && dg.scrolls() && dg.cols == 2 && dg.max_first() >= 1);
+    assert_eq!(st.fleet.as_ref().unwrap().scroll, 1);
+    s.resize(45, 28);
+    st.draw(&mut s);
+    assert!(st.fleet.as_ref().unwrap().grid.line_mode);
+    assert_eq!(st.fleet.as_ref().unwrap().scroll, 2 * fleet::MOBILE_CARD_MIN);
+
+    // End followed by Down in one input batch (before redraw) must select the
+    // newly visible host at the bottom rather than jumping back to host 0.
+    st.fleet.as_mut().unwrap().scroll = 0;
+    st.fleet.as_mut().unwrap().drop_cursor();
+    st.draw(&mut s);
+    let max_sc = st.fleet.as_ref().unwrap().grid.max_scroll();
+    assert!(st.on_keys(b"\x1b[F\x1b[B"));
+    let expect_first = max_sc / fleet::MOBILE_CARD_MIN;
+    assert_eq!(st.fleet.as_ref().unwrap().picked(), Some(expect_first));
+    assert!(st.fleet.as_ref().unwrap().scroll >= expect_first * fleet::MOBILE_CARD_MIN);
+}
+
+#[test]
+fn scroll_speed_matches_across_mobile_screens_and_uses_desktop_speed_on_desktop() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    fake_panels(&mut st);
+    // Add enough hosts to scroll Fleet table, Fleet period, and Fleet cards.
+    for i in 1..30 {
+        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), ..Default::default() });
+    }
+    let now = sys::now();
+    let mut fl = fleet::Fleet::new(&st.hosts);
+    for i in 0..st.hosts.len() {
+        fleet::tests::seed_hover_host(&mut fl, i, if i % 2 == 0 { b'g' } else { b'n' }, (i as u32) + 1, now, 25.0, 10.0);
+    }
+    st.fleet = Some(Box::new(fl));
+    // Add enough ports and sensors so Ports view and Solo Sensors scroll too.
+    st.ports.on_ports(super::fixtures::GPU_PORTS.as_bytes());
+    let mut sensors_buf = String::from("t=1000\n\n");
+    for i in 0..30 {
+        sensors_buf.push_str(&format!("cpu\tCore {i:02}\t°C\t{:.1}\t-\n", 40.0 + i as f64));
+    }
+    st.pv.on_sensors(sensors_buf.as_bytes());
+
+    let mut s = Screen::default();
+
+    // --- MOBILE (45x28): every screen scrolls by MOBILE_WHEEL_LINES (1) per wheel/swipe ---
+    s.resize(45, 28);
+
+    // 1. Mobile Host view page
+    st.view = View::Host;
+    st.vscroll = 0;
+    st.draw(&mut s);
+    assert!(st.vmax > 5);
+    assert!(st.on_keys(b"\x1b[<65;10;5M"));
+    assert_eq!(st.vscroll, input::MOBILE_WHEEL_LINES, "mobile host page must scroll 1 line");
+
+    // 2. Mobile Solo Sensors
+    st.focus_panel = Some(btop::BOX_SENSORS);
+    st.pv.sensor_scroll = 0;
+    st.draw(&mut s);
+    assert!(st.on_keys(b"\x1b[<65;10;5M"));
+    assert_eq!(st.pv.sensor_scroll, input::MOBILE_WHEEL_LINES, "mobile solo sensors must scroll 1 line");
+    st.focus_panel = None;
+
+    // 3. Mobile Ports view
+    st.view = View::Ports;
+    st.draw(&mut s);
+    assert!(st.on_keys(b"\x1b[<65;10;5M"));
+    assert_eq!(st.ports.scroll.first, input::MOBILE_WHEEL_LINES, "mobile ports must scroll 1 line");
+
+    // 4. Mobile Fleet cards (line_mode)
+    st.view = View::Fleet;
+    st.fleet.as_mut().unwrap().layout = fleet::table::Layout::Cards;
+    st.fleet.as_mut().unwrap().scroll = 0;
+    st.draw(&mut s);
+    assert!(st.fleet.as_ref().unwrap().grid.line_mode);
+    assert!(st.on_keys(b"\x1b[<65;10;5M"));
+    assert_eq!(st.fleet.as_ref().unwrap().scroll, input::MOBILE_WHEEL_LINES, "mobile fleet cards must scroll 1 line");
+
+    // 5. Mobile Fleet table
+    st.fleet.as_mut().unwrap().layout = fleet::table::Layout::Auto;
+    st.draw(&mut s);
+    assert!(st.fleet.as_ref().unwrap().table_on);
+    assert!(st.on_keys(b"\x1b[<65;10;5M"));
+    assert_eq!(st.fleet.as_ref().unwrap().tscroll.first, input::MOBILE_WHEEL_LINES, "mobile fleet table must scroll 1 line");
+
+    // 6. Mobile Touch Menu opened from both Fleet and Host views
+    for v in [View::Fleet, View::Host] {
+        st.view = v;
+        st.overlay = Overlay::Menu;
+        st.menu_scroll = 0;
+        st.draw(&mut s);
+        if st.menu_vmax > 0 {
+            assert!(st.on_keys(b"\x1b[<65;10;5M"));
+            assert_eq!(st.menu_scroll, input::MOBILE_WHEEL_LINES, "mobile touch menu from {v:?} must scroll 1 line");
+        }
+        st.overlay = Overlay::None;
+    }
+
+    // --- DESKTOP (80x24): desktop-friendly WHEEL_LINES (3) on line views, 1 card row on cards ---
+    s.resize(80, 24);
+
+    // 1. Desktop Host view page -> WHEEL_LINES (3)
+    st.view = View::Host;
+    st.vscroll = 0;
+    st.draw(&mut s);
+    assert!(st.vmax > 5);
+    assert!(st.on_keys(b"\x1b[<65;10;5M"));
+    assert_eq!(st.vscroll, input::WHEEL_LINES, "desktop host page must scroll WHEEL_LINES");
+
+    // 2. Desktop Solo Sensors -> WHEEL_LINES (3)
+    st.focus_panel = Some(btop::BOX_SENSORS);
+    st.pv.sensor_scroll = 0;
+    st.draw(&mut s);
+    assert!(st.on_keys(b"\x1b[<65;10;5M"));
+    assert_eq!(st.pv.sensor_scroll, input::WHEEL_LINES, "desktop solo sensors must scroll WHEEL_LINES");
+    st.focus_panel = None;
+
+    // 3. Desktop Ports view -> WHEEL_LINES (3)
+    st.view = View::Ports;
+    st.ports.scroll.first = 0;
+    st.draw(&mut s);
+    assert!(st.on_keys(b"\x1b[<65;10;5M"));
+    assert_eq!(st.ports.scroll.first, input::WHEEL_LINES, "desktop ports must scroll WHEEL_LINES");
+
+    // 4. Desktop Fleet table -> WHEEL_LINES (3)
+    st.view = View::Fleet;
+    st.fleet.as_mut().unwrap().layout = fleet::table::Layout::Auto;
+    st.fleet.as_mut().unwrap().tscroll.first = 0;
+    st.draw(&mut s);
+    assert!(st.fleet.as_ref().unwrap().table_on);
+    assert!(st.on_keys(b"\x1b[<65;10;5M"));
+    assert_eq!(st.fleet.as_ref().unwrap().tscroll.first, input::WHEEL_LINES, "desktop fleet table must scroll WHEEL_LINES");
+
+    // 5. Desktop Fleet cards -> 1 card row per wheel notch
+    st.fleet.as_mut().unwrap().layout = fleet::table::Layout::Cards;
+    st.fleet.as_mut().unwrap().scroll = 0;
+    st.draw(&mut s);
+    assert!(!st.fleet.as_ref().unwrap().grid.line_mode);
+    assert!(st.on_keys(b"\x1b[<65;10;5M"));
+    assert_eq!(st.fleet.as_ref().unwrap().scroll, 1, "desktop fleet cards must scroll 1 card row");
 }
 
 /// F-16: `O` opens the process page for a local process only and not in

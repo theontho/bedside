@@ -484,17 +484,29 @@ impl Fleet {
             return false;
         }
         let list = self.period_on || self.table_on;
+        let line_mode = !list && self.grid.line_mode;
+        let scroll = self.scroll.min(self.grid.max_scroll());
         let (cols, first, rows_on) = if list {
             let sc = if self.period_on { &self.pscroll } else { &self.tscroll };
             (1, sc.shown_first(), sc.room())
         } else {
-            (self.grid.cols.max(1), self.scroll, self.grid.vis)
+            let first = if line_mode { scroll / self.grid.card_h.max(1) } else { scroll };
+            (self.grid.cols.max(1), first, self.grid.vis)
         };
         if list && dx != 0 {
             return false;
         }
         let row_of = |p: usize| -> usize { if self.period_on { self.p_host_row.get(p).copied().unwrap_or(p) } else { p / cols } };
-        let in_view = |p: usize| (first..first + rows_on.max(1)).contains(&row_of(p));
+        let in_view = |p: usize| {
+            let r = row_of(p);
+            if line_mode {
+                let y0 = r * self.grid.card_h;
+                let y1 = y0 + self.grid.card_h;
+                y1 > scroll && y0 < scroll + self.grid.avail
+            } else {
+                (first..first + rows_on.max(1)).contains(&r)
+            }
+        };
         let at = self.cursor.and_then(|c| self.shown.iter().position(|&i| i == c));
         let to = match at.filter(|&p| in_view(p)) {
             None => {
@@ -516,18 +528,40 @@ impl Fleet {
         };
         self.cursor = Some(self.shown[to]);
         let row = row_of(to);
-        let top = if row < first {
-            row
-        } else if row >= first + rows_on.max(1) {
-            row + 1 - rows_on.max(1)
-        } else {
-            first
-        };
         if self.period_on {
+            let top = if row < first {
+                row
+            } else if row >= first + rows_on.max(1) {
+                row + 1 - rows_on.max(1)
+            } else {
+                first
+            };
             self.pscroll.first = top;
         } else if self.table_on {
+            let top = if row < first {
+                row
+            } else if row >= first + rows_on.max(1) {
+                row + 1 - rows_on.max(1)
+            } else {
+                first
+            };
             self.tscroll.first = top;
+        } else if line_mode {
+            let y0 = row * self.grid.card_h;
+            let y1 = y0 + self.grid.card_h;
+            if y0 < self.scroll {
+                self.scroll = y0;
+            } else if y1 > self.scroll + self.grid.avail {
+                self.scroll = y1.saturating_sub(self.grid.avail).min(self.grid.max_scroll());
+            }
         } else {
+            let top = if row < first {
+                row
+            } else if row >= first + rows_on.max(1) {
+                row + 1 - rows_on.max(1)
+            } else {
+                first
+            };
             self.scroll = top;
         }
         true
@@ -570,7 +604,8 @@ impl Fleet {
         true
     }
 
-    /// Scroll the cards (by rows), the table or the period view.
+    /// Scroll the cards (by terminal lines on mobile, card rows on desktop),
+    /// the table, or the period view.
     pub fn nav(&mut self, n: Nav) -> bool {
         if self.period_on {
             return self.pscroll.nav(n);
@@ -582,22 +617,30 @@ impl Fleet {
         if !g.scrolls() {
             return false;
         }
-        let step = match n {
-            Nav::Up | Nav::Down => 1,
-            Nav::PageUp | Nav::PageDown => g.vis.max(2) - 1,
-            Nav::Home | Nav::End => g.rows,
+        let step = if g.line_mode {
+            match n {
+                Nav::Up | Nav::Down => 1,
+                Nav::PageUp | Nav::PageDown => g.avail.max(2) - 1,
+                Nav::Home | Nav::End => g.max_scroll(),
+            }
+        } else {
+            match n {
+                Nav::Up | Nav::Down => 1,
+                Nav::PageUp | Nav::PageDown => g.vis.max(2) - 1,
+                Nav::Home | Nav::End => g.rows,
+            }
         };
         let old = self.scroll;
         self.scroll = match n {
             Nav::Up | Nav::PageUp | Nav::Home => self.scroll.saturating_sub(step),
-            Nav::Down | Nav::PageDown | Nav::End => (self.scroll + step).min(g.max_first()),
+            Nav::Down | Nav::PageDown | Nav::End => (self.scroll + step).min(g.max_scroll()),
         };
         self.scroll != old
     }
 
-    /// The rows a drag moves by one step: a card row, or a line.
+    /// The rows a drag moves by one step: a line on mobile/table/period, or a card row on desktop.
     pub fn drag_row_h(&self) -> usize {
-        if self.period_on || self.table_on { 1 } else { self.grid.row_h(0).max(1) }
+        if self.period_on || self.table_on || self.grid.line_mode { 1 } else { self.grid.row_h(0).max(1) }
     }
 
     /// The layout picked, for the help.
