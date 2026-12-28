@@ -540,6 +540,17 @@ fn mobile_fleet_finger_scroll_moves_line_by_line() {
     st.draw(&mut s);
     assert!(st.fleet.as_ref().unwrap().grid.line_mode);
     assert_eq!(st.fleet.as_ref().unwrap().scroll, 2 * fleet::MOBILE_CARD_MIN);
+
+    // End followed by Down in one input batch (before redraw) must select the
+    // newly visible host at the bottom rather than jumping back to host 0.
+    st.fleet.as_mut().unwrap().scroll = 0;
+    st.fleet.as_mut().unwrap().drop_cursor();
+    st.draw(&mut s);
+    let max_sc = st.fleet.as_ref().unwrap().grid.max_scroll();
+    assert!(st.on_keys(b"\x1b[F\x1b[B"));
+    let expect_first = max_sc / fleet::MOBILE_CARD_MIN;
+    assert_eq!(st.fleet.as_ref().unwrap().picked(), Some(expect_first));
+    assert!(st.fleet.as_ref().unwrap().scroll >= expect_first * fleet::MOBILE_CARD_MIN);
 }
 
 #[test]

@@ -485,11 +485,13 @@ impl Fleet {
         }
         let list = self.period_on || self.table_on;
         let line_mode = !list && self.grid.line_mode;
+        let scroll = self.scroll.min(self.grid.max_scroll());
         let (cols, first, rows_on) = if list {
             let sc = if self.period_on { &self.pscroll } else { &self.tscroll };
             (1, sc.shown_first(), sc.room())
         } else {
-            (self.grid.cols.max(1), self.grid.first, self.grid.vis)
+            let first = if line_mode { scroll / self.grid.card_h.max(1) } else { scroll };
+            (self.grid.cols.max(1), first, self.grid.vis)
         };
         if list && dx != 0 {
             return false;
@@ -500,7 +502,7 @@ impl Fleet {
             if line_mode {
                 let y0 = r * self.grid.card_h;
                 let y1 = y0 + self.grid.card_h;
-                y1 > self.scroll && y0 < self.scroll + self.grid.avail
+                y1 > scroll && y0 < scroll + self.grid.avail
             } else {
                 (first..first + rows_on.max(1)).contains(&r)
             }
