@@ -88,17 +88,30 @@ pub fn status(cfg: &Config, as_json: bool) -> io::Result<bool> {
     Ok(st.info.is_some())
 }
 
-/// Resolve the data directory for `bedside status`: when Windows fell back to
-/// the LocalSystem service pipe (`\\.\pipe\bedside-system`), the daemon stores
-/// its data under `%ProgramData%\bedside`, not the calling user's
-/// `%LOCALAPPDATA%\bedside`.
+/// Resolve the data directory for `bedside status`: when Windows fell back from
+/// a non-system pipe to the LocalSystem service pipe (`\\.\pipe\bedside-system`)
+/// and the caller left `data_dir` at the per-user default, substitute
+/// `%ProgramData%\bedside`; preserve explicit `--data` / `data_dir` overrides.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn status_data_dir_for(cfg_data: &Path, default_user_data: &Path, cfg_is_system_pipe: bool, actual_socket: &str, program_data: &Path) -> PathBuf {
+    if actual_socket.eq_ignore_ascii_case(crate::service::WIN_SYSTEM_PIPE) && !cfg_is_system_pipe && cfg_data == default_user_data {
+        return program_data.to_path_buf();
+    }
+    cfg_data.to_path_buf()
+}
+
 fn status_data_dir(cfg: &Config, st: &Status) -> PathBuf {
     #[cfg(windows)]
-    if st.socket.eq_ignore_ascii_case(crate::service::WIN_SYSTEM_PIPE) && !proto::system_pipe(&cfg.socket) {
-        return PathBuf::from(sys::getenv("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join(crate::config::APP);
+    {
+        let default_user = crate::config::state_home().join(crate::config::APP);
+        let program_data = PathBuf::from(sys::getenv("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join(crate::config::APP);
+        status_data_dir_for(&cfg.data_dir, &default_user, proto::system_pipe(&cfg.socket), &st.socket, &program_data)
     }
-    let _ = st;
-    cfg.data_dir.clone()
+    #[cfg(not(windows))]
+    {
+        let _ = st;
+        cfg.data_dir.clone()
+    }
 }
 
 fn status_text(cfg: &Config, st: &Status, now: i64) -> String {
@@ -926,6 +939,23 @@ mod tests {
         let info = |k: &str| v.get("info").and_then(|i| i.get(k)).and_then(json::Value::as_str);
         assert_eq!((info("host"), info("note")), (Some("h"), Some("a=b")));
         assert_eq!(v.get("storage"), Some(&json::Value::Null), "a daemon that keeps nothing on disk");
+    }
+
+    #[test]
+    fn status_data_dir_substitutes_system_default_only_when_not_overridden() {
+        let user = Path::new(r"C:\Users\dev\AppData\Local\bedside");
+        let custom = Path::new(r"D:\bedside");
+        let sys_data = Path::new(r"C:\ProgramData\bedside");
+        let sys_pipe = crate::service::WIN_SYSTEM_PIPE;
+
+        // Fallback to system pipe with default user data_dir -> ProgramData.
+        assert_eq!(status_data_dir_for(user, user, false, sys_pipe, sys_data), sys_data);
+        // Fallback to system pipe with explicit --data override -> preserve override.
+        assert_eq!(status_data_dir_for(custom, user, false, sys_pipe, sys_data), custom);
+        // Direct connection to user pipe -> keep user data_dir.
+        assert_eq!(status_data_dir_for(user, user, false, r"\\.\pipe\bedside-S-1-5", sys_data), user);
+        // Explicit system pipe config -> keep configured data_dir.
+        assert_eq!(status_data_dir_for(user, user, true, sys_pipe, sys_data), user);
     }
 
     /// BLD-5: a raw chunk is checked by its own interval. ST-9: --repair

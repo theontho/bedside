@@ -49,18 +49,124 @@ pub(super) fn sc_start_type(text: &str) -> Option<&'static str> {
     None
 }
 
-pub(super) fn query_win_service_named(name: &str) -> Option<(&'static str, Option<&'static str>)> {
+pub(super) fn query_win_service_named(name: &str) -> Option<(&'static str, Option<&'static str>, Option<String>)> {
     let out = Command::new("sc.exe").args(["query", name]).output().ok()?;
     if !out.status.success() {
         return None;
     }
     let state = sc_query_state(&String::from_utf8_lossy(&out.stdout))?;
-    let start = capture(&["sc.exe", "qc", name]).and_then(|t| sc_start_type(&t));
-    Some((state, start))
+    let qc = capture(&["sc.exe", "qc", name]);
+    let start = qc.as_deref().and_then(sc_start_type);
+    Some((state, start, qc))
 }
 
-pub(super) fn query_win_service() -> Option<(&'static str, Option<&'static str>)> {
+pub(super) fn query_win_service() -> Option<(&'static str, Option<&'static str>, Option<String>)> {
     query_win_service_named(WIN_SERVICE)
+}
+
+/// Split a Windows `CommandLineToArgvW`-style command line (such as `sc.exe qc`'s
+/// `BINARY_PATH_NAME`) into unquoted arguments.
+pub(super) fn split_win_cmdline(s: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let mut arg = String::new();
+        let mut in_quotes = false;
+        while i < bytes.len() {
+            if !in_quotes && bytes[i].is_ascii_whitespace() {
+                break;
+            }
+            if bytes[i] == b'\\' {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'\\' {
+                    i += 1;
+                }
+                let bs = i - start;
+                if i < bytes.len() && bytes[i] == b'"' {
+                    for _ in 0..(bs / 2) {
+                        arg.push('\\');
+                    }
+                    if bs % 2 == 1 {
+                        arg.push('"');
+                    } else {
+                        in_quotes = !in_quotes;
+                    }
+                    i += 1;
+                } else {
+                    for _ in 0..bs {
+                        arg.push('\\');
+                    }
+                }
+            } else if bytes[i] == b'"' {
+                in_quotes = !in_quotes;
+                i += 1;
+            } else {
+                let ch = s[i..].chars().next().unwrap();
+                arg.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        args.push(arg);
+    }
+    args
+}
+
+/// Extract registered `(--data, --socket, --log)` overrides from `sc.exe qc`
+/// output's `BINARY_PATH_NAME` line.
+pub(super) fn parse_sc_service_paths(qc_out: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(line) = qc_out.lines().find(|l| l.trim_start().starts_with("BINARY_PATH_NAME")) else {
+        return (None, None, None);
+    };
+    let Some((_, rhs)) = line.split_once(':') else {
+        return (None, None, None);
+    };
+    let args = split_win_cmdline(rhs.trim());
+    let mut data = None;
+    let mut socket = None;
+    let mut log = None;
+    let mut i = 1;
+    while i < args.len() {
+        let take_next = |i: &mut usize| -> Option<String> {
+            let v = args.get(*i + 1).filter(|s| !s.is_empty()).cloned();
+            if v.is_some() {
+                *i += 1;
+            }
+            v
+        };
+        match args[i].as_str() {
+            "--data" => data = take_next(&mut i),
+            "--socket" => socket = take_next(&mut i),
+            "--log" => log = take_next(&mut i),
+            s if s.starts_with("--data=") => data = Some(s["--data=".len()..].to_string()).filter(|v| !v.is_empty()),
+            s if s.starts_with("--socket=") => socket = Some(s["--socket=".len()..].to_string()).filter(|v| !v.is_empty()),
+            s if s.starts_with("--log=") => log = Some(s["--log=".len()..].to_string()).filter(|v| !v.is_empty()),
+            _ => {}
+        }
+        i += 1;
+    }
+    (data, socket, log)
+}
+
+/// True when a Windows daemon is answering on `addr` (including busy/version
+/// mismatches), without depending on localized `schtasks` text.
+#[cfg(windows)]
+fn win_pipe_live(addr: &str) -> bool {
+    match crate::proto::open_exact(addr) {
+        Ok(_) => true,
+        Err(e) => crate::proto::is_full_error(&e) || crate::proto::is_version_error(&e),
+    }
+}
+
+#[cfg(not(windows))]
+fn win_pipe_live(_addr: &str) -> bool {
+    false
 }
 
 pub(super) fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
@@ -77,8 +183,8 @@ pub(super) fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
         Os::Windows if opts.helper => {
             let pipe = opts.socket.clone().unwrap_or_else(crate::win_helper::pipe_path);
             match query_win_service_named(WIN_HELPER_SERVICE) {
-                Some((state, Some(start))) => println!("service {WIN_HELPER_SERVICE}: {state} ({start})"),
-                Some((state, None)) => println!("service {WIN_HELPER_SERVICE}: {state}"),
+                Some((state, Some(start), _)) => println!("service {WIN_HELPER_SERVICE}: {state} ({start})"),
+                Some((state, None, _)) => println!("service {WIN_HELPER_SERVICE}: {state}"),
                 None => println!("service {WIN_HELPER_SERVICE}: not installed"),
             }
             #[cfg(windows)]
@@ -101,10 +207,32 @@ pub(super) fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
             return Ok(());
         }
         Os::Windows if opts.system => {
-            let (_config, data, socket, log) = win_service_paths(env, opts);
+            let (_config, mut data, mut socket, mut log) = win_service_paths(env, opts);
             match query_win_service() {
-                Some((state, Some(start))) => println!("service {WIN_SERVICE}: {state} ({start})  ·  log {log}"),
-                Some((state, None)) => println!("service {WIN_SERVICE}: {state}  ·  log {log}"),
+                Some((state, start, qc)) => {
+                    if let Some(qc_text) = qc.as_deref() {
+                        let (reg_data, reg_socket, reg_log) = parse_sc_service_paths(qc_text);
+                        if opts.data.is_none()
+                            && let Some(d) = reg_data
+                        {
+                            data = d;
+                        }
+                        if opts.socket.is_none()
+                            && let Some(s) = reg_socket
+                        {
+                            socket = s;
+                        }
+                        if opts.data.is_none()
+                            && let Some(l) = reg_log
+                        {
+                            log = l;
+                        }
+                    }
+                    match start {
+                        Some(st) => println!("service {WIN_SERVICE}: {state} ({st})  ·  log {log}"),
+                        None => println!("service {WIN_SERVICE}: {state}  ·  log {log}"),
+                    }
+                }
                 None => println!("service {WIN_SERVICE}: not installed  ·  log {log}"),
             }
             println!("pipe {socket}  ·  data {data}  (bedside status --socket {socket} for the daemon's view)");
@@ -116,8 +244,20 @@ pub(super) fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
             let state = text.lines().find_map(|l| l.strip_prefix("Status:")).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("not installed");
             println!("task {TASK}: {state}  ·  log {}", env.unit_dir.join(LOG_FILE).display());
             let mut sys_running = None;
-            if let Some((svc_state, start)) = query_win_service() {
-                let (_config, data, socket, log) = win_service_paths(env, opts);
+            if let Some((svc_state, start, qc)) = query_win_service() {
+                let (_config, mut data, mut socket, mut log) = win_service_paths(env, opts);
+                if let Some(qc_text) = qc.as_deref() {
+                    let (reg_data, reg_socket, reg_log) = parse_sc_service_paths(qc_text);
+                    if let Some(d) = reg_data {
+                        data = d;
+                    }
+                    if let Some(s) = reg_socket {
+                        socket = s;
+                    }
+                    if let Some(l) = reg_log {
+                        log = l;
+                    }
+                }
                 match start {
                     Some(st) => println!("service {WIN_SERVICE}: {svc_state} ({st})  ·  log {log}"),
                     None => println!("service {WIN_SERVICE}: {svc_state}  ·  log {log}"),
@@ -142,10 +282,14 @@ pub(super) fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
                 }
                 warn_if_win_helper_stale(&env.bin);
             }
-            if !state.eq_ignore_ascii_case("running")
-                && let Some((socket, data)) = sys_running
+            if let Some((socket, data)) = sys_running
+                && !win_pipe_live(&cfg.socket)
             {
-                println!("pipe {socket}  ·  data {data}  (bedside status for the daemon's view)");
+                if socket.eq_ignore_ascii_case(WIN_SYSTEM_PIPE) {
+                    println!("pipe {socket}  ·  data {data}  (bedside status for the daemon's view)");
+                } else {
+                    println!("pipe {socket}  ·  data {data}  (bedside status --socket {socket} for the daemon's view)");
+                }
                 return Ok(());
             }
         }

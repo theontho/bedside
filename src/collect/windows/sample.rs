@@ -762,7 +762,7 @@ impl Win {
             }
         }
         self.storage_health
-            .write_sensors_skip_temps(out, |dev| self.disks.iter().any(|d| d.name == dev && d.temps.as_ref().is_some_and(|t| !t.sensors.is_empty())));
+            .write_sensors_skip_temps(out, |dev| self.disks.iter().any(|d| d.name == dev && d.temps.as_ref().is_some_and(DriveTemps::has_composite)));
     }
 }
 

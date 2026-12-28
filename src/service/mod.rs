@@ -1011,4 +1011,24 @@ SERVICE_NAME: bedside
         assert_eq!(parse_sc_binary_path(unquoted).as_deref(), Some(r"C:\bin\bedside.exe"));
         assert_eq!(parse_sc_binary_path("SERVICE_NAME: foo\n"), None);
     }
+
+    #[test]
+    fn parse_sc_service_paths_extracts_registered_custom_flags() {
+        let qc = concat!(
+            "SERVICE_NAME: bedside\n",
+            "        BINARY_PATH_NAME   : \"C:\\Program Files\\bedside\\bedside.exe\" daemon --windows-service ",
+            "--config \"D:\\bedside data\\config.toml\" ",
+            "--data \"D:\\bedside data\" ",
+            "--socket \"\\\\.\\pipe\\bedside-custom\" ",
+            "--log \"D:\\bedside data\\bedside.log\"\n",
+        );
+        let (data, socket, log) = parse_sc_service_paths(qc);
+        assert_eq!(data.as_deref(), Some(r"D:\bedside data"));
+        assert_eq!(socket.as_deref(), Some(r"\\.\pipe\bedside-custom"));
+        assert_eq!(log.as_deref(), Some(r"D:\bedside data\bedside.log"));
+
+        let eq = "        BINARY_PATH_NAME   : C:\\bin\\bedside.exe daemon --data=E:\\bs --socket=\\\\.\\pipe\\bs\n";
+        assert_eq!(parse_sc_service_paths(eq), (Some(r"E:\bs".into()), Some(r"\\.\pipe\bs".into()), None));
+        assert_eq!(parse_sc_service_paths("SERVICE_NAME: bedside\n"), (None, None, None));
+    }
 }
