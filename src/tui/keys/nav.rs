@@ -6,6 +6,19 @@ impl<'c> State<'c> {
         self.view == View::Fleet && self.overlay == Overlay::None
     }
 
+    /// True when the last drawn frame used the narrow mobile layout
+    /// (`0 < scr_w < BARE_BELOW`).
+    pub(super) fn is_mobile(&self) -> bool {
+        self.scr_w > 0 && self.scr_w < btop::BARE_BELOW
+    }
+
+    /// Lines scrolled per wheel / swipe event: 1 line on mobile layouts so
+    /// every screen scrolls at the exact same line-by-line pace, and
+    /// `WHEEL_LINES` (3) on desktop layouts.
+    pub(super) fn wheel_lines(&self) -> usize {
+        if self.is_mobile() { input::MOBILE_WHEEL_LINES } else { input::WHEEL_LINES }
+    }
+
     /// Arrows, shift-tab, page keys and Home/End; every other complete
     /// sequence (F1, F2, modified arrows, ...) is ignored rather than read
     /// as its bytes.
@@ -179,10 +192,12 @@ impl<'c> State<'c> {
         false
     }
 
-    /// Wheel (and phone swipes, which arrive as wheel events): over the
-    /// process list it scrolls the list, elsewhere the page or the fleet. A
-    /// left click acts on release where it was pressed; a press that moves
-    /// is a drag, which scrolls like a swipe (finger up = down).
+    /// Wheel (and phone swipes, which arrive as wheel events): mobile layouts
+    /// scroll 1 line per event across every screen; desktop layouts scroll
+    /// `WHEEL_LINES` (3) lines on line-based views (host, fleet table/period,
+    /// ports, procs, sensors) and 1 card row on desktop fleet cards. A left
+    /// click acts on release where it was pressed; a press that moves is a
+    /// drag, which scrolls like a swipe (finger up = down).
     pub(super) fn on_mouse(&mut self, m: Mouse) -> bool {
         match m.ev {
             Ev::WheelUp | Ev::WheelDown => {
@@ -203,12 +218,21 @@ impl<'c> State<'c> {
                     return true;
                 }
                 let dir = if up { Nav::Up } else { Nav::Down };
-                if self.view == View::Fleet {
-                    return self.nav(dir, false);
+                let steps = self.wheel_lines();
+                if self.fleet_keys() {
+                    let card_rows = self.fleet.as_ref().is_some_and(|f| !f.period_on && !f.table_on && !f.grid.line_mode);
+                    let n = if card_rows { 1 } else { steps };
+                    let mut moved = false;
+                    for _ in 0..n {
+                        moved |= self.nav(dir, false);
+                    }
+                    return moved;
                 }
-                let on_procs = matches!(self.hits.at(m.x, m.y), Some(Act::Procs | Act::ProcRow(_) | Act::ProcGroup(_)));
+                let on_procs = self.overlay == Overlay::None
+                    && self.view == View::Host
+                    && matches!(self.hits.at(m.x, m.y), Some(Act::Procs | Act::ProcRow(_) | Act::ProcGroup(_)));
                 let mut moved = false;
-                for _ in 0..input::WHEEL_LINES {
+                for _ in 0..steps {
                     moved |= self.nav(dir, !on_procs);
                 }
                 moved
@@ -273,8 +297,8 @@ impl<'c> State<'c> {
         }
     }
 
-    /// Drag scrolling: the fleet by whole card rows, the page or the process
-    /// list (when the drag started on it) by lines.
+    /// Drag scrolling: desktop fleet cards by card rows; mobile fleet cards,
+    /// fleet table/period, host page, and process list by lines.
     pub(super) fn drag_by(&mut self, d: isize, p: &mut Press) -> bool {
         if matches!(self.overlay, Overlay::Help | Overlay::Storage) {
             return false;

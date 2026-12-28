@@ -8,8 +8,11 @@ use super::ulen;
 pub const KEY_PEND_MAX: usize = 32;
 /// Bytes per read of the terminal (a burst of wheel reports is ~16 each).
 pub const READ_MAX: usize = 1024;
-/// Lines a wheel step (or a phone swipe's step) scrolls the host view.
+/// Lines a mouse wheel step scrolls line-based views on desktop layouts.
 pub const WHEEL_LINES: usize = 3;
+/// Lines a wheel / phone-swipe step scrolls on narrow mobile layouts so every
+/// screen (Host, Fleet, Ports, Menu, Sensors, Procs) matches 1:1 line scrolling.
+pub const MOBILE_WHEEL_LINES: usize = 1;
 /// A lone ESC and the read after it are one sequence within this time.
 pub const ESC_JOIN_NS: u64 = 50_000_000;
 

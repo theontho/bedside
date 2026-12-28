@@ -40,6 +40,9 @@ pub fn card_min(w: usize, h: usize) -> usize {
 /// Cards in a grid: `cols` per row, `rows` rows in all, `vis` of them on
 /// screen from row `first`; `avail` rows for the cards (the rest is the
 /// footer). Scrolls when every row does not fit at the minimum card height.
+/// On narrow mobile viewports (`w < BARE_BELOW`), overflow switches to
+/// `line_mode` so finger swipes and drags scroll smoothly line by line rather
+/// than jumping card by card.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Grid {
     pub cols: usize,
@@ -48,6 +51,14 @@ pub struct Grid {
     pub first: usize,
     pub avail: usize,
     pub footer: bool,
+    /// True on mobile card viewports when cards overflow: scroll counts
+    /// terminal rows (`0..=max_scroll()`), each card row has uniform height
+    /// `card_h`, and `first` is the top visible card row (`line_scroll / card_h`).
+    pub line_mode: bool,
+    /// Uniform height of each card row in `line_mode` (0 otherwise).
+    pub card_h: usize,
+    /// First terminal row shown in `line_mode` (0 otherwise).
+    pub line_scroll: usize,
 }
 
 impl Grid {
@@ -57,20 +68,48 @@ impl Grid {
     pub fn max_first(&self) -> usize {
         self.rows - self.vis
     }
+    /// Maximum scroll offset in the active scroll unit (terminal lines in
+    /// `line_mode`, card rows otherwise).
+    pub fn max_scroll(&self) -> usize {
+        if self.line_mode { (self.rows * self.card_h).saturating_sub(self.avail) } else { self.max_first() }
+    }
+    /// Current clamped scroll offset in the active scroll unit.
+    pub fn scroll_val(&self) -> usize {
+        if self.line_mode { self.line_scroll } else { self.first }
+    }
     /// Height of visible row `ri` (rows share the space, the first ones get
-    /// the remainder).
+    /// the remainder; uniform `card_h` in `line_mode`).
     pub fn row_h(&self, ri: usize) -> usize {
+        if self.line_mode {
+            return self.card_h;
+        }
         if self.vis == 0 {
             return 0;
         }
         self.avail / self.vis + usize::from(ri < self.avail % self.vis)
     }
-    /// Hosts above and below the visible rows.
+    /// Hosts wholly above the visible viewport.
     pub fn above(&self) -> usize {
         self.first * self.cols
     }
+    /// Hosts wholly below the visible viewport.
     pub fn below(&self, n: usize) -> usize {
-        n.saturating_sub((self.first + self.vis) * self.cols)
+        if self.line_mode {
+            let shown_rows = (self.line_scroll + self.avail).div_ceil(self.card_h.max(1));
+            n.saturating_sub(shown_rows * self.cols)
+        } else {
+            n.saturating_sub((self.first + self.vis) * self.cols)
+        }
+    }
+    /// True when content exists above the current scroll offset.
+    #[cfg(test)]
+    pub fn has_above(&self) -> bool {
+        if self.line_mode { self.line_scroll > 0 } else { self.above() > 0 }
+    }
+    /// True when content exists below the current scroll offset.
+    #[cfg(test)]
+    pub fn has_below(&self, n: usize) -> bool {
+        if self.line_mode { self.line_scroll < self.max_scroll() } else { self.below(n) > 0 }
     }
 }
 
@@ -104,7 +143,15 @@ pub(crate) fn grid_for_min(w: usize, h: usize, n: usize, scroll: usize, min_h: u
         }
         g.vis = (g.avail / min_h).clamp(1, g.rows);
     }
-    g.first = scroll.min(g.rows - g.vis);
+    if w < btop::BARE_BELOW && g.scrolls() {
+        g.line_mode = true;
+        g.card_h = min_h.min(g.avail).max(1);
+        let max_line = (g.rows * g.card_h).saturating_sub(g.avail);
+        g.line_scroll = scroll.min(max_line);
+        g.first = g.line_scroll / g.card_h;
+    } else {
+        g.first = scroll.min(g.rows - g.vis);
+    }
     g
 }
 
@@ -220,41 +267,113 @@ pub(crate) fn draw(
     f.shown.clone_from(&order);
     let has_strip = !folded.is_empty() && s.h >= 6;
     let card_h = s.h.saturating_sub(usize::from(has_strip));
+    let prev_g = f.grid;
+    let probe = grid_for(s.w, card_h, nv, 0);
+    // When resizing between mobile line-scroll mode and desktop card-row mode
+    // (or changing mobile card height), convert the scroll offset so the same
+    // top host stays in view.
+    if prev_g.rows > 0 && (prev_g.line_mode != probe.line_mode || prev_g.card_h != probe.card_h) {
+        let top_row = if prev_g.line_mode { f.scroll / prev_g.card_h.max(1) } else { f.scroll };
+        let top_host = top_row.saturating_mul(prev_g.cols.max(1));
+        let new_row = top_host / probe.cols.max(1);
+        f.scroll = if probe.line_mode { new_row.saturating_mul(probe.card_h) } else { new_row };
+    }
     let g = grid_for(s.w, card_h, nv, f.scroll);
     f.grid = g;
-    f.scroll = g.first;
+    f.scroll = g.scroll_val();
     let metas = group_meta(f, &order);
-    let mut y = 0;
-    for vi in 0..g.vis {
-        let ri = g.first + vi;
-        let bh = g.row_h(vi);
-        let first = ri * g.cols;
-        let in_row = g.cols.min(nv - first);
-        let mut x = 0;
-        for ci in 0..in_row {
-            let bw = s.w / in_row + usize::from(ci < s.w % in_row);
-            let slot = first + ci;
-            let hi = order[slot];
-            let h = &f.hosts[hi];
-            let sib = (!h.is_live()).then(|| f.sibling_online(hi)).flatten().map(|si| f.hosts[si].label(cx.privacy));
-            host_box(
-                cx,
-                s,
-                Rect { x, y, w: bw, h: bh },
-                h,
-                sib.as_deref(),
-                metas[slot],
-                f.cursor == Some(h.idx),
-                hover,
-                hits.as_deref_mut(),
-                graphs.as_deref_mut(),
-            );
-            if let Some(ht) = hits.as_deref_mut() {
-                ht.add(x, y, bw, bh, Act::Host(h.idx));
-            }
-            x += bw;
+    if g.line_mode {
+        let first_ri = g.line_scroll / g.card_h;
+        let end_ri = (g.line_scroll + g.avail).div_ceil(g.card_h).min(g.rows);
+        let slice_h = (end_ri - first_ri) * g.card_h;
+        let offset = g.line_scroll - first_ri * g.card_h;
+        let mut v = std::mem::take(&mut f.vscr);
+        v.resize_grid(s.w, slice_h);
+        v.clear();
+        v.clipped = 0;
+        if let Some(ht) = hits.as_deref_mut() {
+            ht.dy = offset;
+            ht.clip_h = g.avail;
         }
-        y += bh;
+        if let Some(gz) = graphs.as_deref_mut() {
+            gz.dy = offset;
+            gz.clip_h = g.avail;
+        }
+        for ri in first_ri..end_ri {
+            let y = (ri - first_ri) * g.card_h;
+            let first = ri * g.cols;
+            let in_row = g.cols.min(nv - first);
+            let mut x = 0;
+            for ci in 0..in_row {
+                let bw = s.w / in_row + usize::from(ci < s.w % in_row);
+                let slot = first + ci;
+                let hi = order[slot];
+                let h = &f.hosts[hi];
+                let sib = (!h.is_live()).then(|| f.sibling_online(hi)).flatten().map(|si| f.hosts[si].label(cx.privacy));
+                host_box(
+                    cx,
+                    &mut v,
+                    Rect { x, y, w: bw, h: g.card_h },
+                    h,
+                    sib.as_deref(),
+                    metas[slot],
+                    f.cursor == Some(h.idx),
+                    hover,
+                    hits.as_deref_mut(),
+                    graphs.as_deref_mut(),
+                );
+                if let Some(ht) = hits.as_deref_mut() {
+                    ht.add(x, y, bw, g.card_h, Act::Host(h.idx));
+                }
+                x += bw;
+            }
+        }
+        if let Some(ht) = hits.as_deref_mut() {
+            ht.dy = 0;
+            ht.clip_h = usize::MAX;
+        }
+        if let Some(gz) = graphs.as_deref_mut() {
+            gz.dy = 0;
+            gz.clip_h = usize::MAX;
+        }
+        s.clipped += v.clipped;
+        let copy_rows = g.avail.min(slice_h.saturating_sub(offset));
+        let from = offset * s.w;
+        s.back[..copy_rows * s.w].copy_from_slice(&v.back[from..from + copy_rows * s.w]);
+        f.vscr = v;
+    } else {
+        let mut y = 0;
+        for vi in 0..g.vis {
+            let ri = g.first + vi;
+            let bh = g.row_h(vi);
+            let first = ri * g.cols;
+            let in_row = g.cols.min(nv - first);
+            let mut x = 0;
+            for ci in 0..in_row {
+                let bw = s.w / in_row + usize::from(ci < s.w % in_row);
+                let slot = first + ci;
+                let hi = order[slot];
+                let h = &f.hosts[hi];
+                let sib = (!h.is_live()).then(|| f.sibling_online(hi)).flatten().map(|si| f.hosts[si].label(cx.privacy));
+                host_box(
+                    cx,
+                    s,
+                    Rect { x, y, w: bw, h: bh },
+                    h,
+                    sib.as_deref(),
+                    metas[slot],
+                    f.cursor == Some(h.idx),
+                    hover,
+                    hits.as_deref_mut(),
+                    graphs.as_deref_mut(),
+                );
+                if let Some(ht) = hits.as_deref_mut() {
+                    ht.add(x, y, bw, bh, Act::Host(h.idx));
+                }
+                x += bw;
+            }
+            y += bh;
+        }
     }
     if has_strip {
         let sy = if g.footer { s.h - 2 } else { s.h - 1 };
@@ -262,12 +381,21 @@ pub(crate) fn draw(
     }
     if g.footer {
         let fy = s.h - 1;
-        let up = g.above();
-        let down = g.below(nv);
         // only while there is something to scroll to; kept in view (the
         // other hints, or a status message, give way to them)
-        let ab = if up > 0 { sf!(24, "▲ {up} more") } else { sf!(24, "") };
-        let bb = if down > 0 { sf!(24, "▼ {down} more") } else { sf!(24, "") };
+        let ab = if g.line_mode {
+            if g.line_scroll > 0 { sf!(24, "▲ {} rows", g.line_scroll) } else { sf!(24, "") }
+        } else {
+            let up = g.above();
+            if up > 0 { sf!(24, "▲ {up} more") } else { sf!(24, "") }
+        };
+        let bb = if g.line_mode {
+            let rem = g.max_scroll().saturating_sub(g.line_scroll);
+            if rem > 0 { sf!(24, "▼ {rem} rows") } else { sf!(24, "") }
+        } else {
+            let down = g.below(nv);
+            if down > 0 { sf!(24, "▼ {down} more") } else { sf!(24, "") }
+        };
         let more = [Hint::act(&ab, Act::Nav(Nav::PageUp)), Hint::act(&bb, Act::Nav(Nav::PageDown))];
         if let Some(fl) = table::filter_hint(f) {
             let segs = [Hint::new(&fl).styled(cx.hi_st()), more[0], more[1]];
