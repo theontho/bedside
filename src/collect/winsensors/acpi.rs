@@ -181,6 +181,14 @@ pub(super) fn aml_integer_const(b: &[u8]) -> Option<u64> {
     (data.len() == width).then(|| data.iter().rev().fold(0u64, |v, &x| (v << 8) | u64::from(x)))
 }
 
+/// A ThermalZone's constant `_TMP` return value (tenths of a kelvin) and
+/// whether the AML method also contains an early `Return (Zero)` branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConstantTmp {
+    pub value: u64,
+    pub may_return_zero: bool,
+}
+
 /// The constant a ThermalZone's `_TMP` always returns, in tenths of a kelvin,
 /// when firmware defines it as a fixed number rather than a sensor read.
 /// Desktop boards publish such placeholder zones (one returns 2900, 16.9 °C,
@@ -194,11 +202,11 @@ pub(super) fn aml_integer_const(b: &[u8]) -> Option<u64> {
 /// ACPI timer whose `_TMP` has an early `Return (Zero)` branch and otherwise
 /// always returns a fixed constant (`0x0BCC`, 28.85 °C). A stray `0xA4` inside
 /// other data can only hide a constant zone, never invent one.
-pub(crate) fn aml_thermal_zone_constant_tmp(body: &[u8]) -> Option<u64> {
+pub(crate) fn aml_thermal_zone_constant_tmp(body: &[u8]) -> Option<ConstantTmp> {
     const METHOD_OP: u8 = 0x14;
     const NAME_OP: u8 = 0x08;
     const RETURN_OP: u8 = 0xA4;
-    let mut found: Option<Option<u64>> = None;
+    let mut found: Option<Option<ConstantTmp>> = None;
     let mut at = 0;
     while let Some(rel) = body.get(at..)?.windows(4).position(|w| w == b"_TMP") {
         let seg = at + rel;
@@ -216,21 +224,23 @@ pub(crate) fn aml_thermal_zone_constant_tmp(body: &[u8]) -> Option<u64> {
                 if terms[ret] != RETURN_OP {
                     return None;
                 }
-                let val = aml_integer_const(&terms[ret + 1..])?;
+                let value = aml_integer_const(&terms[ret + 1..])?;
                 let prefix = &terms[..ret];
+                let mut may_return_zero = false;
                 let mut i = 0;
                 while let Some(pos_rel) = prefix[i..].iter().position(|&b| b == RETURN_OP) {
                     let pos = i + pos_rel;
                     if prefix.get(pos + 1) != Some(&0x00) {
                         return None;
                     }
+                    may_return_zero = true;
                     i = pos + 2;
                 }
-                Some(val)
+                Some(ConstantTmp { value, may_return_zero })
             })
         } else if seg >= 1 && body[seg - 1] == NAME_OP {
             // Name (_TMP, Integer): the longest integer encoding is 9 bytes.
-            (1..=9).find_map(|n| body.get(at..at + n).and_then(aml_integer_const))
+            (1..=9).find_map(|n| body.get(at..at + n).and_then(aml_integer_const)).map(|value| ConstantTmp { value, may_return_zero: false })
         } else {
             continue; // a reference to _TMP, not its definition
         };
@@ -247,7 +257,7 @@ pub(crate) fn aml_thermal_zone_constant_tmp(body: &[u8]) -> Option<u64> {
 /// like [`parse_acpi_thermal_zone_strs`]. A NameSeg whose zones disagree
 /// across tables (one constant, one not, or two constants) maps to `None`;
 /// [`AcpiThermalZones::from_tables`] drops those.
-pub(super) fn parse_acpi_constant_zones(aml: &[u8], out: &mut std::collections::BTreeMap<String, Option<u64>>) {
+pub(super) fn parse_acpi_constant_zones(aml: &[u8], out: &mut std::collections::BTreeMap<String, Option<ConstantTmp>>) {
     for_each_acpi_thermal_zone(aml, |zone_seg, body| {
         let verdict = aml_thermal_zone_constant_tmp(body);
         out.entry(zone_seg).and_modify(|v| *v = v.filter(|&c| Some(c) == verdict).and(verdict)).or_insert(verdict);
@@ -261,7 +271,7 @@ pub(crate) struct AcpiThermalZones {
     /// `_STR` descriptions keyed by uppercase NameSeg (`"TZ6"` -> `"GPU Thermal Zone"`).
     pub names: std::collections::BTreeMap<String, String>,
     /// The fixed `_TMP` value, tenths of a kelvin, keyed by uppercase NameSeg.
-    pub constant_tmp: std::collections::BTreeMap<String, u64>,
+    pub constant_tmp: std::collections::BTreeMap<String, ConstantTmp>,
 }
 
 impl AcpiThermalZones {
@@ -277,12 +287,12 @@ impl AcpiThermalZones {
     }
 
     /// Whether the PerfLib zone `zone_path` (`\_TZ.TZ10`) reads `raw` (tenths
-    /// of a kelvin), the constant its ACPI `_TMP` returns (or `0`, inactive,
-    /// from an early `Return (Zero)` branch): a placeholder, not a sensor.
-    /// Both must agree, so a misread table or a NameSeg shared with a real
-    /// zone keeps the zone.
+    /// of a kelvin), matching the constant its ACPI `_TMP` returns (or `0`,
+    /// inactive, only when the AML `_TMP` method actually had an early
+    /// `Return (Zero)` branch): a placeholder, not a sensor. Both must agree,
+    /// so a misread table or a NameSeg shared with a real zone keeps the zone.
     pub(crate) fn is_constant(&self, zone_path: &str, raw: u64) -> bool {
-        !self.constant_tmp.is_empty() && self.constant_tmp.get(&acpi_zone_seg(zone_path)).is_some_and(|&c| c == raw || (raw == 0 && c > 0))
+        !self.constant_tmp.is_empty() && self.constant_tmp.get(&acpi_zone_seg(zone_path)).is_some_and(|c| c.value == raw || (raw == 0 && c.may_return_zero))
     }
 }
 

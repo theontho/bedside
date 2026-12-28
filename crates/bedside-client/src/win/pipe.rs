@@ -991,16 +991,19 @@ mod tests {
             DROPS.fetch_add(1, Ordering::SeqCst);
         }
         DROPS.store(0, Ordering::SeqCst);
-        let name = format!(r"\\.\pipe\bedside-quiet-drop-{}", std::process::id());
-        let listener = LocalListener::listen(Path::new(&name), Some(count_drop)).unwrap();
         // Immediate client disconnect (like a pipe liveness probe) must not log a timeout drop.
-        drop(LocalStream::open_handle(&name).unwrap());
+        let close_name = format!(r"\\.\pipe\bedside-quiet-close-{}", std::process::id());
+        let close_listener = LocalListener::listen(Path::new(&close_name), Some(count_drop)).unwrap();
+        drop(LocalStream::open_handle(&close_name).unwrap());
         std::thread::sleep(Duration::from_millis(100));
+        drop(close_listener);
         assert_eq!(DROPS.load(Ordering::SeqCst), 0);
-        // An idle client present when the listener shuts down must not log a timeout drop either.
-        let _idle = LocalStream::open_handle(&name).unwrap();
+        // Use a separate listener for shutdown: non-admin test runs can only serve one instance.
+        let stop_name = format!(r"\\.\pipe\bedside-quiet-stop-{}", std::process::id());
+        let stop_listener = LocalListener::listen(Path::new(&stop_name), Some(count_drop)).unwrap();
+        let _idle = LocalStream::open_handle(&stop_name).unwrap();
         std::thread::sleep(Duration::from_millis(50));
-        drop(listener);
+        drop(stop_listener);
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(DROPS.load(Ordering::SeqCst), 0);
     }

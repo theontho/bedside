@@ -39,7 +39,9 @@ impl WinSlowReq {
 pub(super) struct WinSlowSnap {
     pub(super) perf: RawPerfSnap,
     pub(super) wifi: Option<Option<WifiSample>>,
+    pub(super) wifi_ns: u64,
     pub(super) batt: Option<Option<Battery>>,
+    pub(super) batt_ns: u64,
 }
 
 impl WinSlowSnap {
@@ -47,9 +49,11 @@ impl WinSlowSnap {
         self.perf.merge(newer.perf);
         if newer.wifi.is_some() {
             self.wifi = newer.wifi;
+            self.wifi_ns = newer.wifi_ns;
         }
         if newer.batt.is_some() {
             self.batt = newer.batt;
+            self.batt_ns = newer.batt_ns;
         }
     }
 }
@@ -69,54 +73,61 @@ pub(super) struct WinSlowPoller {
 }
 
 impl WinSlowPoller {
-    fn ensure_started(&mut self) -> &Arc<(Mutex<WinSlowInner>, Condvar)> {
-        self.shared.get_or_insert_with(|| {
+    fn ensure_started(&mut self) -> Option<&Arc<(Mutex<WinSlowInner>, Condvar)>> {
+        if self.shared.is_none() {
             let pair = Arc::new((Mutex::new(WinSlowInner::default()), Condvar::new()));
             let bg = pair.clone();
-            let _ = std::thread::Builder::new().name("bedside win slow".into()).spawn(move || {
-                let mut queries = Queries::default();
-                let mut wifi = WinWifi::default();
-                let mut batt_reader = WinBatteryReader::default();
-                let (lock, cv) = &*bg;
-                loop {
-                    let (req, target_gen) = {
-                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while !st.stop && st.pending.is_none() {
-                            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            std::thread::Builder::new()
+                .name("bedside win slow".into())
+                .spawn(move || {
+                    let mut queries = Queries::default();
+                    let mut wifi = WinWifi::default();
+                    let mut batt_reader = WinBatteryReader::default();
+                    let (lock, cv) = &*bg;
+                    loop {
+                        let (req, target_gen) = {
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while !st.stop && st.pending.is_none() {
+                                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if st.stop {
+                                break;
+                            }
+                            let Some(req) = st.pending.take() else { continue };
+                            (req, st.submitted_gen)
+                        };
+                        if req.rescan {
+                            queries.rescan();
+                            wifi.try_open();
+                            batt_reader.refresh_info();
                         }
+                        let perf = if req.poll_freq || req.poll_energy || req.poll_zones {
+                            queries.poll_raw(req.poll_freq, req.poll_energy, req.poll_zones)
+                        } else {
+                            RawPerfSnap { using_helper: queries.using_helper(), access_denied: queries.access_denied(), ..Default::default() }
+                        };
+                        let (wifi_res, wifi_ns) = if req.poll_wifi { (Some(wifi.sample()), sys::mono_ns().max(1)) } else { (None, 0) };
+                        let (batt_res, batt_ns) = match req.poll_batt {
+                            Some(fb) => (Some(batt_reader.read(fb)), sys::mono_ns().max(1)),
+                            None => (None, 0),
+                        };
+                        let snap = WinSlowSnap { perf, wifi: wifi_res, wifi_ns, batt: batt_res, batt_ns };
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                         if st.stop {
                             break;
                         }
-                        let Some(req) = st.pending.take() else { continue };
-                        (req, st.submitted_gen)
-                    };
-                    if req.rescan {
-                        queries.rescan();
-                        wifi.try_open();
-                        batt_reader.refresh_info();
+                        match &mut st.ready {
+                            Some(existing) => existing.merge(snap),
+                            None => st.ready = Some(snap),
+                        }
+                        st.completed_gen = st.completed_gen.max(target_gen);
+                        cv.notify_all();
                     }
-                    let perf = if req.poll_freq || req.poll_energy || req.poll_zones {
-                        queries.poll_raw(req.poll_freq, req.poll_energy, req.poll_zones)
-                    } else {
-                        RawPerfSnap { using_helper: queries.using_helper(), access_denied: queries.access_denied(), ..Default::default() }
-                    };
-                    let wifi_res = req.poll_wifi.then(|| wifi.sample());
-                    let batt_res = req.poll_batt.map(|fb| batt_reader.read(fb));
-                    let snap = WinSlowSnap { perf, wifi: wifi_res, batt: batt_res };
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.stop {
-                        break;
-                    }
-                    match &mut st.ready {
-                        Some(existing) => existing.merge(snap),
-                        None => st.ready = Some(snap),
-                    }
-                    st.completed_gen = st.completed_gen.max(target_gen);
-                    cv.notify_all();
-                }
-            });
-            pair
-        })
+                })
+                .ok()?;
+            self.shared = Some(pair);
+        }
+        self.shared.as_ref()
     }
 
     /// Enqueue `req` without blocking the caller; merges with any unstarted job.
@@ -124,7 +135,7 @@ impl WinSlowPoller {
         if req.is_empty() {
             return;
         }
-        let shared = self.ensure_started();
+        let Some(shared) = self.ensure_started() else { return };
         let (lock, cv) = &**shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         match &mut st.pending {
@@ -137,8 +148,9 @@ impl WinSlowPoller {
 
     /// Submit `req` and wait for it to finish (used only for startup priming so
     /// initial `info()` and Sample 0 readings are populated synchronously).
+    /// Returns `None` without blocking if the worker thread could not be spawned.
     pub(super) fn poll_sync(&mut self, req: WinSlowReq) -> Option<WinSlowSnap> {
-        let shared = self.ensure_started();
+        let shared = self.ensure_started()?;
         let (lock, cv) = &**shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         match &mut st.pending {
@@ -178,25 +190,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slow_req_and_snap_merge_preserve_infrequent_flags() {
+    fn slow_req_and_snap_merge_preserve_infrequent_flags_and_timestamps() {
         let mut req = WinSlowReq { poll_freq: true, poll_zones: true, poll_wifi: true, ..Default::default() };
         req.merge(WinSlowReq { rescan: true, poll_energy: true, poll_batt: Some(None), ..Default::default() });
         assert!(req.rescan && req.poll_freq && req.poll_energy && req.poll_zones && req.poll_wifi && req.poll_batt.is_some());
 
         let mut snap = WinSlowSnap {
-            perf: RawPerfSnap { zones: Some(Some((vec![], vec![1]))), using_helper: true, ..Default::default() },
+            perf: RawPerfSnap { zones: Some(Some((vec![], vec![1]))), zones_ns: 100, using_helper: true, ..Default::default() },
             wifi: Some(Some(WifiSample { rssi_dbm: Some(-55), rate_mbps: Some(866.0) })),
+            wifi_ns: 110,
             batt: None,
+            batt_ns: 0,
         };
         snap.merge(WinSlowSnap {
-            perf: RawPerfSnap { freq: Some(Some((vec![], vec![2]))), using_helper: false, access_denied: true, ..Default::default() },
+            perf: RawPerfSnap {
+                freq: Some(Some((vec![], vec![2]))),
+                freq_ns: 200,
+                combined_rates: true,
+                using_helper: false,
+                access_denied: true,
+                ..Default::default()
+            },
             wifi: None,
+            wifi_ns: 0,
             batt: Some(None),
+            batt_ns: 210,
         });
-        assert!(snap.perf.zones.is_some());
-        assert!(snap.perf.freq.is_some());
+        assert!(snap.perf.zones.is_some() && snap.perf.zones_ns == 100);
+        assert!(snap.perf.freq.is_some() && snap.perf.freq_ns == 200 && snap.perf.combined_rates);
         assert!(!snap.perf.using_helper && snap.perf.access_denied);
         assert_eq!(snap.wifi.flatten().and_then(|w| w.rssi_dbm), Some(-55));
-        assert!(snap.batt.is_some());
+        assert_eq!(snap.wifi_ns, 110);
+        assert!(snap.batt.is_some() && snap.batt_ns == 210);
     }
 }

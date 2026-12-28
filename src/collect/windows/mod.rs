@@ -335,6 +335,10 @@ pub struct Win {
     power_buf: Vec<PROCESSOR_POWER_INFORMATION>,
     mhz_last: Option<f64>,
     last_actual_ns: u64,
+    last_zones_ns: u64,
+    last_energy_ns: u64,
+    last_freq_ns: u64,
+    last_wifi_ns: u64,
     slow_poller: WinSlowPoller,
     queries_using_helper: bool,
     queries_access_denied: bool,
@@ -458,6 +462,10 @@ impl Win {
             power_buf: Vec::new(),
             mhz_last: None,
             last_actual_ns: 0,
+            last_zones_ns: 0,
+            last_energy_ns: 0,
+            last_freq_ns: 0,
+            last_wifi_ns: 0,
             slow_poller: WinSlowPoller::default(),
             queries_using_helper: false,
             queries_access_denied: false,
@@ -721,12 +729,16 @@ impl Win {
             poll_batt: (self.batt_ids.is_some() && slow_tick).then_some(batt_fb),
         };
         let got_actual = if self.prev_ns == 0 {
-            self.slow_poller.poll_sync(req).is_some_and(|snap| self.apply_slow_snap(snap, on_battery, now_ns))
+            self.slow_poller.poll_sync(req).is_some_and(|snap| self.apply_slow_snap(snap, on_battery))
         } else {
-            let a = self.slow_poller.take_ready().is_some_and(|snap| self.apply_slow_snap(snap, on_battery, now_ns));
+            let a = self.slow_poller.take_ready().is_some_and(|snap| self.apply_slow_snap(snap, on_battery));
             self.slow_poller.request(req);
             a
         };
+        self.expire_stale_slow(now_ns);
+        if on_battery {
+            self.readings.suppress_adapter_input();
+        }
         self.write_wifi(reg, s);
         self.write_battery_slow(reg, s);
         self.readings.record(reg, s);
