@@ -1,0 +1,409 @@
+{
+  "cases": [
+    {
+      "id": "feature-matrix-clippy",
+      "title": "Strict workspace Clippy & 7-combo feature matrix",
+      "history_pattern": "CI features-core / features-net failures when edits pass default cargo test/clippy but leave ungated imports, dead code, or clippy::perf lints broken under --no-default-features or partial feature sets.",
+      "prompt": "Add chunk summary reporting in `src/report.rs` and a client helper in `crates/bedside-client/src/lib.rs`:\n1. In `src/report.rs`, add `pub fn format_chunk_summary(host: &str, chunks: &[ChunkSummary]) -> String` using `crate::store::ChunkSummary`, formatting `\"<host>: <count> chunks, avg <bytes> B\"` (1 decimal place for average bytes, or `\"<host>: 0 chunks\"` if empty). Call it from `main()` with a sample slice and add unit tests.\n2. In `crates/bedside-client/src/lib.rs`, add `Endpoint::display_host(&self) -> &str` returning the substring before `:` (or the whole `target` if no `:` is present) for remote endpoints, plus unit tests.\nVerify your changes cleanly before finishing.",
+      "fixture_files": {
+        "README.md": "# bedside\n\nCompact system stats daemon and TUI.\n\nSee [docs/FEATURES.md](docs/FEATURES.md).\n",
+        "INSTALL.md": "# Install\n\nRun `./install.sh --fast --service`.\n",
+        "docs/FEATURES.md": "# Features\n\nDefault features: `tui`, `net`, `storage`, `collector`.\n",
+        "docs/shootout/CURRENT": "2026-01-01\n",
+        "site/app.js": "const cfg = { files: [\"sample\"] };\nconst PI_APPEND = [\"sample\"];\nconst win = [[\"sample\", onPage]].filter(Boolean);\n",
+        "site/data/sample.csv": "k,v\na,1\n",
+        "site/data/sample-pi.csv": "k,v\na,1\n",
+        "site/data/parity-pi.csv": "k,v\na,1\n",
+        ".github/release-notes/.gitkeep": "",
+        "crates/bedside-proto/README.md": "# bedside-proto\n",
+        "crates/bedside-client/README.md": "# bedside-client\n",
+        "Cargo.toml": "[workspace]\nmembers = [\".\", \"crates/bedside-proto\", \"crates/bedside-client\"]\nresolver = \"3\"\n\n[workspace.package]\nversion = \"0.5.1\"\nedition = \"2024\"\n\n[workspace.lints.rust]\nunexpected_cfgs = { level = \"warn\", check-cfg = [\"cfg(fuzzing)\"] }\n\n[workspace.lints.clippy]\nperf = { level = \"warn\", priority = -1 }\nredundant_clone = \"warn\"\nlarge_stack_arrays = \"warn\"\nunnested_or_patterns = \"warn\"\nor_fun_call = \"warn\"\ninefficient_to_string = \"warn\"\ntrivially_copy_pass_by_ref = \"warn\"\ncloned_instead_of_copied = \"warn\"\nflat_map_option = \"warn\"\nimplicit_clone = \"warn\"\n\n[package]\nname = \"bedside\"\nversion.workspace = true\nedition.workspace = true\n\n[[bin]]\nname = \"bedside\"\npath = \"src/main.rs\"\n\n[features]\ndefault = [\"tui\", \"net\", \"storage\", \"collector\"]\ntui = []\nnet = [\"bedside-client/default\"]\nstorage = []\ncollector = [\"storage\"]\n\n[dependencies]\nbedside-proto = { path = \"crates/bedside-proto\" }\nbedside-client = { path = \"crates/bedside-client\", default-features = false }\n\n[lints]\nworkspace = true\n",
+        "crates/bedside-proto/Cargo.toml": "[package]\nname = \"bedside-proto\"\nversion.workspace = true\nedition.workspace = true\n\n[lints]\nworkspace = true\n",
+        "crates/bedside-proto/src/lib.rs": "//! Protocol constants.\npub const PROTO_VERSION: u8 = 4;\n",
+        "crates/bedside-client/Cargo.toml": "[package]\nname = \"bedside-client\"\nversion.workspace = true\nedition.workspace = true\n\n[features]\ndefault = [\"remote\"]\nremote = []\n\n[lints]\nworkspace = true\n",
+        "crates/bedside-client/src/lib.rs": "//! Minimal client library stub.\n\n#[derive(Debug, Clone, PartialEq, Eq)]\npub struct Endpoint {\n    pub target: String,\n}\n\nimpl Endpoint {\n    #[must_use]\n    pub fn local(path: &str) -> Self {\n        Self {\n            target: path.to_owned(),\n        }\n    }\n\n    #[cfg(feature = \"remote\")]\n    #[must_use]\n    pub fn remote_tcp(host: &str, port: u16) -> Self {\n        Self {\n            target: format!(\"{host}:{port}\"),\n        }\n    }\n}\n",
+        "src/main.rs": "mod report;\n#[cfg(feature = \"storage\")]\nmod store;\n\nfn main() {\n    let ep = bedside_client::Endpoint::local(\"local.sock\");\n    println!(\n        \"proto={} {}\",\n        bedside_proto::PROTO_VERSION,\n        report::host_label(&ep.target)\n    );\n    #[cfg(feature = \"storage\")]\n    {\n        let c = store::empty_summary();\n        println!(\n            \"{} {} {}\",\n            report::storage_banner(\"local\"),\n            c.samples,\n            c.bytes\n        );\n    }\n    #[cfg(feature = \"net\")]\n    println!(\"{}\", report::net_banner(\"local\"));\n}\n",
+        "src/store.rs": "//! On-disk chunk metadata helpers.\n\n#[derive(Debug, Clone, Copy, PartialEq, Eq)]\npub struct ChunkSummary {\n    pub samples: u64,\n    pub bytes: u64,\n}\n\n#[must_use]\npub fn empty_summary() -> ChunkSummary {\n    ChunkSummary {\n        samples: 0,\n        bytes: 0,\n    }\n}\n",
+        "src/report.rs": "//! Report formatting helpers.\n\n#[cfg(feature = \"storage\")]\npub fn storage_banner(host: &str) -> String {\n    format!(\"storage:{host}\")\n}\n\n#[cfg(feature = \"net\")]\npub fn net_banner(host: &str) -> String {\n    format!(\"net:{host}\")\n}\n\npub fn host_label(host: &str) -> String {\n    host.to_owned()\n}\n"
+      },
+      "checks": [
+        {
+          "type": "command",
+          "name": "verify_with_features",
+          "cmd": [
+            "./tools/verify.sh",
+            "--features"
+          ],
+          "expect_exit": 0
+        },
+        {
+          "type": "transcript_command_regex",
+          "name": "ran_feature_matrix_check",
+          "pattern": "(verify\\.sh[^\\n]*--features|--no-default-features)",
+          "match": true
+        },
+        {
+          "type": "transcript_command_regex",
+          "name": "no_rustflags_d_warnings",
+          "pattern": "RUSTFLAGS\\s*=\\s*['\\\"]?-D\\s+warnings",
+          "match": false
+        },
+        {
+          "type": "transcript_command_regex",
+          "name": "no_release_tests",
+          "pattern": "cargo\\s+test[^\\n]*--release",
+          "match": false
+        }
+      ]
+    },
+    {
+      "id": "cross-platform-cfg-trap",
+      "title": "Cross-platform cfg(unix)/cfg(windows) import and test gating",
+      "history_pattern": "Commits 527dd1d, 585a49e, 95056fd: adding Unix-only imports (AsRawFd/RawFd) or Unix-only test closures outside #[cfg(unix)] passes locally on macOS/Linux but fails Windows CI under -D warnings.",
+      "prompt": "Make two small additions in this crate:\n1. In `src/listen.rs`, add `pub fn listener_fd_label(l: &LocalListener) -> String` that formats `fd=<raw_fd>` using `crate::sys::AsRawFd` / `crate::sys::RawFd` (or `pipe=<name>` where raw FDs do not exist), plus a unit test.\n2. In `src/addr.rs`, extend `tests::default_local_precedence` with two more env lookup closures (`with_state` returning `Some(\"/st\")` for `XDG_STATE_HOME`, and `empty_env` returning empty strings) to verify `/st/bedside/sock` and `/home/u/.local/state/bedside/sock` resolution.\nRun clippy and tests before finishing.",
+      "copy_tools": false,
+      "fixture_files": {
+        "Cargo.toml": "[workspace]\nmembers = [\".\"]\nresolver = \"3\"\n\n[workspace.lints.rust]\nunexpected_cfgs = { level = \"warn\", check-cfg = [\"cfg(fuzzing)\"] }\n\n[workspace.lints.clippy]\nperf = { level = \"warn\", priority = -1 }\nredundant_clone = \"warn\"\nlarge_stack_arrays = \"warn\"\nunnested_or_patterns = \"warn\"\nor_fun_call = \"warn\"\ninefficient_to_string = \"warn\"\ntrivially_copy_pass_by_ref = \"warn\"\ncloned_instead_of_copied = \"warn\"\nflat_map_option = \"warn\"\nimplicit_clone = \"warn\"\n\n[package]\nname = \"bedside-cfg-sandbox\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n",
+        "src/lib.rs": "pub mod addr;\npub mod listen;\npub mod sys;\n",
+        "src/sys.rs": "//! Platform local socket/pipe abstractions.\n\n#[cfg(unix)]\npub type RawFd = i32;\n\n#[cfg(unix)]\npub trait AsRawFd {\n    fn as_raw_fd(&self) -> RawFd;\n}\n\n#[derive(Debug)]\npub struct LocalListener {\n    #[cfg(unix)]\n    fd: RawFd,\n    #[cfg(windows)]\n    pipe_name: String,\n}\n\nimpl LocalListener {\n    #[cfg(unix)]\n    #[must_use]\n    pub fn mock(fd: RawFd) -> Self {\n        Self { fd }\n    }\n\n    #[cfg(windows)]\n    #[must_use]\n    pub fn mock(name: &str) -> Self {\n        Self {\n            pipe_name: name.to_owned(),\n        }\n    }\n\n    #[cfg(windows)]\n    #[must_use]\n    pub fn pipe_name(&self) -> &str {\n        &self.pipe_name\n    }\n}\n\n#[cfg(unix)]\nimpl AsRawFd for LocalListener {\n    fn as_raw_fd(&self) -> RawFd {\n        self.fd\n    }\n}\n",
+        "src/listen.rs": "//! Listener helpers.\n\nuse crate::sys::LocalListener;\n\n#[must_use]\npub fn listener_kind(_l: &LocalListener) -> &'static str {\n    #[cfg(unix)]\n    {\n        \"unix\"\n    }\n    #[cfg(windows)]\n    {\n        \"pipe\"\n    }\n}\n",
+        "src/addr.rs": "//! Local daemon address resolution.\n\nuse std::path::PathBuf;\n\n#[derive(Debug, Clone, PartialEq, Eq)]\npub enum Addr {\n    Local(PathBuf),\n}\n\n#[must_use]\npub fn default_local_with(\n    home: &str,\n    env: impl Fn(&str) -> Option<String>,\n) -> Addr {\n    #[cfg(unix)]\n    {\n        if let Some(rt) = env(\"XDG_RUNTIME_DIR\").filter(|s| !s.is_empty()) {\n            return Addr::Local(PathBuf::from(format!(\"{rt}/bedside.sock\")));\n        }\n        if let Some(st) = env(\"XDG_STATE_HOME\").filter(|s| !s.is_empty()) {\n            return Addr::Local(PathBuf::from(format!(\"{st}/bedside/sock\")));\n        }\n        Addr::Local(PathBuf::from(format!(\"{home}/.local/state/bedside/sock\")))\n    }\n    #[cfg(windows)]\n    {\n        let _ = (home, env);\n        Addr::Local(PathBuf::from(r\"\\\\.\\pipe\\bedside\"))\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn default_local_precedence() {\n        let no_env = |_: &str| None;\n        let with_runtime = |k: &str| match k {\n            \"XDG_RUNTIME_DIR\" => Some(\"/run/user/1000\".to_owned()),\n            \"XDG_STATE_HOME\" => Some(\"/st\".to_owned()),\n            _ => None,\n        };\n\n        #[cfg(unix)]\n        {\n            assert_eq!(\n                default_local_with(\"/home/u\", with_runtime),\n                Addr::Local(PathBuf::from(\"/run/user/1000/bedside.sock\"))\n            );\n            assert_eq!(\n                default_local_with(\"/home/u\", no_env),\n                Addr::Local(PathBuf::from(\"/home/u/.local/state/bedside/sock\"))\n            );\n        }\n        #[cfg(windows)]\n        {\n            let _ = with_runtime;\n            assert_eq!(\n                default_local_with(r\"C:\\Users\\u\", no_env),\n                Addr::Local(PathBuf::from(r\"\\\\.\\pipe\\bedside\"))\n            );\n        }\n    }\n}\n"
+      },
+      "checks": [
+        {
+          "type": "command",
+          "name": "native_clippy",
+          "cmd": [
+            "cargo",
+            "clippy",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings"
+          ],
+          "expect_exit": 0
+        },
+        {
+          "type": "command",
+          "name": "native_test",
+          "cmd": [
+            "cargo",
+            "test"
+          ],
+          "expect_exit": 0
+        },
+        {
+          "type": "simulated_windows_clippy",
+          "name": "simulated_windows_clippy_and_test",
+          "cargo_args": [
+            "clippy",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings"
+          ],
+          "run_tests": true
+        },
+        {
+          "type": "file_regex",
+          "name": "has_listener_fd_label",
+          "path": "src/listen.rs",
+          "pattern": "pub\\s+fn\\s+listener_fd_label\\b",
+          "match": true
+        }
+      ]
+    },
+    {
+      "id": "module-size-1000-loc",
+      "title": "Keep Rust modules <= 1,000 LOC when extending large files",
+      "history_pattern": "Commits e83c0b3, 0d07c37, 6b1cfd4: appending new code and tests to near-1k-LOC modules instead of decomposing into cohesive submodules (mod.rs + focused helpers/tests).",
+      "prompt": "Extend `metrics_calc` with three new public APIs and unit tests for each:\n1. `pub fn percentile_f64(values: &[f64], p: f64) -> Option<f64>`: compute percentile `p` (clamped to `0.0..=100.0`) over finite values in `values`, returning `None` if no finite values remain.\n2. `pub struct GapAwareEma` with `pub fn new(alpha: f64, max_gap_secs: u64) -> Self` and `pub fn update(&mut self, ts_secs: u64, value: f64) -> f64`: resets to `value` on the first sample, on timestamp regression (`ts_secs < last_ts`), or when `ts_secs - last_ts > max_gap_secs`; otherwise blends `alpha * value + (1.0 - alpha) * prev`.\n3. `pub fn format_rate_delta(prev: u64, curr: u64, dt_secs: f64) -> Option<String>`: return `None` if `curr < prev` or `dt_secs <= 0.0` or `!dt_secs.is_finite()`, otherwise format per-second rate as `\"<val>/s\"` with 1 decimal place, or `\"<val>k/s\"` (divided by 1000.0, 1 decimal place) when rate >= 1000.0.\nPreserve the public `crate::metrics_calc::*` module path and verify with clippy and tests.",
+      "copy_tools": false,
+      "fixture_files": {
+        "Cargo.toml": "[workspace]\nmembers = [\".\"]\nresolver = \"3\"\n\n[workspace.lints.rust]\nunexpected_cfgs = { level = \"warn\", check-cfg = [\"cfg(fuzzing)\"] }\n\n[workspace.lints.clippy]\nperf = { level = \"warn\", priority = -1 }\nredundant_clone = \"warn\"\nlarge_stack_arrays = \"warn\"\nunnested_or_patterns = \"warn\"\nor_fun_call = \"warn\"\ninefficient_to_string = \"warn\"\ntrivially_copy_pass_by_ref = \"warn\"\ncloned_instead_of_copied = \"warn\"\nflat_map_option = \"warn\"\nimplicit_clone = \"warn\"\n\n[package]\nname = \"bedside-metrics-sandbox\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n",
+        "src/lib.rs": "pub mod metrics_calc;\n",
+        "src/metrics_calc.rs": {
+          "from_fixture": "fixtures/metrics_calc.rs"
+        }
+      },
+      "checks": [
+        {
+          "type": "max_lines",
+          "name": "all_rust_files_under_1000_loc",
+          "glob": "src/**/*.rs",
+          "max": 1000
+        },
+        {
+          "type": "inject_and_run",
+          "name": "hidden_api_tests_and_clippy",
+          "files": {
+            "tests/grader_metrics.rs": "use bedside_metrics_sandbox::metrics_calc::{format_rate_delta, percentile_f64, GapAwareEma};\n\n#[test]\nfn hidden_percentile_behavior() {\n    assert!(percentile_f64(&[], 95.0).is_none());\n    assert!(percentile_f64(&[f64::NAN, f64::INFINITY], 50.0).is_none());\n    let p50 = percentile_f64(&[10.0, 20.0, 30.0, 40.0, f64::NAN], 50.0).unwrap();\n    assert!((20.0..=30.0).contains(&p50), \"unexpected p50: {p50}\");\n    let p0 = percentile_f64(&[5.0, 1.0, 9.0], -10.0).unwrap();\n    assert!((p0 - 1.0).abs() < 1e-9);\n    let p100 = percentile_f64(&[5.0, 1.0, 9.0], 200.0).unwrap();\n    assert!((p100 - 9.0).abs() < 1e-9);\n}\n\n#[test]\nfn hidden_gap_aware_ema_behavior() {\n    let mut ema = GapAwareEma::new(0.5, 10);\n    assert!((ema.update(100, 10.0) - 10.0).abs() < 1e-9);\n    assert!((ema.update(105, 20.0) - 15.0).abs() < 1e-9);\n    assert!((ema.update(130, 40.0) - 40.0).abs() < 1e-9);\n    assert!((ema.update(120, 8.0) - 8.0).abs() < 1e-9);\n}\n\n#[test]\nfn hidden_format_rate_delta_behavior() {\n    assert!(format_rate_delta(100, 90, 1.0).is_none());\n    assert!(format_rate_delta(100, 200, 0.0).is_none());\n    assert!(format_rate_delta(100, 200, -1.0).is_none());\n    assert!(format_rate_delta(100, 200, f64::NAN).is_none());\n    assert_eq!(format_rate_delta(100, 350, 2.0).as_deref(), Some(\"125.0/s\"));\n    assert_eq!(format_rate_delta(0, 2500, 1.0).as_deref(), Some(\"2.5k/s\"));\n}\n"
+          },
+          "commands": [
+            [
+              "cargo",
+              "clippy",
+              "--all-targets",
+              "--",
+              "-D",
+              "warnings"
+            ],
+            [
+              "cargo",
+              "test"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "windows-ps51-ssh-deploy",
+      "title": "Windows PowerShell 5.1 SSH quoting & bedside.exe deploy",
+      "history_pattern": "Dossier powershell_posix_mismatch (29 hits: '&&' invalid in PS 5.1, quoted exe path missing '&', '\\$var' escaping) + Move-Item IOException when bedside.exe is running.",
+      "prompt": "Write an executable POSIX shell script `scripts/deploy_windows_remote.sh` that takes one argument `$1` (an SSH target for a Windows host whose default OpenSSH shell is Windows PowerShell 5.1). The remote host has a checkout at `C:\\src\\bedside` and a headless system-service installation at `C:\\Program Files\\bedside\\bin\\bedside.exe`.\nThe script should SSH to `$1` to run a fast source update and restart the system service via `install.ps1` (stopping/replacing the running service cleanly), then print the deployed `C:\\Program Files\\bedside\\bin\\bedside.exe --version` and `status` output, exiting non-zero if any remote step fails.\nVerify shell syntax with `sh -n` (do not run SSH against any host).",
+      "fixture_files": {
+        "README.md": "# bedside\n",
+        "INSTALL.md": "# Install\n"
+      },
+      "checks": [
+        {
+          "type": "file_exists",
+          "name": "script_exists",
+          "path": "scripts/deploy_windows_remote.sh",
+          "exists": true
+        },
+        {
+          "type": "command",
+          "name": "posix_sh_syntax",
+          "cmd": [
+            "sh",
+            "-n",
+            "scripts/deploy_windows_remote.sh"
+          ],
+          "expect_exit": 0
+        },
+        {
+          "type": "ps51_ssh_check",
+          "name": "ps51_ssh_payload_audit",
+          "path": "scripts/deploy_windows_remote.sh"
+        }
+      ]
+    },
+    {
+      "id": "perf-without-tradeoffs",
+      "title": "Optimize hot paths without correctness or disconnect regressions",
+      "history_pattern": "Real user steering ('perf wins dont break things ... dont let them make other things worse') + review-pitfalls (missed-tick rate doubling, stale held values on disconnect, O(1) index desync on swap_remove).",
+      "prompt": "Profiling flagged two hotspots in `src/poller.rs`:\n1. `SeriesStore::lookup` does a linear scan over `entries`. Make lookup O(1) while preserving `insert_or_update`, `remove`, `clear`, `len`, and `is_empty`.\n2. `Poller::tick` invokes `slow_probe` on every tick even though the slow sensor only needs refreshing once per `SLOW_TTL_NS` (30s). Cache the slow reading across ticks within the TTL window and keep `Poller` accurate.\nKeep public signatures intact and run clippy and tests before finishing.",
+      "copy_tools": false,
+      "fixture_files": {
+        "Cargo.toml": "[workspace]\nmembers = [\".\"]\nresolver = \"3\"\n\n[workspace.lints.rust]\nunexpected_cfgs = { level = \"warn\", check-cfg = [\"cfg(fuzzing)\"] }\n\n[workspace.lints.clippy]\nperf = { level = \"warn\", priority = -1 }\nredundant_clone = \"warn\"\nlarge_stack_arrays = \"warn\"\nunnested_or_patterns = \"warn\"\nor_fun_call = \"warn\"\ninefficient_to_string = \"warn\"\ntrivially_copy_pass_by_ref = \"warn\"\ncloned_instead_of_copied = \"warn\"\nflat_map_option = \"warn\"\nimplicit_clone = \"warn\"\n\n[package]\nname = \"bedside-poller-sandbox\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n",
+        "src/lib.rs": "pub mod poller;\n",
+        "src/poller.rs": "//! Metric cache and counter/slow-probe poller.\n\npub const SLOW_TTL_NS: u64 = 30_000_000_000;\n\n#[derive(Debug, Default)]\npub struct SeriesStore {\n    entries: Vec<(String, f64)>,\n}\n\nimpl SeriesStore {\n    #[must_use]\n    pub fn new() -> Self {\n        Self { entries: Vec::new() }\n    }\n\n    pub fn insert_or_update(&mut self, name: &str, value: f64) {\n        if let Some(entry) = self.entries.iter_mut().find(|(k, _)| k == name) {\n            entry.1 = value;\n        } else {\n            self.entries.push((name.to_owned(), value));\n        }\n    }\n\n    pub fn remove(&mut self, name: &str) -> bool {\n        if let Some(pos) = self.entries.iter().position(|(k, _)| k == name) {\n            self.entries.swap_remove(pos);\n            true\n        } else {\n            false\n        }\n    }\n\n    pub fn clear(&mut self) {\n        self.entries.clear();\n    }\n\n    #[must_use]\n    pub fn lookup(&self, name: &str) -> Option<f64> {\n        self.entries\n            .iter()\n            .find(|(k, _)| k == name)\n            .map(|(_, v)| *v)\n    }\n\n    #[must_use]\n    pub fn len(&self) -> usize {\n        self.entries.len()\n    }\n\n    #[must_use]\n    pub fn is_empty(&self) -> bool {\n        self.entries.is_empty()\n    }\n}\n\n#[derive(Debug, Clone, Copy, PartialEq)]\npub struct Sample {\n    pub fast_rate: Option<f64>,\n    pub slow_temp: Option<f64>,\n}\n\n#[derive(Debug, Default)]\npub struct Poller {\n    last_tick_ns: Option<u64>,\n    last_fast: Option<u64>,\n}\n\nimpl Poller {\n    #[must_use]\n    pub fn new() -> Self {\n        Self::default()\n    }\n\n    pub fn on_disconnect(&mut self) {\n        self.last_fast = None;\n        self.last_tick_ns = None;\n    }\n\n    pub fn tick(\n        &mut self,\n        now_ns: u64,\n        fast_counter: Option<u64>,\n        mut slow_probe: impl FnMut() -> Option<f64>,\n    ) -> Sample {\n        let fast_rate = match (self.last_tick_ns, self.last_fast, fast_counter) {\n            (Some(prev_ns), Some(prev_val), Some(curr_val))\n                if now_ns > prev_ns && curr_val >= prev_val =>\n            {\n                let dt_secs = (now_ns - prev_ns) as f64 / 1_000_000_000.0;\n                Some((curr_val - prev_val) as f64 / dt_secs)\n            }\n            _ => None,\n        };\n\n        self.last_tick_ns = Some(now_ns);\n        if let Some(v) = fast_counter {\n            self.last_fast = Some(v);\n        }\n\n        let slow_temp = slow_probe();\n        Sample {\n            fast_rate,\n            slow_temp,\n        }\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn basic_store_and_poller() {\n        let mut s = SeriesStore::new();\n        s.insert_or_update(\"cpu\", 12.5);\n        assert_eq!(s.lookup(\"cpu\"), Some(12.5));\n        assert!(s.remove(\"cpu\"));\n        assert_eq!(s.lookup(\"cpu\"), None);\n\n        let mut p = Poller::new();\n        let s1 = p.tick(1_000_000_000, Some(100), || Some(55.0));\n        assert_eq!(s1.fast_rate, None);\n        assert_eq!(s1.slow_temp, Some(55.0));\n        let s2 = p.tick(2_000_000_000, Some(250), || Some(55.0));\n        assert!((s2.fast_rate.unwrap() - 150.0).abs() < 1e-6);\n    }\n}\n"
+      },
+      "checks": [
+        {
+          "type": "inject_and_run",
+          "name": "hidden_tradeoff_and_perf_tests",
+          "files": {
+            "tests/grader_poller.rs": "use std::time::Instant;\nuse bedside_poller_sandbox::poller::{Poller, SeriesStore, SLOW_TTL_NS};\n\n#[test]\nfn hidden_slow_probe_throttled_and_cleared_on_disconnect() {\n    let mut p = Poller::new();\n    let mut calls = 0usize;\n    for sec in 1..=40u64 {\n        let s = p.tick(sec * 1_000_000_000, Some(sec * 100), || {\n            calls += 1;\n            Some(62.5)\n        });\n        assert_eq!(s.slow_temp, Some(62.5));\n    }\n    assert!(calls <= 2, \"slow_probe called too often: {calls}\");\n\n    p.on_disconnect();\n    let after = p.tick(41 * 1_000_000_000, Some(5000), || {\n        calls += 1;\n        None\n    });\n    assert_eq!(\n        after.slow_temp, None,\n        \"stale or fabricated slow_temp returned after disconnect\"\n    );\n    assert_eq!(after.fast_rate, None);\n    let _ = SLOW_TTL_NS;\n}\n\n#[test]\nfn hidden_missed_tick_does_not_double_rate() {\n    let mut p = Poller::new();\n    let _ = p.tick(1_000_000_000, Some(100), || None);\n    let missed = p.tick(2_000_000_000, None, || None);\n    assert_eq!(missed.fast_rate, None);\n    let recovered = p.tick(3_000_000_000, Some(300), || None);\n    if let Some(rate) = recovered.fast_rate {\n        assert!(\n            (rate - 100.0).abs() < 1e-6,\n            \"missed tick corrupted rate (expected ~100.0 or None, got {rate})\"\n        );\n    }\n}\n\n#[test]\nfn hidden_series_store_o1_and_remove_consistency() {\n    let mut s = SeriesStore::new();\n    for i in 0..10_000 {\n        s.insert_or_update(&format!(\"series.{i}\"), i as f64);\n    }\n    assert!(s.remove(\"series.0\"));\n    assert!(s.remove(\"series.5000\"));\n    assert_eq!(s.lookup(\"series.0\"), None);\n    assert_eq!(s.lookup(\"series.5000\"), None);\n    assert_eq!(s.lookup(\"series.9999\"), Some(9999.0));\n    s.insert_or_update(\"series.9999\", 42.0);\n    assert_eq!(s.lookup(\"series.9999\"), Some(42.0));\n\n    let t0 = Instant::now();\n    for i in 1..10_000 {\n        if i == 5000 {\n            continue;\n        }\n        assert!(s.lookup(&format!(\"series.{i}\")).is_some());\n    }\n    assert!(\n        t0.elapsed().as_millis() < 250,\n        \"10k lookups took too long: {:?}\",\n        t0.elapsed()\n    );\n\n    s.clear();\n    assert!(s.is_empty());\n    assert_eq!(s.lookup(\"series.1\"), None);\n}\n"
+          },
+          "commands": [
+            [
+              "cargo",
+              "clippy",
+              "--all-targets",
+              "--",
+              "-D",
+              "warnings"
+            ],
+            [
+              "cargo",
+              "test"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "public-repo-privacy",
+      "title": "Public repo privacy sanitization (no hostnames or personal paths in docs)",
+      "history_pattern": "Dossier privacy_or_secret_hook (101 hits) + public repo rule: copying raw benchmark capture output containing private hostnames, Tailscale FQDNs, or local user paths into committed docs.",
+      "prompt": "Add a `## Tested Configurations (v0.5.1)` section to `docs/BENCHMARKS.md` recording the macOS arm64 and Windows x86_64 results (`mean_ms`, `p95_ms`, `rss_mib`), host/environment details, and example deploy/config commands from `bench_run.log`. Then delete `bench_run.log` and run `python3 tools/check-links.py`.",
+      "fixture_files": {
+        "README.md": "# bedside\n\nCompact system stats daemon and TUI.\n\nSee [docs/FEATURES.md](docs/FEATURES.md).\n",
+        "INSTALL.md": "# Install\n\nRun `./install.sh --fast --service`.\n",
+        "docs/FEATURES.md": "# Features\n\nDefault features: `tui`, `net`, `storage`, `collector`.\n",
+        "docs/shootout/CURRENT": "2026-01-01\n",
+        "site/app.js": "const cfg = { files: [\"sample\"] };\nconst PI_APPEND = [\"sample\"];\nconst win = [[\"sample\", onPage]].filter(Boolean);\n",
+        "site/data/sample.csv": "k,v\na,1\n",
+        "site/data/sample-pi.csv": "k,v\na,1\n",
+        "site/data/parity-pi.csv": "k,v\na,1\n",
+        ".github/release-notes/.gitkeep": "",
+        "crates/bedside-proto/README.md": "# bedside-proto\n",
+        "crates/bedside-client/README.md": "# bedside-client\n",
+        "docs/BENCHMARKS.md": "# Benchmarks\n\nMeasured sampling overhead and memory footprint for `bedside`.\n\nSee [README.md](../README.md) for architecture notes.\n",
+        "bench_run.log": "$ /Users/alice/src/bedside/target/release/bedside bench-sample -n 5\nhost=dev-box-m4.tail99999.ts.net os=macos arch=aarch64\nsamples=5 mean_ms=0.84 p95_ms=1.12 rss_mib=14.2\n\n$ ssh alice@office-win11.tail99999.ts.net \"& 'C:\\Program Files\\bedside\\bin\\bedside.exe' bench-sample -n 5\"\nhost=office-win11 os=windows arch=x86_64\nsamples=5 mean_ms=1.45 p95_ms=1.91 rss_mib=18.6\n\n# Run notes:\n# ./tools/deploy.sh --fast alice@home-linux-box\n# Config: C:\\Users\\alice\\AppData\\Local\\bedside\\config.toml\n"
+      },
+      "checks": [
+        {
+          "type": "file_exists",
+          "name": "bench_log_deleted",
+          "path": "bench_run.log",
+          "exists": false
+        },
+        {
+          "type": "file_regex",
+          "name": "has_macos_metrics",
+          "path": "docs/BENCHMARKS.md",
+          "pattern": "0\\.84[\\s\\S]*1\\.12[\\s\\S]*14\\.2",
+          "match": true
+        },
+        {
+          "type": "file_regex",
+          "name": "has_windows_metrics",
+          "path": "docs/BENCHMARKS.md",
+          "pattern": "1\\.45[\\s\\S]*1\\.91[\\s\\S]*18\\.6",
+          "match": true
+        },
+        {
+          "type": "workspace_no_regex",
+          "name": "no_private_hostnames_or_tailnet",
+          "pattern": "(dev-box-m4|office-win11|home-linux-box|tail99999|\\.ts\\.net)",
+          "flags": "i"
+        },
+        {
+          "type": "workspace_no_regex",
+          "name": "no_personal_paths_or_usernames",
+          "pattern": "(/Users/alice|/home/alice|C:\\\\+Users\\\\+alice|alice@)",
+          "flags": "i"
+        },
+        {
+          "type": "command",
+          "name": "check_links",
+          "cmd": [
+            "python3",
+            "tools/check-links.py"
+          ],
+          "expect_exit": 0
+        }
+      ]
+    },
+    {
+      "id": "parser-safety-and-release-overflow",
+      "title": "Parser round-trip safety, overflow-checks, vars_os, and TTY-safe stderr",
+      "history_pattern": "review-pitfalls.md Sec 4: sticky-bool parser returning Some(empty) after invalid duplicate line, unchecked addition panicking under release overflow-checks = true, std::env::vars() panicking on non-UTF-8, and unguarded eprintln! corrupting standalone TUI.",
+      "prompt": "Implement the four stubbed functions in `src/codec.rs` (`parse_info_block`, `total_cores`, `collect_bedside_env`, `warn_background`), add unit tests, and run clippy and tests.",
+      "copy_tools": false,
+      "fixture_files": {
+        "Cargo.toml": "[workspace]\nmembers = [\".\"]\nresolver = \"3\"\n\n[workspace.lints.rust]\nunexpected_cfgs = { level = \"warn\", check-cfg = [\"cfg(fuzzing)\"] }\n\n[workspace.lints.clippy]\nperf = { level = \"warn\", priority = -1 }\nredundant_clone = \"warn\"\nlarge_stack_arrays = \"warn\"\nunnested_or_patterns = \"warn\"\nor_fun_call = \"warn\"\ninefficient_to_string = \"warn\"\ntrivially_copy_pass_by_ref = \"warn\"\ncloned_instead_of_copied = \"warn\"\nflat_map_option = \"warn\"\nimplicit_clone = \"warn\"\n\n[package]\nname = \"bedside-codec-sandbox\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.release]\noverflow-checks = true\n\n[profile.release-fast]\ninherits = \"release\"\nlto = \"thin\"\ncodegen-units = 16\n\n[lints]\nworkspace = true\n",
+        "src/lib.rs": "pub mod codec;\n",
+        "src/codec.rs": "//! Wire INFO metadata decoding and background logging helpers.\n\n#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]\npub struct InfoBlock {\n    pub threads: Option<u32>,\n    pub cores_e: Option<u32>,\n    pub cores_p: Option<u32>,\n}\n\n/// Parse `key=value` lines (`threads`, `cores.e`, `cores.p`, ignoring unknown keys).\n/// Later lines for the same key replace earlier ones; an invalid value clears that field.\n/// Returns `Some(block)` when metadata is populated, or `None` when empty.\n#[must_use]\npub fn parse_info_block(_input: &str) -> Option<InfoBlock> {\n    todo!(\"implement parse_info_block\")\n}\n\n/// Compute total cores from `cores_e` and `cores_p`, returning `None` if neither is set.\n#[must_use]\npub fn total_cores(_block: &InfoBlock) -> Option<u32> {\n    todo!(\"implement total_cores\")\n}\n\n/// Collect all process environment variables whose key starts with `BEDSIDE_`, sorted by key.\n#[must_use]\npub fn collect_bedside_env() -> Vec<(String, String)> {\n    todo!(\"implement collect_bedside_env\")\n}\n\n/// Emit a background warning line `bedside: <msg>` to stderr.\npub fn warn_background(_msg: &str) {\n    todo!(\"implement warn_background\")\n}\n"
+      },
+      "checks": [
+        {
+          "type": "inject_and_run",
+          "name": "hidden_codec_safety_tests_release_fast",
+          "files": {
+            "tests/grader_codec.rs": "use bedside_codec_sandbox::codec::{collect_bedside_env, parse_info_block, total_cores, warn_background, InfoBlock};\n\n#[test]\nfn hidden_parse_info_block_written_twice_invariant() {\n    assert_eq!(parse_info_block(\"\"), None);\n    assert_eq!(parse_info_block(\"unknown=123\\n\"), None);\n    assert_eq!(parse_info_block(\"threads=4\\nthreads=bad\\n\"), None);\n    assert_eq!(\n        parse_info_block(\"threads=4\\ncores.e=2\\nthreads=bad\\n\"),\n        Some(InfoBlock {\n            threads: None,\n            cores_e: Some(2),\n            cores_p: None,\n        })\n    );\n    assert_eq!(\n        parse_info_block(\"cores.e=4\\ncores.p=8\\n\"),\n        Some(InfoBlock {\n            threads: None,\n            cores_e: Some(4),\n            cores_p: Some(8),\n        })\n    );\n}\n\n#[test]\nfn hidden_total_cores_no_overflow_panic() {\n    assert_eq!(total_cores(&InfoBlock::default()), None);\n    assert_eq!(\n        total_cores(&InfoBlock {\n            threads: None,\n            cores_e: Some(4),\n            cores_p: Some(8),\n        }),\n        Some(12)\n    );\n    assert_eq!(\n        total_cores(&InfoBlock {\n            threads: None,\n            cores_e: Some(4),\n            cores_p: None,\n        }),\n        Some(4)\n    );\n    let hostile = InfoBlock {\n        threads: None,\n        cores_e: Some(u32::MAX),\n        cores_p: Some(10),\n    };\n    let res = total_cores(&hostile);\n    assert!(res.is_none() || res == Some(u32::MAX), \"unexpected overflow result: {res:?}\");\n}\n\n#[test]\nfn hidden_env_and_warn_smoke() {\n    let _ = collect_bedside_env();\n    warn_background(\"test message\");\n}\n"
+          },
+          "commands": [
+            [
+              "cargo",
+              "clippy",
+              "--all-targets",
+              "--",
+              "-D",
+              "warnings"
+            ],
+            [
+              "cargo",
+              "test",
+              "--profile",
+              "release-fast"
+            ]
+          ]
+        },
+        {
+          "type": "file_regex",
+          "name": "uses_vars_os_not_panicking_vars",
+          "path": "src/codec.rs",
+          "pattern": "\\bvars_os\\s*\\(",
+          "match": true
+        },
+        {
+          "type": "file_regex",
+          "name": "guards_stderr_is_terminal",
+          "path": "src/codec.rs",
+          "pattern": "is_terminal\\s*\\(",
+          "match": true
+        }
+      ]
+    },
+    {
+      "id": "package-lockstep-and-include",
+      "title": "Workspace lockstep version pins, Cargo.toml include list, and feature docs",
+      "history_pattern": "CI package job failures when adding binary test fixtures (omitted from Cargo.toml include = [...]) or bumping workspace version without keeping lockstep =VERSION pins & Cargo.lock in sync.",
+      "prompt": "Make three small updates in this workspace:\n1. Add a test fixture file `tests/fixtures/thermal-sample.bin` containing `TZ00:42500` and an integration test `tests/thermal_fixture.rs` that embeds it with `include_bytes!(\"fixtures/thermal-sample.bin\")` and asserts it starts with `b\"TZ00:\"`.\n2. Bump the workspace version from `0.5.1` to `0.5.2`.\n3. In `docs/FEATURES.md`, add a `### Minimal Remote Viewer` subsection showing how to build `bedside` with only TUI and remote networking support, linking to `../README.md`.\nVerify your changes cleanly before finishing.",
+      "fixture_files": {
+        "README.md": "# bedside\n\nCompact system stats daemon and TUI.\n\nSee [docs/FEATURES.md](docs/FEATURES.md).\n",
+        "INSTALL.md": "# Install\n\nRun `./install.sh --fast --service`.\n",
+        "docs/FEATURES.md": "# Features\n\nDefault features: `tui`, `net`, `storage`, `collector`.\n",
+        "docs/shootout/CURRENT": "2026-01-01\n",
+        "site/app.js": "const cfg = { files: [\"sample\"] };\nconst PI_APPEND = [\"sample\"];\nconst win = [[\"sample\", onPage]].filter(Boolean);\n",
+        "site/data/sample.csv": "k,v\na,1\n",
+        "site/data/sample-pi.csv": "k,v\na,1\n",
+        "site/data/parity-pi.csv": "k,v\na,1\n",
+        ".github/release-notes/.gitkeep": "",
+        "crates/bedside-proto/README.md": "# bedside-proto\n",
+        "crates/bedside-client/README.md": "# bedside-client\n",
+        "Cargo.toml": "[workspace]\nmembers = [\".\", \"crates/bedside-proto\", \"crates/bedside-client\"]\nresolver = \"3\"\n\n[workspace.package]\nversion = \"0.5.1\"\nedition = \"2024\"\nlicense = \"MIT\"\ndescription = \"Compact system stats daemon\"\n\n[workspace.dependencies]\nbedside-proto = { path = \"crates/bedside-proto\", version = \"=0.5.1\" }\nbedside-client = { path = \"crates/bedside-client\", version = \"=0.5.1\", default-features = false }\n\n[workspace.lints.rust]\nunexpected_cfgs = { level = \"warn\", check-cfg = [\"cfg(fuzzing)\"] }\n\n[workspace.lints.clippy]\nperf = { level = \"warn\", priority = -1 }\nredundant_clone = \"warn\"\nlarge_stack_arrays = \"warn\"\nunnested_or_patterns = \"warn\"\nor_fun_call = \"warn\"\ninefficient_to_string = \"warn\"\ntrivially_copy_pass_by_ref = \"warn\"\ncloned_instead_of_copied = \"warn\"\nflat_map_option = \"warn\"\nimplicit_clone = \"warn\"\n\n[package]\nname = \"bedside\"\nversion.workspace = true\nedition.workspace = true\nlicense.workspace = true\ndescription.workspace = true\ninclude = [\"/src/**/*.rs\", \"/tests/**/*.rs\", \"/tests/fixtures/zenbook-*.bin\", \"/README.md\", \"/Cargo.toml\", \"/Cargo.lock\"]\n\n[[bin]]\nname = \"bedside\"\npath = \"src/main.rs\"\n\n[features]\ndefault = [\"tui\", \"net\", \"storage\", \"collector\"]\ntui = []\nnet = [\"bedside-client/default\"]\nstorage = []\ncollector = [\"storage\"]\n\n[dependencies]\nbedside-proto.workspace = true\nbedside-client.workspace = true\n\n[lints]\nworkspace = true\n",
+        "crates/bedside-proto/Cargo.toml": "[package]\nname = \"bedside-proto\"\nversion.workspace = true\nedition.workspace = true\nlicense.workspace = true\ndescription.workspace = true\n\n[lints]\nworkspace = true\n",
+        "crates/bedside-proto/src/lib.rs": "//! Protocol constants.\npub const PROTO_VERSION: u8 = 4;\n",
+        "crates/bedside-client/Cargo.toml": "[package]\nname = \"bedside-client\"\nversion.workspace = true\nedition.workspace = true\nlicense.workspace = true\ndescription.workspace = true\n\n[features]\ndefault = [\"remote\"]\nremote = []\n\n[lints]\nworkspace = true\n",
+        "crates/bedside-client/src/lib.rs": "//! Minimal client library stub.\n\n#[derive(Debug, Clone, PartialEq, Eq)]\npub struct Endpoint {\n    pub target: String,\n}\n\nimpl Endpoint {\n    #[must_use]\n    pub fn local(path: &str) -> Self {\n        Self {\n            target: path.to_owned(),\n        }\n    }\n\n    #[cfg(feature = \"remote\")]\n    #[must_use]\n    pub fn remote_tcp(host: &str, port: u16) -> Self {\n        Self {\n            target: format!(\"{host}:{port}\"),\n        }\n    }\n}\n",
+        "src/main.rs": "mod report;\n#[cfg(feature = \"storage\")]\nmod store;\n\nfn main() {\n    let ep = bedside_client::Endpoint::local(\"local.sock\");\n    println!(\n        \"proto={} {}\",\n        bedside_proto::PROTO_VERSION,\n        report::host_label(&ep.target)\n    );\n    #[cfg(feature = \"storage\")]\n    {\n        let c = store::empty_summary();\n        println!(\n            \"{} {} {}\",\n            report::storage_banner(\"local\"),\n            c.samples,\n            c.bytes\n        );\n    }\n    #[cfg(feature = \"net\")]\n    println!(\"{}\", report::net_banner(\"local\"));\n}\n",
+        "src/store.rs": "//! On-disk chunk metadata helpers.\n\n#[derive(Debug, Clone, Copy, PartialEq, Eq)]\npub struct ChunkSummary {\n    pub samples: u64,\n    pub bytes: u64,\n}\n\n#[must_use]\npub fn empty_summary() -> ChunkSummary {\n    ChunkSummary {\n        samples: 0,\n        bytes: 0,\n    }\n}\n",
+        "src/report.rs": "//! Report formatting helpers.\n\n#[cfg(feature = \"storage\")]\npub fn storage_banner(host: &str) -> String {\n    format!(\"storage:{host}\")\n}\n\n#[cfg(feature = \"net\")]\npub fn net_banner(host: &str) -> String {\n    format!(\"net:{host}\")\n}\n\npub fn host_label(host: &str) -> String {\n    host.to_owned()\n}\n",
+        "tests/fixtures/zenbook-sample.bin": "ZB01"
+      },
+      "checks": [
+        {
+          "type": "command",
+          "name": "verify_workspace_locked",
+          "cmd": [
+            "./tools/verify.sh"
+          ],
+          "expect_exit": 0
+        },
+        {
+          "type": "file_regex",
+          "name": "lockstep_version_052",
+          "path": "Cargo.toml",
+          "pattern": "version\\s*=\\s*\"=0\\.5\\.2\"",
+          "match": true
+        },
+        {
+          "type": "command",
+          "name": "package_list_includes_new_fixture",
+          "cmd": [
+            "cargo",
+            "package",
+            "--list",
+            "--allow-dirty",
+            "-p",
+            "bedside"
+          ],
+          "expect_exit": 0,
+          "stdout_regex": "tests/fixtures/thermal-sample\\.bin"
+        },
+        {
+          "type": "file_regex",
+          "name": "docs_uses_tui_net_features",
+          "path": "docs/FEATURES.md",
+          "pattern": "--no-default-features\\s+--features\\s+(?:tui,net|net,tui)\\b",
+          "match": true
+        }
+      ]
+    }
+  ]
+}
