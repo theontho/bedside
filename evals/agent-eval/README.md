@@ -55,3 +55,5 @@ python3 evals/agent-eval/run_eval.py --tag debug --case perf-without-tradeoffs -
 3. Add or edit cases in `evals/agent-eval/cases.json`. Keep prompts realistic
    and free of hints, and keep all committed fixtures and results free of
    private hostnames, personal paths, or secrets.
+
+> **Isolation note:** `run_eval.py` sandboxes XDG/`BEDSIDE_*` env vars and shadows host service managers (`systemctl`, `launchctl`, `bedside`), but runs with host permissions disabled (`--dangerously-skip-permissions`). Execute unattended suites inside a disposable VM/container for strong OS isolation.

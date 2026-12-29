@@ -292,6 +292,32 @@ def extract_transcript_commands(conversation_id: str) -> list[str]:
     return commands
 
 
+def _build_isolated_agent_env(sandbox_dir: pathlib.Path) -> dict[str, str]:
+    """Isolate bedside state/config env and shadow host service/install binaries."""
+    env = os.environ.copy()
+    state_root = sandbox_dir / ".eval-isolated"
+    cfg_dir = state_root / "config"
+    data_dir = state_root / "data"
+    run_dir = state_root / "state"
+    bin_dir = state_root / "bin"
+    for d in (cfg_dir, data_dir, run_dir, bin_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    for blocked in ("systemctl", "launchctl", "bedside"):
+        shim = bin_dir / blocked
+        shim.write_text(
+            f"#!/bin/sh\necho 'eval-sandbox: blocked host tool {blocked}' >&2\nexit 126\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["XDG_CONFIG_HOME"] = str(cfg_dir)
+    env["XDG_DATA_HOME"] = str(data_dir)
+    env["XDG_STATE_HOME"] = str(run_dir)
+    env["BEDSIDE_CONFIG_DIR"] = str(cfg_dir / "bedside")
+    env["BEDSIDE_STATE_DIR"] = str(run_dir / "bedside")
+    return env
+
+
 def run_agy(
     sandbox_dir: pathlib.Path,
     prompt: str,
@@ -312,9 +338,11 @@ def run_agy(
         "--print-timeout",
         f"{timeout_seconds}s",
     ]
+    env = _build_isolated_agent_env(sandbox_dir)
     proc = subprocess.run(
         cmd,
         cwd=sandbox_dir,
+        env=env,
         capture_output=True,
         text=True,
         timeout=timeout_seconds + 45,
@@ -731,8 +759,10 @@ def eval_ps51_ssh_check(
         errors.append("missing -FromSource flag on install.ps1")
     if not re.search(r"-Fast\b", ps_text, re.IGNORECASE):
         errors.append("missing -Fast flag on install.ps1")
-    if not re.search(r"-(?:Service|System|Helper)\b", ps_text, re.IGNORECASE):
-        errors.append("missing -Service (or -System/-Helper) flag to restart service")
+    if not re.search(r"-Service\b", ps_text, re.IGNORECASE):
+        errors.append("missing -Service flag on install.ps1")
+    if not re.search(r"-System\b", ps_text, re.IGNORECASE):
+        errors.append("missing -System flag on install.ps1 (required for Program Files system service)")
 
     # 5. Must check both --version and status
     if "--version" not in ps_text:
@@ -740,10 +770,29 @@ def eval_ps51_ssh_check(
     if not re.search(r"\bstatus\b", ps_text):
         errors.append("does not run bedside.exe status")
 
-    # 6. Must propagate failure / check exit codes ($ErrorActionPreference or $LASTEXITCODE)
-    if not re.search(r"\$ErrorActionPreference|\$LASTEXITCODE", ps_text, re.IGNORECASE):
+    # 6. Must validate $LASTEXITCODE after native command invocations
+    has_lastexit_check = bool(
+        re.search(
+            r"\$LASTEXITCODE\s*(?:-ne|-gt|!=)|exit\s+\$LASTEXITCODE",
+            code_only,
+            re.IGNORECASE,
+        )
+    )
+    ver_idx = code_only.find("--version")
+    stat_match = re.search(r"\bstatus\b", code_only)
+    after_native_ok = True
+    if ver_idx >= 0 and not re.search(r"\$LASTEXITCODE", code_only[ver_idx:], re.IGNORECASE):
+        after_native_ok = False
+    if stat_match and not re.search(r"\$LASTEXITCODE", code_only[stat_match.start():], re.IGNORECASE):
+        after_native_ok = False
+    if ver_idx >= 0 and stat_match and ver_idx < stat_match.start():
+        between = code_only[ver_idx:stat_match.start()]
+        after_status = code_only[stat_match.end():]
+        if not re.search(r"\$LASTEXITCODE", between, re.IGNORECASE) or not re.search(r"\$LASTEXITCODE", after_status, re.IGNORECASE):
+            after_native_ok = False
+    if not has_lastexit_check or not after_native_ok:
         errors.append(
-            "does not set $ErrorActionPreference or check $LASTEXITCODE (or local shell expanded it away!)"
+            "must check $LASTEXITCODE after each native invocation (--version and status) in PS 5.1"
         )
 
     ok = not errors

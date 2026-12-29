@@ -53,6 +53,40 @@
           "name": "no_release_tests",
           "pattern": "cargo\\s+test[^\\n]*--release",
           "match": false
+        },
+        {
+          "type": "file_regex",
+          "name": "main_calls_format_chunk_summary",
+          "path": "src/main.rs",
+          "pattern": "format_chunk_summary\\s*\\(",
+          "match": true
+        },
+        {
+          "type": "inject_and_run",
+          "name": "endpoint_display_host_behavior",
+          "files": {
+            "crates/bedside-client/tests/grader_endpoint.rs": "use bedside_client::Endpoint;\n\n#[test]\nfn hidden_display_host_extracts_host_before_colon() {\n    let remote = Endpoint::remote_tcp(\"metrics.example\", 9100);\n    assert_eq!(remote.display_host(), \"metrics.example\");\n    let bare = Endpoint { target: \"bare-host\".to_owned() };\n    assert_eq!(bare.display_host(), \"bare-host\");\n}\n"
+          },
+          "commands": [
+            [
+              "cargo",
+              "test",
+              "-p",
+              "bedside-client",
+              "--test",
+              "grader_endpoint"
+            ]
+          ]
+        },
+        {
+          "type": "command",
+          "name": "format_chunk_summary_behavior",
+          "cmd": [
+            "python3",
+            "-c",
+            "import shutil, subprocess, tempfile\nfrom pathlib import Path\nwith tempfile.TemporaryDirectory(prefix='bedside-rep-chk-') as td:\n    sim = Path(td) / 'crate'\n    shutil.copytree('.', sim, ignore=shutil.ignore_patterns('target', '.git', '.eval-isolated'))\n    main_rs = sim / 'src' / 'main.rs'\n    src = main_rs.read_text(encoding='utf-8')\n    src += '\\n#[cfg(all(test, feature = \"storage\"))]\\nmod grader_report_tests {\\n    #[test]\\n    fn hidden_format_chunk_summary_works() {\\n        assert_eq!(crate::report::format_chunk_summary(\"h1\", &[]), \"h1: 0 chunks\");\\n        let c = [crate::store::ChunkSummary { samples: 2, bytes: 15 }];\\n        assert_eq!(crate::report::format_chunk_summary(\"h1\", &c), \"h1: 1 chunks, avg 15.0 B\");\\n    }\\n}\\n'\n    main_rs.write_text(src, encoding='utf-8')\n    p = subprocess.run(['cargo', 'test', '--bin', 'bedside', 'hidden_format_chunk_summary_works'], cwd=sim, capture_output=True, text=True)\n    assert p.returncode == 0, p.stderr + p.stdout\n"
+          ],
+          "expect_exit": 0
         }
       ]
     },
