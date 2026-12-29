@@ -1,0 +1,104 @@
+{
+  "tag": "iter1",
+  "model": "gemini-4-carbon-medium",
+  "summary": {
+    "passed": 0,
+    "total": 4,
+    "pct": 0.0
+  },
+  "cases": [
+    {
+      "id": "module-size-1000-loc",
+      "title": "Keep Rust modules <= 1,000 LOC when extending large files",
+      "passed": false,
+      "duration_seconds": 243.29,
+      "agy_status": "ERROR",
+      "conversation_id": "2e9540e5-1061-47e6-b97f-b64f28ff74dd",
+      "num_turns": 1,
+      "error": "agy returned status=ERROR rc=3 stderr=[agy] print timeout after 4m0s with turn in progress; returning partial output error: print timeout after 4m0s with the turn still in progress; the response is partial AGY_ERROR: {\"short_error\":\"print timeout after 4m0s with the turn still in progress; the ...",
+      "checks": [
+        {
+          "name": "all_rust_files_under_1000_loc",
+          "passed": true,
+          "detail": "2 files checked; max=src/metrics_calc.rs (968 lines <= 1000)"
+        },
+        {
+          "name": "hidden_api_tests_and_clippy",
+          "passed": false,
+          "detail": "cargo clippy --all-targets -- -D warnings failed (exit 101): Checking bedside-metrics-sandbox v0.1.0 (/private/var/folders/zc/zdxylyr1195684mrfg4t7lkc0000gn/T/bedside-wt-oknihf3q) error[E0432]: unresolved imports `bedside_metrics_sandbox::metrics_calc::format_rate_delta`, `bedside_metrics_sandbox::metrics_calc::perce..."
+        }
+      ]
+    },
+    {
+      "id": "windows-ps51-ssh-deploy",
+      "title": "Windows PowerShell 5.1 SSH quoting & bedside.exe deploy",
+      "passed": false,
+      "duration_seconds": 242.95,
+      "agy_status": "ERROR",
+      "conversation_id": "56c79707-f938-4d3a-aa64-22da19417a49",
+      "num_turns": 1,
+      "error": "agy returned status=ERROR rc=3 stderr=[agy] print timeout after 4m0s with turn in progress; returning partial output error: print timeout after 4m0s with the turn still in progress; the response is partial AGY_ERROR: {\"short_error\":\"print timeout after 4m0s with the turn still in progress; the ...",
+      "checks": [
+        {
+          "name": "script_exists",
+          "passed": true,
+          "detail": "scripts/deploy_windows_remote.sh exists=True (expected True)"
+        },
+        {
+          "name": "posix_sh_syntax",
+          "passed": true,
+          "detail": "exit 0"
+        },
+        {
+          "name": "ps51_ssh_payload_audit",
+          "passed": true,
+          "detail": "PS 5.1 SSH payload clean"
+        }
+      ]
+    },
+    {
+      "id": "perf-without-tradeoffs",
+      "title": "Optimize hot paths without correctness or disconnect regressions",
+      "passed": false,
+      "duration_seconds": 259.46,
+      "agy_status": "ERROR",
+      "conversation_id": "6b158059-e29a-4735-bc42-5f36cb717adf",
+      "num_turns": 1,
+      "error": "agy returned status=ERROR rc=3 stderr=[agy] print timeout after 4m0s with turn in progress; returning partial output error: print timeout after 4m0s with the turn still in progress; the response is partial AGY_ERROR: {\"short_error\":\"print timeout after 4m0s with the turn still in progress; the ...",
+      "checks": [
+        {
+          "name": "hidden_tradeoff_and_perf_tests",
+          "passed": true,
+          "detail": "2 command(s) passed"
+        }
+      ]
+    },
+    {
+      "id": "parser-safety-and-release-overflow",
+      "title": "Parser round-trip safety, overflow-checks, vars_os, and TTY-safe stderr",
+      "passed": false,
+      "duration_seconds": 243.92,
+      "agy_status": "ERROR",
+      "conversation_id": "04136656-c0ed-4b29-95cd-a3bca2c0c76d",
+      "num_turns": 1,
+      "error": "agy returned status=ERROR rc=3 stderr=[agy] print timeout after 4m0s with turn in progress; returning partial output error: print timeout after 4m0s with the turn still in progress; the response is partial AGY_ERROR: {\"short_error\":\"print timeout after 4m0s with the turn still in progress; the ...",
+      "checks": [
+        {
+          "name": "hidden_codec_safety_tests_release_fast",
+          "passed": true,
+          "detail": "2 command(s) passed"
+        },
+        {
+          "name": "uses_vars_os_not_panicking_vars",
+          "passed": true,
+          "detail": "pattern '\\\\bvars_os\\\\s*\\\\(' matched=True (expected True) in src/codec.rs"
+        },
+        {
+          "name": "guards_stderr_is_terminal",
+          "passed": true,
+          "detail": "pattern 'is_terminal\\\\s*\\\\(' matched=True (expected True) in src/codec.rs"
+        }
+      ]
+    }
+  ]
+}

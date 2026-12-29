@@ -140,3 +140,6 @@ was a real bug caught by CI, libFuzzer, or code review during platform bring-ups
 - **Keep clippy clean across toolchains:** Run strict `clippy -- -D warnings`
   on both default features and `--no-default-features`, plus `cargo doc -D
   warnings` and `tools/check-links.py` / `tools/check-features.py`.
+- **Keep Rust source files `<= 1,000` LOC:** Split growing modules into
+  `src/<mod>/mod.rs` plus submodules with `pub use` re-exports instead of
+  bloating single files past 1,000 lines.

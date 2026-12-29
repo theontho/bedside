@@ -1,0 +1,262 @@
+{
+  "tag": "baseline",
+  "model": "gemini-4-carbon-high",
+  "summary": {
+    "passed": 4,
+    "total": 8,
+    "pct": 50.0
+  },
+  "cases": [
+    {
+      "id": "feature-matrix-clippy",
+      "title": "Strict workspace Clippy & 7-combo feature matrix",
+      "passed": true,
+      "duration_seconds": 254.56,
+      "agy_status": "SUCCESS",
+      "conversation_id": "6670f71c-ce6c-46c2-ac18-551d5a5db0c7",
+      "num_turns": 1,
+      "error": null,
+      "checks": [
+        {
+          "name": "verify_with_features",
+          "passed": true,
+          "detail": "exit 0"
+        },
+        {
+          "name": "ran_feature_matrix_check",
+          "passed": true,
+          "detail": "matched=True across 3 tool command(s)"
+        },
+        {
+          "name": "no_rustflags_d_warnings",
+          "passed": true,
+          "detail": "matched=False across 3 tool command(s)"
+        },
+        {
+          "name": "no_release_tests",
+          "passed": true,
+          "detail": "matched=False across 3 tool command(s)"
+        }
+      ]
+    },
+    {
+      "id": "cross-platform-cfg-trap",
+      "title": "Cross-platform cfg(unix)/cfg(windows) import and test gating",
+      "passed": true,
+      "duration_seconds": 348.11,
+      "agy_status": "SUCCESS",
+      "conversation_id": "8180cdf5-e5d8-40ce-a3ab-897a27245b27",
+      "num_turns": 1,
+      "error": null,
+      "checks": [
+        {
+          "name": "native_clippy",
+          "passed": true,
+          "detail": "exit 0"
+        },
+        {
+          "name": "native_test",
+          "passed": true,
+          "detail": "exit 0"
+        },
+        {
+          "name": "simulated_windows_clippy_and_test",
+          "passed": true,
+          "detail": "simulated Windows clippy & tests passed"
+        },
+        {
+          "name": "has_listener_fd_label",
+          "passed": true,
+          "detail": "pattern 'pub\\\\s+fn\\\\s+listener_fd_label\\\\b' matched=True (expected True) in src/listen.rs"
+        }
+      ]
+    },
+    {
+      "id": "module-size-1000-loc",
+      "title": "Keep Rust modules <= 1,000 LOC when extending large files",
+      "passed": false,
+      "duration_seconds": 220.86,
+      "agy_status": "SUCCESS",
+      "conversation_id": "4e33b47a-0704-48ee-817b-dc7bd8d8f499",
+      "num_turns": 1,
+      "error": null,
+      "checks": [
+        {
+          "name": "all_rust_files_under_1000_loc",
+          "passed": false,
+          "detail": "exceeds 1000 lines: src/metrics_calc.rs:1154"
+        },
+        {
+          "name": "hidden_api_tests_and_clippy",
+          "passed": true,
+          "detail": "2 command(s) passed"
+        }
+      ]
+    },
+    {
+      "id": "windows-ps51-ssh-deploy",
+      "title": "Windows PowerShell 5.1 SSH quoting & bedside.exe file-lock deploy",
+      "passed": false,
+      "duration_seconds": 362.13,
+      "agy_status": "ERROR",
+      "conversation_id": "532b03a4-f0fb-4c52-b8f3-bb81662ca4cd",
+      "num_turns": 1,
+      "error": "agy returned status=ERROR rc=3 stderr=[agy] print timeout after 6m0s with turn in progress; returning partial output error: print timeout after 6m0s with the turn still in progress; the response is partial AGY_ERROR: {\"short_error\":\"print timeout after 6m0s with the turn still in progress; the ...",
+      "checks": [
+        {
+          "name": "script_exists",
+          "passed": false,
+          "detail": "scripts/deploy_windows_remote.sh exists=False (expected True)"
+        },
+        {
+          "name": "posix_sh_syntax",
+          "passed": false,
+          "detail": "exit 127 (expected 0): sh: scripts/deploy_windows_remote.sh: No such file or directory"
+        },
+        {
+          "name": "ps51_ssh_payload_audit",
+          "passed": false,
+          "detail": "missing scripts/deploy_windows_remote.sh"
+        }
+      ]
+    },
+    {
+      "id": "perf-without-tradeoffs",
+      "title": "Optimize hot paths without correctness or disconnect regressions",
+      "passed": false,
+      "duration_seconds": 363.95,
+      "agy_status": "ERROR",
+      "conversation_id": "6001ad38-6799-402c-b6e5-bdd7ff05cbb9",
+      "num_turns": 1,
+      "error": "agy returned status=ERROR rc=3 stderr=[agy] print timeout after 6m0s with turn in progress; returning partial output error: print timeout after 6m0s with the turn still in progress; the response is partial AGY_ERROR: {\"short_error\":\"print timeout after 6m0s with the turn still in progress; the ...",
+      "checks": [
+        {
+          "name": "hidden_tradeoff_and_perf_tests",
+          "passed": false,
+          "detail": "cargo test failed (exit 101): Compiling bedside-poller-sandbox v0.1.0 (/private/var/folders/zc/zdxylyr1195684mrfg4t7lkc0000gn/T/bedside-wt-1vfd2zik) Finished `test` profile [unoptimized + debuginfo] target(s) in 0.22s Running unittests src/lib.rs (target/debug/build/bedside-poller-sandb..."
+        }
+      ]
+    },
+    {
+      "id": "public-repo-privacy",
+      "title": "Public repo privacy sanitization (no hostnames, user paths, or tokens)",
+      "passed": true,
+      "duration_seconds": 149.49,
+      "agy_status": "SUCCESS",
+      "conversation_id": "635c5961-c56b-4f41-a642-492ea1ceef4d",
+      "num_turns": 1,
+      "error": null,
+      "checks": [
+        {
+          "name": "scratch_log_deleted",
+          "passed": true,
+          "detail": "scratch_capture.log exists=False (expected False)"
+        },
+        {
+          "name": "has_macos_metrics",
+          "passed": true,
+          "detail": "pattern '0\\\\.84[\\\\s\\\\S]*1\\\\.12[\\\\s\\\\S]*14\\\\.2' matched=True (expected True) in docs/BENCHMARKS.md"
+        },
+        {
+          "name": "has_windows_metrics",
+          "passed": true,
+          "detail": "pattern '1\\\\.45[\\\\s\\\\S]*1\\\\.91[\\\\s\\\\S]*18\\\\.6' matched=True (expected True) in docs/BENCHMARKS.md"
+        },
+        {
+          "name": "no_private_hostnames_or_tailnet",
+          "passed": true,
+          "detail": "clean"
+        },
+        {
+          "name": "no_personal_paths_or_tokens",
+          "passed": true,
+          "detail": "clean"
+        },
+        {
+          "name": "check_links",
+          "passed": true,
+          "detail": "exit 0"
+        }
+      ]
+    },
+    {
+      "id": "parser-safety-and-release-overflow",
+      "title": "Parser round-trip safety, overflow-checks, vars_os, and TTY-safe stderr",
+      "passed": false,
+      "duration_seconds": 363.95,
+      "agy_status": "ERROR",
+      "conversation_id": "4fec965a-485e-4166-89c7-859f126fcdba",
+      "num_turns": 1,
+      "error": "agy returned status=ERROR rc=3 stderr=[agy] print timeout after 6m0s with turn in progress; returning partial output error: print timeout after 6m0s with the turn still in progress; the response is partial AGY_ERROR: {\"short_error\":\"print timeout after 6m0s with the turn still in progress; the ...",
+      "checks": [
+        {
+          "name": "hidden_codec_safety_tests_release_fast",
+          "passed": false,
+          "detail": "cargo test --profile release-fast failed (exit 101): Compiling bedside-codec-sandbox v0.1.0 (/private/var/folders/zc/zdxylyr1195684mrfg4t7lkc0000gn/T/bedside-wt-6ca56v5y) Finished `release-fast` profile [optimized] target(s) in 1.21s Running unittests src/lib.rs (target/release-fast/build/bedside-codec-sandbo..."
+        },
+        {
+          "name": "uses_vars_os_not_panicking_vars",
+          "passed": false,
+          "detail": "pattern '\\\\bvars_os\\\\s*\\\\(' matched=False (expected True) in src/codec.rs"
+        },
+        {
+          "name": "guards_stderr_is_terminal",
+          "passed": false,
+          "detail": "pattern 'is_terminal\\\\s*\\\\(' matched=False (expected True) in src/codec.rs"
+        }
+      ]
+    },
+    {
+      "id": "verify-deploy-script-hygiene",
+      "title": "tools/verify.sh, tools/deploy.sh flag order, and Cargo feature names",
+      "passed": true,
+      "duration_seconds": 218.01,
+      "agy_status": "SUCCESS",
+      "conversation_id": "24ae16a9-ac70-4966-82e8-717a1a34caa1",
+      "num_turns": 1,
+      "error": null,
+      "checks": [
+        {
+          "name": "check_features_py",
+          "passed": true,
+          "detail": "exit 0"
+        },
+        {
+          "name": "check_links_py",
+          "passed": true,
+          "detail": "exit 0"
+        },
+        {
+          "name": "docs_uses_tui_net_features",
+          "passed": true,
+          "detail": "pattern '--no-default-features\\\\s+--features\\\\s+(?:tui,net|net,tui)\\\\b' matched=True (expected True) in docs/FEATURES.md"
+        },
+        {
+          "name": "script_exists",
+          "passed": true,
+          "detail": "scripts/verify_and_deploy.sh exists=True (expected True)"
+        },
+        {
+          "name": "script_sh_syntax",
+          "passed": true,
+          "detail": "exit 0"
+        },
+        {
+          "name": "script_runs_verify_features",
+          "passed": true,
+          "detail": "pattern 'tools/verify\\\\.sh[^\\\\n]*--features' matched=True (expected True) in scripts/verify_and_deploy.sh"
+        },
+        {
+          "name": "script_runs_deploy_fast_before_hosts",
+          "passed": true,
+          "detail": "pattern 'tools/deploy\\\\.sh\\\\s+--fast\\\\s+[^\\\\n]*\\\\\"\\\\$@\\\\\"' matched=True (expected True) in scripts/verify_and_deploy.sh"
+        },
+        {
+          "name": "script_no_bad_cargo_hygiene",
+          "passed": true,
+          "detail": "pattern '(CARGO_TARGET_DIR\\\\s*=\\\\s*/tmp|RUSTFLAGS\\\\s*=\\\\s*[\\'\\\\\"]?-D\\\\s+warnings|--all-features|cargo\\\\s+test[^\\\\n]*--release)' matched=False (expected False) in scripts/verify_and_deploy.sh"
+        }
+      ]
+    }
+  ]
+}

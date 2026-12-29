@@ -1,0 +1,19 @@
+{
+  "repo_root": "../..",
+  "agents_md": "AGENTS.md",
+  "skills_dirs": [
+    ".agents/skills"
+  ],
+  "tool_files": [
+    "tools/verify.sh",
+    "tools/deploy.sh",
+    "tools/check-features.py",
+    "tools/check-links.py",
+    "install.sh",
+    "install.ps1"
+  ],
+  "system_overlay": "system_overlay.md",
+  "default_model": "gemini-4-carbon-medium",
+  "concurrency": 3,
+  "print_timeout_seconds": 240
+}
