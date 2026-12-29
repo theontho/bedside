@@ -48,6 +48,27 @@ immediately without asking.
   restart the local daemon/service so the running `bedside` matches the new
   build.
 - Skip only for docs-only changes or when explicitly asked not to deploy.
+- **Windows OpenSSH (PowerShell 5.1) remote deploys:** Windows OpenSSH targets
+  typically default to Windows PowerShell 5.1 (not `sh` or PowerShell 7):
+  - Never use `&&` or `||` in PS 5.1 commands; separate statements with `;` or
+    newlines, set `$ErrorActionPreference = 'Stop'`, and check
+    `if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }` after native commands
+    (`install.ps1`, `bedside.exe`, `cargo`, `git`).
+  - Invoke quoted executable paths with the `&` call operator (e.g.,
+    `& 'C:\Program Files\bedside\bin\bedside.exe' --version`), never bare
+    `"path" args`.
+  - Pass PowerShell `-Flag` switches (`.\install.ps1 -FromSource -Fast -Service -System`,
+    never POSIX `--fast` flags); `install.ps1` builds the local checkout directly
+    (do not add `git pull` unless requested), stops any running service before
+    replacing `bedside.exe`, defaults `-Prefix` to `C:\Program Files\bedside`
+    when `-System` is set, and restarts the service afterward.
+  - To prevent POSIX shell quoting/escaping bugs (literal `\$var` leaks or
+    stripped quotes), pipe a single-quoted heredoc (`<<'PS'`) to
+    `ssh "$target" powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command -`
+    (or pass UTF-16LE base64 via `-EncodedCommand`), and verify POSIX wrapper
+    scripts with `sh -n`. Keep wrapper scripts concise; do not wrap commands in
+    unnecessary `try/catch` boilerplate when `$ErrorActionPreference = 'Stop'` and
+    `$LASTEXITCODE` checks suffice.
 
 ## Build & test compute hygiene
 
@@ -91,12 +112,62 @@ Keep local builds, tests, and multi-worktree sessions fast and lean:
   of the repository's `.cargo/config.toml` so external `cargo install` users
   without `lld` are unaffected.
 
+## Rust safety, performance, and module hygiene
+
+- **Keep Rust source files `<= 1,000` lines.** Before adding new APIs or tests
+  to a module already near ~900 lines (or that would exceed 1,000 lines),
+  split it into a directory module (`src/<mod>/mod.rs` plus cohesive
+  submodules such as `tests.rs` or topic helpers) and re-export public items
+  via `pub use` so the existing `crate::<mod>::*` module path stays intact.
+  When splitting an existing large file, move or slice unchanged blocks with
+  shell/Python (`mv`, `sed`, `python3`) instead of rewriting hundreds of
+  unchanged lines in tool calls.
+- **Cross-platform `cfg` and feature parity.** Gate Unix-only imports
+  (`std::os::unix`, `RawFd`, `AsRawFd`), helpers, and tests under
+  `#[cfg(unix)]` (with `#[cfg(windows)]` counterparts where needed). Keep
+  Cargo features (`tui`, `net`, `storage`, `collector`) cleanly gated, and
+  keep `Cargo.toml` `include = [...]` and lockstep `=VERSION` workspace pins in
+  sync when adding fixtures or bumping versions.
+- **Hot paths, caches, and counter baselines.**
+  - Prefer `HashMap` for O(1) key-value lookup stores when dense `Vec` order is
+    not required; if maintaining a `Vec` alongside an index map, update the
+    swapped-in element's index on `swap_remove`.
+  - Pair every counter baseline and TTL-cached reading with its capture
+    timestamp (`Option<(u64, T)>`); never advance a shared `last_tick_ns` when a
+    counter read returns `None` (a missed tick must not divide multi-interval
+    growth by a single interval). Cache valid `Some` readings across the TTL
+    window rather than negative-caching transient `None` probe failures.
+  - On disconnect, source switch, or clock regression (`now_ns < prev_ns`),
+    clear *all* held/cached probe values and baselines (`on_disconnect`) so
+    stale readings are never republished.
+- **Wire codecs, overflow safety, environment, and TTY output.**
+  - Key-value parsers: never rely on a sticky `seen_any` boolean if a later
+    invalid duplicate line can clear an `Option` field; check whether any field
+    of the struct is `Some(...)` before returning `Some`.
+  - Integer arithmetic on metadata/remote counts: release profiles enable
+    `overflow-checks = true`, so use `checked_add` (returning `None` on
+    overflow) instead of unchecked `+`.
+  - Environment reads: never call `std::env::vars()` (panics on non-UTF-8 OS
+    strings); use `std::env::vars_os()` with lossy conversion (or
+    `as_encoded_bytes()` prefix checks) and deterministic sorting.
+  - Background stderr warnings: guard with
+    `std::io::IsTerminal::is_terminal(&std::io::stderr())` (suppressing when
+    stderr is a TTY so standalone TUI screens are never corrupted) and write
+    via a locked stderr handle ignoring broken-pipe errors rather than
+    panicking with `eprintln!`. In unit tests, keep tests concise and factor
+    pure helpers for non-UTF-8/writer/TTY-bool inputs instead of mutating
+    process env (`unsafe` in Rust 2024) or allocating PTYs.
+- **Public repo privacy.** Never leave private hostnames, Tailscale FQDNs
+  (`.ts.net`), personal usernames, or local user paths (`/Users/...`,
+  `/home/...`, `C:\Users\...`) in docs, fixtures, or scripts; delete scratch
+  capture logs after summarizing sanitized results.
+
 ## Adding new hardware or OS support
 
-When adding or upgrading support for a hardware platform, SoC, GPU/NPU,
-laptop/SBC, or OS, read and follow the repo skill at
-`.agents/skills/add-platform-support/SKILL.md` (and
-`docs/PLATFORM-SUPPORT.md`). It defines bedside's target parity bar,
+Only when adding or upgrading support for a hardware platform, SoC, GPU/NPU,
+laptop/SBC, or OS (skip for routine Rust modules, codecs, or deploy scripts),
+read and follow the repo skill at `.agents/skills/add-platform-support/SKILL.md`
+(and `docs/PLATFORM-SUPPORT.md`). It defines bedside's target parity bar,
 engineering taste (unprivileged first, no fabricated zeros/proxies, honest
 `≈` estimates, read-only tiered helpers, iStat-grade sensor naming), hardware
 probes, and pre-push review checklist.

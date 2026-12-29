@@ -13,7 +13,7 @@
     "install.ps1"
   ],
   "system_overlay": "system_overlay.md",
-  "default_model": "gemini-4-carbon-high",
-  "concurrency": 4,
-  "print_timeout_seconds": 360
+  "default_model": "gemini-4-carbon-medium",
+  "concurrency": 3,
+  "print_timeout_seconds": 240
 }
