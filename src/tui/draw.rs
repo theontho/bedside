@@ -163,6 +163,35 @@ fn alert_bar(s: &mut Screen, ab: &AlertBarView, hits: &mut Hits, graphs: &mut Gr
 }
 
 impl State<'_> {
+    /// Active alerts for the current Host view (connection-error states
+    /// `!AUTH`/`!VERS`, stale live stream `!STALE`, and hardware/storage/power
+    /// health alerts), excluding intentional disconnected or standby states.
+    fn host_view_alerts(&self) -> Vec<fleet::AlertDetail> {
+        let o = self.look.opts();
+        if self.host_i > 0 && (self.hosts.get(self.host_i).is_some_and(|h| h.disconnected) || self.standby_sibling(self.host_i).is_some()) {
+            return Vec::new();
+        }
+        let mut alerts = Vec::new();
+        if let Some(ref why) = self.auth_err {
+            let reason = if self.privacy > 0 || why.is_empty() { "authentication failed (check [api] tokens)".into() } else { format!("auth failed: {why}") };
+            alerts.push(fleet::AlertDetail { badge: "!AUTH", reason });
+        } else if let Some(v) = self.version_err {
+            let reason = if v < proto::VERSION { format!("protocol v{v} (upgrade bedside on host)") } else { format!("protocol v{v} (upgrade bedside here)") };
+            alerts.push(fleet::AlertDetail { badge: "!VERS", reason });
+        }
+        if self.have_data {
+            if self.conn.is_some() && self.local.is_none() && self.cached_at == 0 && self.last_frame_ns > 0 {
+                let age = sys::mono_ns().saturating_sub(self.last_frame_ns) / 1_000_000_000;
+                let iv_s = u64::from(self.interval_s.max(1));
+                if age > 2 * iv_s {
+                    alerts.push(fleet::AlertDetail { badge: "!STALE", reason: format!("no live sample for {age}s") });
+                }
+            }
+            alerts.extend(fleet::health_alerts_of(&self.info, &self.dir, self.privacy, o.base_10_sizes, o.temp_scale));
+        }
+        alerts
+    }
+
     /// Collect all active `(host_idx, host_label, AlertDetail)` entries for the
     /// active view (Fleet across visible hosts, or current host in Host view).
     pub(super) fn collect_alerts(&self) -> Vec<(usize, String, fleet::AlertDetail)> {
@@ -173,30 +202,35 @@ impl State<'_> {
             }
             return Vec::new();
         }
-        if !self.have_data {
-            return Vec::new();
-        }
         let lbl = self.host_name().into_owned();
-        fleet::health_alerts_of(&self.info, &self.dir, self.privacy, o.base_10_sizes, o.temp_scale).into_iter().map(|a| (self.host_i, lbl.clone(), a)).collect()
+        self.host_view_alerts().into_iter().map(|a| (self.host_i, lbl.clone(), a)).collect()
     }
 
     fn alert_fingerprint(&self, items: &[(usize, String, fleet::AlertDetail)]) -> u64 {
         use std::hash::{Hash, Hasher};
+        let mut canon: Vec<(usize, &'static str)> = items.iter().map(|(hi, _, a)| (*hi, a.badge)).collect();
+        canon.sort_unstable();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (self.view == View::Fleet).hash(&mut h);
-        for (hi, _, a) in items {
-            hi.hash(&mut h);
-            a.badge.hash(&mut h);
-        }
+        canon.hash(&mut h);
         h.finish()
     }
 
-    fn active_alert_bar(&self) -> Option<AlertBarView> {
-        let items = self.collect_alerts();
+    /// Reset a prior dismissal once its alert set clears or changes so an alert
+    /// that resolves and later recurs will show automatically again.
+    fn reconcile_alert_bar(&mut self, items: &[(usize, String, fleet::AlertDetail)]) {
+        if let AlertBar::Dismissed(fp) = self.alert_bar
+            && (items.is_empty() || self.alert_fingerprint(items) != fp)
+        {
+            self.alert_bar = AlertBar::Auto;
+        }
+    }
+
+    fn active_alert_bar_for(&self, items: &[(usize, String, fleet::AlertDetail)]) -> Option<AlertBarView> {
         let o = self.look.opts();
         let (hi, lbl, alert, idx, total) = match self.alert_bar {
             AlertBar::Dismissed(fp) => {
-                if items.is_empty() || self.alert_fingerprint(&items) == fp {
+                if items.is_empty() || self.alert_fingerprint(items) == fp {
                     return None;
                 }
                 let (hi, lbl, a) = items[0].clone();
@@ -212,22 +246,21 @@ impl State<'_> {
                     let pos = matching[alert_idx % matching.len()];
                     let (hi, lbl, a) = items[pos].clone();
                     (hi, lbl, a, pos, items.len())
-                } else if self.view == View::Fleet
-                    && let Some(f) = self.fleet.as_ref()
-                {
-                    // Allow inspecting an explicitly clicked host even if it
-                    // isn't in `all_alerts` (e.g. an error-state card).
-                    let ha = f.host_alerts(host_idx, self.privacy, o.base_10_sizes, o.temp_scale);
-                    if ha.is_empty() {
+                } else {
+                    let pinned = (self.view == View::Fleet)
+                        .then_some(self.fleet.as_ref())
+                        .flatten()
+                        .map(|f| f.host_alerts(host_idx, self.privacy, o.base_10_sizes, o.temp_scale))
+                        .filter(|ha| !ha.is_empty());
+                    if let Some(ha) = pinned {
+                        let pos = alert_idx % ha.len();
+                        let lbl = self.hosts.get(host_idx).map(|h| masked(self.privacy, 1, "host ", host_idx + 1, &h.name).into_owned()).unwrap_or_default();
+                        (host_idx, lbl, ha[pos].clone(), pos, ha.len())
+                    } else if let Some((hi, lbl, a)) = items.first().cloned() {
+                        (hi, lbl, a, 0, items.len())
+                    } else {
                         return None;
                     }
-                    let pos = alert_idx % ha.len();
-                    let lbl = self.hosts.get(host_idx).map(|h| masked(self.privacy, 1, "host ", host_idx + 1, &h.name).into_owned()).unwrap_or_default();
-                    (host_idx, lbl, ha[pos].clone(), pos, ha.len())
-                } else if let Some((hi, lbl, a)) = items.first().cloned() {
-                    (hi, lbl, a, 0, items.len())
-                } else {
-                    return None;
                 }
             }
         };
@@ -242,8 +275,8 @@ impl State<'_> {
         let o = self.look.opts();
         let host_alerts = if self.view == View::Fleet {
             self.fleet.as_ref().map_or_else(Vec::new, |f| f.host_alerts(host_idx, self.privacy, o.base_10_sizes, o.temp_scale))
-        } else if host_idx == self.host_i && self.have_data {
-            fleet::health_alerts_of(&self.info, &self.dir, self.privacy, o.base_10_sizes, o.temp_scale)
+        } else if host_idx == self.host_i {
+            self.host_view_alerts()
         } else {
             Vec::new()
         };
@@ -263,11 +296,12 @@ impl State<'_> {
     /// visible, toggles it dismissed.
     pub(super) fn cycle_alert(&mut self) -> bool {
         let items = self.collect_alerts();
+        self.reconcile_alert_bar(&items);
         if items.is_empty() {
             return false;
         }
         let fp = self.alert_fingerprint(&items);
-        let showing = self.active_alert_bar();
+        let showing = self.active_alert_bar_for(&items);
         match showing {
             None => {
                 // Re-open (prefer cursor host in Fleet if it has an alert).
@@ -300,10 +334,11 @@ impl State<'_> {
 
     /// Dismiss the top alert bar for the current alert set (`×` or `Esc`).
     pub(super) fn dismiss_alert(&mut self) -> bool {
-        if self.active_alert_bar().is_none() {
+        let items = self.collect_alerts();
+        self.reconcile_alert_bar(&items);
+        if self.active_alert_bar_for(&items).is_none() {
             return false;
         }
-        let items = self.collect_alerts();
         let fp = self.alert_fingerprint(&items);
         self.alert_bar = AlertBar::Dismissed(fp);
         true
@@ -320,7 +355,9 @@ impl State<'_> {
             None
         };
         let avail_after_dev = s.h.saturating_sub(usize::from(dev.is_some()));
-        let alert = if avail_after_dev >= DEV_BAR_MIN_H && s.w >= 16 { self.active_alert_bar() } else { None };
+        let items = self.collect_alerts();
+        self.reconcile_alert_bar(&items);
+        let alert = if avail_after_dev >= DEV_BAR_MIN_H && s.w >= 16 { self.active_alert_bar_for(&items) } else { None };
         let top_rows = usize::from(dev.is_some()) + usize::from(alert.is_some());
         s.h -= top_rows;
         self.draw_frame(s);

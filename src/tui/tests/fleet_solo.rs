@@ -909,14 +909,82 @@ fn top_alert_bar_explains_selects_cycles_dismisses_and_respects_privacy() {
         assert!(st2.want_connect && st2.standby_sibling(2).is_none());
 
         // Re-record win-minipc online, reopen Fleet: Fleet dials win-minipc (1)
-        // and leaves lin-minipc (2) in paused standby without dialing it.
+        // and leaves lin-minipc (2) in paused standby without dialing it, and
+        // folds lin-minipc even if it retained cached data (`have = true`) from
+        // an earlier session while win-minipc is still Connecting.
         st2.note_host_online(1);
+        fleet::tests::seed_hover_host(st2.fleet.as_mut().unwrap(), 2, b'n', 1, now, 10.0, 0.0);
         st2.toggle_fleet();
         let f2 = st2.fleet.as_ref().unwrap();
         assert_eq!(f2.hosts_len(), 4);
         assert!(!f2.host_is_connecting_or_live(2), "reopening Fleet must not dial known standby sibling");
         assert!(f2.host_is_connecting_or_live(1), "reopening Fleet must dial the known active sibling");
+        assert!(f2.folded_hosts().contains(&2), "remembered standby sibling stays folded while active sibling dials");
+
+        // 12. Alert-bar lifecycle edge cases:
+        // - Filtering Fleet immediately updates `all_alerts` on the same frame.
+        // - Sorting order changes do NOT reopen a dismissed alert bar.
+        // - Dismissing, clearing all alerts, and having the same alert recur
+        //   reopens the bar automatically.
+        // - If a pinned host's alert clears, the bar falls back to remaining alerts.
+        // - Host view surfaces `!AUTH`/`!VERS` even when `have_data == false`.
+        let f2 = st2.fleet.as_mut().unwrap();
+        fleet::tests::seed_hover_host(f2, 0, b'n', 1, now, 10.0, 0.0);
+        fleet::tests::seed_hover_host(f2, 1, b'g', 1, now, 90.0, 10.0);
+        fleet::tests::seed_alert_host(f2, 0, "host=local\nnote.helper=stale\ninterval=1\n", &[]);
+        fleet::tests::seed_alert_host(
+            f2,
+            1,
+            "host=win-minipc\nfs.d=D:\\\ninterval=1\n",
+            &[("fs.d.used", 371_685), ("fs.d.size", 389_120), ("fs.d.avail", 17_435)],
+        );
+        f2.filter = "local".into();
+        let filtered = f2.all_alerts(0, false, btheme::TempScale::Celsius);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0, 0);
+        f2.filter.clear();
+
+        // Dismiss with 2 alerts, reverse sort order -> still dismissed!
+        st2.alert_bar = AlertBar::Auto;
+        assert!(st2.on_esc());
+        st2.fleet.as_mut().unwrap().sort = Some(fleet::table::Col::Cpu);
+        st2.draw(&mut s);
+        assert!(s.row_text(0).starts_with('╭') && !s.row_text(0).contains("Esc ×"), "sort reorder must not reopen dismissed bar:\n{}", s.row_text(0));
+
+        // Clear all alerts -> draw reconciles dismissal -> same alerts recur -> bar returns!
+        fleet::tests::seed_alert_host(st2.fleet.as_mut().unwrap(), 0, "host=local\ninterval=1\n", &[]);
+        fleet::tests::seed_alert_host(st2.fleet.as_mut().unwrap(), 1, "host=win-minipc\ninterval=1\n", &[("fs.d.used", 100), ("fs.d.size", 1000)]);
+        st2.draw(&mut s);
+        assert_eq!(st2.alert_bar, AlertBar::Auto);
+        fleet::tests::seed_alert_host(st2.fleet.as_mut().unwrap(), 0, "host=local\nnote.helper=stale\ninterval=1\n", &[]);
+        fleet::tests::seed_alert_host(
+            st2.fleet.as_mut().unwrap(),
+            1,
+            "host=win-minipc\nfs.d=D:\\\ninterval=1\n",
+            &[("fs.d.used", 371_685), ("fs.d.size", 389_120), ("fs.d.avail", 17_435)],
+        );
+        st2.draw(&mut s);
+        assert!(s.row_text(0).contains("!DISK") || s.row_text(0).contains("!HELPER"), "recurring alert must reopen bar:\n{}", s.row_text(0));
+
+        // Pin host 1, clear host 1's alert -> bar falls back to host 0's !HELPER.
+        st2.alert_bar = AlertBar::Pinned { host_idx: 1, alert_idx: 0 };
+        fleet::tests::seed_alert_host(st2.fleet.as_mut().unwrap(), 1, "host=win-minipc\ninterval=1\n", &[("fs.d.used", 100), ("fs.d.size", 1000)]);
+        st2.draw(&mut s);
+        assert!(s.row_text(0).contains("!HELPER"), "clearing pinned host must fall back to remaining alert:\n{}", s.row_text(0));
+
+        // Host view surfaces `!AUTH` and `!VERS` even without `have_data`.
         st2.toggle_fleet();
+        st2.host_i = 1;
+        st2.have_data = false;
+        st2.alert_bar = AlertBar::Auto;
+        st2.auth_err = Some("token rejected".into());
+        st2.draw(&mut s);
+        assert!(s.row_text(0).contains("!AUTH") && s.row_text(0).contains("token rejected"), "{}", s.row_text(0));
+        st2.auth_err = None;
+        st2.version_err = Some(proto::VERSION + 1);
+        st2.draw(&mut s);
+        assert!(s.row_text(0).contains("!VERS"), "{}", s.row_text(0));
+        st2.version_err = None;
     }
 }
 

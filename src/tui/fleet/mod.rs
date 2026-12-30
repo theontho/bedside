@@ -467,6 +467,20 @@ impl Fleet {
         if h.state != HostState::Live && self.live_sibling_idx(hi).is_some() {
             return true;
         }
+        // Reopening Fleet preserves cached `have`/collector `copy` while
+        // putting remembered standby siblings in `Down` as the known active OS
+        // reconnects: keep them folded even if the dial takes >300ms.
+        if h.state == HostState::Down
+            && !h.machine.is_empty()
+            && self.last_live_machine.get(&h.machine).copied().is_some_and(|active| {
+                active != hi
+                    && self.hosts.get(active).is_some_and(|ah| {
+                        !ah.dup && !ah.is_disconnected() && ah.machine == h.machine && matches!(ah.state, HostState::Connecting | HostState::Live)
+                    })
+            })
+        {
+            return true;
+        }
         if h.copy_shown() {
             return false;
         }
@@ -595,14 +609,19 @@ impl Fleet {
         host_alerts_for(h, sibling_live, sibling_connecting, privacy, base_10, temp_scale)
     }
 
-    /// Active alerts across all visible (non-folded) hosts in display order.
+    /// Active alerts across all currently visible hosts in display order
+    /// (computed directly from the active Cards/Table `order` or Period `porder`
+    /// so filters, sorts, and `o` toggles take effect on the very same frame).
     pub(crate) fn all_alerts(&self, privacy: u8, base_10: bool, temp_scale: btheme::TempScale) -> Vec<(usize, String, AlertDetail)> {
         let mut out = Vec::new();
-        let indices: Vec<usize> =
-            if !self.shown.is_empty() { self.shown.clone() } else { (0..self.hosts.len()).filter(|&i| !self.is_offline_candidate(i)).collect() };
+        let indices: Vec<usize> = if self.period_on {
+            table::porder(self, privacy, self.period_days(), sys::now()).into_iter().map(|(i, _)| i).collect()
+        } else {
+            table::order(self, privacy)
+        };
         for hi in indices {
             let Some(h) = self.hosts.get(hi) else { continue };
-            if h.dup || (!self.show_offline && self.is_offline_candidate(hi)) {
+            if h.dup || (self.period_on && !self.show_offline && self.is_offline_candidate(hi)) {
                 continue;
             }
             let sibling_live = h.state != HostState::Live && self.live_sibling_idx(hi).is_some();

@@ -91,10 +91,10 @@ impl<'c> State<'c> {
             self.maybe_fetch_top_procs();
             return true;
         }
-        if self.dismiss_alert() {
+        if self.clear_notice() {
             return true;
         }
-        self.clear_notice()
+        self.dismiss_alert()
     }
 
     /// A lone ESC held longer than a sequence takes to arrive was typed:
