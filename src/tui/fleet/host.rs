@@ -731,6 +731,10 @@ pub(super) struct CopyLoader {
 #[cfg(feature = "collector")]
 impl CopyLoader {
     pub(super) fn spawn(wake: Option<LocalStream>) -> Option<Self> {
+        Self::spawn_with_wake(wake)
+    }
+
+    pub(super) fn spawn_with_wake<W: std::io::Write + Send + 'static>(wake: Option<W>) -> Option<Self> {
         let shared = std::sync::Arc::new(CopyShared {
             q: std::sync::Mutex::new(CopyQueue { pending: std::collections::VecDeque::new(), done: Vec::new(), active: 0, shutdown: false }),
             work_cv: std::sync::Condvar::new(),
@@ -770,10 +774,10 @@ impl CopyLoader {
                         let now_ns = sys::mono_ns();
                         if idle {
                             last_wake_ns = now_ns;
-                            let _ = std::io::Write::write(w, &[COPY_DONE_WAKE]);
+                            let _ = w.write(&[COPY_DONE_WAKE]);
                         } else if now_ns.saturating_sub(last_wake_ns) >= 50_000_000 {
                             last_wake_ns = now_ns;
-                            let _ = std::io::Write::write(w, &[WAKE]);
+                            let _ = w.write(&[WAKE]);
                         }
                     }
                     {
