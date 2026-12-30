@@ -2577,6 +2577,8 @@ pub(crate) mod tests {
         f.wait_copies(5000);
         assert!(f.hosts[0].copy_shown(), "copy applied after worker finished");
         assert!(f.hosts[0].h_cpu.len() > 0);
+        let mut pfd = [crate::sys::pollfd(crate::sys::AsRawFd::as_raw_fd(&wake_r), crate::sys::POLLIN)];
+        crate::sys::poll(&mut pfd, 1000);
         let mut wb = [0u8; 16];
         assert!(wake_r.read(&mut wb).unwrap_or(0) > 0, "worker woke the main loop");
 
