@@ -2577,6 +2577,8 @@ pub(crate) mod tests {
         f.wait_copies(5000);
         assert!(f.hosts[0].copy_shown(), "copy applied after worker finished");
         assert!(f.hosts[0].h_cpu.len() > 0);
+        let mut pfd = [crate::sys::pollfd(crate::sys::AsRawFd::as_raw_fd(&wake_r), crate::sys::POLLIN)];
+        crate::sys::poll(&mut pfd, 1000);
         let mut wb = [0u8; 16];
         assert!(wake_r.read(&mut wb).unwrap_or(0) > 0, "worker woke the main loop");
 
@@ -2613,6 +2615,54 @@ pub(crate) mod tests {
         f.close();
         assert!(f.copy_loader.is_none());
         drop(f);
+
+        // Regression test (#395): `wait_idle()` must NOT complete before the
+        // wake write finishes. Pause the wake writer, confirm `wait_idle` times
+        // out while the write is blocked, then release and confirm idle + byte.
+        struct GatedWake {
+            entered: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+            written: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl std::io::Write for GatedWake {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let _ = self.entered.send(());
+                let _ = self.release.recv();
+                self.written.fetch_add(buf.len(), std::sync::atomic::Ordering::SeqCst);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let loader = CopyLoader::spawn_with_wake(Some(GatedWake { entered: entered_tx, release: release_rx, written: std::sync::Arc::clone(&written) }))
+            .expect("spawn gated CopyLoader");
+        loader.enqueue(CopyReq {
+            hi: 0,
+            req_id: 1,
+            root: td.0.clone(),
+            host_name: "nas".into(),
+            stamp: None,
+            need_cards: true,
+            period_days: None,
+            has_host_info: false,
+            zone: None,
+            own_zone: false,
+            cached_power_inputs: None,
+            now,
+        });
+        entered_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("worker entered wake write");
+        let t0 = std::time::Instant::now();
+        loader.wait_idle(60);
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(40), "wait_idle must block while wake write is paused");
+        assert_eq!(written.load(std::sync::atomic::Ordering::SeqCst), 0);
+        release_tx.send(()).unwrap();
+        loader.wait_idle(5000);
+        assert_eq!(written.load(std::sync::atomic::Ordering::SeqCst), 1, "wake byte written before wait_idle returned");
+        assert_eq!(loader.drain().len(), 1);
     }
 
     #[cfg(feature = "collector")]
