@@ -88,12 +88,21 @@ fit the view scrolls by card rows and the footer counts the hosts above
 and below. Up to 256 hosts are shown; more are counted.
 
 Long-offline hosts (past the first few retries, at 16 s backoff), offline
-multi-boot siblings with a live `machine` partner, and manually disconnected
-hosts fold into a 1-row compact offline strip above the footer (for
-example, `offline (2): lin-big (minipc on) · spare (disconnected)`, or
+multi-boot siblings with a live `machine` partner (including remembered
+standby siblings while the active OS dials, even with a collector copy on
+disk), and manually disconnected hosts stay folded into a 1-row compact
+offline strip above the footer from frame 0 (for example,
+`offline (2): lin-big (minipc on) · spare (disconnected)`, or
 `offline (2): arch-box, ubu-box (win-box on)` for 3+ OSes) unless
-a collector copy is shown, a `/` filter is active (filters still match
-folded hosts), or folding would leave no visible hosts. Press `o` (or
+a `/` filter is active (filters still match folded hosts) or folding would
+leave no visible hosts. Leaving Fleet remembers which OS is active per
+multi-boot `machine` so `Tab`/`Shift-Tab` in Host view skip expected-offline
+dual-boot siblings, direct visits stay in quiet standby (`r` probes on
+demand), and reopening Fleet dials only the active OS first (waking siblings
+immediately if it fails). Clicking any warning badge on a Fleet card or table
+row (or pressing `!`) explains the warning in a 1-line top alert bar (`Esc`
+or `×` dismisses it). On mobile viewports, Fleet cards scroll line by line
+to match the rest of the TUI. Press `o` (or
 click the strip) to expand or fold them inline (keeping multi-boot siblings
 clustered side-by-side with a visual connector and badge), and `r` to retry
 every non-disconnected, non-standby offline host immediately (manually
