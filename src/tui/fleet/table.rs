@@ -342,7 +342,8 @@ pub(super) fn porder(f: &Fleet, privacy: u8, days: u16, now: i64) -> Vec<(usize,
     let v: Vec<usize> = (0..f.hosts.len())
         .filter(|&i| {
             let h = &f.hosts[i];
-            !h.dup && !(hide_disc && h.is_disconnected() && rows[i].kwh.is_none() && rows[i].hours.is_none()) && matches(h, &needle, privacy)
+            let hidden = hide_disc && h.is_disconnected() && rows[i].kwh.is_none() && rows[i].hours.is_none();
+            !h.dup && !hidden && matches(h, &needle, privacy)
         })
         .collect();
     let ordered = if let Some(c) = f.psort {
