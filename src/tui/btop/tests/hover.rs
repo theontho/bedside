@@ -45,6 +45,8 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     st_local.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), ..Default::default() });
     st_local.start_local();
     st_local.local_sample(false);
+    // Isolate from any real host alerts (!HELPER/!DISK on CI runners) so row 0 is the CPU box border.
+    st_local.dismiss_alert();
     s.clear();
     st_local.draw(&mut s);
     assert!(s.row_text(0).contains("┐live 1m30s┌"));

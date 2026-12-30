@@ -420,6 +420,7 @@ impl App<'_> {
                     }
                     in_buf.extend_from_slice(&kb[..m as usize]);
                 }
+                let was_settling = self.st.settle_until_ns != 0;
                 let pace = if self.st.key_pend.is_empty() && self.st.paste == Paste::None { input::pace_of(&in_buf) } else { input::InputPace::Immediate };
                 let mut changed = false;
                 for chunk in in_buf.chunks(input::READ_MAX) {
@@ -427,6 +428,9 @@ impl App<'_> {
                     if self.st.quit {
                         break;
                     }
+                }
+                if was_settling && changed && self.st.view == View::Fleet {
+                    self.st.settle_until_ns = 0;
                 }
                 if in_buf.capacity() > input::READ_MAX * 4 {
                     in_buf.clear();
@@ -450,19 +454,34 @@ impl App<'_> {
             let net = rev(2);
             let show_fleet = self.st.view == View::Fleet;
             let min_ns = self.st.look.opts().update_ms as u64 * 1_000_000;
+            let mut fleet_changed = false;
             if let Some(f) = self.st.fleet.as_mut() {
                 let changed = f.handle(&pfds[3..]);
                 let ticked = f.tick();
+                let urgent = f.take_urgent();
                 if changed | ticked {
+                    fleet_changed = true;
                     if self.st.overlay == Overlay::Hosts {
                         self.st.hosts_view.invalidate_rows();
                     }
                     if show_fleet {
-                        // the hosts' samples arrive one by one: one frame for
-                        // those that come close together
-                        Self::hold_until(&mut held_ns, (sys::mono_ns() + FLEET_NS).max(last_draw_ns + min_ns));
+                        if self.st.settle_until_ns != 0 && f.settled() {
+                            // All active hosts answered within the Fleet settle window:
+                            // release the single complete frame right away.
+                            held_ns = 0;
+                            dirty = true;
+                        } else if self.st.settle_until_ns == 0 {
+                            // First live data / prefill / period replies / host state
+                            // transitions coalesce briefly across hosts answering
+                            // together instead of waiting behind steady-state `update_ms`.
+                            let target = if urgent { sys::mono_ns() + FLEET_FAST_NS } else { (sys::mono_ns() + FLEET_NS).max(last_draw_ns + min_ns) };
+                            Self::hold_until(&mut held_ns, target);
+                        }
                     }
                 }
+            }
+            if fleet_changed {
+                self.st.sync_machine_online_from_fleet();
             }
             dirty |= self.handle_main_conn(net, show_fleet, min_ns, last_draw_ns, &mut fresh, &mut fresh_at, &mut held_ns);
             // a connection that silently died (network change, sleep) sends
@@ -789,6 +808,10 @@ const INPUT_DRAIN_MAX: usize = 64 * 1024;
 
 /// The fleet's samples that arrive within this time share a frame.
 const FLEET_NS: u64 = 150_000_000;
+const FLEET_FAST_NS: u64 = 50_000_000;
+/// Maximum hold on a cold Fleet open so fast LAN/Tailscale peers arrive and
+/// paint in a single settled frame without placeholder cards or alert-bar jumps.
+pub(super) const FLEET_SETTLE_NS: u64 = 300_000_000;
 
 /// How long a live sample waits for the process and sensor rows asked for
 /// with it.

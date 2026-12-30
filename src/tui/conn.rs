@@ -240,14 +240,76 @@ impl<'c> State<'c> {
         self.backoff_ms / 1000
     }
 
+    /// Record that `idx` is currently online for its multi-boot `machine` group.
+    pub(super) fn note_host_online(&mut self, idx: usize) {
+        if idx == 0 {
+            return;
+        }
+        if let Some(h) = self.hosts.get(idx)
+            && !h.disconnected
+            && !h.machine.is_empty()
+        {
+            self.machine_online.insert(h.machine.clone(), idx);
+        }
+    }
+
+    /// Clear `idx` as the known-online sibling for its multi-boot `machine` group.
+    pub(super) fn note_host_offline(&mut self, idx: usize) {
+        if let Some(h) = self.hosts.get(idx)
+            && !h.machine.is_empty()
+            && self.machine_online.get(&h.machine) == Some(&idx)
+        {
+            self.machine_online.remove(&h.machine);
+        }
+    }
+
+    /// Synchronize `machine_online` from Fleet's current live/offline host state.
+    pub(super) fn sync_machine_online_from_fleet(&mut self) {
+        let Some(f) = self.fleet.as_ref() else { return };
+        let n = f.hosts_len().min(self.hosts.len());
+        for idx in 1..n {
+            let h = &self.hosts[idx];
+            if h.machine.is_empty() {
+                continue;
+            }
+            if !h.disconnected && f.host_is_live(idx) {
+                self.machine_online.insert(h.machine.clone(), idx);
+            } else if self.machine_online.get(&h.machine) == Some(&idx) && !f.host_is_connecting_or_live(idx) {
+                self.machine_online.remove(&h.machine);
+            }
+        }
+    }
+
+    /// Returns `Some(active_sibling_idx)` when `idx` is a multi-boot standby
+    /// sibling whose physical `machine` already has another OS online.
+    pub(super) fn standby_sibling(&self, idx: usize) -> Option<usize> {
+        let h = self.hosts.get(idx)?;
+        if idx == 0 || h.disconnected || h.machine.is_empty() {
+            return None;
+        }
+        if self.view == View::Fleet
+            && let Some(f) = self.fleet.as_ref()
+            && let Some(si) = f.live_sibling_idx(idx)
+            && si < self.hosts.len()
+        {
+            return Some(si);
+        }
+        self.machine_online
+            .get(&h.machine)
+            .copied()
+            .filter(|&si| si != idx && si < self.hosts.len() && !self.hosts[si].disconnected && self.hosts[si].machine == h.machine)
+    }
+
     pub(super) fn conn_lost(&mut self, why: &str) {
         self.conn = None;
+        self.note_host_offline(self.host_i);
         let wait = self.schedule_reconnect();
         self.set_conn_status(true, |_| format!("daemon connection {why}; reconnecting in {wait}s (r now)"));
     }
 
     /// A connection attempt failed.
     pub(super) fn connect_failed(&mut self, full: bool) {
+        self.note_host_offline(self.host_i);
         let wait = self.schedule_reconnect();
         let urgent = self.backoff_ms == 1000;
         let addr = self.hosts[self.host_i].addr.clone();
@@ -284,6 +346,7 @@ impl<'c> State<'c> {
     /// long wait; a token it does not take is not, and `r` tries again.
     pub(super) fn auth_failed(&mut self, e: &AuthError) {
         self.conn = None;
+        self.note_host_offline(self.host_i);
         let why = refusal(e);
         let names = [self.host_name_at(0).into_owned(), self.host_name_at(1).into_owned()];
         let name = |p: u8| &names[usize::from(p >= 1)];
@@ -308,6 +371,7 @@ impl<'c> State<'c> {
     /// (it will not change by itself); `r` tries again.
     pub(super) fn wrong_version(&mut self, e: &ConnError) {
         self.conn = None;
+        self.note_host_offline(self.host_i);
         self.reconnect_at_ns = 0;
         self.backoff_ms = 0;
         let names = [self.host_name_at(0).into_owned(), self.host_name_at(1).into_owned()];
@@ -334,6 +398,7 @@ impl<'c> State<'c> {
 
     /// Subscribe on a fresh connection.
     pub(super) fn connected(&mut self, mut cn: Conn, retry: bool) {
+        self.note_host_online(self.host_i);
         self.auth_err = None;
         self.version_err = None;
         self.reconnect_at_ns = 0;
@@ -396,6 +461,20 @@ impl<'c> State<'c> {
             self.set_conn_status(true, |p| {
                 let n = masked(p, 1, "host ", idx + 1, &raw_name);
                 format!("{n} is disconnected (r or ? → H reconnects)")
+            });
+            return;
+        }
+        if let Some(sib_idx) = self.standby_sibling(self.host_i) {
+            self.connecting = false;
+            self.reconnect_at_ns = 0;
+            self.backoff_ms = 0;
+            let raw_name = self.hosts[self.host_i].name.clone();
+            let sib_raw = self.hosts[sib_idx].name.clone();
+            let idx = self.host_i;
+            self.set_conn_status(true, |p| {
+                let n = masked(p, 1, "host ", idx + 1, &raw_name);
+                let sib = masked(p, 1, "host ", sib_idx + 1, &sib_raw);
+                format!("{n} is in standby ({sib} is online; r probes)")
             });
             return;
         }

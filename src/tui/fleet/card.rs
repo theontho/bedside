@@ -48,10 +48,11 @@ pub(super) fn host_box(
     hover: Option<GraphHover>,
     hits: Option<&mut Hits>,
     graphs: Option<&mut GraphZones>,
-) {
+) -> Option<(usize, usize)> {
     if r.w < 4 || r.h < 2 {
-        return;
+        return None;
     }
+    let mut alert_span: Option<(usize, usize)> = None;
     let col = if picked { cx.th.hi_fg } else { box_ink(cx, meta.color_slot) };
     btop::frame(cx, s, r, col);
     let in_ = cx.reg(r).sub(1, 1, r.w - 2, r.h - 2);
@@ -88,7 +89,11 @@ pub(super) fn host_box(
             None
         };
         if let Some(tag_txt) = pick {
-            end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(tag_txt, cx.warn_st())], false));
+            let tw = tag_r(cx, s, r, end, 0, col, &[(tag_txt, cx.warn_st())], false);
+            end = end.saturating_sub(tw);
+            if tw > 0 {
+                alert_span = Some((r.x + end, tw));
+            }
         }
     }
     // battery, as the host view shows it: BAT▼ 82% with a short meter
@@ -121,7 +126,11 @@ pub(super) fn host_box(
             end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&span, cx.title_st())], false));
         }
     } else if !sl_tag.is_empty() && end >= x + ulen(sl_tag) + 3 {
-        end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(sl_tag, if warn { cx.warn_st() } else { cx.gtext() })], false));
+        let tw = tag_r(cx, s, r, end, 0, col, &[(sl_tag, if warn { cx.warn_st() } else { cx.gtext() })], false);
+        end = end.saturating_sub(tw);
+        if warn && alert_span.is_none() && tw > 0 {
+            alert_span = Some((r.x + end, tw));
+        }
     }
     let name = super::super::cut(&full_name, end.saturating_sub(5 + num_w));
     let mut left_end = 2;
@@ -153,10 +162,11 @@ pub(super) fn host_box(
         }
     }
     if in_.r.w == 0 || in_.r.h == 0 {
-        return;
+        return alert_span;
     }
     if let Some(c) = h.copy.as_deref().filter(|_| h.copy_shown()) {
-        return copy_body(s, r, col, in_, h, c, hover, hits, graphs);
+        copy_body(s, r, col, in_, h, c, hover, hits, graphs);
+        return alert_span;
     }
     if !h.have {
         let msg = if sl.is_empty() {
@@ -167,9 +177,10 @@ pub(super) fn host_box(
             sl.split(':').next().unwrap_or("")
         };
         in_.text_mid(s, msg, if warn { cx.warn_st() } else { cx.gtext() });
-        return;
+        return alert_span;
     }
     body(s, r, col, in_, h, hover, hits, graphs);
+    alert_span
 }
 
 /// "Ryzen 5 5600X 6-Core · RTX 3090", "Apple M1 Pro · M1 Pro GPU": the

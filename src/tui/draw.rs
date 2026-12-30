@@ -105,22 +105,267 @@ fn dev_bar(s: &mut Screen, text: &str, hits: &mut Hits, graphs: &mut GraphZones)
     s.text(x.min(w), 0, text, st, w.saturating_sub(x));
 }
 
+struct AlertBarView {
+    badge: &'static str,
+    text: String,
+    idx: usize,
+    total: usize,
+}
+
+/// Top warning/error explanation bar (crimson, directly under `dev_bar` on dev
+/// builds or on row 0 on release builds): shifts the view and its click/graph
+/// zones down by one row, renders the explanation, and registers clickable
+/// cycle (`Act::AlertNext`) and close (`Act::AlertDismiss`) hits.
+fn alert_bar(s: &mut Screen, ab: &AlertBarView, hits: &mut Hits, graphs: &mut GraphZones) {
+    let (w, h) = (s.w, s.h);
+    s.back.copy_within(0..(h - 1) * w, w);
+    for hit in &mut hits.items {
+        hit.y += 1;
+    }
+    for gz in &mut graphs.items {
+        gz.y += 1;
+    }
+    let st = Style { fg: term::Ink::rgb(0xff, 0xf7, 0xf5), bg: term::Ink::rgb(0xb4, 0x23, 0x18), bold: false, dim: false };
+    let bold_st = Style { bold: true, ..st };
+    s.repeat(0, 0, ' ', w, st);
+    // Right controls: optional `1/N ! ▸` / `1/N ▸` (when multiple alerts) +
+    // `Esc ×` (when room) or `×` (tiny) dismiss button.
+    let close_txt = if w >= 40 { " Esc × " } else { " × " };
+    let close_w = ulen(close_txt);
+    let close_x = w.saturating_sub(close_w);
+    let mut right_x = close_x;
+    if close_w <= w {
+        s.text(close_x, 0, close_txt, bold_st, w.saturating_sub(close_x));
+        hits.add(close_x, 0, close_w, 1, Act::AlertDismiss);
+    }
+    let nav_txt = if ab.total > 1 {
+        if w >= 64 { sf!(24, " {}/{} ! ▸", ab.idx + 1, ab.total) } else { sf!(24, " {}/{} ▸", ab.idx + 1, ab.total) }
+    } else {
+        SBuf::new()
+    };
+    let nav_w = ulen(&nav_txt);
+    if nav_w > 0 && right_x >= nav_w + 8 {
+        right_x -= nav_w;
+        s.text(right_x, 0, &nav_txt, bold_st, nav_w);
+        hits.add(right_x, 0, nav_w, 1, Act::AlertNext);
+    }
+    // Left badge + explanation text (truncated cleanly with ellipsis).
+    let bw = s.text(1, 0, ab.badge, bold_st, right_x.saturating_sub(1));
+    let tx = (1 + bw + 2).min(right_x);
+    let room = right_x.saturating_sub(tx);
+    if room > 0 {
+        let fitted = sys::fit_ellipsis(&ab.text, room);
+        s.text(tx, 0, &fitted, st, room);
+    }
+    if ab.total > 1 && right_x > 0 {
+        hits.add(0, 0, right_x, 1, Act::AlertNext);
+    }
+}
+
 impl State<'_> {
+    /// Active alerts for the current Host view (connection-error states
+    /// `!AUTH`/`!VERS`, stale live stream `!STALE`, and hardware/storage/power
+    /// health alerts), excluding intentional disconnected or standby states.
+    fn host_view_alerts(&self) -> Vec<fleet::AlertDetail> {
+        let o = self.look.opts();
+        if self.host_i > 0 && (self.hosts.get(self.host_i).is_some_and(|h| h.disconnected) || self.standby_sibling(self.host_i).is_some()) {
+            return Vec::new();
+        }
+        let mut alerts = Vec::new();
+        if let Some(ref why) = self.auth_err {
+            let reason = if self.privacy > 0 || why.is_empty() { "authentication failed (check [api] tokens)".into() } else { format!("auth failed: {why}") };
+            alerts.push(fleet::AlertDetail { badge: "!AUTH", reason });
+        } else if let Some(v) = self.version_err {
+            let reason = if v < proto::VERSION { format!("protocol v{v} (upgrade bedside on host)") } else { format!("protocol v{v} (upgrade bedside here)") };
+            alerts.push(fleet::AlertDetail { badge: "!VERS", reason });
+        }
+        if self.have_data {
+            if self.conn.is_some() && self.local.is_none() && self.cached_at == 0 && self.last_frame_ns > 0 {
+                let age = sys::mono_ns().saturating_sub(self.last_frame_ns) / 1_000_000_000;
+                let iv_s = u64::from(self.interval_s.max(1));
+                if age > 2 * iv_s {
+                    alerts.push(fleet::AlertDetail { badge: "!STALE", reason: format!("no live sample for {age}s") });
+                }
+            }
+            alerts.extend(fleet::health_alerts_of(&self.info, &self.dir, self.privacy, o.base_10_sizes, o.temp_scale));
+        }
+        alerts
+    }
+
+    /// Collect all active `(host_idx, host_label, AlertDetail)` entries for the
+    /// active view (Fleet across visible hosts, or current host in Host view).
+    pub(super) fn collect_alerts(&self) -> Vec<(usize, String, fleet::AlertDetail)> {
+        let o = self.look.opts();
+        if self.view == View::Fleet {
+            if let Some(f) = self.fleet.as_ref() {
+                return f.all_alerts(self.privacy, o.base_10_sizes, o.temp_scale);
+            }
+            return Vec::new();
+        }
+        let lbl = self.host_name().into_owned();
+        self.host_view_alerts().into_iter().map(|a| (self.host_i, lbl.clone(), a)).collect()
+    }
+
+    fn alert_fingerprint(&self, items: &[(usize, String, fleet::AlertDetail)]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut canon: Vec<(usize, &'static str)> = items.iter().map(|(hi, _, a)| (*hi, a.badge)).collect();
+        canon.sort_unstable();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.view == View::Fleet).hash(&mut h);
+        canon.hash(&mut h);
+        h.finish()
+    }
+
+    /// Reset a prior dismissal once its alert set clears or changes so an alert
+    /// that resolves and later recurs will show automatically again.
+    fn reconcile_alert_bar(&mut self, items: &[(usize, String, fleet::AlertDetail)]) {
+        if let AlertBar::Dismissed(fp) = self.alert_bar
+            && (items.is_empty() || self.alert_fingerprint(items) != fp)
+        {
+            self.alert_bar = AlertBar::Auto;
+        }
+    }
+
+    fn active_alert_bar_for(&self, items: &[(usize, String, fleet::AlertDetail)]) -> Option<AlertBarView> {
+        let o = self.look.opts();
+        let (hi, lbl, alert, idx, total) = match self.alert_bar {
+            AlertBar::Dismissed(fp) => {
+                if items.is_empty() || self.alert_fingerprint(items) == fp {
+                    return None;
+                }
+                let (hi, lbl, a) = items[0].clone();
+                (hi, lbl, a, 0, items.len())
+            }
+            AlertBar::Auto => {
+                let (hi, lbl, a) = items.first()?.clone();
+                (hi, lbl, a, 0, items.len())
+            }
+            AlertBar::Pinned { host_idx, alert_idx } => {
+                let matching: Vec<usize> = items.iter().enumerate().filter_map(|(i, (h, _, _))| (*h == host_idx).then_some(i)).collect();
+                if !matching.is_empty() {
+                    let pos = matching[alert_idx % matching.len()];
+                    let (hi, lbl, a) = items[pos].clone();
+                    (hi, lbl, a, pos, items.len())
+                } else {
+                    let pinned = (self.view == View::Fleet)
+                        .then_some(self.fleet.as_ref())
+                        .flatten()
+                        .map(|f| f.host_alerts(host_idx, self.privacy, o.base_10_sizes, o.temp_scale))
+                        .filter(|ha| !ha.is_empty());
+                    if let Some(ha) = pinned {
+                        let pos = alert_idx % ha.len();
+                        let lbl = self.hosts.get(host_idx).map(|h| masked(self.privacy, 1, "host ", host_idx + 1, &h.name).into_owned()).unwrap_or_default();
+                        (host_idx, lbl, ha[pos].clone(), pos, ha.len())
+                    } else if let Some((hi, lbl, a)) = items.first().cloned() {
+                        (hi, lbl, a, 0, items.len())
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        };
+        let _ = hi;
+        let text = if self.view == View::Fleet && !lbl.is_empty() { format!("{lbl}: {}", alert.reason) } else { alert.reason };
+        Some(AlertBarView { badge: alert.badge, text, idx, total })
+    }
+
+    /// Select a specific host's warning/error badge into the top alert bar.
+    /// Repeated clicks on the same host cycle through its alerts (if >1).
+    pub(super) fn select_alert(&mut self, host_idx: usize) -> bool {
+        let o = self.look.opts();
+        let host_alerts = if self.view == View::Fleet {
+            self.fleet.as_ref().map_or_else(Vec::new, |f| f.host_alerts(host_idx, self.privacy, o.base_10_sizes, o.temp_scale))
+        } else if host_idx == self.host_i {
+            self.host_view_alerts()
+        } else {
+            Vec::new()
+        };
+        if host_alerts.is_empty() {
+            return false;
+        }
+        let next_idx = match self.alert_bar {
+            AlertBar::Pinned { host_idx: cur, alert_idx } if cur == host_idx => (alert_idx + 1) % host_alerts.len(),
+            _ => 0,
+        };
+        self.alert_bar = AlertBar::Pinned { host_idx, alert_idx: next_idx };
+        true
+    }
+
+    /// Cycle through active alerts in the top alert bar (`!` key or clicking
+    /// the bar counter). If dismissed, re-opens; if only 1 alert is already
+    /// visible, toggles it dismissed.
+    pub(super) fn cycle_alert(&mut self) -> bool {
+        let items = self.collect_alerts();
+        self.reconcile_alert_bar(&items);
+        if items.is_empty() {
+            return false;
+        }
+        let fp = self.alert_fingerprint(&items);
+        let showing = self.active_alert_bar_for(&items);
+        match showing {
+            None => {
+                // Re-open (prefer cursor host in Fleet if it has an alert).
+                let start = if self.view == View::Fleet
+                    && let Some(cur) = self.fleet.as_ref().and_then(|f| f.picked())
+                    && let Some(pos) = items.iter().position(|(h, _, _)| *h == cur)
+                {
+                    pos
+                } else {
+                    0
+                };
+                let host_idx = items[start].0;
+                let alert_idx = items[..start].iter().filter(|(h, _, _)| *h == host_idx).count();
+                self.alert_bar = AlertBar::Pinned { host_idx, alert_idx };
+                true
+            }
+            Some(ab) if ab.total <= 1 => {
+                self.alert_bar = AlertBar::Dismissed(fp);
+                true
+            }
+            Some(ab) => {
+                let next = (ab.idx + 1) % items.len();
+                let host_idx = items[next].0;
+                let alert_idx = items[..next].iter().filter(|(h, _, _)| *h == host_idx).count();
+                self.alert_bar = AlertBar::Pinned { host_idx, alert_idx };
+                true
+            }
+        }
+    }
+
+    /// Dismiss the top alert bar for the current alert set (`×` or `Esc`).
+    pub(super) fn dismiss_alert(&mut self) -> bool {
+        let items = self.collect_alerts();
+        self.reconcile_alert_bar(&items);
+        if self.active_alert_bar_for(&items).is_none() {
+            return false;
+        }
+        let fp = self.alert_fingerprint(&items);
+        self.alert_bar = AlertBar::Dismissed(fp);
+        true
+    }
+
     pub(super) fn draw(&mut self, s: &mut Screen) {
-        // a development build gives its top row to the dev bar: the view is
-        // drawn a row shorter, then moved down under it
-        // (its branch can name the work: not at privacy 1 and above)
+        // a development build gives its top row to the dev bar, and active
+        // warnings/errors show a 1-line explanation bar directly beneath it
+        // (both move the view, hits and graph zones down cleanly)
         let max_w = s.w.saturating_sub(6);
-        let bar = if self.build.dev && s.h >= DEV_BAR_MIN_H && s.w >= 8 {
+        let dev = if self.build.dev && s.h >= DEV_BAR_MIN_H && s.w >= 8 {
             if self.privacy > 0 { Some(sys::fit_ellipsis("development build", max_w)) } else { self.build.bar_for(max_w) }
         } else {
             None
         };
-        if bar.is_some() {
-            s.h -= 1;
-        }
+        let avail_after_dev = s.h.saturating_sub(usize::from(dev.is_some()));
+        let items = self.collect_alerts();
+        self.reconcile_alert_bar(&items);
+        let alert = if avail_after_dev >= DEV_BAR_MIN_H && s.w >= 16 { self.active_alert_bar_for(&items) } else { None };
+        let top_rows = usize::from(dev.is_some()) + usize::from(alert.is_some());
+        s.h -= top_rows;
         self.draw_frame(s);
-        if let Some(ref text) = bar {
+        if let Some(ref ab) = alert {
+            s.h += 1;
+            alert_bar(s, ab, &mut self.hits, &mut self.graphs);
+        }
+        if let Some(ref text) = dev {
             s.h += 1;
             dev_bar(s, text, &mut self.hits, &mut self.graphs);
         }

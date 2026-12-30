@@ -309,8 +309,8 @@ pub(crate) fn draw(
                 let slot = first + ci;
                 let hi = order[slot];
                 let h = &f.hosts[hi];
-                let sib = (!h.is_live()).then(|| f.sibling_online(hi)).flatten().map(|si| f.hosts[si].label(cx.privacy));
-                host_box(
+                let sib = (h.state != HostState::Live).then(|| f.live_sibling_idx(hi)).flatten().map(|si| f.hosts[si].label(cx.privacy));
+                let alert_span = host_box(
                     cx,
                     &mut v,
                     Rect { x, y, w: bw, h: g.card_h },
@@ -324,6 +324,9 @@ pub(crate) fn draw(
                 );
                 if let Some(ht) = hits.as_deref_mut() {
                     ht.add(x, y, bw, g.card_h, Act::Host(h.idx));
+                    if let Some((ax, aw)) = alert_span {
+                        ht.add(ax, y, aw, 1, Act::Alert(h.idx));
+                    }
                 }
                 x += bw;
             }
@@ -354,8 +357,8 @@ pub(crate) fn draw(
                 let slot = first + ci;
                 let hi = order[slot];
                 let h = &f.hosts[hi];
-                let sib = (!h.is_live()).then(|| f.sibling_online(hi)).flatten().map(|si| f.hosts[si].label(cx.privacy));
-                host_box(
+                let sib = (h.state != HostState::Live).then(|| f.live_sibling_idx(hi)).flatten().map(|si| f.hosts[si].label(cx.privacy));
+                let alert_span = host_box(
                     cx,
                     s,
                     Rect { x, y, w: bw, h: bh },
@@ -369,6 +372,9 @@ pub(crate) fn draw(
                 );
                 if let Some(ht) = hits.as_deref_mut() {
                     ht.add(x, y, bw, bh, Act::Host(h.idx));
+                    if let Some((ax, aw)) = alert_span {
+                        ht.add(ax, y, aw, 1, Act::Alert(h.idx));
+                    }
                 }
                 x += bw;
             }
@@ -466,12 +472,12 @@ pub(super) fn draw_offline_strip(f: &Fleet, folded: &[usize], cx: &Ctx, s: &mut 
         if h.is_disconnected() {
             consumed[k] = true;
             items.push((1, sf!(96, "{} (disconnected)", h.label(cx.privacy))));
-        } else if let Some(si) = f.sibling_online(hi) {
+        } else if let Some(si) = (h.state != HostState::Live).then(|| f.live_sibling_idx(hi)).flatten() {
             let mut buf = sf!(96, "{}", h.label(cx.privacy));
             let mut cnt = 1usize;
             consumed[k] = true;
             for (j, &hj) in folded.iter().enumerate().skip(k + 1) {
-                if !consumed[j] && !f.hosts[hj].is_disconnected() && f.sibling_online(hj) == Some(si) {
+                if !consumed[j] && !f.hosts[hj].is_disconnected() && f.hosts[hj].state != HostState::Live && f.live_sibling_idx(hj) == Some(si) {
                     consumed[j] = true;
                     cnt += 1;
                     let _ = write!(buf, ", {}", f.hosts[hj].label(cx.privacy));
@@ -609,6 +615,225 @@ pub(crate) fn health_alert_of(info: &Info, dir: &Dir) -> Option<(&'static str, &
     None
 }
 
+/// One active warning/error on a host, for the top alert bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AlertDetail {
+    /// Compact badge label (e.g. `"!DISK"`, `"!SMART"`, `"!AUTH"`).
+    pub badge: &'static str,
+    /// Concise 1-line explanation of why the alert triggered (privacy-scrubbed).
+    pub reason: String,
+}
+
+/// All active hardware/storage/power/helper health alerts on a live host,
+/// ordered from highest to lowest severity (matching `health_alert_of`).
+pub(crate) fn health_alerts_of(info: &Info, dir: &Dir, privacy: u8, base_10: bool, temp_scale: btheme::TempScale) -> Vec<AlertDetail> {
+    let mut out = Vec::new();
+
+    // 1. !ZFS
+    let zfs_bad: Vec<(&str, &str)> =
+        info.iter().filter_map(|(k, v)| k.strip_prefix("zfs.").filter(|_| !v.eq_ignore_ascii_case("ONLINE")).map(|p| (p, v.trim()))).collect();
+    if !zfs_bad.is_empty() {
+        let reason = if privacy > 0 {
+            format!("ZFS pool degraded ({})", zfs_bad[0].1)
+        } else if zfs_bad.len() == 1 {
+            format!("ZFS pool '{}' is {}", zfs_bad[0].0, zfs_bad[0].1)
+        } else {
+            format!("ZFS pool '{}' is {} (+{} more)", zfs_bad[0].0, zfs_bad[0].1, zfs_bad.len() - 1)
+        };
+        out.push(AlertDetail { badge: "!ZFS", reason });
+    }
+
+    // 2. !RAID
+    let mut raid_bad: Vec<String> = info
+        .iter()
+        .filter_map(|(k, v)| {
+            k.strip_prefix("md.").filter(|_| v.contains("degraded") || v.contains("inactive") || v.contains("FAILED")).map(|a| format!("{a}: {}", v.trim()))
+        })
+        .collect();
+    for n in &dir.names {
+        if let Some(arr) = n.strip_prefix("md.").and_then(|x| x.strip_suffix(".degraded"))
+            && dir.get(n).is_some_and(|v| v > 0.0)
+            && !raid_bad.iter().any(|s| s.starts_with(arr))
+        {
+            raid_bad.push(format!("{arr}: degraded"));
+        }
+    }
+    if !raid_bad.is_empty() {
+        let reason = if privacy > 0 {
+            "RAID array degraded".into()
+        } else if raid_bad.len() == 1 {
+            format!("RAID {}", raid_bad[0])
+        } else {
+            format!("RAID {} (+{} more)", raid_bad[0], raid_bad.len() - 1)
+        };
+        out.push(AlertDetail { badge: "!RAID", reason });
+    }
+
+    // 3. !SMART
+    let mut smart_bad: Vec<String> = info
+        .iter()
+        .filter_map(|(k, v)| {
+            let dev = k.strip_prefix("smart.")?;
+            let v = v.trim();
+            (!v.is_empty() && !v.eq_ignore_ascii_case("ok")).then(|| format!("{dev}: {v}"))
+        })
+        .collect();
+    for n in &dir.names {
+        if let Some(dev) = n.strip_prefix("d.").and_then(|x| x.strip_suffix(".health"))
+            && dir.get(n).is_some_and(|v| v > 0.0)
+            && !smart_bad.iter().any(|s| s.starts_with(dev))
+        {
+            smart_bad.push(format!("{dev}: health flag"));
+        }
+    }
+    if !smart_bad.is_empty() {
+        let reason = if privacy > 0 {
+            "SMART health warning on disk".into()
+        } else if smart_bad.len() == 1 {
+            format!("SMART {}", smart_bad[0])
+        } else {
+            format!("SMART {} (+{} more)", smart_bad[0], smart_bad.len() - 1)
+        };
+        out.push(AlertDetail { badge: "!SMART", reason });
+    }
+
+    // 4. !UV
+    if dir.get("pi.uv").is_some_and(|v| v > 0.0) {
+        out.push(AlertDetail { badge: "!UV", reason: "Raspberry Pi undervoltage / power throttling detected".into() });
+    }
+
+    // 5. !THRM
+    if let Some(lvl) = dir.get("thermal").filter(|&v| v >= 2.0) {
+        let desc = match lvl.round() as i64 {
+            2 => "serious",
+            n if n >= 3 => "critical",
+            _ => "high",
+        };
+        let temp_part = dir.get("t.cpu").map(|c| format!(" · CPU {}", super::super::fmt_temp(c, temp_scale))).unwrap_or_default();
+        out.push(AlertDetail { badge: "!THRM", reason: format!("thermal pressure {desc} (level {:.0}{temp_part})", lvl) });
+    }
+
+    // 6. !DISK
+    let mut full_fs: Vec<(f64, String, f64, f64, f64)> = Vec::new();
+    for name in &dir.names {
+        let Some(label) = name.strip_prefix("fs.").and_then(|x| x.strip_suffix(".size")) else {
+            continue;
+        };
+        if label.is_empty() {
+            continue;
+        }
+        let Some(size) = dir.get(name).filter(|&v| v.is_finite() && v > 0.0) else {
+            continue;
+        };
+        let used = if label.len() <= 120 { dir.get(&sf!(128, "fs.{label}.used")) } else { dir.get(&format!("fs.{label}.used")) };
+        let Some(used) = used.filter(|&v| v.is_finite() && v >= 0.0) else {
+            continue;
+        };
+        let pct = (100.0 * used / size).clamp(0.0, 100.0);
+        if pct >= DISK_WARN_PCT {
+            let avail_k = if label.len() <= 120 { sf!(128, "fs.{label}.avail").to_string() } else { format!("fs.{label}.avail") };
+            let avail = dir.get(&avail_k).filter(|&v| v.is_finite() && v >= 0.0).unwrap_or_else(|| (size - used).max(0.0));
+            let mount = info.get(&format!("fs.{label}")).unwrap_or(label).to_string();
+            full_fs.push((pct, mount, used, size, avail));
+        }
+    }
+    if !full_fs.is_empty() {
+        full_fs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let (pct, ref mount, used, size, avail) = full_fs[0];
+        let fmt_mib = |m: f64| super::super::human_in(base_10, m * 1_048_576.0, "");
+        let target = if privacy > 0 { "disk" } else { mount.as_str() };
+        let extra = if full_fs.len() > 1 { format!(", +{} more", full_fs.len() - 1) } else { String::new() };
+        let reason = format!("{target} {pct:.1}% full ({}/{}, {} free; ≥95%){extra}", fmt_mib(used), fmt_mib(size), fmt_mib(avail));
+        out.push(AlertDetail { badge: "!DISK", reason });
+    }
+
+    // 7. !HELPER
+    let helper_notes: Vec<(&str, &str)> = info
+        .iter()
+        .filter_map(|(k, v)| {
+            let v = v.trim();
+            if v.is_empty() {
+                return None;
+            }
+            let degraded = match k {
+                "note.helper" | "note.vcio" | "note.qcom" | "note.smart" => true,
+                "note.rapl" => !v.to_ascii_lowercase().starts_with("no rapl"),
+                "note.power" => {
+                    let low = v.to_ascii_lowercase();
+                    low.contains("helper") || low.contains("denied") || low.contains("stale") || low.contains("stopped")
+                }
+                _ => false,
+            };
+            degraded.then_some((k.strip_prefix("note.").unwrap_or(k), v))
+        })
+        .collect();
+    if !helper_notes.is_empty() {
+        let reason = if privacy > 0 {
+            "privileged telemetry helper unavailable or stale".into()
+        } else if helper_notes.len() == 1 {
+            format!("{}: {}", helper_notes[0].0, helper_notes[0].1)
+        } else {
+            format!("{}: {} (+{} more)", helper_notes[0].0, helper_notes[0].1, helper_notes.len() - 1)
+        };
+        out.push(AlertDetail { badge: "!HELPER", reason });
+    }
+
+    out
+}
+
+/// Active alerts for a Fleet host, including live health alerts and error
+/// connection states (`AuthFailed`, `Version`, `Down`, stale live stream).
+///
+/// Expected-offline hosts (manually `disconnected = true`, or a multi-boot
+/// standby sibling while another OS on the same physical `machine` is live or
+/// still connecting) never produce `!DOWN` or connection-error alerts.
+pub(crate) fn host_alerts_for(
+    h: &FHost,
+    sibling_live: bool,
+    sibling_connecting: bool,
+    privacy: u8,
+    base_10: bool,
+    temp_scale: btheme::TempScale,
+) -> Vec<AlertDetail> {
+    if h.is_disconnected() || (h.state != HostState::Live && sibling_live) {
+        return Vec::new();
+    }
+    if h.is_live() {
+        let mut alerts = health_alerts_of(&h.info, &h.dir, privacy, base_10, temp_scale);
+        let now = sys::mono_ns();
+        if h.have && h.live_seen {
+            let age = now.saturating_sub(h.last_frame_ns) / 1_000_000_000;
+            let iv_s = (h.live_interval_ms() / 1000).max(1);
+            if age > 2 * iv_s {
+                alerts.insert(0, AlertDetail { badge: "!STALE", reason: format!("no live sample for {age}s") });
+            }
+        }
+        return alerts;
+    }
+    match h.state {
+        HostState::AuthFailed => {
+            let reason = if privacy > 0 || h.why.is_empty() { "authentication failed (check [api] tokens)".into() } else { format!("auth failed: {}", h.why) };
+            vec![AlertDetail { badge: "!AUTH", reason }]
+        }
+        HostState::Version(v) => {
+            let reason = if v < proto::VERSION { format!("protocol v{v} (upgrade bedside on host)") } else { format!("protocol v{v} (upgrade bedside here)") };
+            vec![AlertDetail { badge: "!VERS", reason }]
+        }
+        HostState::Down => {
+            if sibling_connecting {
+                return Vec::new();
+            }
+            let (sl, warn) = state_label(h, None);
+            if !warn {
+                return Vec::new();
+            }
+            let reason = if privacy > 0 { "host unreachable or connection lost".into() } else { sl.to_string() };
+            vec![AlertDetail { badge: "!DOWN", reason }]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Compact hardware/storage/power/helper health anomaly badge for a live Fleet
 /// host: `(card_badge, table_state_badge)`. Returns `None` when healthy or
 /// offline.
@@ -648,6 +873,12 @@ pub(super) fn state_label(h: &FHost, sibling: Option<&str>) -> (super::super::SB
         HostState::Idle => (if h.have { sf!(64, "paused") } else { sf!(64, "") }, false),
         HostState::Disconnected => (sf!(64, "disconnected"), false),
         HostState::Down => {
+            if h.reconnect_at_ns == 0 {
+                if !h.why.is_empty() {
+                    return (sf!(64, "refused: {}", h.why), true);
+                }
+                return (if h.have { sf!(64, "offline") } else { sf!(64, "unreachable") }, true);
+            }
             let secs = h.reconnect_at_ns.saturating_sub(now).div_ceil(1_000_000_000).max(1);
             let wait = fmt_retry_wait(secs);
             if !h.why.is_empty() {

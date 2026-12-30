@@ -308,7 +308,8 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
         match item {
             PeriodItem::Host { hi, row: r, meta } => {
                 let h = &f.hosts[*hi];
-                let sibling_live = !h.is_live() && f.sibling_online(*hi).is_some();
+                let sibling_live =
+                    h.state != HostState::Live && (f.live_sibling_idx(*hi).is_some() || (h.state == HostState::Down && f.has_connecting_sibling(*hi)));
                 for &(c, x, cw) in &cols {
                     if c == PCol::Host {
                         host_cell(cx, s, y, cw, h, sibling_live, f.cursor == Some(h.idx), *meta, k == 0);
@@ -374,7 +375,7 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
                 None => sf!(24, "as listed"),
             };
             let sb = sf!(64, "sort {by} (n w c < >)");
-            let hb = count_hint(f, rows.len());
+            let hb = if f.filter.is_empty() { sf!(64, "{} hosts", rows.len()) } else { count_hint(f, rows.len()) };
             let segs = [
                 Hint::act("e back", Act::Key(b'e')),
                 Hint::new(if f.filter.is_empty() { "" } else { &hb }).styled(cx.hi_st()),

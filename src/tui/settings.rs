@@ -730,6 +730,9 @@ impl<'c> State<'c> {
                     } else {
                         ("idle".into(), false, false)
                     }
+                } else if let Some(si) = self.standby_sibling(idx) {
+                    let sib = masked(privacy, 1, "host ", si + 1, &self.hosts[si].name);
+                    (format!("standby ({sib})"), false, false)
                 } else {
                     ("enabled".into(), false, false)
                 };
@@ -772,6 +775,9 @@ impl<'c> State<'c> {
             return;
         }
         self.hosts[idx].disconnected = disc;
+        if disc {
+            self.note_host_offline(idx);
+        }
         if let Some(f) = self.fleet.as_mut() {
             f.set_disconnected(idx, disc);
         }
@@ -864,7 +870,13 @@ impl<'c> State<'c> {
             self.hosts_select_host(idx);
             return true;
         }
-        self.hosts[idx].machine = clean.clone();
+        let old_machine = std::mem::replace(&mut self.hosts[idx].machine, clean.clone());
+        if !old_machine.is_empty() && self.machine_online.get(&old_machine) == Some(&idx) {
+            self.machine_online.remove(&old_machine);
+        }
+        if idx == self.host_i && self.conn.is_some() {
+            self.note_host_online(idx);
+        }
         if let Some(f) = self.fleet.as_mut() {
             f.set_machine(idx, &clean);
         }

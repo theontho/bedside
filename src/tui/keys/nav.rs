@@ -383,6 +383,9 @@ impl<'c> State<'c> {
                 }
             }
             Act::NetIface(idx) => self.toggle_net_iface(idx),
+            Act::Alert(idx) => self.select_alert(idx),
+            Act::AlertNext => self.cycle_alert(),
+            Act::AlertDismiss => self.dismiss_alert(),
             Act::Procs => false,
             Act::ProcRow(pid) => {
                 self.pv.select_pid(pid);
@@ -454,10 +457,12 @@ impl<'c> State<'c> {
     pub(in crate::tui) fn toggle_fleet(&mut self) {
         self.hover = None;
         if self.view == View::Fleet {
+            self.sync_machine_online_from_fleet();
             self.view = View::Host;
             if let Some(f) = self.fleet.as_mut() {
                 f.close();
             }
+            self.settle_until_ns = 0;
             return;
         }
         if !cfg!(feature = "net") {
@@ -465,11 +470,16 @@ impl<'c> State<'c> {
             return;
         }
         let copies = (cfg!(feature = "collector") && self.cfg.collector.on()).then(|| self.cfg.collector_dir());
+        let first_open = self.fleet.is_none();
         let f = self.fleet.get_or_insert_with(|| Box::new(fleet::Fleet::new(&self.hosts)));
         f.copies = copies;
         f.wake = self.wake.as_ref().and_then(|w| w.try_clone().ok());
+        f.sync_known_online(&self.machine_online);
         f.open();
         self.view = View::Fleet;
+        if first_open || !f.settled() {
+            self.settle_until_ns = sys::mono_ns() + super::app::FLEET_SETTLE_NS;
+        }
     }
 
     pub(in crate::tui) fn switch_host(&mut self, idx: usize) {
@@ -484,11 +494,12 @@ impl<'c> State<'c> {
     pub(super) fn next_host(&mut self) {
         let n = self.hosts.len();
         if n >= 2 {
-            // Skip manually disconnected hosts when cycling via Tab, unless
-            // every other host is disconnected.
+            // Skip manually disconnected hosts and expected-offline multi-boot
+            // standby siblings when cycling via Tab, unless no other host is
+            // available.
             for step in 1..n {
                 let idx = (self.host_i + step) % n;
-                if idx == 0 || !self.hosts[idx].disconnected {
+                if idx == 0 || (!self.hosts[idx].disconnected && self.standby_sibling(idx).is_none()) {
                     self.switch_host(idx);
                     return;
                 }
@@ -501,7 +512,7 @@ impl<'c> State<'c> {
         if n >= 2 {
             for step in 1..n {
                 let idx = (self.host_i + n - step) % n;
-                if idx == 0 || !self.hosts[idx].disconnected {
+                if idx == 0 || (!self.hosts[idx].disconnected && self.standby_sibling(idx).is_none()) {
                     self.switch_host(idx);
                     return;
                 }
