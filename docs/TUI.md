@@ -54,6 +54,7 @@ that row back to the view.
 | `/` | fleet view: show only hosts whose name holds the text typed (`Enter` keeps it, `Esc` clears it) |
 | `e` | fleet view: energy and cost per host over a period, with physical-machine subtotal rows for multi-boot `machine` groups (in it, `d` switches between today and the last 7 or 30 days, `n` `w` `c` sort by name, kWh, cost) |
 | `↑` `↓` `←` `→`, `Enter` | fleet view: pick a host (`▶`), open it; `Esc` drops the pick |
+| `!` | top alert explanation bar: show or cycle through active warning/error explanations (`!ZFS`, `!RAID`, `!SMART`, `!UV`, `!THRM`, `!DISK`, `!HELPER`, `!AUTH`, `!VERS`, `!DOWN`, `!STALE`), or click any warning badge on a Fleet card/table row; `Esc` (or clicking `Esc ×`) dismisses until the alert set changes |
 | `p` | privacy level for screenshots |
 | `r` | reconnect now (in fleet view: immediately retry all non-disconnected offline hosts; on a disconnected single host: reconnect it) |
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy; `T` by cumulative CPU time, TIME+ (only the keys the host offers); the active key again (or a tap on its tag) reverses the order |
