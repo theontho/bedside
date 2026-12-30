@@ -402,11 +402,14 @@ impl FHost {
 
 // ---------------------------------------------------------------- frames
 
-/// What `drain` took: whole frames, and whether an info was among them.
+/// What `drain` took: whole frames, whether an info was among them, and
+/// whether a first live sample, prefill, period reply, or error should bypass
+/// steady-state `update_ms` throttling.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Got {
     pub(super) frames: usize,
     pub(super) info: bool,
+    pub(super) urgent: bool,
 }
 
 /// Shrink `FHost::frame_buf` back down after draining an oversized frame
@@ -430,12 +433,14 @@ pub(super) fn drain(h: &mut FHost) -> Got {
             }
             resp::LIVE => {
                 if let Ok(t) = h.dir.on_live(&p) {
+                    let first_live = !h.have || !h.live_seen;
                     // under a second: one sample a second to the graphs
                     let again = t == h.last_t && h.info.num("interval").is_some_and(|i| i < 1.0);
                     let gaps = missed(&h.info, h.last_t, t);
                     h.last_t = t;
                     h.have = true;
                     h.live_seen = true;
+                    got.urgent |= first_live;
                     if !again {
                         for _ in 0..gaps {
                             [&mut h.h_cpu, &mut h.h_ram, &mut h.h_watts].into_iter().chain(&mut h.h_gpu).for_each(|r| r.push(None));
@@ -454,12 +459,14 @@ pub(super) fn drain(h: &mut FHost) -> Got {
                         }
                         None => on_result(h, &r),
                     }
+                    got.urgent = true;
                 }
             }
             resp::PROCS => h.on_top(&p),
             resp::ERR => {
                 // a request refused: nothing more to wait for in a dump
                 h.pending = 0;
+                got.urgent = true;
             }
             resp::INFO => {
                 h.on_info(&p, matches!(crate::tz::view(), crate::tz::View::Host));

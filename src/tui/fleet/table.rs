@@ -333,10 +333,18 @@ pub(crate) fn order(f: &Fleet, privacy: u8) -> Vec<usize> {
 }
 
 /// The period view's hosts, in its order (keeping multi-boot siblings contiguous).
+/// Manually disconnected hosts with no period energy stay hidden unless `o`
+/// (`show_offline`) or a filter is active.
 pub(super) fn porder(f: &Fleet, privacy: u8, days: u16, now: i64) -> Vec<(usize, PRow)> {
     let needle = f.filter.to_lowercase();
-    let v: Vec<usize> = (0..f.hosts.len()).filter(|&i| !f.hosts[i].dup && matches(&f.hosts[i], &needle, privacy)).collect();
     let rows: Vec<PRow> = f.hosts.iter().map(|h| prow(h, host_period_start(h.zone.as_ref(), days, now))).collect();
+    let hide_disc = !f.show_offline && f.filter.is_empty();
+    let v: Vec<usize> = (0..f.hosts.len())
+        .filter(|&i| {
+            let h = &f.hosts[i];
+            !h.dup && !(hide_disc && h.is_disconnected() && rows[i].kwh.is_none() && rows[i].hours.is_none()) && matches(h, &needle, privacy)
+        })
+        .collect();
     let ordered = if let Some(c) = f.psort {
         let key_fn = |i: usize| {
             let r = &rows[i];
@@ -489,7 +497,7 @@ pub(super) fn state_rank(h: &FHost, sibling_live: bool) -> u8 {
 }
 
 pub(super) fn row_v_in(f: &Fleet, hi: usize, h: &FHost) -> RowV {
-    let sibling_live = !h.is_live() && f.sibling_online(hi).is_some();
+    let sibling_live = h.state != HostState::Live && f.live_sibling_idx(hi).is_some();
     let mut r = RowV { state: state_rank(h, sibling_live), ..RowV::default() };
     // a host shown from the collector's copy has no current values
     if !h.have || h.copy_shown() {
@@ -790,8 +798,9 @@ pub(super) fn draw_table(
         let y = y0 + k;
         let h = &f.hosts[hi];
         let meta = metas[first + k];
-        let sibling_live = !h.is_live() && f.sibling_online(hi).is_some();
+        let sibling_live = h.state != HostState::Live && f.live_sibling_idx(hi).is_some();
         let r = row_v_in(f, hi, h);
+        let mut alert_span: Option<(usize, usize)> = None;
         for &(c, x, cw) in &cols {
             let (txt, st): (SBuf<24>, Style) = match c {
                 Col::Host => {
@@ -800,6 +809,9 @@ pub(super) fn draw_table(
                 }
                 Col::State => {
                     let (t, warn) = state_short(h, sibling_live);
+                    if warn {
+                        alert_span = Some((x, cw));
+                    }
                     (sf!(24, "{t}"), if warn { cx.warn_st() } else { cx.gtext() })
                 }
                 Col::Cpu => (pct(r.cpu), cx.pct_style(r.cpu)),
@@ -844,6 +856,9 @@ pub(super) fn draw_table(
         }
         if let Some(ht) = hits.as_deref_mut() {
             ht.add(0, y, w, 1, Act::Host(h.idx));
+            if let Some((ax, aw)) = alert_span {
+                ht.add(ax, y, aw, 1, Act::Alert(h.idx));
+            }
         }
     }
     if has_strip {

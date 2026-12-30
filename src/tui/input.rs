@@ -306,6 +306,12 @@ pub enum Act {
     SensorGroup(usize),
     /// pin or unpin one network interface row in solo `⁴net`
     NetIface(usize),
+    /// select a host's active warning/error badge into the top alert bar
+    Alert(usize),
+    /// cycle to the next active alert in the top alert bar
+    AlertNext,
+    /// dismiss the top alert bar for the current alert set
+    AlertDismiss,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

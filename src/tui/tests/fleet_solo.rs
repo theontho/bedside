@@ -676,6 +676,250 @@ fn scroll_speed_matches_across_mobile_screens_and_uses_desktop_speed_on_desktop(
     assert_eq!(st.fleet.as_ref().unwrap().scroll, 1, "desktop fleet cards must scroll 1 card row");
 }
 
+#[test]
+fn top_alert_bar_explains_selects_cycles_dismisses_and_respects_privacy() {
+    let cfg = Config::default();
+    let mut st = fleet_hover_state(&cfg);
+    // Give node-1 a !DISK alert (D:\ at 95.5%) and node-2 a !SMART + !HELPER alert.
+    {
+        let fl = st.fleet.as_mut().unwrap();
+        let h1_info = "host=win-minipc\nfs.d=D:\\\ninterval=1\n";
+        let h2_info = "host=nas-box\nsmart.nvme0=warn(0x04)\nnote.helper=stale (/Library/PrivilegedHelperTools/bedside)\ninterval=1\n";
+        fleet::tests::seed_alert_host(fl, 1, h1_info, &[("fs.d.used", 371_685), ("fs.d.size", 389_120), ("fs.d.avail", 17_435)]);
+        fleet::tests::seed_alert_host(fl, 2, h2_info, &[]);
+    }
+
+    let mut s = Screen::default();
+    // 1. Desktop Fleet cards with DEV bar: DEV on row 0, alert bar on row 1,
+    // explaining node-1's !DISK with mount, %, used/size, and free space.
+    s.resize(120, 28);
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let r0 = s.row_text(0);
+    let r1 = s.row_text(1);
+    assert!(r0.contains("DEV"), "expected DEV bar on row 0:\n{r0}");
+    assert!(
+        r1.contains("!DISK") && r1.contains("win-minipc") && r1.contains("D:\\") && r1.contains("95.5%") && r1.contains("1/3 ! ▸") && r1.contains("Esc ×"),
+        "expected alert bar on row 1:\n{r1}"
+    );
+
+    // 2. Clicking !SMART badge on node-2 selects node-2's alert into the top bar
+    // WITHOUT opening node-2 into Host view!
+    let a2 = hit_of(&st, Act::Alert(2)).expect("node-2 alert badge must be clickable");
+    assert!(click(&mut st, &mut s, a2.x + 1, a2.y));
+    assert_eq!(st.view, View::Fleet, "clicking !ALERT badge must not switch to Host view");
+    st.draw(&mut s);
+    let r1 = s.row_text(1);
+    assert!(r1.contains("!SMART") && r1.contains("nas-box") && r1.contains("nvme0: warn(0x04)"), "expected nas-box SMART in alert bar:\n{r1}");
+
+    // 3. Clicking the same badge again cycles node-2's second alert (!HELPER).
+    let a2 = hit_of(&st, Act::Alert(2)).expect("node-2 alert badge");
+    assert!(click(&mut st, &mut s, a2.x + 1, a2.y));
+    st.draw(&mut s);
+    let r1 = s.row_text(1);
+    assert!(r1.contains("!HELPER") && r1.contains("stale"), "expected nas-box HELPER on second click:\n{r1}");
+
+    // 4. Clicking `1/3 ▸` or pressing `!` cycles across all active alerts.
+    let next_hit = hit_of(&st, Act::AlertNext).expect("cycle hit on multi-alert bar");
+    assert!(click(&mut st, &mut s, next_hit.x, next_hit.y));
+    st.draw(&mut s);
+    assert!(s.row_text(1).contains("!DISK"), "expected wrap back to !DISK:\n{}", s.row_text(1));
+
+    // 5. Privacy 1 scrubs hostnames, drive paths, device names, and helper paths.
+    st.privacy = 1;
+    st.draw(&mut s);
+    let p_disk = s.row_text(1);
+    assert!(p_disk.contains("!DISK") && p_disk.contains("host 2") && !p_disk.contains("win-minipc") && !p_disk.contains("D:\\"), "{p_disk}");
+    assert!(st.on_keys(b"!"));
+    st.draw(&mut s);
+    let p_smart = s.row_text(1);
+    assert!(p_smart.contains("!SMART") && !p_smart.contains("nvme0") && !p_smart.contains("nas-box"), "{p_smart}");
+    assert!(st.on_keys(b"!"));
+    st.draw(&mut s);
+    let p_hlp = s.row_text(1);
+    assert!(p_hlp.contains("!HELPER") && !p_hlp.contains("PrivilegedHelperTools"), "{p_hlp}");
+    st.privacy = 0;
+
+    // 6. Clicking `×` or pressing `Esc` dismisses the alert bar (stays hidden
+    // on redraw); clicking `!DISK` or pressing `!` brings it right back.
+    let dismiss = hit_of(&st, Act::AlertDismiss).expect("dismiss hit on alert bar");
+    assert!(click(&mut st, &mut s, dismiss.x, dismiss.y));
+    st.draw(&mut s);
+    assert!(!s.row_text(1).contains("!HELPER") && !s.row_text(1).contains("!DISK"), "bar must stay dismissed:\n{}", s.row_text(1));
+    let a1 = hit_of(&st, Act::Alert(1)).expect("node-1 alert badge");
+    assert!(click(&mut st, &mut s, a1.x + 1, a1.y));
+    st.draw(&mut s);
+    assert!(s.row_text(1).contains("!DISK"));
+    assert!(st.on_esc());
+    st.draw(&mut s);
+    assert!(!s.row_text(1).contains("!DISK"));
+
+    // 7. Fleet table also exposes clickable !ALERT cells on warning rows,
+    // and narrow mobile viewports draw cleanly with zero clipping.
+    st.fleet.as_mut().unwrap().layout = fleet::table::Layout::Table;
+    assert!(st.on_keys(b"!"));
+    for (w, h) in [(100, 24), (45, 28), (40, 20)] {
+        s.resize(w, h);
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "alert bar clipped at {w}x{h}");
+        assert!(hit_of(&st, Act::Alert(1)).is_some() || w < 45);
+    }
+
+    // 8. Host view shows the top alert bar automatically for the current host
+    // (on row 0 when not a dev build).
+    st.build.dev = false;
+    st.view = View::Host;
+    st.have_data = true;
+    st.info.set(b"host=win-minipc\nfs.d=D:\\\n");
+    st.dir.set("fs.d.used", 1, 371_685);
+    st.dir.set("fs.d.size", 1, 389_120);
+    st.dir.set("fs.d.avail", 1, 17_435);
+    st.alert_bar = AlertBar::Auto;
+    s.resize(90, 24);
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let h0 = s.row_text(0);
+    assert!(h0.contains("!DISK") && h0.contains("D:\\") && h0.contains("95.5%"), "expected host alert bar on row 0:\n{h0}");
+
+    // 9. Dual-boot standby sibling (expected offline while its OS sibling is
+    // live) must NEVER trigger `!DOWN` in Cards, Table, `o` (show_offline), or
+    // Period view (`e`), even if `reconnect_at_ns == 0` or a retry is pending.
+    let mb_hosts = vec![
+        Host { name: "local".into(), addr: "/nonexistent-0".into(), ..Default::default() },
+        Host { name: "win-minipc".into(), addr: "127.0.0.1:9101".into(), machine: "minipc".into(), ..Default::default() },
+        Host { name: "lin-minipc".into(), addr: "127.0.0.1:9102".into(), machine: "minipc".into(), ..Default::default() },
+        Host { name: "rpi4".into(), addr: "127.0.0.1:9103".into(), disconnected: true, ..Default::default() },
+    ];
+    let mut st2 = State::new(&cfg);
+    st2.build.dev = false;
+    st2.hosts = mb_hosts;
+    let mut fl2 = fleet::Fleet::new(&st2.hosts);
+    let now = sys::now();
+    fleet::tests::seed_hover_host(&mut fl2, 0, b'n', 1, now, 10.0, 0.0);
+    fleet::tests::seed_hover_host(&mut fl2, 1, b'g', 1, now, 30.0, 10.0);
+    fleet::tests::seed_alert_host(
+        &mut fl2,
+        1,
+        "host=win-minipc\nfs.d=D:\\\ninterval=1\n",
+        &[("fs.d.used", 371_685), ("fs.d.size", 389_120), ("fs.d.avail", 17_435)],
+    );
+    fleet::tests::seed_down_host(&mut fl2, 2, 0);
+    st2.fleet = Some(Box::new(fl2));
+    st2.view = View::Fleet;
+    s.resize(110, 24);
+    for (label, setup) in [
+        (
+            "cards",
+            (|f: &mut fleet::Fleet| {
+                f.period_on = false;
+                f.layout = fleet::table::Layout::Cards;
+                f.show_offline = false;
+            }) as fn(&mut fleet::Fleet),
+        ),
+        ("show_offline", |f| {
+            f.period_on = false;
+            f.layout = fleet::table::Layout::Cards;
+            f.show_offline = true;
+        }),
+        ("table", |f| {
+            f.period_on = false;
+            f.layout = fleet::table::Layout::Table;
+            f.show_offline = true;
+        }),
+        ("period", |f| {
+            f.period_on = true;
+            f.show_offline = false;
+        }),
+    ] {
+        setup(st2.fleet.as_mut().unwrap());
+        st2.alert_bar = AlertBar::Auto;
+        s.clipped = 0;
+        st2.draw(&mut s);
+        assert_eq!(s.clipped, 0, "{label}");
+        let top = s.row_text(0);
+        assert!(top.contains("!DISK") && top.contains("win-minipc"), "{label}: expected only win-minipc !DISK:\n{top}");
+        assert!(!top.contains("!DOWN") && !top.contains("lin-minipc") && !top.contains("rpi4"), "{label}: unexpected standby/disconnected alert:\n{top}");
+        assert!(st2.fleet.as_ref().unwrap().host_alerts(2, 0, false, btheme::TempScale::Celsius).is_empty(), "{label}: standby sibling must have no alerts");
+        assert!(st2.fleet.as_ref().unwrap().host_alerts(3, 0, false, btheme::TempScale::Celsius).is_empty(), "{label}: disconnected host must have no alerts");
+        if label == "period" {
+            let foot = s.row_text(s.h - 1);
+            assert!(foot.contains("3 hosts") && !foot.contains("4 hosts"), "period footer should match visible hosts:\n{foot}");
+        }
+    }
+
+    // 10. Startup race: if one dual-boot OS fails (`Down`) while its sibling is
+    // still `Connecting`, suppress `!DOWN` and fold the failed sibling so the
+    // dialing sibling holds the single slot. Only when BOTH OSes are `Down`
+    // does `!DOWN` appear — and with `reconnect_at_ns == 0` it must report
+    // `unreachable`, never fabricating `retrying in 1s`.
+    {
+        let f2 = st2.fleet.as_mut().unwrap();
+        f2.period_on = false;
+        f2.layout = fleet::table::Layout::Cards;
+        f2.show_offline = false;
+        fleet::tests::seed_connecting_host(f2, 1);
+        fleet::tests::seed_down_host(f2, 2, 0);
+        assert_eq!(f2.folded_hosts(), vec![2, 3], "failed sibling folds while other OS is still connecting");
+        assert!(f2.all_alerts(0, false, btheme::TempScale::Celsius).is_empty(), "no !DOWN while dual-boot sibling is still connecting");
+
+        // Both OSes down -> genuine box outage, honest `unreachable` (no `retrying in 1s`).
+        fleet::tests::seed_down_host(f2, 1, 0);
+        let alerts = f2.all_alerts(0, false, btheme::TempScale::Celsius);
+        assert_eq!(alerts.len(), 1, "expected 1 alert for the visible down host: {alerts:?}");
+        assert_eq!(alerts[0].2.badge, "!DOWN");
+        assert_eq!(alerts[0].2.reason, "unreachable");
+        assert!(!alerts[0].2.reason.contains("retrying in 1s"));
+    }
+
+    // 11. Leaving Fleet remembers online multi-boot OSes so Tab / Shift-Tab
+    // skips expected-offline dual-boot siblings (`lin-minipc`), opening that
+    // sibling directly stays in quiet standby (0 dials, 0 reconnect timers),
+    // and reopening Fleet skips dialing standby siblings until the active OS
+    // fails.
+    {
+        fleet::tests::seed_hover_host(st2.fleet.as_mut().unwrap(), 1, b'g', 1, now, 30.0, 10.0);
+        fleet::tests::seed_down_host(st2.fleet.as_mut().unwrap(), 2, 0);
+        st2.view = View::Fleet;
+        st2.toggle_fleet();
+        assert_eq!(st2.view, View::Host);
+        assert_eq!(st2.standby_sibling(2), Some(1));
+        assert_eq!(st2.standby_sibling(1), None);
+
+        // Tab cycles 0 -> 1 -> 0, skipping both standby `lin-minipc` (2) and disconnected `rpi4` (3).
+        st2.host_i = 0;
+        assert!(st2.on_keys(b"\t"));
+        assert_eq!(st2.host_i, 1);
+        assert!(st2.on_keys(b"\t"));
+        assert_eq!(st2.host_i, 0);
+        assert!(st2.on_keys(b"\x1b[Z"));
+        assert_eq!(st2.host_i, 1);
+
+        // Directly selecting the standby sibling in Host view must NOT dial or
+        // schedule reconnect retries, and reports standby cleanly.
+        st2.host_i = 2;
+        st2.connect_host();
+        assert!(!st2.connecting && st2.reconnect_at_ns == 0, "standby sibling must not dial or arm retry timer");
+        assert!(st2.conn_status().contains("standby") && st2.conn_status().contains("win-minipc"), "{}", st2.conn_status());
+
+        // Pressing `r` on a standby host explicitly clears standby and probes it.
+        assert!(st2.on_keys(b"r"));
+        assert!(st2.want_connect && st2.standby_sibling(2).is_none());
+
+        // Re-record win-minipc online, reopen Fleet: Fleet dials win-minipc (1)
+        // and leaves lin-minipc (2) in paused standby without dialing it.
+        st2.note_host_online(1);
+        st2.toggle_fleet();
+        let f2 = st2.fleet.as_ref().unwrap();
+        assert_eq!(f2.hosts_len(), 4);
+        assert!(!f2.host_is_connecting_or_live(2), "reopening Fleet must not dial known standby sibling");
+        assert!(f2.host_is_connecting_or_live(1), "reopening Fleet must dial the known active sibling");
+        st2.toggle_fleet();
+    }
+}
+
 /// F-16: `O` opens the process page for a local process only and not in
 /// privacy mode; the environment is there only after `e`, and nothing of
 /// the page stays once it is closed.

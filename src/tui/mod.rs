@@ -158,6 +158,18 @@ pub(crate) enum Overlay {
     Proc,
 }
 
+/// Top alert bar state (like `dev_bar`, explaining active warnings/errors).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AlertBar {
+    /// Show automatically when an active alert exists for the current view.
+    #[default]
+    Auto,
+    /// Explicitly pinned to a host/alert (by clicking a warning badge or `!`).
+    Pinned { host_idx: usize, alert_idx: usize },
+    /// Dismissed (`Esc` or `×`) while the active alert fingerprint matches.
+    Dismissed(u64),
+}
+
 /// Everything but the screen, so drawing can borrow state and screen apart.
 pub(crate) struct State<'c> {
     cfg: &'c Config,
@@ -349,6 +361,13 @@ pub(crate) struct State<'c> {
     graphs: GraphZones,
     /// active mouse-hover / pinned graph column
     hover: Option<GraphHover>,
+    /// top alert bar selection / dismissal state
+    alert_bar: AlertBar,
+    /// Last known online host index per multi-boot `machine` group (learned
+    /// from both Host view and Fleet view) so `Tab` skips expected-offline
+    /// dual-boot siblings, Host view avoids dialing them, and reopening Fleet
+    /// probes only the active OS first.
+    machine_online: std::collections::HashMap<String, usize>,
     /// host view page taller than the window (the boxes the user has on
     /// need more rows than it has): first row shown, the largest first row
     /// (0: the page fits), rows shown, boxes wholly below the window
@@ -498,6 +517,8 @@ impl<'c> State<'c> {
             hits: Hits::default(),
             graphs: GraphZones::default(),
             hover: None,
+            alert_bar: AlertBar::Auto,
+            machine_online: std::collections::HashMap::new(),
             vscroll: 0,
             vmax: 0,
             vpage: 0,
@@ -635,8 +656,13 @@ impl<'c> State<'c> {
     }
 
     /// Whether the frame just drawn is complete: data, and the process and
-    /// sensor rows of the boxes it shows; or a failure to report.
+    /// True once the current view has enough initial data to paint without
+    /// flashing a throwaway placeholder (host view: live data + visible panels;
+    /// fleet view: every active host has live data + prefill or settled).
     fn settled(&self) -> bool {
+        if self.view == View::Fleet {
+            return self.fleet.as_ref().is_none_or(|f| f.settled());
+        }
         if self.local.is_some() || self.conn.is_none() && !self.connecting {
             return true;
         }
@@ -651,17 +677,16 @@ impl<'c> State<'c> {
         self.settle_until_ns != 0
     }
 
-    /// True during the initial settle window before either INFO or data has
-    /// arrived for a remote/daemon connection (so drawing would only paint a
-    /// discarded placeholder and could not trigger panel requests).
+    /// True during the initial settle window before the view is ready to paint
+    /// (so drawing would only paint a discarded placeholder).
     fn waiting_initial(&self) -> bool {
-        self.settle_until_ns != 0
-            && sys::mono_ns() < self.settle_until_ns
-            && self.local.is_none()
-            && self.view != View::Fleet
-            && (self.connecting || self.conn.is_some())
-            && !self.have_data
-            && self.info.get("host").is_none()
+        if self.settle_until_ns == 0 || sys::mono_ns() >= self.settle_until_ns {
+            return false;
+        }
+        if self.view == View::Fleet {
+            return self.fleet.as_ref().is_some_and(|f| !f.settled());
+        }
+        self.local.is_none() && (self.connecting || self.conn.is_some()) && !self.have_data && self.info.get("host").is_none()
     }
 
     /// Active full-screen solo panel if one is set and available on this host.

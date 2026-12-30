@@ -91,6 +91,9 @@ impl<'c> State<'c> {
             self.maybe_fetch_top_procs();
             return true;
         }
+        if self.dismiss_alert() {
+            return true;
+        }
         self.clear_notice()
     }
 
@@ -431,6 +434,10 @@ impl<'c> State<'c> {
                 } else if self.host_i > 0 && self.hosts[self.host_i].disconnected {
                     self.set_host_disconnected(self.host_i, false);
                 } else {
+                    if self.standby_sibling(self.host_i).is_some() {
+                        let m = self.hosts[self.host_i].machine.clone();
+                        self.machine_online.remove(&m);
+                    }
                     self.backoff_ms = 0;
                     self.reconnect_at_ns = 0;
                     self.opener = Opener::default(); // not one that hangs
@@ -465,6 +472,11 @@ impl<'c> State<'c> {
             }
             b']' if self.view == View::Host => {
                 if !self.step_focus_panel(1) {
+                    return false;
+                }
+            }
+            b'!' => {
+                if !self.cycle_alert() {
                     return false;
                 }
             }
