@@ -87,12 +87,12 @@ hosts sit side by side. Cards keep at least 5 rows; with more hosts than
 fit the view scrolls by card rows and the footer counts the hosts above
 and below. Up to 256 hosts are shown; more are counted.
 
-Long-offline hosts (past the first few retries, at 16 s backoff), offline
-multi-boot siblings with a live `machine` partner (including remembered
-standby siblings while the active OS dials, even with a collector copy on
-disk), and manually disconnected hosts stay folded into a 1-row compact
-offline strip above the footer from frame 0 (for example,
-`offline (2): lin-big (minipc on) · spare (disconnected)`, or
+Long-offline hosts (past the first few retries, at 16 s backoff, unless a
+collector copy is shown), offline multi-boot siblings with a live `machine`
+partner (including remembered standby siblings while the active OS dials,
+even with a collector copy on disk), and manually disconnected hosts stay
+folded into a 1-row compact offline strip above the footer from frame 0 (for
+example, `offline (2): lin-big (minipc on) · spare (disconnected)`, or
 `offline (2): arch-box, ubu-box (win-box on)` for 3+ OSes) unless
 a `/` filter is active (filters still match folded hosts) or folding would
 leave no visible hosts. Leaving Fleet remembers which OS is active per
