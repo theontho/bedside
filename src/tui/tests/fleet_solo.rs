@@ -914,7 +914,14 @@ fn top_alert_bar_explains_selects_cycles_dismisses_and_respects_privacy() {
         // an earlier session while win-minipc is still Connecting.
         st2.note_host_online(1);
         fleet::tests::seed_hover_host(st2.fleet.as_mut().unwrap(), 2, b'n', 1, now, 10.0, 0.0);
-        st2.toggle_fleet();
+        if cfg!(feature = "net") {
+            st2.toggle_fleet();
+        } else {
+            let f2 = st2.fleet.as_mut().unwrap();
+            f2.sync_known_online(&st2.machine_online);
+            f2.open();
+            st2.view = View::Fleet;
+        }
         let f2 = st2.fleet.as_ref().unwrap();
         assert_eq!(f2.hosts_len(), 4);
         assert!(!f2.host_is_connecting_or_live(2), "reopening Fleet must not dial known standby sibling");
